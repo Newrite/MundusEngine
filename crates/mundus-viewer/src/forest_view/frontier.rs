@@ -139,6 +139,7 @@ pub(crate) struct ForestFrontierDemand {
     pub(crate) bounds: Option<Bounds>,
 }
 
+#[cfg(test)]
 impl ForestFrontierDemand {
     /// The ordinary source stream handles source demand. The tier cooker owns
     /// proxy data and canonical slabs, with 128 m proxy poses stored in the parent.
@@ -212,6 +213,7 @@ impl ForestFrontierFootprints {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn allows_coarse_fallback(
         &self,
         node: HlodNode,

@@ -315,7 +315,6 @@ fn budgeted_walk_resumes_in_deterministic_order_and_restarts_for_a_new_index() {
         [(HlodNode::new(Cell1024, [21, 0]).unwrap(), Current)]
     );
 
-    cursor.reset();
     let report = world
         .query(
             &mut cursor,

@@ -285,7 +285,7 @@ fn failed_or_conflicting_delta_never_replaces_the_active_catalog() -> io::Result
 
 #[test]
 fn private_repair_restores_exact_shard_only_after_marker_cas() -> io::Result<()> {
-    use mundus_vfs::repair_private_delta;
+    use mundus_vfs::{repair_private_delta, repair_private_delta_if_current};
     let root = tempfile::tempdir()?;
     let stage = root.path().join("stage");
     let output = root.path().join("derived");
@@ -307,6 +307,20 @@ fn private_repair_restores_exact_shard_only_after_marker_cas() -> io::Result<()>
     let mut damaged = original.clone();
     damaged[0] ^= 1;
     fs::write(&shard, &damaged)?;
+    let active = fs::read(output.join("active.idx"))?;
+    assert_eq!(
+        repair_private_delta_if_current(
+            &staged,
+            &output,
+            patch(expected, &keys, &[], 4096),
+            || false
+        )
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::Interrupted
+    );
+    assert_eq!(fs::read(&shard)?, damaged);
+    assert_eq!(fs::read(output.join("active.idx"))?, active);
     assert_eq!(
         repair_private_delta(&staged, &output, patch(None, &keys, &[], 4096))
             .unwrap_err()
@@ -321,7 +335,12 @@ fn private_repair_restores_exact_shard_only_after_marker_cas() -> io::Result<()>
         io::ErrorKind::InvalidData
     );
     assert_eq!(fs::read(&shard)?, damaged);
-    let repaired = repair_private_delta(&staged, &output, patch(expected, &keys, &[], 4096))?;
+    let repaired = repair_private_delta_if_current(
+        &staged,
+        &output,
+        patch(expected, &keys, &[], 4096),
+        || true,
+    )?;
     assert_eq!(repaired.entries.restored_shards, 1);
     assert_eq!(fs::read(&shard)?, original);
     assert_eq!(pinned.read("body")?, b"verified body");

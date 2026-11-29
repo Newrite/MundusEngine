@@ -1580,15 +1580,6 @@ impl StaticMeshInstanceBuffers {
             })
     }
 
-    pub(super) fn reserves_primary_ranges(&self, eye: Entity, ids: &[MainEntity]) -> bool {
-        ids.iter().any(|&id| self.primary.previews_alias(eye, id))
-            || ids.iter().any(|id| {
-                self.primary
-                    .for_member(eye, *id)
-                    .is_some_and(|s| s.packet.0.aliases.binary_search(id).is_ok())
-            })
-    }
-
     /// Whether the primary transaction requires an individually recorded stock draw.
     /// An authoritative product can acquire coverage without a stock draw witness.
     pub(crate) fn primary_source_witness(&self, view: RetainedViewEntity, id: MainEntity) -> bool {

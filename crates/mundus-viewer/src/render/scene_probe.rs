@@ -6,7 +6,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::{
     camera::{
         Exposure, Hdr, RenderTarget,
-        visibility::{RenderLayers, VisibilitySystems, VisibleEntities},
+        visibility::{VisibilitySystems, VisibleEntities},
     },
     light::{
         AtmosphereEnvironmentMapLight, CascadeShadowConfig, DirectionalLightShadowMap,

@@ -28,21 +28,6 @@ impl NodePacketStore {
         Ok(mounted.reopen_tier(source, plan, grant)?.is_some())
     }
 
-    pub fn reopen_canopy(
-        &self,
-        source: NodePacketSource<'_>,
-        plan: &NodeTierPlan,
-        geometry: &ForestGeometry,
-        grant: NodeTierGrant,
-    ) -> Result<Option<ForestCanopyProxy>, WorldError> {
-        Ok(
-            match self.reopen_canopy_outcome(source, plan, geometry, grant)? {
-                Some(ForestCanopyOutcome::Ready(proxy)) => Some(proxy),
-                _ => None,
-            },
-        )
-    }
-
     pub fn reopen_canopy_outcome(
         &self,
         source: NodePacketSource<'_>,

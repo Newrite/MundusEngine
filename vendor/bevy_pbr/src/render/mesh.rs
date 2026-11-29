@@ -33,7 +33,7 @@ pub use paired_cards::{
 pub use shadow_lods::{AuthoredOpaqueShadowTier, ShadowDrawGeometry, StaticMeshShadowLods};
 pub(crate) use compact_shadow::CompactShadowDrawKind;
 pub(crate) use shadow_lods::{
-    AuthoredOpaqueShadowFamily, DirectionalDraw, DirectionalGeometry, DirectionalIndexStream,
+    AuthoredOpaqueShadowFamily, DirectionalGeometry, DirectionalIndexStream,
     RigidShadowDraw, ShadowGroupLod, ShadowLodCostInput, ShadowLodTargets,
     compatible_static_layout,
 };
@@ -5470,7 +5470,6 @@ impl DrawMesh {
                     pass, item.main_entity(), mesh_asset_id, count, instances.end - instances.start,
                 );
                 static_instances.observe_primary::<P>(range_eye, item.main_entity(), count, instances.end - instances.start);
-                static_instances.record_range_draw::<P>(item.main_entity());
                 if tracing::enabled!(target: "mundus_static_ranges", tracing::Level::DEBUG)
                     && static_instances.is_range(item.main_entity())
                 {

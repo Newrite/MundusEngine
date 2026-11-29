@@ -31,10 +31,6 @@ mod tile_optics;
 mod tile_pages;
 #[allow(
     dead_code,
-    reason = "the raster producer consumes the acknowledged upload census"
-)]
-#[allow(
-    dead_code,
     reason = "the raster producer consumes prepared current caster generations"
 )]
 mod tile_payload;

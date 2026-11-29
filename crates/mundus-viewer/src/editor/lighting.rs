@@ -502,7 +502,7 @@ mod tests {
         AppliedAmbientOcclusion, AppliedLighting, VolumetricFogCapabilities,
     };
     use mundus_vfs::{Mount, Vfs};
-    use std::{ffi::OsString, fs, io};
+    use std::{ffi::OsString, fs};
 
     #[test]
     fn ao_capture_launch_uses_the_saved_profile_from_the_winning_mount() {
@@ -530,15 +530,17 @@ mod tests {
                 .flat_map(|(flag, path)| [OsString::from(*flag), path.as_os_str().to_owned()]);
             crate::run(args.into_iter().chain(mounts)).unwrap_err()
         };
-        // The fixture has no world index, so accepted settings can only reach
-        // the missing-world error, before building an app or creating a GPU.
-        for mount in [("--loose", loose.as_path()), ("--pack", packed.as_path())] {
-            let error = launch(&[mount]);
-            assert_eq!(
-                error.downcast_ref::<io::Error>().map(io::Error::kind),
-                Some(io::ErrorKind::NotFound),
-                "{error}"
-            );
+        // Accepted settings reach the missing-world diagnostic before building
+        // an app. Desktop startup forwards that diagnostic from its worker.
+        for mounts in [
+            &[("--loose", loose.as_path())][..],
+            &[("--pack", packed.as_path())],
+            &[
+                ("--loose", override_dir.as_path()),
+                ("--pack", packed.as_path()),
+            ],
+        ] {
+            let error = launch(mounts);
             assert_eq!(error.to_string(), mundus_world::WORLD_INDEX_KEY);
         }
         let error = launch(&[("--pack", &packed), ("--loose", &override_dir)]);

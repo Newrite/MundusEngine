@@ -170,16 +170,6 @@ features = [
     "must_cast",
 ]
 
-[dependencies.derive_more]
-version = "2"
-features = ["from"]
-default-features = false
-
-[dependencies.downcast-rs]
-version = "2"
-features = ["std"]
-default-features = false
-
 [dependencies.encase]
 version = "0.12"
 

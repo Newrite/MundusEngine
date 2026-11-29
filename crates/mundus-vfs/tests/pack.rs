@@ -49,6 +49,62 @@ fn derivative_stamp_binds_content_and_order_but_ignores_only_the_derivative_name
 }
 
 #[test]
+fn private_forest_pack_changes_only_its_profile_without_changing_authored_identity()
+-> io::Result<()> {
+    const MARKER: &str = "forest-geometry/grove/far/index.json";
+    const MESH: &str = "forest-geometry/grove/far/oak.mesh";
+    const OUTSIDE: &str = "forest-geometry/grove/near/oak.mesh";
+    let temp = tempdir()?;
+    let pack = |name: &str, entries: &[(&str, &[u8])]| -> io::Result<Mount> {
+        let source = temp.path().join(format!("{name}-source"));
+        let output = temp.path().join(name);
+        for (key, body) in entries {
+            let path = source.join(key);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, body)?;
+        }
+        publish(&loose(&source)?, &output)?;
+        Mount::packed(&output)
+    };
+    let authored = pack(
+        "authored",
+        &[
+            (MARKER, b"authored"),
+            (OUTSIDE, b"near"),
+            ("world.json", b"world"),
+        ],
+    )?;
+    let world = Vfs::new(vec![authored.clone()]);
+    let foreign = pack("foreign", &[(MARKER, b"private"), (OUTSIDE, b"foreign")])?;
+    assert_eq!(
+        world
+            .with_private_forest_geometry(foreign, "grove", "far")
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    let private = pack("private", &[(MARKER, b"private"), (MESH, b"mesh")])?;
+    let effective = world.with_private_forest_geometry(private.clone(), "grove", "far")?;
+    assert_eq!(effective.read(MARKER)?, b"private");
+    assert_eq!(effective.read(MESH)?, b"mesh");
+    assert_eq!(effective.read(OUTSIDE)?, b"near");
+    assert_eq!(world.read(MARKER)?, b"authored");
+    assert!(effective.matches_authored_mounts(std::slice::from_ref(&authored)));
+    let source_digest = world.packed_input_digest("sun-horizon/");
+    assert!(source_digest.is_some());
+    assert_eq!(effective.packed_input_digest("sun-horizon/"), source_digest);
+    assert_ne!(
+        Vfs::new(vec![authored, private]).packed_input_digest("sun-horizon/"),
+        source_digest
+    );
+    assert!(effective.shares_packed_snapshot(&effective.clone()));
+    assert!(!effective.shares_packed_snapshot(&world));
+    Ok(())
+}
+
+#[test]
 fn resource_fingerprint_tracks_the_effective_content_and_measures_loose_reads() -> io::Result<()> {
     let temp = tempdir()?;
     let src = temp.path().join("source");

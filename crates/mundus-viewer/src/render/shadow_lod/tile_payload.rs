@@ -423,7 +423,6 @@ impl ShadowPageSource {
             + size_of_val(&*slots) as u64;
         Ok(PreparedShadowPage {
             request,
-            digest: descriptor.payload_digest().into(),
             groups,
             poses,
             slots,
@@ -493,35 +492,6 @@ impl ShadowPageSource {
             .decode_lod(level, &loaded.bytes)
             .map_err(PayloadError::World)
     }
-
-    /// Authored displacement bounds permit opaque silhouette trials. A mask
-    /// keeps the original mesh until a separate alpha-coverage proof exists.
-    pub fn experimental_opaque_level(
-        &self,
-        key: CasterKey,
-        texel_meters: f64,
-        max_error_texels: f64,
-    ) -> Option<usize> {
-        let CasterGeometry::Mesh(mesh) = key.geometry else {
-            return None;
-        };
-        let asset = self
-            .world
-            .meshes
-            .get(mesh)
-            .filter(|mesh| mesh.skin.is_none())?;
-        let max_error = texel_meters * max_error_texels;
-        if !max_error.is_finite() || max_error <= 0. || texel_meters <= 0. {
-            return None;
-        }
-        if key.alpha != CasterAlpha::Opaque {
-            return Some(0);
-        }
-        asset
-            .lods
-            .iter()
-            .rposition(|lod| f64::from(lod.error) <= max_error)
-    }
 }
 
 pub struct PayloadRequest {
@@ -532,7 +502,6 @@ pub struct PayloadRequest {
 
 pub struct PreparedShadowPage {
     request: PayloadRequest,
-    pub digest: Box<str>,
     pub groups: Box<[CasterGroup]>,
     pub poses: Box<[Pose]>,
     slots: Box<[u32]>,
@@ -631,12 +600,6 @@ impl ShadowPagePayloads {
             .map_err(PayloadError::Catalog)
     }
 
-    pub fn withdraw_draws(&mut self, id: PlacementPageId) -> Result<(), PayloadError> {
-        self.coverage
-            .withdraw_page(id)
-            .map_err(PayloadError::Catalog)
-    }
-
     /// Runtime placement or asset edits without a complete authored diff
     /// revoke this packed snapshot, including its previously empty columns.
     pub fn invalidate_source(&mut self) {
@@ -677,12 +640,6 @@ impl ShadowPagePayloads {
                 .ok()?
                 .map(|id| (id, &self.resident[&id])),
         )
-    }
-
-    pub fn evict_cpu_payload(&mut self, id: PlacementPageId) {
-        if let Some(old) = self.resident.remove(&id) {
-            self.bytes -= old.bytes;
-        }
     }
 }
 

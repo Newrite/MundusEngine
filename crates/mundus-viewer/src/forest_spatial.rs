@@ -278,10 +278,6 @@ pub(crate) struct ForestTierDrawCost {
 }
 
 impl ForestTierDrawCost {
-    pub(crate) fn triangles(self) -> u64 {
-        self.indices / 3
-    }
-
     fn add_run(&mut self, binding: &NodeTierBinding, run: &NodeTierRun) {
         let rows = u64::from(run.rows.end - run.rows.start);
         self.runs += 1;

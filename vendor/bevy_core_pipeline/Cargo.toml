@@ -120,9 +120,6 @@ version = "0.20.1"
 [dependencies.bevy_utils]
 version = "0.20.1"
 
-[dependencies.bevy_window]
-version = "0.20.1"
-
 [dependencies.bitflags]
 version = "2.3"
 

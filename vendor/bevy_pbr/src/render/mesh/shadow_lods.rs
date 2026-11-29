@@ -816,7 +816,35 @@ impl StaticMeshShadowLods {
         meshes: &RenderAssets<RenderMesh>,
         allocator: &MeshAllocator,
     ) -> bool {
-        self.insert_geometry(view, source, target, meshes, allocator, false)
+        let Some(&slot) = self.view_slots.get(&view) else {
+            return false;
+        };
+        let Some(original) = meshes.get(source) else {
+            return false;
+        };
+        let Some(alternate) = meshes.get(target) else {
+            return false;
+        };
+        let (
+            RenderMeshBufferInfo::Indexed {
+                count: source_count,
+                ..
+            },
+            RenderMeshBufferInfo::Indexed { count, .. },
+        ) = (&original.buffer_info, &alternate.buffer_info)
+        else {
+            return false;
+        };
+        if !compatible_static_mesh(original, alternate, *source_count, *count)
+            || [source, target].into_iter().any(|id| {
+                allocator.mesh_vertex_slice(&id).is_none()
+                    || allocator.mesh_index_slice(&id).is_none()
+            })
+        {
+            return false;
+        }
+        self.view_targets[slot].meshes.insert(source, target);
+        true
     }
 
     /// Current full indexed vertex/index allocation for an authored rigid source or fallback.
@@ -840,68 +868,6 @@ impl StaticMeshShadowLods {
             && allocator
                 .mesh_index_slice(&id)
                 .is_some_and(|s| s.range.len() >= count as usize)
-    }
-
-    /// The owning shadow view selected an independently authored tier, which may be finer.
-    pub fn try_insert_resident(
-        &mut self,
-        view: Entity,
-        source: AssetId<Mesh>,
-        target: AssetId<Mesh>,
-        meshes: &RenderAssets<RenderMesh>,
-        allocator: &MeshAllocator,
-    ) -> bool {
-        self.insert_geometry(view, source, target, meshes, allocator, true)
-    }
-
-    fn insert_geometry(
-        &mut self,
-        view: Entity,
-        source: AssetId<Mesh>,
-        target: AssetId<Mesh>,
-        meshes: &RenderAssets<RenderMesh>,
-        allocator: &MeshAllocator,
-        independent: bool,
-    ) -> bool {
-        let Some(&slot) = self.view_slots.get(&view) else {
-            return false;
-        };
-        let Some(original) = meshes.get(source) else {
-            return false;
-        };
-        let Some(alternate) = meshes.get(target) else {
-            return false;
-        };
-        let (
-            RenderMeshBufferInfo::Indexed {
-                count: source_count,
-                ..
-            },
-            RenderMeshBufferInfo::Indexed { count, .. },
-        ) = (&original.buffer_info, &alternate.buffer_info)
-        else {
-            return false;
-        };
-        if independent {
-            if source == target || !compatible_static_layout(original, alternate) {
-                return false;
-            }
-            if ![source, target]
-                .into_iter()
-                .all(|id| Self::resident_geometry_ready(id, meshes, allocator))
-            {
-                return false;
-            }
-        } else if !compatible_static_mesh(original, alternate, *source_count, *count)
-            || [source, target].into_iter().any(|id| {
-                allocator.mesh_vertex_slice(&id).is_none()
-                    || allocator.mesh_index_slice(&id).is_none()
-            })
-        {
-            return false;
-        }
-        self.view_targets[slot].meshes.insert(source, target);
-        true
     }
 
     /// Install a ready authored tier for a current direct rigid caster group.

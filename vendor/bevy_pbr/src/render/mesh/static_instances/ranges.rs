@@ -158,7 +158,6 @@ pub(super) struct Candidate {
     pub(super) source: Source,
     rows: Range<u32>,
     pub(super) ready: Option<Range<u32>>,
-    submitted_color: AtomicBool,
     partition: Option<FramePartition>,
     pub(super) canonical:Option<StaticMeshCanonicalRows>,
 }
@@ -181,27 +180,8 @@ impl StaticMeshInstanceBuffers {
         self.ranges.contains_key(&entity)
     }
 
-    pub(in crate::render::mesh) fn record_range_draw<P: PhaseItem>(&self, entity: MainEntity) {
-        if !self.ranges.is_empty()
-            && let Some(Some(candidate)) = self.ranges.get(&entity)
-            && matches!(stock_planar_lods::static_color_phase::<P>(), Some(2..=5))
-        {
-            candidate.submitted_color.store(true, Ordering::Relaxed);
-        }
-    }
-
     /// Authorize a single frontier after checking every expected representative
     /// of this packet and eye. Extraction starts each frame withdrawn.
-    pub fn publish_range_frontier(
-        &mut self,
-        eye: Entity,
-        members: &[MainEntity],
-        frontier: StaticMeshRangeFrontier,
-    ) -> bool {
-        if self.reserves_primary_ranges(eye, members) { return false; }
-        self.set_range_frontier(eye, members, frontier)
-    }
-
     pub(super) fn set_range_frontier(
         &mut self,
         eye: Entity,
@@ -253,7 +233,6 @@ impl StaticMeshInstanceBuffers {
         partition.phase_mask[phase].fetch_or(1 << bit, Ordering::Relaxed);
         partition.phase_indices[phase]
             .fetch_add(u64::from(indices) * u64::from(instances), Ordering::Relaxed);
-        self.record_range_draw::<P>(entity);
     }
 
     pub fn partition_receipt(
@@ -287,25 +266,6 @@ impl StaticMeshInstanceBuffers {
         let p=&c.partition.as_ref()?.source;
         let g=self.groups.get(&c.owner)?;
         Some((self.pages.get(&g.page)?.buffer.as_ref()?.id(),p.writes.load(Ordering::Relaxed),p.written.load(Ordering::Relaxed)))
-    }
-
-    /// A successful indexed forward or deferred draw in the current render frame.
-    pub fn submitted_color_range(&self, entity: MainEntity, eye: Entity) -> Option<Range<u32>> {
-        let candidate = self.ranges.get(&entity)?.as_ref()?;
-        if candidate.eye != eye || !candidate.submitted_color.load(Ordering::Relaxed) {
-            return None;
-        }
-        candidate.ready.clone()
-    }
-
-    /// Current physical model range for a representative and its render-world eye.
-    /// Available after PrepareStaticMeshInstances; the actual stock pass also
-    /// needs its normal pipeline/mesh/view bindings and a direct phase item.
-    pub fn prepared_instance_range(&self, entity: MainEntity, eye: Entity) -> Option<Range<u32>> {
-        let candidate = self.ranges.get(&entity)?.as_ref()?;
-        (candidate.eye == eye)
-            .then(|| candidate.ready.clone())
-            .flatten()
     }
 
     /// Current physical binding for an exact stock model owner. A hidden owner
@@ -468,7 +428,6 @@ pub(in crate::render::mesh) fn extract_ranges(
                 source,
                 rows: selection.rows.clone(),
                 ready: None,
-                submitted_color: AtomicBool::new(false),
                 canonical:selection.canonical.clone(),
                 partition: selection.partition.clone().map(|source| FramePartition {
                     source,

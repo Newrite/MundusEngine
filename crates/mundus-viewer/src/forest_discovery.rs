@@ -57,19 +57,12 @@ pub(crate) struct ForestDiscoveryQuery {
     pub(crate) truncated: bool,
 }
 
-/// One view's resumable traversal. Reset it when the view's visibility or coverage
-/// snapshot changes. A changed eye or index restarts it automatically.
+/// One view's resumable traversal. A changed eye or index restarts it automatically.
 #[derive(Default)]
 pub(crate) struct ForestDiscoveryCursor {
     identity: Option<Arc<()>>,
     eye: [f32; 3],
     pending: Vec<Visit>,
-}
-
-impl ForestDiscoveryCursor {
-    pub(crate) fn reset(&mut self) {
-        self.pending.clear();
-    }
 }
 
 #[derive(Clone, Copy)]
