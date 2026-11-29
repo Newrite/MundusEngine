@@ -1250,6 +1250,7 @@ fn donor_recovery(pressure: bool) {
                     None,
                     None,
                     (None, None),
+                    crate::frame_budget::StreamingPhase::Gameplay,
                 );
             });
         assert_eq!(

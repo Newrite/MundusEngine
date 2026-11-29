@@ -3,7 +3,9 @@ use std::num::NonZeroU32;
 
 use super::*;
 use crate::hlod::donors::{DonorRecipe, DonorResolver};
-use crate::hlod::node_packet::codec::{NodePacketReadGrant, NodePacketSource};
+use crate::hlod::node_packet::codec::{
+    NodePacketReadGrant, NodePacketSource, PreparedNodeBindings,
+};
 use crate::hlod::node_packet::tier::{
     NodeTierBinding, NodeTierGrant, NodeTierInputs, NodeTierPayload, NodeTierPlan, NodeTierVariant,
 };
@@ -355,6 +357,54 @@ fn forest_tiers_share_exact_rows_and_publish_one_current_cut() {
             .unwrap()
             .is_some()
     );
+
+    let bindings = PreparedNodeBindings::new(source, lod).unwrap();
+    let mut prepared_slabs = std::collections::BTreeMap::new();
+    for expected in &slabs {
+        let node = expected.packet().parent();
+        let receipt = mounted.prepared_slab_receipt(expected).unwrap();
+        assert!(mounted.prepared_slab_is_present(node, &receipt).unwrap());
+        let prepared = mounted
+            .load_prepared_slab(node, &receipt, &bindings, current, ROW_GRANT)
+            .unwrap();
+        assert_eq!(prepared.receipt(), expected.receipt());
+        assert_eq!(prepared.packet().children(), expected.packet().children());
+        prepared_slabs.insert(node, Arc::new(prepared));
+    }
+    let receipt = mounted.prepared_tier_receipt(&plan, TIER_GRANT).unwrap();
+    assert!(mounted.prepared_tier_is_present(root, &receipt).unwrap());
+    assert!(
+        mounted
+            .load_prepared_tier(root, &receipt, current, TIER_GRANT, &prepared_slabs)
+            .unwrap()
+            .same_layout(&plan)
+    );
+    assert!(
+        mounted
+            .load_prepared_tier(middle[0], &receipt, current, TIER_GRANT, &prepared_slabs)
+            .is_err()
+    );
+    prepared_slabs.pop_first();
+    assert!(
+        mounted
+            .load_prepared_tier(root, &receipt, current, TIER_GRANT, &prepared_slabs)
+            .is_err()
+    );
+
+    let damaged = NodePacketReader::new(
+        Vfs::new(vec![pack(directory.path(), "damaged-tiers", &shipped)]),
+        target.clone(),
+        publication_grant,
+    )
+    .unwrap();
+    assert!(damaged.prepared_tier_is_present(root, &receipt).unwrap());
+    for entry in fs::read_dir(directory.path().join("damaged-tiers")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "raw") {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    assert!(!damaged.prepared_tier_is_present(root, &receipt).unwrap());
 
     let mut authored = records(&world, scene(rows.clone()));
     authored.insert(MODEL.into(), model(0.25));

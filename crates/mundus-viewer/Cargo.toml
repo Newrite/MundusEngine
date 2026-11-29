@@ -35,7 +35,11 @@ sysinfo = { version = "=0.39.6", default-features = false, features = ["system"]
 ash = { version = "=0.38.0", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "=0.62.2", features = ["Win32_Graphics_Dxgi"] }
+windows = { version = "=0.62.2", features = [
+    "Win32_Graphics_Dxgi",
+    "Win32_System_Performance",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [[example]]
 name = "rtgi-reference"

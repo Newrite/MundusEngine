@@ -17,6 +17,7 @@ use crate::{
         DEFAULT_PLACEMENT_PAGE_APPLY_BUDGET_US, DEFAULT_STATIC_MESH_BATCH_CELL_METERS, ExteriorView,
     },
     editor::Editor,
+    frame_budget::StreamingPhase,
     geometry::{
         ForestDistanceBands, MainDetailLod, MainVisualLods, MeshStream, MeshTraceReservations,
         StartupMeshSelection, Tier,
@@ -1818,7 +1819,15 @@ impl Stream {
         commands: &mut Commands,
         clock: impl FnMut() -> Instant,
     ) -> io::Result<()> {
-        self.bind_geometry_with_color(geometry, projected, textures, commands, None, clock)
+        self.bind_geometry_with_color(
+            geometry,
+            projected,
+            textures,
+            commands,
+            None,
+            StreamingPhase::Gameplay,
+            clock,
+        )
     }
 
     pub(crate) fn bind_geometry_with_color(
@@ -1828,13 +1837,14 @@ impl Stream {
         textures: Option<&TextureStream>,
         commands: &mut Commands,
         mut color_lods: Option<&mut StaticColorLods>,
+        phase: StreamingPhase,
         clock: impl FnMut() -> Instant,
     ) -> io::Result<()> {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.geometry.bind").entered();
         self.withdraw_retired_detail_offers(geometry);
         let mut budget = crate::frame_budget::FrameBudget::new(
-            Duration::from_micros(self.skin_settings.install_budget_us.get()),
+            phase.allowance(Duration::from_micros(self.skin_settings.install_budget_us.get())),
             clock,
         );
         self.skin_installs.run(&mut budget, |name, page, slot| {
@@ -3948,8 +3958,14 @@ pub fn gpu_readiness(
     }
     let stream = main_world.resource::<Stream>();
     let trace_placement_draws = stream.ray_environment.is_some();
-    let mut ray_budget =
-        crate::frame_budget::FrameBudget::new(stream.ray_draw_allowance, Instant::now);
+    let phase = main_world
+        .get_resource::<StreamingPhase>()
+        .copied()
+        .unwrap_or_default();
+    let mut ray_budget = crate::frame_budget::FrameBudget::new(
+        phase.allowance(stream.ray_draw_allowance),
+        Instant::now,
+    );
     if let Some(proofs) = ray_proofs.as_deref_mut() {
         proofs.prune(&mut main_world, &mut ray_budget);
     }
@@ -4283,10 +4299,18 @@ pub(crate) fn admit_packed_pages(
     visual: Res<crate::forest_tier_startup::visual::VisualForestProducts>,
     canopies: Option<Res<crate::forest_tier_startup::regional::RegionalCanopies>>,
     device: Option<Res<RenderDevice>>,
+    phase: Option<Res<StreamingPhase>>,
 ) {
     if let Some(space) = stream.packed_page_admission.take() {
         placement_pages::schedule(
-            &mut stream, &index, None, &space, None, device.as_deref(), (Some(&visual), canopies.as_deref()),
+            &mut stream,
+            &index,
+            None,
+            &space,
+            None,
+            device.as_deref(),
+            (Some(&visual), canopies.as_deref()),
+            phase.as_deref().copied().unwrap_or_default(),
         );
     }
 }
@@ -4318,12 +4342,14 @@ pub fn stream_spaces(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut grass: Option<crate::grass::GrassAssets>,
     controls: Option<Res<environment::EnvironmentControls>>,
-    device: Option<Res<RenderDevice>>,
+    acquisition: (Option<Res<RenderDevice>>, Option<Res<StreamingPhase>>),
     mut exit: MessageWriter<AppExit>,
 ) {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.update.room").entered();
     let (window, forest, surface) = cameras;
+    let (device, phase) = acquisition;
+    let phase = phase.as_deref().copied().unwrap_or_default();
     stream.packed_page_admission = None;
     let aspect = portal::aspect(&window);
     let candidate = portal::candidate(&index, &pilot, aspect).filter(|c| c.demand);
@@ -4546,8 +4572,7 @@ pub fn stream_spaces(
         &mut commands,
     );
     let page_allowance = stream.placement_page_apply_budget;
-    let page_allowance =
-        crate::frame_budget::repay_frame_debt(&mut stream.page_apply_debt, page_allowance);
+    let page_allowance = phase.repay(&mut stream.page_apply_debt, page_allowance);
     placement_pages::poll(
         &mut stream,
         &pilot.space,
@@ -4893,6 +4918,7 @@ pub fn stream_spaces(
                 target,
                 device.as_deref(),
                 (None, None),
+                phase,
             );
         }
         return;

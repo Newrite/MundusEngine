@@ -19,7 +19,10 @@ use mundus_world::hlod::forest_canopy::{
 };
 use mundus_world::hlod::node_packet::codec::NodePacketSource;
 use mundus_world::hlod::node_packet::tier::{NodeTierPlan, NodeTierSlab};
-use mundus_world::hlod::service::{HlodPublicationGrant, node_packet::NodePacketStore};
+use mundus_world::hlod::service::{
+    HlodPublicationGrant,
+    node_packet::{NodePacketStore, PublishedCanopies},
+};
 use mundus_world::hlod::{HlodLevel, HlodNode};
 use serde::Deserialize;
 
@@ -197,12 +200,6 @@ impl Recipe {
     }
 }
 
-pub struct ForestCanopyCooked {
-    pub outcome: ForestCanopyOutcome,
-    /// Present when the current input had no cached fit or refusal.
-    pub cold: Option<ForestCanopyDiagnostics>,
-}
-
 #[derive(Default, Debug)]
 pub struct ForestCanopyDiagnostics {
     pub source_poses: u64,
@@ -239,85 +236,82 @@ impl ForestCanopyHoldout {
     }
 }
 
-/// One independently resumable node job on the existing optional forest tier lane.
-pub fn cook_node(
-    policy: &ForestTierPolicy,
+/// Fit only against the supplied immutable ordinary tier and pose slabs.
+pub(in crate::hlod) fn fit_node(
     source: NodePacketSource<'_>,
     report: &ForestTierReport,
-    node: HlodNode,
+    plan: &NodeTierPlan,
     slabs: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
     recipe: &ForestCanopyRecipe,
-    open_store: impl Fn() -> Result<NodePacketStore, WorldError>,
-    current: impl Fn() -> bool,
-) -> Result<ForestCanopyCooked, WorldError> {
-    let plan = report
-        .plans
-        .get(&node)
-        .ok_or_else(|| invalid("canopy requires a current tier plan"))?;
-    let grant = policy.limits.node_grant();
+    current: &impl Fn() -> bool,
+) -> Result<Option<ForestCanopyBuild>, WorldError> {
     if !current() || plan.request() != report.request {
         return Err(invalid("canopy tier request changed"));
     }
-    let store = open_store()?;
-    let geometry = &report.geometry;
-    if let Some(outcome) = store.reopen_canopy_outcome(source, plan, geometry, grant)? {
-        if !current() {
-            return Err(invalid("canopy tier request changed during cache lookup"));
-        }
-        return Ok(ForestCanopyCooked {
-            outcome,
-            cold: None,
-        });
-    }
-    if !store.has_current_canopy_tier(source, plan, grant)? {
-        return Err(invalid("canopy tier no longer published"));
-    }
-    drop(store);
     let canonical = checked_slabs(plan, slabs)?;
     let (vfs, _) = source.pages.source();
     let mut diagnostics = ForestCanopyDiagnostics::default();
-    let build = fit(
+    fit(
         vfs,
         plan,
         &canonical,
-        geometry,
+        &report.geometry,
         &recipe.record,
         &mut diagnostics,
-        &current,
-    )?;
-    // The fit is pure for this source and recipe. A canonical window can win
-    // the shared marker while our publication is staged, so keep the fitted
-    // mesh and reauthenticate it against each fresh predecessor.
-    let existing = retry_publication(&current, || {
-        let store = open_store()?;
-        if let Some(outcome) = store.reopen_canopy_outcome(source, plan, geometry, grant)? {
-            return Ok(Some(outcome));
-        }
-        store.publish_canopy_if_current(
-            source,
-            plan,
-            geometry,
-            recipe.fingerprint,
-            build.as_ref(),
-            grant,
-            &current,
-        )?;
-        Ok(None)
-    })?;
-    drop(build);
-    let outcome = match existing {
-        Some(outcome) => outcome,
-        None => open_store()?
-            .reopen_canopy_outcome(source, plan, geometry, grant)?
-            .ok_or_else(|| invalid("canopy outcome missing from its published snapshot"))?,
-    };
-    if !current() {
-        return Err(invalid("canopy tier request changed during readback"));
+        current,
+    )
+}
+
+pub(in crate::hlod) fn publish_fits<'a>(
+    policy: &ForestTierPolicy,
+    source: NodePacketSource<'_>,
+    report: &ForestTierReport,
+    recipe: &ForestCanopyRecipe,
+    fits: &[(&'a NodeTierPlan, Option<ForestCanopyBuild>)],
+    open_store: impl Fn() -> Result<NodePacketStore, WorldError>,
+    current: &impl Fn() -> bool,
+    verify_source: &impl Fn() -> bool,
+) -> Result<(Vec<ForestCanopyOutcome>, Vec<PublishedCanopies>), WorldError> {
+    let grant = policy.node_tier_grant();
+    let geometry = &report.geometry;
+    let mut writes = Vec::new();
+    let mut offset = 0;
+    while offset < fits.len() {
+        // A canonical writer may publish while these bytes are staged. Keep
+        // each fit and reauthenticate it against the new predecessor on retry.
+        let write = retry_publication(current, || {
+            let store = open_store()?;
+            if !verify_source() {
+                return Err(invalid("canopy source changed before publication"));
+            }
+            store.publish_canopies_if_current(
+                source,
+                report.request,
+                geometry,
+                recipe.fingerprint,
+                fits[offset..]
+                    .iter()
+                    .map(|(plan, fit)| (*plan, fit.as_ref())),
+                grant,
+                current,
+            )
+        })?;
+        offset += write.processed;
+        writes.push(write);
     }
-    Ok(ForestCanopyCooked {
-        outcome,
-        cold: Some(diagnostics),
-    })
+    let store = open_store()?;
+    let outcomes = fits
+        .iter()
+        .map(|(plan, _)| {
+            if !current() {
+                return Err(invalid("canopy request changed during readback"));
+            }
+            store
+                .prepared_canopy_outcome(source, plan, geometry, grant)?
+                .ok_or_else(|| invalid("canopy outcome missing from its published snapshot"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((outcomes, writes))
 }
 
 fn retry_publication<T>(

@@ -26,6 +26,11 @@ counted indexed multidraw commands using the main eye's resident model and
 mesh slabs. The Render fork separates external model owners from stock
 preprocessing rows while retaining their exact queued witnesses. The Core
 Pipeline fork runs culling on the same encoder before the early deferred attachments are drawn.
+Startup can withhold a camera's final upscaling output while its intermediate
+passes prepare. A render-local approval identifies the exact camera, request and
+frame. The Render fork acknowledges that frame only when its final output
+draw reached the acquired primary swapchain view and that image was handed to
+the presentation queue. Native display timing belongs to the platform.
 Main-color representation changes resolve the selected mesh allocation,
 decode metadata, pipeline and material through the existing owners. The
 selected opaque or masked lane shares the source model rows with the

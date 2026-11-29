@@ -1,0 +1,308 @@
+//! An opt-in receipt for a camera's final draw to an acquired primary window image.
+
+use std::sync::{Arc, Mutex};
+
+use bevy_app::{App, Plugin};
+use bevy_ecs::{entity::EntityHashMap, prelude::*};
+use bevy_platform::time::Instant;
+
+use crate::{
+    RenderApp,
+    extract_component::{ExtractComponent, ExtractComponentPlugin},
+    render_resource::TextureViewId,
+};
+
+/// Enables exact camera-to-primary-surface handoff receipts.
+pub struct WindowPresentPlugin;
+
+impl Plugin for WindowPresentPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins(ExtractComponentPlugin::<WindowPresentRequest>::default());
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app.init_resource::<WindowPresentDraws>();
+        }
+    }
+}
+
+/// Attach to the camera whose current final output should reach the primary window.
+/// Keep a clone to receive the result across pipelined main and render worlds.
+#[derive(Clone, Component, ExtractComponent)]
+#[extract_app(RenderApp)]
+pub struct WindowPresentRequest {
+    window: Entity,
+    token: u64,
+    gate_output: bool,
+    state: Arc<Mutex<RequestState>>,
+}
+
+enum RequestState {
+    Pending,
+    Presented(WindowPresentReceipt),
+    Taken,
+    Cancelled,
+}
+
+/// The primary swapchain image was handed to the presentation queue. The
+/// timestamps bracket the handoff call. Display timing is platform-owned.
+#[derive(Clone, Copy, Debug)]
+pub struct WindowPresentReceipt {
+    /// Main-world camera entity.
+    pub camera: Entity,
+    /// Main-world primary window entity.
+    pub window: Entity,
+    /// The caller's readiness token.
+    pub token: u64,
+    /// The application frame extracted for this render.
+    pub render_frame: u32,
+    /// Time immediately before the surface handoff.
+    pub before: Instant,
+    /// Time immediately after the surface handoff.
+    pub after: Instant,
+}
+
+impl WindowPresentRequest {
+    /// Create a pending request for a primary window and a caller-chosen token.
+    pub fn new(window: Entity, token: u64) -> Self {
+        Self {
+            window,
+            token,
+            gate_output: false,
+            state: Arc::new(Mutex::new(RequestState::Pending)),
+        }
+    }
+
+    /// Withhold final window output while the attached request is unapproved.
+    /// The camera continues rendering into its intermediate targets.
+    pub fn gate_output(mut self) -> Self {
+        self.gate_output = true;
+        self
+    }
+
+    /// Whether final output requires approval while this request is pending.
+    pub fn gates_output(&self) -> bool {
+        self.gate_output
+    }
+
+    /// Cancel a request, including copies already extracted to the render world.
+    pub fn cancel(&self) {
+        *self.state.lock().unwrap() = RequestState::Cancelled;
+    }
+
+    /// Take a completed handoff receipt once. A pending request stays armed.
+    pub fn take(&self) -> Option<WindowPresentReceipt> {
+        let mut state = self.state.lock().unwrap();
+        let RequestState::Presented(receipt) = *state else {
+            return None;
+        };
+        *state = RequestState::Taken;
+        Some(receipt)
+    }
+
+    fn pending(&self) -> bool {
+        matches!(*self.state.lock().unwrap(), RequestState::Pending)
+    }
+
+    fn presented(&self) -> bool {
+        matches!(
+            *self.state.lock().unwrap(),
+            RequestState::Presented(_) | RequestState::Taken
+        )
+    }
+}
+
+pub(crate) struct WindowDraw {
+    camera: Entity,
+    view: TextureViewId,
+    render_frame: u32,
+    request: WindowPresentRequest,
+}
+
+impl WindowDraw {
+    pub(crate) fn finish(self, before: Instant, after: Instant) {
+        let mut state = self.request.state.lock().unwrap();
+        if matches!(*state, RequestState::Pending) {
+            *state = RequestState::Presented(WindowPresentReceipt {
+                camera: self.camera,
+                window: self.request.window,
+                token: self.request.token,
+                render_frame: self.render_frame,
+                before,
+                after,
+            });
+        }
+    }
+}
+
+/// Render-graph tracking for successful final camera output draws. Each window
+/// can have one final output witness per render frame.
+#[derive(Default, Resource)]
+pub struct WindowPresentDraws {
+    approvals: EntityHashMap<(u32, WindowPresentRequest)>,
+    draws: EntityHashMap<WindowDraw>,
+}
+
+impl WindowPresentDraws {
+    pub(crate) fn clear(&mut self) {
+        self.approvals.clear();
+        self.draws.clear();
+    }
+
+    /// Approve the exact extracted request during this render frame's preparation.
+    /// The final output system consumes approvals only for their camera and frame.
+    pub fn approve(&mut self, camera: Entity, frame: u32, request: &WindowPresentRequest) {
+        if request.pending() {
+            self.approvals.insert(camera, (frame, request.clone()));
+        }
+    }
+
+    /// Whether an attached window request permits this camera's final output.
+    pub fn allows_output(
+        &self,
+        window: Entity,
+        camera: Entity,
+        frame: u32,
+        request: &WindowPresentRequest,
+    ) -> bool {
+        !request.gates_output()
+            || (window == request.window
+                && (request.presented() || self.approved(camera, frame, request)))
+    }
+
+    fn approved(&self, camera: Entity, frame: u32, request: &WindowPresentRequest) -> bool {
+        self.approvals
+            .get(&camera)
+            .is_some_and(|(approved_frame, approved)| {
+                frame == *approved_frame
+                    && Arc::ptr_eq(&approved.state, &request.state)
+                    && request.pending()
+            })
+    }
+
+    /// Record a final output draw after its pass has actually been encoded.
+    /// An unrelated camera drawing later to the same target supersedes the witness.
+    pub fn record(
+        &mut self,
+        window: Entity,
+        camera: Option<Entity>,
+        frame: u32,
+        view: TextureViewId,
+        request: Option<&WindowPresentRequest>,
+    ) {
+        if self.approvals.is_empty() {
+            return;
+        }
+        self.draws.remove(&window);
+        if let Some(camera) = camera
+            && let Some(request) = request
+            && request.window == window
+            && self.approved(camera, frame, request)
+        {
+            self.draws.insert(
+                window,
+                WindowDraw {
+                    camera,
+                    view,
+                    render_frame: frame,
+                    request: request.clone(),
+                },
+            );
+        }
+    }
+
+    pub(crate) fn take(
+        &mut self,
+        window: Entity,
+        primary: bool,
+        acquired_view: Option<TextureViewId>,
+    ) -> Option<WindowDraw> {
+        self.draws
+            .remove(&window)
+            .filter(|draw| primary && acquired_view == Some(draw.view) && draw.request.pending())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_matching_primary_surface_handoff_completes_once() {
+        let mut world = World::new();
+        let camera = world.spawn_empty().id();
+        let window = world.spawn_empty().id();
+        let other = world.spawn_empty().id();
+        let surface = TextureViewId::new();
+        let request = WindowPresentRequest::new(window, 7);
+        let mut draws = WindowPresentDraws::default();
+        draws.approve(camera, 1, &request);
+        for (primary, view) in [
+            (false, Some(surface)),
+            (true, None),
+            (true, Some(TextureViewId::new())),
+        ] {
+            draws.record(window, Some(camera), 1, surface, Some(&request));
+            assert!(draws.take(window, primary, view).is_none());
+            assert!(request.take().is_none());
+        }
+        draws.record(other, Some(camera), 1, surface, Some(&request));
+        assert!(draws.take(other, true, Some(surface)).is_none());
+        draws.record(window, Some(camera), 1, surface, Some(&request));
+        draws.record(window, Some(other), 1, surface, None);
+        assert!(draws.take(window, true, Some(surface)).is_none());
+        draws.record(window, Some(camera), 1, surface, Some(&request));
+        draws.clear();
+        assert!(draws.take(window, true, Some(surface)).is_none());
+        draws.approve(camera, 2, &request);
+        draws.record(window, Some(camera), 2, surface, Some(&request));
+        let now = Instant::now();
+        draws
+            .take(window, true, Some(surface))
+            .unwrap()
+            .finish(now, now);
+        let receipt = request.take().unwrap();
+        assert_eq!(
+            (receipt.camera, receipt.window, receipt.token),
+            (camera, window, 7)
+        );
+        assert_eq!(receipt.render_frame, 2);
+        draws.record(window, Some(camera), 2, surface, Some(&request));
+        assert!(draws.take(window, true, Some(surface)).is_none());
+        assert!(request.take().is_none());
+    }
+
+    #[test]
+    fn cancellation_fences_an_extracted_request() {
+        let mut world = World::new();
+        let camera = world.spawn_empty().id();
+        let window = world.spawn_empty().id();
+        let surface = TextureViewId::new();
+        let request = WindowPresentRequest::new(window, 8);
+        let mut draws = WindowPresentDraws::default();
+        draws.approve(camera, 2, &request);
+        draws.record(window, Some(camera), 2, surface, Some(&request));
+        let draw = draws.take(window, true, Some(surface)).unwrap();
+        request.cancel();
+        let now = Instant::now();
+        draw.finish(now, now);
+        assert!(request.take().is_none());
+    }
+
+    #[test]
+    fn gated_output_requires_this_camera_frame_and_request() {
+        let mut world = World::new();
+        let camera = world.spawn_empty().id();
+        let window = world.spawn_empty().id();
+        let other_camera = world.spawn_empty().id();
+        let request = WindowPresentRequest::new(window, 1).gate_output();
+        let replacement = WindowPresentRequest::new(window, 1).gate_output();
+        let mut draws = WindowPresentDraws::default();
+        assert!(!draws.allows_output(window, camera, 2, &request));
+        draws.approve(camera, 2, &request);
+        assert!(!draws.allows_output(window, camera, 1, &request));
+        assert!(!draws.allows_output(window, other_camera, 2, &request));
+        assert!(!draws.allows_output(window, camera, 2, &replacement));
+        assert!(draws.allows_output(window, camera, 2, &request));
+        draws.clear();
+        assert!(!draws.allows_output(window, camera, 2, &request));
+    }
+}

@@ -7,6 +7,7 @@ use std::{
     fs, io,
     path::PathBuf,
     sync::{Arc, OnceLock},
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -216,7 +217,7 @@ struct Report {
 
 #[derive(Resource)]
 pub(crate) struct StartupCoverage {
-    path: PathBuf,
+    path: Option<PathBuf>,
     report: Report,
     query: Option<Arc<Request>>,
     ack: Option<Acknowledgement>,
@@ -224,9 +225,16 @@ pub(crate) struct StartupCoverage {
     shot: Option<Arc<ShotTicket>>,
     witness: Option<MaterialWitness>,
     witness_generation: u64,
+    initial_origin: Option<Instant>,
+    last_status: Option<Instant>,
+    reported_geometry: bool,
 }
 
 impl StartupCoverage {
+    pub(crate) fn is_diagnostic(&self) -> bool {
+        self.path.is_some()
+    }
+
     pub(crate) fn is_material_witness(&self) -> bool {
         self.witness.is_some()
     }
@@ -252,7 +260,10 @@ impl StartupCoverage {
     }
 
     fn save(&self) -> io::Result<()> {
-        fs::write(&self.path, serde_json::to_vec_pretty(&self.report)?)
+        if let Some(path) = &self.path {
+            fs::write(path, serde_json::to_vec_pretty(&self.report)?)?;
+        }
+        Ok(())
     }
     pub(crate) fn coarse_ready(&mut self, ms: f64) -> io::Result<()> {
         self.report.status = "coarse_ready";
@@ -330,6 +341,21 @@ impl StartupCoverage {
 }
 
 pub(crate) fn install(app: &mut App, path: PathBuf, witness: Option<MaterialWitness>) {
+    install_probe(app, Some(path), witness, None);
+}
+
+pub(crate) fn install_initial(app: &mut App, origin: Instant) {
+    if !app.world().contains_resource::<StartupCoverage>() {
+        install_probe(app, None, None, Some(origin));
+    }
+}
+
+fn install_probe(
+    app: &mut App,
+    path: Option<PathBuf>,
+    witness: Option<MaterialWitness>,
+    initial_origin: Option<Instant>,
+) {
     let scoped = witness.is_some();
     app.insert_resource(StartupCoverage {
         path,
@@ -340,8 +366,14 @@ pub(crate) fn install(app: &mut App, path: PathBuf, witness: Option<MaterialWitn
         shot: None,
         witness,
         witness_generation: 0,
+        initial_origin,
+        last_status: None,
+        reported_geometry: false,
     });
-    let pending = |p: Res<StartupCoverage>| !p.done;
+    let pending = |p: Res<StartupCoverage>,
+                   phase: Option<Res<crate::frame_budget::StreamingPhase>>| {
+        !p.done && (p.path.is_some() || phase.is_some_and(|phase| phase.is_initial_loading()))
+    };
     if scoped {
         app.add_systems(
             Update,
@@ -388,7 +420,7 @@ pub(crate) fn install(app: &mut App, path: PathBuf, witness: Option<MaterialWitn
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "This opt-in startup sample joins the actual streaming owners at the held main view"
+    reason = "Startup readiness joins the streaming owners at the held main view"
 )]
 fn sample(
     mut probe: ResMut<StartupCoverage>,
@@ -401,15 +433,18 @@ fn sample(
     materials: Res<Assets<StandardMaterial>>,
     frame: Res<FrameCount>,
     window: Single<&Window, With<PrimaryWindow>>,
-    route: Res<crate::route::TerrainFlightRoute>,
+    route: Option<Res<crate::route::TerrainFlightRoute>>,
     physical_meshes: Query<&Mesh3d>,
-    camera: Query<&RenderEntity, With<crate::render::MainEye>>,
+    camera: Query<(Entity, &RenderEntity), With<crate::render::MainEye>>,
+    forest: Option<Res<crate::forest_view::runtime::ForestRuntime>>,
+    canopies: Option<Res<crate::forest_tier_startup::regional::RegionalCanopies>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let space = &pilot.space;
     let evaluated = projected.evaluated_for(&stream, space);
     let terrain = terrain.revealed_coverage(space, Vec3::from_array(pilot.pose.translation));
-    let camera = camera.single().ok().map(|eye| eye.id());
+    let eye = camera.single().ok();
+    let camera = eye.map(|(_, render)| render.id());
     let mut color_lods = Vec::new();
     let meshes = stream.startup_mesh_coverage(space, &meshes, &physical_meshes, &mut color_lods);
     let mut by_slot = BTreeMap::<_, Vec<MaterialSlot>>::new();
@@ -543,6 +578,15 @@ fn sample(
     let color_lods = ack.map_or_else(StaticColorCoverage::default, |a| a.color_lods);
     let color_lods_confirmed = color_lods.confirmed();
     let color_pages_published = evaluated && stream.startup_color_pages_published(space);
+    let forest_ready = eye.is_some_and(|(camera, _)| {
+        let room = stream.ready_forest_room(space, camera);
+        forest
+            .as_ref()
+            .is_none_or(|forest| room.is_some_and(|room| forest.startup_ready(camera, room)))
+            && canopies.as_ref().is_none_or(|canopies| {
+                room.is_some_and(|room| canopies.startup_ready(room, camera))
+            })
+    });
     let geometry_ready = color_pages_published
         && terrain.ready
         && meshes
@@ -553,6 +597,8 @@ fn sample(
         && native_groups_confirmed == native_groups_required;
     let reason = if !evaluated {
         "projection_pending"
+    } else if !color_pages_published {
+        "placement_pending"
     } else if !terrain.ready {
         "terrain_pending"
     } else if !meshes.ready {
@@ -565,12 +611,14 @@ fn sample(
         "render_pending"
     } else if color_lods_confirmed != color_lods_required {
         "color_lod_pending"
+    } else if probe.path.is_none() && !forest_ready {
+        "forest_or_c3_pending"
     } else {
         "ready"
     };
-    probe.report.current = Some(Sample {
+    let sample = Sample {
         frame: frame.0,
-        route_frame: route.recorded_rows() + 1,
+        route_frame: route.as_ref().map_or(0, |route| route.recorded_rows() + 1),
         render_generation: ack.map(|a| a.generation),
         render_frame: ack.map(|a| a.render_frame),
         generation: query.generation,
@@ -593,7 +641,44 @@ fn sample(
         color_lods_outside_scope: color_lods.outside_scope,
         color_detail_pending: color_lods.detail_pending,
         reason,
-    });
+    };
+    if let Some(origin) = probe.initial_origin {
+        let now = Instant::now();
+        let elapsed_us = now.duration_since(origin).as_micros();
+        if geometry_ready && !probe.reported_geometry {
+            eprintln!(
+                "mundus_startup event=initial_geometry frame={} elapsed_us={elapsed_us}",
+                frame.0,
+            );
+            probe.reported_geometry = true;
+        }
+        if (reason == "ready" && probe.target_generation().is_none())
+            || probe
+                .last_status
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
+        {
+            eprintln!(
+                "mundus_startup event=initial_targets frame={} elapsed_us={elapsed_us} reason={reason} terrain={}/{} meshes={}/{} textures={}/{} groups={}/{} color_lods={}/{} forest_ready={forest_ready}",
+                frame.0,
+                sample.terrain.near_confirmed,
+                sample.terrain.near_required,
+                sample.meshes.confirmed,
+                sample.meshes.required,
+                textures_confirmed,
+                sample.textures_required,
+                native_groups_confirmed,
+                native_groups_required,
+                color_lods_confirmed,
+                color_lods_required,
+            );
+            probe.last_status = Some(now);
+        }
+    }
+    probe.report.current = Some(sample);
+
+    let Some(route) = route.filter(|_| probe.path.is_some()) else {
+        return;
+    };
     let mut milestone = false;
     if geometry_ready && probe.report.geometry_ready_ms.is_none() {
         probe.report.geometry_ready_ms = Some(route.elapsed_ms());
@@ -620,18 +705,31 @@ struct RenderProof {
     ack: Option<Acknowledgement>,
     finished: bool,
     shot: Option<Arc<ShotTicket>>,
+    startup: Option<(
+        Entity,
+        u64,
+        bevy::render::view::window::WindowPresentRequest,
+    )>,
 }
 
 fn transfer(mut main: ResMut<MainWorld>, mut proof: ResMut<RenderProof>) {
     if proof.finished {
         return;
     }
+    let gameplay = main
+        .get_resource::<crate::frame_budget::StreamingPhase>()
+        .is_some_and(|phase| !phase.is_initial_loading());
+    proof.startup = main
+        .get_resource::<crate::startup::InitialLoad>()
+        .and_then(crate::startup::InitialLoad::render_approval);
     let mut probe = main.resource_mut::<StartupCoverage>();
     probe.ack = proof.ack.take();
     proof.query = probe.query.clone();
     proof.shot = probe.shot.clone();
-    if probe.done {
+    if probe.done || (gameplay && probe.path.is_none()) {
         proof.images.clear();
+        proof.query = None;
+        proof.startup = None;
         proof.finished = true;
     }
 }
@@ -663,7 +761,30 @@ fn observe_extracted(
 }
 
 fn confirm(world: &mut World) {
-    world.resource_scope(|world, mut proof: Mut<RenderProof>| confirm_request(world, &mut proof));
+    world.resource_scope(|world, mut proof: Mut<RenderProof>| {
+        confirm_request(world, &mut proof);
+        let Some((camera, generation, receipt)) = &proof.startup else {
+            return;
+        };
+        let Some((query, ack)) = proof.query.as_ref().zip(proof.ack.as_ref()) else {
+            return;
+        };
+        if query.generation != *generation
+            || ack.generation != *generation
+            || ack.groups != query.groups.len()
+            || ack.color_lods.confirmed() != query.color_lods.len()
+            || !query.bindings.iter().all(|binding| {
+                ack.materials.get(&binding.slot) == Some(&(binding.image, binding.gpu))
+            })
+        {
+            return;
+        }
+        if let Some(mut draws) =
+            world.get_resource_mut::<bevy::render::view::window::WindowPresentDraws>()
+        {
+            draws.approve(*camera, ack.render_frame, receipt);
+        }
+    });
 }
 
 fn confirm_request(world: &World, proof: &mut RenderProof) {

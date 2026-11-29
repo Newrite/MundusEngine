@@ -5,10 +5,13 @@
 
 mod batch;
 mod canopy;
+mod prepared;
 
 pub use batch::{
-    NodePacketBatch, PreparedNodePacketBatch, PublishedNodePacketBatch, PublishedNodePacketEntry,
+    NodePacketBatch, PreparedNodePacketBatch, PublishedCanopies, PublishedCanopyCatalogue,
+    PublishedNodePacketBatch, PublishedNodePacketEntry,
 };
+pub use prepared::{PreparedSlabReceipt, PreparedTierReceipt};
 
 use std::io;
 use std::ops::Deref;
@@ -67,6 +70,7 @@ pub struct NodePacketStore {
 }
 
 /// Read-only access to canonical packet and tier records in an immutable VFS.
+#[derive(Clone)]
 pub struct NodePacketReader {
     derived: Vfs,
     target: HlodProductTarget,
@@ -106,6 +110,10 @@ impl HlodProductService {
 }
 
 impl NodePacketStore {
+    pub fn into_reader(self) -> NodePacketReader {
+        self.reader
+    }
+
     fn open_with(
         output: &Path,
         target: HlodProductTarget,

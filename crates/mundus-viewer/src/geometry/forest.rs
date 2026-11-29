@@ -51,11 +51,17 @@ impl MeshStream {
         Some(self.forest.as_ref()?.catalog.fingerprint())
     }
 
-    /// Install one authored catalog from the stream's current packed source snapshot.
+    /// Install one authored catalog from the stream's current source. A prepared
+    /// catalog may have cloned the immutable VFS handle before making the scene.
     /// Ordinary mesh slots and their pinned final tiers remain those of WorldIndex.
-    pub(crate) fn install_forest_geometry(&mut self, catalog: ForestGeometry) -> io::Result<()> {
+    pub(crate) fn install_forest_geometry(
+        &mut self,
+        catalog: impl Into<Arc<ForestGeometry>>,
+    ) -> io::Result<()> {
+        let catalog = catalog.into();
         if self.forest.is_some()
-            || !catalog.matches_source(&self.vfs, &self.index)
+            || !(catalog.matches_source(&self.vfs, &self.index)
+                || catalog.matches_placement_source(&self.vfs, &self.index))
             || catalog
                 .assets()
                 .iter()
@@ -73,7 +79,7 @@ impl MeshStream {
             ));
         }
         self.forest = Some(ForestMeshes {
-            catalog: Arc::new(catalog),
+            catalog,
             wanted: BTreeSet::new(),
             upper_wanted: BTreeSet::new(),
             upper_lead: BTreeSet::new(),
@@ -467,7 +473,7 @@ mod tests {
     fn upper_demand_revision_changes_only_with_the_published_sets() {
         let (vfs, index) = expanded_forest_inputs();
         let catalog = ForestGeometry::open(
-            vfs.clone(),
+            Arc::new(vfs.as_ref().clone()),
             index.clone(),
             "forest-far",
             "settings/forest-far-lods.json",

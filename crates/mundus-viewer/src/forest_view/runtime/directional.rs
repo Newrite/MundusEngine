@@ -1,6 +1,5 @@
 //! Independently choose whole directional groups from the shared forest bank.
 
-mod canopy;
 mod capture;
 mod settled;
 pub(super) mod visibility;
@@ -71,7 +70,6 @@ pub(super) struct Directional {
     groups: BTreeMap<HlodNode, Arc<Group>>,
     unseen: BTreeMap<(DirectionalForestPass, HlodNode), visibility::MissingCaster>,
     refused: BTreeMap<(DirectionalForestPass, HlodNode), Refusal>,
-    canopy: canopy::Regions,
     settled: Option<settled::Selection>,
 }
 
@@ -131,7 +129,6 @@ pub(super) struct Demand {
     pub(super) models: Vec<(ForestPreparationIntent, HlodNode)>,
     pub(super) slabs: BTreeSet<HlodNode>,
     pub(super) lead_nodes: Vec<HlodNode>,
-    pub(super) canopies: Vec<HlodNode>,
 }
 
 #[derive(Clone, Copy)]
@@ -147,8 +144,6 @@ pub(super) struct Inputs<'a> {
     pub(super) models: &'a Models,
     pub(super) stream: &'a Stream,
     pub(super) geometry: &'a MeshStream,
-    pub(super) index: &'a crate::SceneIndex,
-    pub(super) canopies: &'a crate::forest_tier_startup::CanopyJobs,
     pub(super) regional: Option<&'a RegionalCanopies>,
     pub(super) caster_lists: &'a visibility::CasterLists<'a, 'a>,
 }
@@ -185,17 +180,7 @@ impl Directional {
                     .any(|(&(pass, _), witness)| pass == view.pass && list.recovered(witness))
             })
         });
-        let mut canopy_demand = Demand::default();
-        self.canopy.begin();
-        for &view in &views {
-            if !input
-                .regional
-                .is_some_and(|regions| regions.has_cut(view.pass))
-            {
-                self.canopy.select(view, bands, input, &mut canopy_demand);
-            }
-        }
-        let mut demand = if !visibility_recovered
+        if !visibility_recovered
             && !refusals_changed
             && let Some(settled) = &self.settled
             && settled.current(self, roots.clone(), &views, bands, policy, input)
@@ -204,10 +189,7 @@ impl Directional {
         } else {
             self.settled = None;
             self.select_ordinary(&views, roots, bands, frame, policy, input, stock)
-        };
-        demand.slabs.append(&mut canopy_demand.slabs);
-        demand.canopies = canopy_demand.canopies;
-        demand
+        }
     }
 
     #[expect(
@@ -551,13 +533,11 @@ impl Directional {
     }
 
     pub(super) fn offered_groups(&self, tier: HlodNode) -> usize {
-        self.canopy.applied(tier)
-            + self
-                .cuts
-                .values()
-                .flat_map(|cut| &cut.groups)
-                .filter(|group| is_in_tier(group.node, tier))
-                .count()
+        self.cuts
+            .values()
+            .flat_map(|cut| &cut.groups)
+            .filter(|group| is_in_tier(group.node, tier))
+            .count()
     }
 
     pub(super) fn rosters<'a>(
@@ -761,27 +741,17 @@ fn extract(
     frame: Extract<Res<FrameCount>>,
     geometry: Extract<Res<MeshStream>>,
     textures: Extract<Res<TextureStream>>,
-    images: Extract<Res<Assets<Image>>>,
     materials: Extract<Res<Assets<StandardMaterial>>>,
-    memory: Extract<Res<crate::memory::Memory>>,
     stock: Extract<Stock>,
     storage: Extract<capture::Storage>,
     mut cuts: ResMut<ForestDirectionalCuts>,
     mut rejections: Local<ExtractionRejections>,
-    (mut canopy_loader, mut canopy_sources, mut source_changes): (
-        Local<canopy::Loader>,
-        Local<canopy::SourceBindings>,
-        canopy::SourceChanges,
-    ),
-    early_c3: Extract<Option<Res<crate::render::gpu_frame_timing::EarlyC3>>>,
 ) {
     let Some(policy) = driver.directional_policy() else {
         return;
     };
     let limit = policy.max_source_draws.get() as usize;
     let mut offers = Vec::new();
-    let mut canopy_offers = Vec::new();
-    source_changes.apply(&mut canopy_sources, frame.0);
     if let Some(scope) = startup.request_scope(&stream) {
         let live = capture::Live {
             stream: &stream,
@@ -790,13 +760,9 @@ fn extract(
             storage: &storage,
             geometry: &geometry,
             textures: &textures,
-            white_placeholder_current: textures.white_base_color_placeholder_current(&images),
             materials: &materials,
         };
         let mut groups = BTreeMap::new();
-        let mut demand = Vec::new();
-        canopy_loader.begin(scope.request);
-        let layers = stream.layers(&scope.source.space().id);
         for view in views.current(&scope) {
             let mut remaining = limit;
             let mut checked = BTreeSet::new();
@@ -901,54 +867,13 @@ fn extract(
                     standby,
                 });
             }
-            let mut canopy_payload_pending = 0;
-            let mut canopy_sources_refused = 0;
-            let mut canopy_rejections = Vec::new();
-            let trace_canopy = bevy::log::tracing::enabled!(bevy::log::Level::DEBUG);
-            let mut canopy_payloads = 0;
-            let receivers = early_c3
-                .as_ref()
-                .filter(|early| early.applied)
-                .and_then(|early| early.region.as_ref())
-                .filter(|(owner, _)| owner.camera == view.pass.eye && owner.light == view.pass.sun)
-                .map(|(_, region)| &**region);
-            for canopy in driver.directional().canopy.current(view.pass) {
-                demand.push(canopy.product.clone());
-                let Some(payload) = canopy_loader.loaded(&canopy.product) else {
-                    canopy_payload_pending += 1;
-                    continue;
-                };
-                match canopy.offer(
-                    view,
-                    receivers,
-                    &live,
-                    &layers,
-                    payload,
-                    &memory,
-                    &mut canopy_sources,
-                ) {
-                    Ok(offer) => {
-                        canopy_payloads += 1;
-                        canopy_offers.push(offer);
-                    }
-                    Err(reason) => {
-                        canopy_sources_refused += 1;
-                        if trace_canopy {
-                            canopy_rejections.push((canopy.product.node(), reason));
-                        }
-                    }
-                }
-            }
             debug!(
                 ?view.pass, bounded_source_checks = limit - remaining, certified, reused,
-                canopy_payloads, canopy_payload_pending, canopy_sources_refused, ?canopy_rejections,
                 "directional forest extraction"
             );
         }
-        canopy_loader.request(&startup, &memory, demand);
     }
     cuts.replace(limit, offers);
-    cuts.replace_canopies(canopy_offers);
 }
 
 #[cfg(test)]

@@ -32,7 +32,7 @@ use super::lighting::volumetric_fog;
 use crate::{
     config::{LocalSpotShadows, lighting::LightingSettings},
     environment::AuthoredShadows,
-    frame_budget::{FrameBudget, repay_frame_debt},
+    frame_budget::{FrameBudget, StreamingPhase},
     stream::Stream,
 };
 
@@ -230,6 +230,7 @@ fn select(
     mut commands: Commands,
     mut policy: ResMut<Policy>,
     config: Res<LocalSpotShadows>,
+    phase: Option<Res<StreamingPhase>>,
     stream: Res<Stream>,
     lighting: Res<LightingSettings>,
     frame: Res<FrameCount>,
@@ -244,6 +245,7 @@ fn select(
         Without<ManagedSpot>,
     >,
 ) {
+    let phase = phase.as_deref().copied().unwrap_or_default();
     let start = Instant::now();
     let views: Vec<_> = cameras
         .iter()
@@ -362,7 +364,7 @@ fn select(
         target.clear();
         policy.scan = None;
         policy.debt = Duration::ZERO;
-    } else if let Some(allowance) = repay_frame_debt(
+    } else if let Some(allowance) = phase.repay(
         &mut policy.debt,
         Duration::from_micros(config.selection_budget_us.get()),
     ) {
@@ -526,7 +528,7 @@ fn select(
             active_plane_bytes = plane_bytes * policy.active.len() as u64,
             safety_us = safety_time.as_micros() as u64,
             optional_us = optional_time.as_micros() as u64,
-            allowance_us = optional_limit.as_micros() as u64,
+            allowance_us = u64::try_from(optional_limit.as_micros()).unwrap_or(u64::MAX),
             publish_us = publish_time.as_micros() as u64,
             debt_us = policy.debt.as_micros() as u64,
             "authored spot shadow selection"
@@ -989,7 +991,7 @@ mod tests {
         assert_eq!((scan.room, scan.spot), (0, 1));
         let mut debt = first.spent.saturating_sub(first.limit);
         assert_eq!(
-            repay_frame_debt(&mut debt, allowance),
+            StreamingPhase::Gameplay.repay(&mut debt, allowance),
             Some(Duration::from_micros(93))
         );
 

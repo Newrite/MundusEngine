@@ -1,19 +1,12 @@
 # Forest tier preparation
 
-[forest_tier_startup.rs](../forest_tier_startup.rs) owns the background tier request lifecycle for a selected room. It accepts results against the current mounting authority and shares matching slabs from [forest startup](../forest_startup.rs) via the packet store.
+[forest_tier_startup.rs](../forest_tier_startup.rs) acquires immutable tier windows from the Game's sealed preprocessing inventory. It accepts results against the selected room's mounted authority and reuses matching retained slabs.
 
-- [requests.rs](requests.rs) admits scoped tier windows and schedules bounded work. A complete mounted window reuses the visual cooker's authenticated slabs and tier records directly, including verified slabs carried over from earlier windows. An incomplete or stale mounted window goes through private reconciliation, which substitutes admissible descendants for a tier over the authored row grant. One early mounted closure can join while the rolling worker is busy. The rolling owner takes over the same nodes when its authenticated records arrive.
-- [cook.rs](cook.rs) assembles authenticated CPU tier plans and slabs using the cooker.
-- [regional.rs](regional.rs) streams standalone canopy catalogues and shadow meshes under the shared memory budget. The catalogue checks the current packed page fingerprints and authenticates whole non-marker base cohorts before stock pages publish. An early-pinned canopy submission identifies its live mesh allocation, main eye, light and C3 projection. The game can query the submitted cohorts for the same room and pose. Nearer cascades and secondary views keep their independent stock demand. Page admission and retirement update the physical stock roster independently of the logical cohort proof.
-  Host pressure can release upload payloads while their GPU mesh stays resident. Current stock coverage claims protect their qualified canopy offers from ordinary GPU pressure. Withdrawal restores any live stock casters before extraction and returns uncovered cohorts to ordinary demand.
-- [canopy.rs](canopy.rs) reuses prewarmed canopy products and fits missing regions from current mounted or private tiers when the standalone catalogue is unavailable. Fitted outcomes are verified and written through the private store.
-- [visual.rs](visual.rs) prepares regional color meshes from the checked tier
-  roster. Workers use shipped products or a private content-addressed cache and
-  build misses against the same source. Source generations govern publication.
-  A mounted [visual catalogue](visual/catalogue.rs) can start nearby eligible
-  cooked products before the rolling tier window arrives. Early acquisition
-  requests the exact mounted closure through the tier owner. Coverage starts
-  after canonical membership and physical bindings are confirmed.
+- [requests.rs](requests.rs) admits scoped tier windows, following the inventory's prepared descendant choices when a tier exceeded the authored row grant. An early read can join the rolling window without invalidating its shared records.
+- [cook.rs](cook.rs) reconciles the Editor's current tier windows against live source edits with the shared cooker.
+- [regional.rs](regional.rs) acquires the sealed standalone C3 canopy catalogue and selected shadow meshes under the shared memory budget. An early-pinned canopy submission identifies its live mesh allocation, main eye, light and C3 projection. Nearer cascades and secondary views keep independent stock demand. Page admission and retirement update the physical stock roster.
+  Host pressure can release upload payloads while their GPU mesh stays resident. Current stock coverage claims protect qualified offers from ordinary GPU pressure. Withdrawal restores live stock casters before extraction and returns uncovered cohorts to ordinary demand.
+- [visual.rs](visual.rs) acquires sealed regional color products for Game and uses the shared cooker to regenerate Editor changes. The prepared [visual catalogue](visual/catalogue.rs) can start eligible products before the rolling tier window arrives. Coverage starts after canonical membership and physical bindings are confirmed.
   The ordinary mesh allocator confirms slices before a product can be offered for
   a render cut. Valid backing can survive view changes and be reauthorized after
   Undo, including reuse when memory admission would reject a new allocation.

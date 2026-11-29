@@ -45,7 +45,7 @@ pub use crate::residency::Budgets;
 use crate::{
     Pilot,
     config::texture_retention::TextureRetention,
-    frame_budget::{PublicationBudget, Publisher},
+    frame_budget::{PublicationBudget, Publisher, StreamingPhase},
     memory::{
         Account,
         staging::{self, TextureRowPitch},
@@ -1702,6 +1702,7 @@ impl TextureStream {
         mut capacity: GpuCapacity,
         mut other_nonterminal: usize,
         pending_can_downgrade: bool,
+        phase: StreamingPhase,
     ) {
         // The shared budget bounds residency. Bound only the retirement work
         // performed per update when a large incoming tail needs headroom.
@@ -1709,11 +1710,13 @@ impl TextureStream {
         let mut retired_standby = 0;
         let started = Instant::now();
         while !capacity.fits(payload, terminal) {
-            if started.elapsed() >= TEXTURE_STAGE_BUDGET {
+            if started.elapsed() >= phase.allowance(TEXTURE_STAGE_BUDGET) {
                 break;
             }
             if self.standby.bytes != 0 {
-                if retired_standby == STANDBY_RETIREMENTS_PER_UPDATE {
+                if !phase.is_initial_loading()
+                    && retired_standby == STANDBY_RETIREMENTS_PER_UPDATE
+                {
                     break;
                 }
                 let old = self.standby.reclaim().expect("charged standby tail");
@@ -1735,10 +1738,20 @@ impl TextureStream {
         }
     }
 
+    #[cfg(test)]
     fn poll_jobs(
         &mut self,
         images: &mut Assets<Image>,
         publication: Option<&mut PublicationBudget>,
+    ) -> io::Result<()> {
+        self.poll_jobs_in(images, publication, StreamingPhase::Gameplay)
+    }
+
+    fn poll_jobs_in(
+        &mut self,
+        images: &mut Assets<Image>,
+        publication: Option<&mut PublicationBudget>,
+        phase: StreamingPhase,
     ) -> io::Result<()> {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.update.texture.poll").entered();
@@ -1849,13 +1862,14 @@ impl TextureStream {
         }
 
         self.staging = TextureStaging::default();
-        self.poll_reads(images, publication)
+        self.poll_reads(images, publication, phase)
     }
 
     fn poll_reads(
         &mut self,
         images: &mut Assets<Image>,
         mut publication: Option<&mut PublicationBudget>,
+        phase: StreamingPhase,
     ) -> io::Result<()> {
         if self.reads.is_empty() {
             return Ok(());
@@ -1878,7 +1892,8 @@ impl TextureStream {
                 && self.demands.get(&slot).is_some_and(|d| d.main.is_some());
             let reserve = usize::from(self.read_ahead && !first_main);
             let may_stage = self.uploads.len() < upload_window - reserve
-                && (self.staging.bytes == 0
+                && (phase.is_initial_loading()
+                    || self.staging.bytes == 0
                     || (read.tier.bytes
                         <= self.budgets.read_bytes.saturating_sub(self.staging.bytes)
                         && self.staging.elapsed + started.elapsed() < TEXTURE_STAGE_BUDGET));
@@ -2024,7 +2039,12 @@ impl TextureStream {
             })
     }
 
+    #[cfg(test)]
     fn schedule(&mut self) {
+        self.schedule_in(StreamingPhase::Gameplay);
+    }
+
+    fn schedule_in(&mut self, phase: StreamingPhase) {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.update.texture.schedule").entered();
         if let Some(account) = &self.memory {
@@ -2111,7 +2131,8 @@ impl TextureStream {
         let mut main_pending = false;
         for ((_, _, slot), demand) in order {
             if self.reads.len() >= read_window
-                || (scheduled_bytes != 0 && started.elapsed() >= TEXTURE_STAGE_BUDGET)
+                || (scheduled_bytes != 0
+                    && started.elapsed() >= phase.allowance(TEXTURE_STAGE_BUDGET))
                 || (main_pending && demand.main.is_none())
             {
                 break;
@@ -2202,6 +2223,7 @@ impl TextureStream {
                         with_reclaims,
                         active_can_downgrade,
                         pending_can_downgrade,
+                        phase,
                     );
                     return;
                 }
@@ -2246,7 +2268,9 @@ impl TextureStream {
             if self.activate_standby(slot, selected.mip) {
                 return;
             }
-            if selected.read_bound > self.budgets.read_bytes.saturating_sub(scheduled_bytes) {
+            if !phase.is_initial_loading()
+                && selected.read_bound > self.budgets.read_bytes.saturating_sub(scheduled_bytes)
+            {
                 main_pending |= demand.main.is_some();
                 continue;
             }
@@ -2518,6 +2542,7 @@ pub fn update(
     time: Res<Time<Real>>,
     mut textures: ResMut<TextureStream>,
     mut publication: Option<ResMut<PublicationBudget>>,
+    phase: Option<Res<StreamingPhase>>,
     room_transforms: Query<&GlobalTransform>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -2525,6 +2550,7 @@ pub fn update(
 ) {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.update.texture").entered();
+    let phase = phase.as_deref().copied().unwrap_or_default();
     textures.frame += 1;
     let ordinary = retention.enabled().then_some(RetentionFrame {
         settings: *retention,
@@ -2560,7 +2586,7 @@ pub fn update(
         ordinary,
         Some(&stream),
     );
-    if let Err(error) = textures.poll_jobs(&mut images, publication.as_deref_mut()) {
+    if let Err(error) = textures.poll_jobs_in(&mut images, publication.as_deref_mut(), phase) {
         error!("texture streaming: {error}");
         exit.write(AppExit::error());
         return;
@@ -2573,11 +2599,11 @@ pub fn update(
     if textures.has_memory_standby() {
         // Under pressure the camera may release held tails. Clear their
         // material handles in this update so the normal GPU fences can drain.
-        textures.schedule();
+        textures.schedule_in(phase);
         textures.bind(&mut stream, &pilot.space, &mut materials);
     } else {
         textures.bind(&mut stream, &pilot.space, &mut materials);
-        textures.schedule();
+        textures.schedule_in(phase);
     }
     if let Some(error) = textures.trace_error.take() {
         error!("texture trace: {error}");
@@ -2590,19 +2616,22 @@ pub fn update(
 pub(crate) fn stage_completed_reads(
     mut textures: ResMut<TextureStream>,
     mut publication: Option<ResMut<PublicationBudget>>,
+    phase: Option<Res<StreamingPhase>>,
     mut images: ResMut<Assets<Image>>,
     mut exit: MessageWriter<AppExit>,
 ) {
+    let phase = phase.as_deref().copied().unwrap_or_default();
     if !textures.read_ahead
         || textures.reads.is_empty()
-        || textures.staging.bytes >= textures.budgets.read_bytes
-        || textures.staging.elapsed >= TEXTURE_STAGE_BUDGET
+        || (!phase.is_initial_loading()
+            && (textures.staging.bytes >= textures.budgets.read_bytes
+                || textures.staging.elapsed >= TEXTURE_STAGE_BUDGET))
     {
         return;
     }
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.update.texture.late_stage").entered();
-    if let Err(error) = textures.poll_reads(&mut images, publication.as_deref_mut()) {
+    if let Err(error) = textures.poll_reads(&mut images, publication.as_deref_mut(), phase) {
         error!("texture streaming: {error}");
         exit.write(AppExit::error());
     }

@@ -13,6 +13,7 @@ use super::{
 use crate::{
     Pilot,
     config::{CookedShadowReceiver, CookedShadowUpload},
+    frame_budget::StreamingPhase,
     memory::{Account, BackingKind, Consumer, Lease, Memory},
     stream::Stream,
 };
@@ -86,6 +87,7 @@ fn install_lane(app: &mut App, settings: CookedShadowUpload, selected: bool) {
     app.sub_app_mut(RenderApp)
         .insert_resource(Upload {
             settings,
+            phase: StreamingPhase::Gameplay,
             selected,
             wanted: None,
             pending: None,
@@ -345,6 +347,7 @@ fn prepare_scene(
 struct Upload {
     selected: bool,
     settings: CookedShadowUpload,
+    phase: StreamingPhase,
     wanted: Option<Scene>,
     pending: Option<ArenaUploader>,
     resident: Option<CasterArena>,
@@ -495,10 +498,12 @@ impl Retired {
 fn extract(
     build: Extract<Res<Build>>,
     offline: Extract<Option<Res<OfflineExport>>>,
+    phase: Extract<Option<Res<StreamingPhase>>>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     mut upload: ResMut<Upload>,
 ) {
+    upload.phase = phase.as_deref().copied().unwrap_or_default();
     if upload
         .retiring
         .as_ref()
@@ -569,6 +574,7 @@ fn extract(
 
 fn issue(queue: Res<RenderQueue>, mut upload: ResMut<Upload>) {
     let settings = upload.settings;
+    let phase = upload.phase;
     if upload.resident.is_some() {
         let coverage_current =
             upload.projected_rays.is_some() && upload.current_rays == upload.projected_rays;
@@ -599,7 +605,8 @@ fn issue(queue: Res<RenderQueue>, mut upload: ResMut<Upload>) {
         return;
     }
     let start = Instant::now();
-    let deadline = start + Duration::from_micros(u64::from(settings.upload_budget_us.get()));
+    let deadline = (!phase.is_initial_loading())
+        .then(|| start + Duration::from_micros(u64::from(settings.upload_budget_us.get())));
     let write_bound = Duration::from_micros(u64::from(settings.upload_write_bound_us.get()));
     let progress = pending.issue(
         &queue,

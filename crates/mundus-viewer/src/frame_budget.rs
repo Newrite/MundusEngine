@@ -1,5 +1,37 @@
 use std::time::{Duration, Instant};
 
+/// Streaming can drain the required working set before charging gameplay frames.
+/// Queue, memory and device admission remain with each resource owner.
+#[derive(bevy::prelude::Resource, Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum StreamingPhase {
+    InitialLoading,
+    #[default]
+    Gameplay,
+}
+
+impl StreamingPhase {
+    pub(crate) fn is_initial_loading(self) -> bool {
+        self == Self::InitialLoading
+    }
+
+    pub(crate) fn allowance(self, gameplay: Duration) -> Duration {
+        match self {
+            Self::InitialLoading => Duration::MAX,
+            Self::Gameplay => gameplay,
+        }
+    }
+
+    pub(crate) fn repay(self, debt: &mut Duration, gameplay: Duration) -> Option<Duration> {
+        match self {
+            Self::InitialLoading => {
+                *debt = Duration::ZERO;
+                Some(Duration::MAX)
+            }
+            Self::Gameplay => repay_frame_debt(debt, gameplay),
+        }
+    }
+}
+
 /// Measures resumable work charged to one frame. An indivisible first
 /// operation may overrun so a positive allowance always permits progress.
 pub(crate) struct FrameBudget<Clock> {
@@ -72,6 +104,7 @@ pub(crate) struct PublicationBudget {
     attempted: bool,
     preferred: Option<usize>,
     lanes: [PublicationLane; 4],
+    phase: StreamingPhase,
 }
 
 impl PublicationBudget {
@@ -84,12 +117,19 @@ impl PublicationBudget {
             attempted: false,
             preferred: None,
             lanes: Default::default(),
+            phase: StreamingPhase::Gameplay,
         }
     }
 
-    pub(crate) fn begin_frame(&mut self) {
-        self.remaining = self.limit.saturating_sub(self.debt);
-        self.debt = self.debt.saturating_sub(self.limit);
+    fn begin_frame_in(&mut self, phase: StreamingPhase) {
+        if self.phase != phase {
+            self.debt = Duration::ZERO;
+            self.lanes = Default::default();
+            self.phase = phase;
+        }
+        self.remaining = phase
+            .repay(&mut self.debt, self.limit)
+            .unwrap_or_default();
         self.attempted = false;
         self.preferred = None;
         let mut oldest = None;
@@ -112,6 +152,9 @@ impl PublicationBudget {
     /// Called only for eligible ready work. An aged lane gets the first use of
     /// the next frame's credit, even when its system is ordered later.
     pub(crate) fn admit(&mut self, publisher: Publisher) -> bool {
+        if self.phase.is_initial_loading() {
+            return true;
+        }
         let index = publisher as usize;
         let lane = &mut self.lanes[index];
         if self.remaining.is_zero()
@@ -133,6 +176,9 @@ impl PublicationBudget {
         let lane = &mut self.lanes[publisher as usize];
         lane.spent += spent;
         lane.completed += 1;
+        if self.phase.is_initial_loading() {
+            return;
+        }
         lane.estimate = if lane.estimate.is_zero() {
             spent
         } else {
@@ -143,7 +189,10 @@ impl PublicationBudget {
     }
 }
 
-pub(crate) fn begin_publication_frame(mut budget: bevy::prelude::ResMut<PublicationBudget>) {
+pub(crate) fn begin_publication_frame(
+    mut budget: bevy::prelude::ResMut<PublicationBudget>,
+    phase: Option<bevy::prelude::Res<StreamingPhase>>,
+) {
     for (publisher, lane) in ["placement", "mesh", "texture", "terrain"]
         .into_iter()
         .zip(&budget.lanes)
@@ -154,17 +203,52 @@ pub(crate) fn begin_publication_frame(mut budget: bevy::prelude::ResMut<Publicat
                 target: "mundus_viewer::stream::publication_work",
                 frame = budget.frame, publisher, completed = lane.completed, deferred,
                 work_us = %lane.spent.as_micros(), estimate_us = %lane.estimate.as_micros(),
-                shared_debt_us = %budget.debt.as_micros(), "streaming publication allowance"
+                shared_debt_us = %budget.debt.as_micros(), phase = ?budget.phase,
+                "streaming publication allowance"
             );
         }
     }
-    budget.begin_frame();
+    budget.begin_frame_in(phase.as_deref().copied().unwrap_or_default());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{cell::Cell, collections::VecDeque};
+
+    #[test]
+    fn initial_publication_drains_ready_lanes_without_leaving_gameplay_debt() {
+        let ms = Duration::from_millis;
+        let mut budget = PublicationBudget::new(ms(1));
+        budget.begin_frame_in(StreamingPhase::InitialLoading);
+        assert!(budget.admit(Publisher::Placement));
+        budget.record(Publisher::Placement, ms(8));
+        assert!(budget.admit(Publisher::Mesh));
+        budget.record(Publisher::Mesh, ms(3));
+        assert!(budget.admit(Publisher::Texture));
+        assert_eq!(budget.debt, Duration::ZERO);
+
+        budget.begin_frame_in(StreamingPhase::Gameplay);
+        assert!(budget.admit(Publisher::Placement));
+        budget.record(Publisher::Placement, ms(1));
+        assert!(!budget.admit(Publisher::Mesh));
+        budget.begin_frame_in(StreamingPhase::Gameplay);
+        assert!(budget.admit(Publisher::Mesh));
+    }
+
+    #[test]
+    fn initial_loading_discards_local_debt_and_ignores_gameplay_allowances() {
+        let allowance = Duration::from_millis(2);
+        let mut debt = Duration::from_millis(5);
+        let phase = StreamingPhase::InitialLoading;
+        assert_eq!(phase.allowance(allowance), Duration::MAX);
+        assert_eq!(phase.repay(&mut debt, allowance), Some(Duration::MAX));
+        assert_eq!(debt, Duration::ZERO);
+        assert_eq!(
+            StreamingPhase::Gameplay.repay(&mut debt, allowance),
+            Some(allowance)
+        );
+    }
 
     #[test]
     fn an_unsuccessful_attempt_spends_the_publication_allowance() {
@@ -218,19 +302,19 @@ mod tests {
     fn shared_publication_reserves_the_next_turn_for_a_deferred_owner() {
         let ms = Duration::from_millis;
         let mut budget = PublicationBudget::new(ms(1));
-        budget.begin_frame();
+        budget.begin_frame_in(StreamingPhase::Gameplay);
         assert!(budget.admit(Publisher::Placement));
         budget.record(Publisher::Placement, ms(1));
         assert!(!budget.admit(Publisher::Mesh));
         assert!(!budget.admit(Publisher::Texture));
 
-        budget.begin_frame();
+        budget.begin_frame_in(StreamingPhase::Gameplay);
         assert!(!budget.admit(Publisher::Placement));
         assert!(budget.admit(Publisher::Mesh));
         budget.record(Publisher::Mesh, ms(1));
         assert!(!budget.admit(Publisher::Texture));
 
-        budget.begin_frame();
+        budget.begin_frame_in(StreamingPhase::Gameplay);
         assert!(budget.admit(Publisher::Texture));
     }
 
@@ -238,17 +322,17 @@ mod tests {
     fn shared_publication_accounts_for_a_costly_indivisible_operation() {
         let us = Duration::from_micros;
         let mut budget = PublicationBudget::new(us(1000));
-        budget.begin_frame();
+        budget.begin_frame_in(StreamingPhase::Gameplay);
         assert!(budget.admit(Publisher::Placement));
         budget.record(Publisher::Placement, us(1650));
         assert!(!budget.admit(Publisher::Mesh));
 
-        budget.begin_frame();
+        budget.begin_frame_in(StreamingPhase::Gameplay);
         assert!(budget.admit(Publisher::Mesh));
         budget.record(Publisher::Mesh, us(100));
         assert!(!budget.admit(Publisher::Placement));
 
-        budget.begin_frame();
+        budget.begin_frame_in(StreamingPhase::Gameplay);
         assert!(budget.admit(Publisher::Placement));
     }
 

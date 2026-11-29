@@ -166,13 +166,12 @@ impl VisualForestCatalogue {
                 .sum::<usize>()) as u64
     }
 
-    pub(super) fn write(
-        stage: &Path,
+    fn build(
         pages: &PlacementPages,
         geometry: ResourceFingerprint,
         regions: BTreeMap<HlodNode, VisualForestRegion>,
-    ) -> Result<(), WorldError> {
-        let record = Self {
+    ) -> Self {
+        Self {
             version: VERSION,
             geometry_version: VISUAL_FOREST_GEOMETRY_VERSION,
             world: pages.source().1.id.clone(),
@@ -180,7 +179,25 @@ impl VisualForestCatalogue {
             placements: pages.index_fingerprint().into(),
             geometry: geometry.into(),
             regions: regions.into_values().collect(),
-        };
+        }
+    }
+
+    pub(crate) fn encode(
+        pages: &PlacementPages,
+        geometry: ResourceFingerprint,
+        regions: BTreeMap<HlodNode, VisualForestRegion>,
+    ) -> Result<Vec<u8>, WorldError> {
+        serde_json::to_vec(&Self::build(pages, geometry, regions))
+            .map_err(|error| invalid(format!("writing visual forest catalogue: {error}")))
+    }
+
+    pub(super) fn write(
+        stage: &Path,
+        pages: &PlacementPages,
+        geometry: ResourceFingerprint,
+        regions: BTreeMap<HlodNode, VisualForestRegion>,
+    ) -> Result<(), WorldError> {
+        let record = Self::build(pages, geometry, regions);
         let file = crate::staged_file(stage, KEY).map_err(|error| io(KEY, error))?;
         serde_json::to_writer(file, &record)
             .map_err(|error| invalid(format!("writing visual forest catalogue: {error}")))
@@ -249,7 +266,7 @@ impl VisualForestRegion {
         decode_product(self.product, &product.bytes)
     }
 
-    pub(super) fn from_input(
+    pub(crate) fn from_input(
         pages: &PlacementPages,
         plan: &NodeTierPlan,
         input: &VisualForestInput<'_>,

@@ -9,14 +9,13 @@ use std::time::Instant;
 use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
 use mundus_cook::hlod::forest_packets::ForestPacketPolicy;
+use mundus_cook::hlod::forest_preprocess::PreparedForest;
 use mundus_cook::hlod::forest_tiers::ForestTierPolicy;
 use mundus_vfs::{ResourceFingerprint, Vfs};
 use mundus_world::hlod::donors::geometry::GroupPlacementBases;
-use mundus_world::hlod::forest_canopy::{ForestCanopyMeshData, ForestCanopyProxy};
 use mundus_world::hlod::forest_geometry::ForestGeometry;
 use mundus_world::hlod::node_packet::tier::{NodeTierPlan, NodeTierSlab};
 use mundus_world::hlod::selection::HlodDistanceBands;
-use mundus_world::hlod::service::{HlodProductService, HlodProductTarget, HlodPublicationGrant};
 use mundus_world::hlod::{HlodNode, HlodRequest};
 use mundus_world::{PlacementPages, WorldError, WorldIndex};
 
@@ -25,8 +24,6 @@ use crate::forest_startup::ForestStartup;
 use crate::geometry::MeshStream;
 use crate::stream::{self, Stream};
 
-mod canopy;
-pub(crate) use canopy::CanopyJobs;
 pub(crate) mod cook;
 pub(crate) mod regional;
 mod requests;
@@ -57,6 +54,7 @@ struct TierJob {
     lower: Arc<ForestPacketPolicy>,
     output: PathBuf,
     bands: Option<HlodDistanceBands>,
+    prepared: Arc<PreparedForest>,
 }
 
 enum TierState {
@@ -74,16 +72,15 @@ struct ReadyTiers {
     spatial: Option<ForestSpatialIndex>,
     plans: BTreeMap<HlodNode, NodeTierPlan>,
     slabs: BTreeMap<HlodNode, Arc<NodeTierSlab>>,
-    canopies: BTreeMap<HlodNode, Arc<ForestCanopyProxy>>,
-    admission: cook::TierAdmission,
+    prepared: Arc<PreparedForest>,
+    admission: TierAdmission,
     slab_working_bytes: u64,
-    warm_tiers: usize,
-    planned_rows: u64,
-    cold_slabs: usize,
     shared_slabs: usize,
-    source_placement_bytes: u64,
-    written_tier_bytes: u64,
-    mounted: bool,
+}
+
+struct TierAdmission {
+    roots: Arc<[HlodNode]>,
+    declined: Vec<HlodNode>,
 }
 
 /// An authenticated local closure pinned to this exact authored mount cut and
@@ -104,7 +101,7 @@ pub(crate) struct CurrentForestTiers<'a> {
     pub(crate) spatial: Option<ForestSpatialTiers<'a>>,
     pub(crate) plans: TierRecords<'a, NodeTierPlan>,
     pub(crate) slabs: TierRecords<'a, Arc<NodeTierSlab>>,
-    pub(crate) canopies: &'a BTreeMap<HlodNode, Arc<ForestCanopyProxy>>,
+    pub(crate) prepared: Option<&'a Arc<PreparedForest>>,
     pub(crate) slab_working_bytes: u64,
     pub(crate) cache: &'a Path,
     pub(crate) editor_sequence: Option<&'a Arc<AtomicU64>>,
@@ -145,39 +142,13 @@ impl<'a, T> TierRecords<'a, T> {
     }
 }
 
-pub(crate) struct ForestCanopyReader {
-    output: PathBuf,
-    target: HlodProductTarget,
-    grant: HlodPublicationGrant,
-    current: Arc<AtomicBool>,
-}
-
-impl ForestCanopyReader {
-    pub(crate) fn read(
-        self,
-        proxy: &ForestCanopyProxy,
-    ) -> Result<ForestCanopyMeshData, WorldError> {
-        let store = HlodProductService::open_node_packets_if_current(
-            &self.output,
-            self.target,
-            self.grant,
-            || self.current.load(Ordering::Acquire),
-        )?;
-        store.read_canopy_mesh(proxy, proxy.mesh.body.len)
-    }
-}
-
 impl ForestTierStartup {
-    pub(crate) fn canopy_reader(&self) -> ForestCanopyReader {
-        ForestCanopyReader {
-            output: self.job.output.clone(),
-            target: self.job.lower.target().clone(),
-            grant: self
-                .job
-                .policy
-                .publication_grant(self.job.lower.publication_grant()),
-            current: self.current.clone(),
-        }
+    pub(crate) fn prepared(&self) -> &Arc<PreparedForest> {
+        &self.job.prepared
+    }
+
+    pub(crate) fn owns_space(&self, space: &str) -> bool {
+        self.space == space
     }
 
     fn selected_source_is_current(&self, stream: &Stream) -> bool {
@@ -235,7 +206,7 @@ impl ReadyTiers {
             }),
             plans: TierRecords::new(&self.plans),
             slabs: TierRecords::new(&self.slabs),
-            canopies: &self.canopies,
+            prepared: Some(&self.prepared),
             slab_working_bytes: self.slab_working_bytes,
             cache,
             editor_sequence: None,
@@ -255,6 +226,7 @@ pub(crate) fn install(
     policy: ForestTierPolicy,
     lower: Arc<ForestPacketPolicy>,
     output: PathBuf,
+    prepared: Arc<PreparedForest>,
 ) -> Result<(), String> {
     let space = policy.scope().1.to_owned();
     let stream = app.world().resource::<Stream>();
@@ -262,13 +234,9 @@ pub(crate) fn install(
         .selected_placement_source(&space)
         .ok_or("missing sealed placement source for forest tiers")?;
     let pages = pages.clone();
-    match policy.validate_source(&pages, lower.node_packet_recipe()) {
-        Ok(()) => app
-            .world_mut()
-            .resource_mut::<Stream>()
-            .configure_forest_leaf_batches(&pages, lower.placement_bases().clone()),
-        Err(error) => warn!(%space, %error, "forest stock leaf grouping unavailable"),
-    }
+    app.world_mut()
+        .resource_mut::<Stream>()
+        .configure_forest_leaf_batches(&pages, lower.placement_bases().clone());
     let bands = match ForestSpatialIndex::read_bands(pages.source().0) {
         Ok(bands) => bands,
         Err(error) => {
@@ -276,54 +244,40 @@ pub(crate) fn install(
             None
         }
     };
-    if app
-        .world()
-        .resource::<MeshStream>()
-        .forest_geometry_manifest()
-        .is_none()
-    {
-        match policy.open_geometry(vfs.clone(), pages.source().1.clone()) {
-            Ok(Some(catalog)) => {
-                if let Err(error) = app
-                    .world_mut()
-                    .resource_mut::<MeshStream>()
-                    .install_forest_geometry(catalog)
-                {
-                    warn!(%space, %error, "forest tier geometry unavailable");
-                }
-            }
-            Ok(None) => warn!(%space, "forest tier geometry manifest unavailable"),
-            Err(error) => warn!(%space, %error, "forest tier geometry unavailable"),
-        }
+    let mut meshes = app.world_mut().resource_mut::<MeshStream>();
+    if meshes.forest_geometry_manifest().is_none() {
+        meshes
+            .install_forest_geometry(prepared.geometry().clone())
+            .map_err(|error| error.to_string())?;
     }
     let state = if policy.startup_nodes().is_empty() {
         TierState::AwaitingRequests
     } else {
         TierState::Pending
     };
-    app.insert_resource(CanopyJobs::from_source(vfs))
-        .insert_resource(ForestTierStartup {
-            space,
-            vfs: vfs.clone(),
-            pages,
-            authority,
-            request: HlodRequest {
-                source_generation: 1,
-                sequence: 1,
-            },
-            current: Arc::new(AtomicBool::new(true)),
-            job: Arc::new(TierJob {
-                policy,
-                lower,
-                output,
-                bands,
-            }),
-            state,
-            requests: Requests::default(),
-            started: Instant::now(),
-            announced: false,
-        })
-        .add_systems(Update, poll.after(stream::stream_spaces));
+    app.insert_resource(ForestTierStartup {
+        space,
+        vfs: vfs.clone(),
+        pages,
+        authority,
+        request: HlodRequest {
+            source_generation: 1,
+            sequence: 1,
+        },
+        current: Arc::new(AtomicBool::new(true)),
+        job: Arc::new(TierJob {
+            policy,
+            lower,
+            output,
+            bands,
+            prepared,
+        }),
+        state,
+        requests: Requests::default(),
+        started: Instant::now(),
+        announced: false,
+    })
+    .add_systems(Update, poll.after(stream::stream_spaces));
     Ok(())
 }
 
@@ -331,22 +285,15 @@ fn poll(
     stream: Res<Stream>,
     lower: Option<Res<ForestStartup>>,
     mut owner: ResMut<ForestTierStartup>,
-    mut canopies: ResMut<CanopyJobs>,
-    memory: Res<crate::memory::Memory>,
 ) {
     if !owner.selected_source_is_current(&stream) {
         owner.current.store(false, Ordering::Release);
-        canopies.invalidate();
         if !matches!(owner.state, TierState::Working(_)) {
             owner.state = TierState::Unavailable;
         }
     }
 
     if matches!(owner.state, TierState::Pending) {
-        // The ordinary startup may be writing canonical slabs to this same store.
-        if lower.as_ref().is_some_and(|owner| owner.worker_pending()) {
-            return;
-        }
         let pages = owner.pages.clone();
         let request = owner.request;
         let job = owner.job.clone();
@@ -358,14 +305,9 @@ fn poll(
             .into_iter()
             .collect();
         owner.state = TierState::Working(AsyncComputeTaskPool::get().spawn(async move {
-            prepare_tiers(
-                &pages,
-                &job,
-                request,
-                job.policy.startup_nodes(),
-                &shared,
-                || current.load(Ordering::Acquire),
-            )
+            prepare_tiers(&job, request, job.policy.startup_nodes(), &shared, || {
+                current.load(Ordering::Acquire)
+            })
             .and_then(|ready| {
                 if ready.is_none() && current.load(Ordering::Acquire) {
                     Err(invalid("forest tier geometry manifest is unavailable"))
@@ -398,13 +340,6 @@ fn poll(
         return;
     }
     owner.poll_requests(&stream, lower.as_deref());
-    canopies.poll(
-        &owner,
-        &stream,
-        &memory,
-        !lower.as_ref().is_some_and(|lower| lower.worker_pending()),
-    );
-
     if owner.announced {
         return;
     }
@@ -426,13 +361,8 @@ fn poll(
                 spatial_bands = current.spatial.is_some(),
                 slabs = current.slabs.primary.len(),
                 slab_working_bytes = current.slab_working_bytes,
-                warm_tiers = ready.warm_tiers,
-                cold_slabs = ready.cold_slabs,
                 shared_slabs = ready.shared_slabs,
                 lower_row_grant = current.max_rows,
-                planned_rows = ready.planned_rows,
-                source_placement_bytes = ready.source_placement_bytes,
-                written_tier_bytes = ready.written_tier_bytes,
                 elapsed = ?owner.started.elapsed(),
                 "forest CPU tiers ready"
             );
@@ -441,56 +371,43 @@ fn poll(
 }
 
 fn prepare_tiers(
-    pages: &PlacementPages,
     job: &TierJob,
     request: HlodRequest,
     roots: &[HlodNode],
     shared: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
     current: impl Fn() -> bool,
 ) -> Result<Option<ReadyTiers>, WorldError> {
-    (cook::Window {
-        policy: &job.policy,
-        lower: &job.lower,
-        output: &job.output,
-        roots,
-    })
-    .reconcile_runtime(pages, request, shared, &current)?
-    .map(|prepared| finish_tiers(job, prepared))
-    .transpose()
-}
-
-fn finish_tiers(job: &TierJob, prepared: cook::Prepared) -> Result<ReadyTiers, WorldError> {
-    let cook::Prepared {
-        report,
-        slabs,
-        canopies,
-        admission,
-    } = prepared;
+    let Some(prepared) = job.prepared.load_window(roots, request, shared, current)? else {
+        return Ok(None);
+    };
     let spatial = job
         .bands
-        .map(|bands| ForestSpatialIndex::new(bands, report.request, &report.plans, &slabs.by_node))
+        .map(|bands| ForestSpatialIndex::new(bands, request, &prepared.plans, &prepared.slabs))
         .transpose()?;
-    Ok(ReadyTiers {
-        request: report.request,
+    let shared_slabs = prepared
+        .slabs
+        .iter()
+        .filter(|(node, slab)| {
+            shared
+                .get(node)
+                .is_some_and(|prior| Arc::ptr_eq(prior, slab))
+        })
+        .count();
+    Ok(Some(ReadyTiers {
+        request,
         lower: job.lower.clone(),
-        geometry: report.geometry,
+        geometry: prepared.geometry,
         spatial,
-        plans: report.plans,
-        slabs: slabs.by_node,
-        canopies,
-        admission,
-        slab_working_bytes: slabs.working_bytes,
-        warm_tiers: report.warm,
-        planned_rows: report.planned_rows,
-        cold_slabs: slabs.cold_count,
-        shared_slabs: slabs.shared_count,
-        source_placement_bytes: slabs.source_placement_bytes,
-        written_tier_bytes: report
-            .publication
-            .as_ref()
-            .map_or(0, |stats| stats.entries.written_bytes),
-        mounted: slabs.mounted,
-    })
+        plans: prepared.plans,
+        slabs: prepared.slabs,
+        prepared: job.prepared.clone(),
+        admission: TierAdmission {
+            roots: prepared.roots.into(),
+            declined: prepared.declined,
+        },
+        slab_working_bytes: prepared.working_bytes,
+        shared_slabs,
+    }))
 }
 
 fn invalid(message: impl Into<String>) -> WorldError {

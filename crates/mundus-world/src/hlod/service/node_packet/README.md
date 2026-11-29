@@ -4,9 +4,11 @@
 
 Each publication reserves its window's new bodies and catalog growth. VFS checks the current predecessor under the writer lock and reports the full bytes written, including its retained catalog entries. This lets the viewer update a fully prewarmed store using the same window budget as a fresh store.
 
-The visual forest cooker can export the current slab bodies, source receipts
-and tier records into a shipped pack. The read-only VFS reader checks the
-winning placement shard fingerprints and donor selection before accepting a
-slab. A mounted tier still has to match the plan validated from those slabs
-and the current geometry. The viewer uses one such closure as a bootstrap
-while its ordinary rolling tier window prepares.
+The forest cooker can export the current slab bodies, source receipts and tier
+records into a shipped pack. Preprocessing checks winning shard fingerprints,
+donor selection, and the tier plan against its canonical slabs and geometry.
+Its completed inventory pins the exact marker and product fingerprints for
+the selected immutable reader. A warm seal checks that their backing ranges
+still exist. The read-only acquisition path shares a prepared donor table,
+decodes demanded slab poses and tier runs, and checks their structural
+coverage against the sealed identities.

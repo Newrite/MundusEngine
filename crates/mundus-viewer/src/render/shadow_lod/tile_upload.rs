@@ -280,7 +280,7 @@ impl ArenaUploader {
             if done {
                 self.pending.pop_front();
             }
-            if cpu > budget.max_write_cpu || (copied == 0 && !done) {
+            if (budget.deadline.is_some() && cpu > budget.max_write_cpu) || (copied == 0 && !done) {
                 break;
             }
         }

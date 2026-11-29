@@ -1216,6 +1216,7 @@ fn motion_publication_leaves_portal_crossings_to_the_portal_guard() {
                 &index,
                 &mut f.rooms,
                 &mut f.world.commands(),
+                StreamingPhase::Gameplay,
             )
             .unwrap();
         assert_eq!(f.terrain.job.is_some(), x == 1.);

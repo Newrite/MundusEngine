@@ -21,6 +21,7 @@ use crate::{
         CurrentForestTiers,
         visual::{ReadyProduct, VisualForestProducts},
     },
+    frame_budget::StreamingPhase,
     geometry::MeshStream,
     stream::Stream,
     texture::TextureStream,
@@ -120,7 +121,6 @@ impl ModelReadiness {
 
 #[derive(Default)]
 pub(super) struct ModelStage {
-    pub(super) staged: Option<HlodNode>,
     pub(super) waiting_texture: Option<HlodNode>,
     pub(super) denied: Option<(HlodNode, u64, u64)>,
 }
@@ -371,7 +371,8 @@ impl Models {
                 node.gate(basis, frustum, allow_grazing)
             })
     }
-    pub(super) fn resolve_one(
+    #[expect(clippy::too_many_arguments, reason = "resolve against existing resource owners")]
+    pub(super) fn resolve(
         &mut self,
         order: impl IntoIterator<Item = (HlodNode, Arc<CanonicalSlabs>)>,
         eye_wants: impl Fn(HlodNode) -> bool,
@@ -380,6 +381,7 @@ impl Models {
         index: &SceneIndex,
         commands: &mut Commands,
         retired: &mut Vec<Arc<ModelAllocation>>,
+        phase: StreamingPhase,
     ) {
         let tier = super::tier_scope(tiers);
         for (node, basis) in order {
@@ -403,7 +405,10 @@ impl Models {
                 if self.reactivate(
                     node, tier, &basis, plan, geometry, commands, retired, reason,
                 ) {
-                    return;
+                    if phase.is_initial_loading() {
+                        continue;
+                    }
+                    break;
                 }
             }
             let layout = match plan {
@@ -429,7 +434,9 @@ impl Models {
                 },
             );
             self.upper_geometry_demand = None;
-            return;
+            if !phase.is_initial_loading() {
+                break;
+            }
         }
     }
 
@@ -507,7 +514,7 @@ impl Models {
         clippy::too_many_arguments,
         reason = "runtime uses the same mesh, material and model grants"
     )]
-    pub(super) fn stage_one(
+    pub(super) fn stage_ready(
         &mut self,
         order: impl IntoIterator<Item = HlodNode>,
         coarse_directional: Vec<HlodNode>,
@@ -519,6 +526,8 @@ impl Models {
         device: &RenderDevice,
         commands: &mut Commands,
         frame: u32,
+        phase: StreamingPhase,
+        mut on_staged: impl FnMut(HlodNode),
     ) -> ModelStage {
         #[cfg(feature = "tracy")]
         let _zone = bevy::log::info_span!("streaming.forest.stage_models").entered();
@@ -648,8 +657,10 @@ impl Models {
                 if Some(id) == lead {
                     self.upper_geometry_demand = None;
                 }
-                progress.staged = Some(id);
-                return progress;
+                on_staged(id);
+                if !phase.is_initial_loading() {
+                    return progress;
+                }
             }
         }
         if sample {

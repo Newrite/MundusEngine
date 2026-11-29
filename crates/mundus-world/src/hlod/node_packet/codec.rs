@@ -21,6 +21,10 @@ use super::{
 };
 use crate::{resource_io, validate_id};
 
+mod prepared;
+
+pub use prepared::PreparedNodeBindings;
+
 const NAME: &str = "HLOD node packet";
 const MAGIC: &[u8; 8] = b"MNDNODE\0";
 pub const FORMAT_VERSION: u32 = 1;
@@ -206,39 +210,7 @@ pub(crate) fn reopen_current(
     request: HlodRequest,
     select_lod: impl FnMut(&str) -> Option<usize>,
 ) -> Result<Option<NodePacket>, WorldError> {
-    let len = bytes.len() as u64;
-    if len > grant.product_bytes || len != proof.body.len {
-        return Err(invalid(
-            "HLOD node packet exceeds its product read grant or receipt",
-        ));
-    }
-    if blake3::hash(bytes).as_bytes() != &proof.body.digest {
-        return Err(invalid("HLOD node packet body digest mismatch"));
-    }
-    let mut input = Reader(bytes);
-    if input.take(MAGIC.len())? != MAGIC {
-        return Err(invalid("invalid HLOD node packet header"));
-    }
-    let found = input.u32()?;
-    if found != FORMAT_VERSION {
-        return Err(WorldError::Version {
-            record: NAME,
-            found,
-            expected: FORMAT_VERSION,
-        });
-    }
-    let parent = HlodNode::new(
-        HlodLevel::Cell256,
-        [
-            i128::from_le_bytes(input.fixed()?),
-            i128::from_le_bytes(input.fixed()?),
-        ],
-    )?;
-    if parent != proof.parent {
-        return Err(invalid("HLOD node packet address differs from its receipt"));
-    }
-    let dimensions = Dimensions::read(&mut input)?;
-    dimensions.admit(len, grant)?;
+    let (mut input, dimensions) = read_header(bytes, proof.parent, proof.body, grant)?;
     let binding_rows = read_bindings(&mut input, dimensions.bases)?;
     let Some((bases, mut buckets)) = resolve_bindings(
         source.resolver,
@@ -262,12 +234,19 @@ pub(crate) fn reopen_current(
     }
     read_spans(&mut input, &mut buckets, dimensions.rows)?;
     let (members, poses) = read_rows(&mut input, &bases, dimensions.rows)?;
-    let children = child_receipts(parent, &buckets, &bases, &members, &poses, source.pages)?;
+    let children = child_receipts(
+        proof.parent,
+        &buckets,
+        &bases,
+        &members,
+        &poses,
+        source.pages,
+    )?;
     let packet = NodePacket {
         request,
         world: source.pages.source().1.id.clone(),
         space: source.pages.space().id.clone(),
-        parent,
+        parent: proof.parent,
         authored_bases: source.recipe.bases.clone(),
         shards: proof.shards.to_vec(),
         children,
@@ -281,6 +260,48 @@ pub(crate) fn reopen_current(
         return Err(invalid("HLOD node packet semantic placement mismatch"));
     }
     Ok(Some(packet))
+}
+
+fn read_header(
+    bytes: &[u8],
+    expected_parent: HlodNode,
+    body: ResourceFingerprint,
+    grant: NodePacketReadGrant,
+) -> Result<(Reader<'_>, Dimensions), WorldError> {
+    let len = bytes.len() as u64;
+    if len > grant.product_bytes || len != body.len {
+        return Err(invalid(
+            "HLOD node packet exceeds its product read grant or receipt",
+        ));
+    }
+    if blake3::hash(bytes).as_bytes() != &body.digest {
+        return Err(invalid("HLOD node packet body digest mismatch"));
+    }
+    let mut input = Reader(bytes);
+    if input.take(MAGIC.len())? != MAGIC {
+        return Err(invalid("invalid HLOD node packet header"));
+    }
+    let found = input.u32()?;
+    if found != FORMAT_VERSION {
+        return Err(WorldError::Version {
+            record: NAME,
+            found,
+            expected: FORMAT_VERSION,
+        });
+    }
+    let parent = HlodNode::new(
+        HlodLevel::Cell256,
+        [
+            i128::from_le_bytes(input.fixed()?),
+            i128::from_le_bytes(input.fixed()?),
+        ],
+    )?;
+    if parent != expected_parent {
+        return Err(invalid("HLOD node packet address differs from its receipt"));
+    }
+    let dimensions = Dimensions::read(&mut input)?;
+    dimensions.admit(len, grant)?;
+    Ok((input, dimensions))
 }
 
 fn read_bindings<'a>(
@@ -316,10 +337,14 @@ fn read_spans(
             let child_bounds = if count == 0 {
                 None
             } else {
-                Some(Bounds {
+                let extent = Bounds {
                     min: input.floats()?,
                     max: input.floats()?,
-                })
+                };
+                if !(0..3).all(|axis| extent.min[axis] <= extent.max[axis]) {
+                    return Err(invalid("inverted HLOD node packet span bounds"));
+                }
+                Some(extent)
             };
             *span = NodeRowSpan {
                 rows: cursor..end,

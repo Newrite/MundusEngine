@@ -35,6 +35,7 @@ use mundus_world::{
 use crate::{
     forest_spatial::ForestTierScope,
     forest_tier_startup::{CurrentForestTiers, ForestTierPublication, ForestTierWindow},
+    frame_budget::StreamingPhase,
     geometry::MeshStream,
     stream::{Stream, forest_source::ForestSourceDraw},
     texture::TextureStream,
@@ -103,6 +104,9 @@ pub(crate) struct ForestRuntime {
     pending: BTreeMap<Address, (ForestFrontierScope, NonZeroU64)>,
     settled_sources: Option<SettledSources>,
     preparation_signals: PreparationSignals,
+    startup_required: bool,
+    startup_ready: Option<(Entity, Entity)>,
+    startup_progress: Option<(Entity, Entity, BTreeSet<HlodNode>, BTreeSet<HlodNode>)>,
 }
 
 #[derive(Default)]
@@ -316,6 +320,10 @@ impl ForestRuntime {
             .collect()
     }
 
+    pub(crate) fn startup_ready(&self, camera: Entity, room: Entity) -> bool {
+        !self.startup_required || self.startup_ready == Some((camera, room))
+    }
+
     /// Current regional nodes with renderer-validated coverage for this eye.
     pub(crate) fn submitted_regional_nodes(
         &self,
@@ -384,6 +392,7 @@ impl ForestRuntime {
         tiers: &CurrentForestTiers<'_>,
         stream: &Stream,
         windows: SourceWindows<'_>,
+        phase: StreamingPhase,
     ) -> SourceProgress {
         let incoming: Vec<_> = incoming.into_iter().collect();
         let can_prepare_packed = stream.can_prepare_packed_forest_stock(tiers.source);
@@ -454,6 +463,7 @@ impl ForestRuntime {
             &installed,
             tiers,
             stream,
+            phase,
         );
         if matches!(progress, SourceProgress::Complete)
             && let Some(mut publication) = publication

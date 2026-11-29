@@ -4,6 +4,8 @@
 
 Packed prewarming collects depth layouts from each base's effective LOD materials. A mixed vegetation series can have both position and position-and-UV products. Rendering requests the layout of the caster tier it can actually draw.
 
+Packed game startup uses the same compiler for the effective forest base roster. Validation tries mounted products, the private cache, and distributed sidecars before compiling a missing layout. One product contains every exact tier for its mesh and any certified alternate.
+
 - [generated.rs](generated.rs) builds an optional opaque alternate and requires surface certification. [Certification](generated/README.md)
 - [offline.rs](offline.rs) prewarms the shared cache for packed inputs.
 - [tests.rs](tests.rs) covers exact coverage, alpha seams, source overrides, interruption, and retry behavior.

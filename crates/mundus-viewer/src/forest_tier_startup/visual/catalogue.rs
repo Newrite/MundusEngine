@@ -36,6 +36,7 @@ struct Catalogue {
 enum Load {
     Empty,
     Reading(Task<Result<Option<Catalogue>, WorldError>>),
+    Deferred(Instant),
     Ready(Catalogue),
     Unavailable,
 }
@@ -80,6 +81,11 @@ impl EarlyColors {
             return None;
         };
         Some(catalogue.products.region(node)?.fingerprint())
+    }
+
+    pub(super) fn startup_targets(&self, scope: ForestTierScope) -> Option<&HashSet<HlodNode>> {
+        (self.scope == Some(scope) && self.view.is_some() && matches!(self.load, Load::Ready(_)))
+            .then_some(&self.selected)
     }
 
     pub(super) fn selected(&self, node: HlodNode) -> bool {
@@ -280,7 +286,7 @@ impl EarlyColors {
     fn prepare(
         &mut self,
         source: &Arc<PlacementPages>,
-        vfs: &Arc<Vfs>,
+        prepared: &Arc<PreparedForest>,
         scope: ForestTierScope,
         account: &Account,
     ) -> Option<&Catalogue> {
@@ -302,21 +308,25 @@ impl EarlyColors {
                     );
                     Load::Ready(catalogue)
                 }
-                Ok(None) => Load::Unavailable,
+                Ok(None) => Load::Deferred(Instant::now() + Duration::from_millis(125)),
                 Err(error) => {
                     debug!(%error, "visual forest catalogue unavailable");
                     Load::Unavailable
                 }
             };
         }
-        if matches!(self.load, Load::Empty) && account.allows_growth() {
-            let source = source.clone();
-            let vfs = vfs.clone();
-            let account = account.clone();
-            self.load = Load::Reading(
-                AsyncComputeTaskPool::get()
-                    .spawn(async move { load(&vfs, &source, scope.geometry_manifest, &account) }),
-            );
+        if (matches!(self.load, Load::Empty)
+            || matches!(self.load, Load::Deferred(after) if Instant::now() >= after))
+            && account.allows_growth()
+        {
+            if let Some(products) = prepared.visual_catalogue() {
+                let account = account.clone();
+                self.load = Load::Reading(
+                    AsyncComputeTaskPool::get().spawn(async move { load(products, &account) }),
+                );
+            } else {
+                self.load = Load::Unavailable;
+            }
         }
         let Load::Ready(catalogue) = &self.load else {
             return None;
@@ -533,20 +543,11 @@ fn rank_frontier(candidates: &mut Vec<Candidate>, selected: &mut HashSet<HlodNod
 }
 
 fn load(
-    vfs: &Vfs,
-    source: &PlacementPages,
-    geometry: mundus_vfs::ResourceFingerprint,
+    products: Arc<VisualForestCatalogue>,
     account: &Account,
 ) -> Result<Option<Catalogue>, WorldError> {
-    let Some(bytes) = VisualForestCatalogue::bytes(vfs)? else {
-        return Ok(None);
-    };
-    // The JSON and compact decoded catalogue can coexist until publication.
-    let peak = bytes.saturating_mul(8);
+    let peak = products.retained_bytes().saturating_mul(8);
     let Some(mut lease) = account.reserve_staged(0, peak, 0) else {
-        return Ok(None);
-    };
-    let Some(products) = VisualForestCatalogue::read(vfs, source, geometry, bytes)? else {
         return Ok(None);
     };
     let index = CoverageIndex::new(products.regions().len(), |i| {
@@ -562,7 +563,7 @@ fn load(
     }
     lease.confirm_upload(retained, 0);
     Ok(Some(Catalogue {
-        products: Arc::new(products),
+        products,
         index,
         _lease: lease,
     }))
@@ -585,11 +586,13 @@ fn acquire(
     overrides: Res<crate::config::forest_lod::RegionalLodOverrides>,
     stream: Res<Stream>,
     pilot: Res<Pilot>,
+    phase: Option<Res<StreamingPhase>>,
     geometry: Res<MeshStream>,
     camera: Query<(Entity, &Camera, &GlobalTransform, &Frustum), With<MainEye>>,
     mut products: ResMut<VisualForestProducts>,
 ) {
     let Some(owner) = owner else { return };
+    let phase = phase.as_deref().copied().unwrap_or_default();
     let Some(source) = owner
         .request_scope(&stream)
         .filter(|scope| scope.source.space().id == pilot.space)
@@ -617,7 +620,7 @@ fn acquire(
     let products = &mut *products;
     if products
         .early
-        .prepare(&source.source, &owner.vfs, scope, &products.account)
+        .prepare(&source.source, owner.prepared(), scope, &products.account)
         .is_none()
     {
         return;
@@ -674,7 +677,8 @@ fn acquire(
         return;
     };
     // Dormant acquisition uses spare capacity once the live eye has coverage.
-    let retain_coarse = stream.ready_forest_room(&pilot.space, eye) == Some(scope.room);
+    let retain_coarse = !phase.is_initial_loading()
+        && stream.ready_forest_room(&pilot.space, eye) == Some(scope.room);
     let future_offset = if retain_coarse {
         products
             .early
@@ -693,7 +697,13 @@ fn acquire(
             bands,
         );
     }
-    let limit = AsyncComputeTaskPool::get().thread_num().div_ceil(2).max(1);
+    let workers = AsyncComputeTaskPool::get().thread_num();
+    let limit = if phase.is_initial_loading() {
+        workers
+    } else {
+        workers.div_ceil(2)
+    }
+    .max(1);
     let free = limit.saturating_sub(products.workers.len() + products.uploads.len());
     if free == 0 || !products.account.allows_growth() {
         if products.predictive_acquisition && retain_coarse {
@@ -747,7 +757,7 @@ fn acquire(
         spawn_product(
             products,
             &regions,
-            &owner.vfs,
+            owner.prepared(),
             scope.request,
             node,
             retained,
@@ -833,7 +843,7 @@ fn acquire(
         spawn_product(
             products,
             &regions,
-            &owner.vfs,
+            owner.prepared(),
             scope.request,
             node,
             false,
@@ -877,7 +887,7 @@ fn acquire(
         spawn_product(
             products,
             &regions,
-            &owner.vfs,
+            owner.prepared(),
             scope.request,
             node,
             retained,
@@ -891,14 +901,14 @@ fn acquire(
 fn spawn_product(
     products: &mut VisualForestProducts,
     regions: &Arc<VisualForestCatalogue>,
-    vfs: &Arc<Vfs>,
+    prepared: &Arc<PreparedForest>,
     request: HlodRequest,
     node: HlodNode,
     reuse_backing: bool,
     retained: bool,
 ) {
     let regions = regions.clone();
-    let vfs = vfs.clone();
+    let prepared = prepared.clone();
     let account = products.account.clone();
     let authority = products.authority.clone();
     let receipt = retention::track_worker(products, node, retained);
@@ -914,13 +924,23 @@ fn spawn_product(
                     return Ok(Preparation::Deferred(RetryCause::Cooldown));
                 }
                 let region = regions.region(node).expect("selected catalogue region");
-                let result = prepare(
-                    region,
-                    &vfs,
-                    request,
+                let result = read_product(
+                    ProductRead {
+                        node,
+                        identity: region.fingerprint(),
+                        coverage: Coverage {
+                            request,
+                            membership: region.membership(),
+                        },
+                        draws: region.draws().into(),
+                        source_rows: region.source_rows(),
+                        bytes: region.byte_len(),
+                    },
+                    || prepared.read_visual(node, region.byte_len()),
                     &account,
                     reuse_backing,
                     worker_receipt.as_deref(),
+                    || authority.current(),
                 );
                 if let Some(receipt) = worker_receipt {
                     receipt.finish(&result);
@@ -931,21 +951,30 @@ fn spawn_product(
     );
 }
 
-fn prepare(
-    region: &VisualForestRegion,
-    vfs: &Vfs,
-    request: HlodRequest,
+pub(super) struct ProductRead {
+    pub(super) node: HlodNode,
+    pub(super) identity: [u8; 32],
+    pub(super) coverage: Coverage,
+    pub(super) draws: Arc<[usize]>,
+    pub(super) source_rows: u32,
+    pub(super) bytes: u64,
+}
+
+pub(super) fn read_product(
+    ProductRead {
+        node,
+        identity,
+        coverage,
+        draws,
+        source_rows,
+        bytes,
+    }: ProductRead,
+    read: impl FnOnce() -> Result<VisualForestMesh, WorldError>,
     account: &Account,
     retained: bool,
     receipt: Option<&retention::WorkReceipt>,
+    current: impl FnOnce() -> bool,
 ) -> Result<Preparation, WorldError> {
-    let identity = region.fingerprint();
-    let coverage = Coverage {
-        request,
-        membership: region.membership(),
-    };
-    let draws: Arc<[usize]> = region.draws().into();
-    let source_rows = region.source_rows();
     if retained {
         return Ok(Preparation::Resident {
             coverage,
@@ -954,7 +983,6 @@ fn prepare(
             source_rows,
         });
     }
-    let bytes = region.byte_len();
     let host_peak = bytes.saturating_mul(4);
     let Some(mut cpu) = account.reserve_staged(0, host_peak, 0) else {
         return Ok(Preparation::Deferred(RetryCause::Capacity(WorkCharge {
@@ -966,11 +994,14 @@ fn prepare(
         receipt.stage(host_peak, 0);
     }
     let started = Instant::now();
-    let mesh = region.read_mesh(vfs, bytes)?;
+    let mesh = read()?;
+    if !current() {
+        return Ok(Preparation::Deferred(RetryCause::Cooldown));
+    }
     if let Some(receipt) = receipt {
         receipt.read(bytes);
     }
-    debug!(node = ?region.node(), bytes, elapsed = ?started.elapsed(), "early visual forest mesh read");
+    debug!(?node, bytes, elapsed = ?started.elapsed(), "prepared visual forest mesh read");
     let vertices = u32::try_from(mesh.geometry.vertices.len())
         .map_err(|_| WorldError::Invalid("visual forest vertex count exceeds u32".into()))?;
     let index_count = u32::try_from(mesh.geometry.indices.len())
@@ -994,7 +1025,7 @@ fn prepare(
         receipt.stage(host_peak.saturating_add(upload_peak), bytes);
     }
     let data = Metadata {
-        node: region.node(),
+        node,
         origin: mesh.origin,
         bounds: mesh.bounds,
         identity,

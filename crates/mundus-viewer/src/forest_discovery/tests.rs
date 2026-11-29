@@ -92,13 +92,12 @@ fn directional_subtrees_leave_unready_and_outside_siblings_in_stock() {
     let outside = shard([27, 0], 0, 6950.0, 6960.0);
     let index = index([ready_near, same_branch, unready, outside]).unwrap();
     let root = HlodNode::new(Cell1024, [6, 0]).unwrap();
-    let collect = |max_rows, all_ready: bool, clip: f32, regional| {
+    let collect = |max_rows, all_ready: bool, clip: f32| {
         let mut choices = BTreeMap::new();
         index.directional_subtrees(
             root,
             [0.; 3],
             max_rows,
-            regional,
             |bounds| bounds.min[0] < clip,
             |id| all_ready || id != unready.0,
             |candidate, rows| {
@@ -107,16 +106,15 @@ fn directional_subtrees_leave_unready_and_outside_siblings_in_stock() {
         );
         choices
     };
-    let partial = collect(20, false, 6800., false);
+    let partial = collect(20, false, 6800.);
     assert_eq!(partial[&HlodNode::new(Cell512, [12, 0]).unwrap()], 8);
     assert!(!partial.contains_key(&root));
     assert!(!partial.contains_key(&HlodNode::new(Cell512, [13, 0]).unwrap()));
     assert!(!partial.contains_key(&HlodNode::new(Cell256, [26, 0]).unwrap()));
     assert!(!partial.contains_key(&HlodNode::new(Cell256, [27, 0]).unwrap()));
-    assert_eq!(collect(20, true, 7000., false)[&root], 16);
-    assert!(!collect(15, true, 7000., false).contains_key(&root));
-    assert_eq!(collect(20, true, 6800., true)[&root], 16);
-    assert!(!collect(20, false, 6800., true).contains_key(&root));
+    assert_eq!(collect(20, true, 7000.)[&root], 16);
+    assert!(!collect(15, true, 7000.).contains_key(&root));
+    assert!(!collect(20, true, 6800.).contains_key(&root));
 }
 
 #[test]

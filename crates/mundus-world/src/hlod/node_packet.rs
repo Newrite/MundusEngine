@@ -38,7 +38,7 @@ pub struct NodeRowSpan {
     pub bounds: Option<Bounds>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NodePacketBucket {
     pub mesh: MeshAsset,
     pub mesh_lod: usize,
@@ -54,7 +54,7 @@ pub struct NodePacketBucket {
     pub children: [NodeRowSpan; 4],
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NodePacketBase {
     pub id: String,
     pub bucket: u32,

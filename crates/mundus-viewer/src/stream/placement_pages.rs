@@ -2194,6 +2194,7 @@ pub(super) fn schedule(
     portal: Option<&str>,
     device: Option<&RenderDevice>,
     products: (Option<&VisualForestProducts>, Option<&RegionalCanopies>),
+    phase: crate::frame_budget::StreamingPhase,
 ) {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.placements.admit").entered();
@@ -2201,7 +2202,7 @@ pub(super) fn schedule(
     retained::reclaim(stream);
     let before = stream.page_work.active_read_pages();
     let workers_before = stream.page_work.active_reads();
-    schedule_into_queue(stream, index, editor, main, portal, device, products);
+    schedule_into_queue(stream, index, editor, main, portal, device, products, phase);
     let submitted = stream.page_work.active_read_pages() - before;
     if submitted != 0 {
         let workers = stream.page_work.active_reads() - workers_before;
@@ -2217,6 +2218,7 @@ fn schedule_into_queue(
     portal: Option<&str>,
     device: Option<&RenderDevice>,
     products: (Option<&VisualForestProducts>, Option<&RegionalCanopies>),
+    phase: crate::frame_budget::StreamingPhase,
 ) {
     let (visual, canopies) = products;
     let started = Instant::now();
@@ -2278,7 +2280,7 @@ fn schedule_into_queue(
                 let workers = jobs
                     .min(pool.thread_num().max(1))
                     .saturating_sub(stream.page_work.loads.len());
-                let allowance = crate::frame_budget::repay_frame_debt(
+                let allowance = phase.repay(
                     &mut stream.page_work.bootstrap_stage_debt,
                     stream.placement_page_apply_budget,
                 );

@@ -13,13 +13,14 @@ pub(super) struct WriteBudget {
     pub max_write_bytes: usize,
     pub max_write_cpu: Duration,
     pub in_flight_bytes: usize,
-    pub deadline: Instant,
+    pub deadline: Option<Instant>,
 }
 
 impl WriteBudget {
     pub fn next_write(&self, outstanding: usize, now: Instant) -> Option<usize> {
-        let after = now.checked_add(self.max_write_cpu)?;
-        if after > self.deadline {
+        if let Some(deadline) = self.deadline
+            && now.checked_add(self.max_write_cpu)? > deadline
+        {
             return None;
         }
         let bytes = self
@@ -135,7 +136,7 @@ mod tests {
             max_write_bytes: 768,
             max_write_cpu: Duration::from_micros(25),
             in_flight_bytes: 1536,
-            deadline: now + Duration::from_micros(100),
+            deadline: Some(now + Duration::from_micros(100)),
         };
         let mut queue = UploadQueue::default();
         assert_eq!(budget.next_write(queue.bytes(), now), Some(768));
@@ -161,6 +162,15 @@ mod tests {
             budget.next_write(queue.bytes(), now + Duration::from_micros(75)),
             Some(768)
         );
+        let initial = WriteBudget {
+            deadline: None,
+            ..budget
+        };
+        assert_eq!(
+            initial.next_write(0, now + Duration::from_secs(10)),
+            Some(768)
+        );
+        assert_eq!(initial.next_write(initial.in_flight_bytes, now), None);
     }
 
     #[test]

@@ -33,6 +33,7 @@ use crate::{
     Pilot,
     config::ExteriorView,
     environment::AuthoredShadows,
+    frame_budget::StreamingPhase,
     forest_tier_startup::{
         ForestTierIntent, ForestTierPublication, ForestTierRequest, ForestTierRequestScope,
         ForestTierStartup,
@@ -843,6 +844,7 @@ pub(crate) struct Cameras<'w, 's> {
             Entity,
             &'static ChildOf,
             &'static DirectionalLight,
+            &'static bevy::light::CascadeShadowConfig,
             &'static ViewVisibility,
             &'static Cascades,
             &'static CascadesFrusta,
@@ -938,15 +940,32 @@ impl Cameras<'_, '_> {
         })
     }
 
+    /// The same uniquely visible authored sun owns the physical directional
+    /// cuts. Its configured cascade count is known before projection fits.
+    pub(crate) fn has_main_c3(&self, room: Entity) -> bool {
+        self.shadow_sun(room)
+            .is_some_and(|(_, config, _, _)| config.bounds.len() > 3)
+    }
+
+    fn shadow_sun(
+        &self,
+        room: Entity,
+    ) -> Option<(Entity, &bevy::light::CascadeShadowConfig, &Cascades, &CascadesFrusta)> {
+        let mut suns = self.suns.iter().filter(|(_, parent, light, _, visible, ..)| {
+            parent.parent() == room && light.shadow_maps_enabled && visible.get()
+        });
+        let ((light, _, _, config, _, cascades, frusta), None) = (suns.next()?, suns.next()) else {
+            return None;
+        };
+        Some((light, config, cascades, frusta))
+    }
+
     fn directional(
         &self,
         room: Entity,
         views: [Option<View>; COLOR_VIEWS],
     ) -> [Option<View>; VIEW_COUNT - COLOR_VIEWS] {
-        let mut suns = self.suns.iter().filter(|(_, parent, light, visible, ..)| {
-            parent.parent() == room && light.shadow_maps_enabled && visible.get()
-        });
-        let (Some((light, _, _, _, cascades, frusta)), None) = (suns.next(), suns.next()) else {
+        let Some((light, _, cascades, frusta)) = self.shadow_sun(room) else {
             return [None; VIEW_COUNT - COLOR_VIEWS];
         };
         std::array::from_fn(|index| {
@@ -995,12 +1014,12 @@ fn dispatch(
     exterior: Option<Res<ExteriorView>>,
     mut directional: ResMut<DirectionalForestViews>,
     mut shadow_progress: ResMut<DirectionalForestProgress>,
-    canopy: Option<Res<crate::forest_tier_startup::CanopyJobs>>,
     independent_canopy: Option<Res<crate::forest_tier_startup::regional::RegionalCanopies>>,
     products: Option<Res<VisualForestProducts>>,
     geometry: Res<crate::geometry::MeshStream>,
     cameras: Cameras,
     frame: Res<FrameCount>,
+    phase: Option<Res<StreamingPhase>>,
     mut local: Local<Dispatch>,
 ) {
     let state = &mut *local;
@@ -1078,6 +1097,7 @@ fn dispatch(
     }
 
     let grant = owner.request_max_nodes();
+    let scan_budget = discovery_budget(grant, phase.as_deref().copied().unwrap_or_default());
     let now = Instant::now();
     // Start the exact immutable packed window independently of the rolling
     // scheduler. Also feed discovery's ordinary owner for stock fallback and
@@ -1174,7 +1194,7 @@ fn dispatch(
         &mut state.staged,
         index,
         discovery_views,
-        grant,
+        scan_budget,
     ) {
         warn!(room = ?scope.room, %error, "forest discovery view rejected");
         state.sweep = None;
@@ -1429,12 +1449,7 @@ fn dispatch(
             wave.progress = shadow_progress.progress;
             wave.since = now;
         }
-        if shadow_progress.mesh_work
-            || canopy
-                .as_ref()
-                .and_then(|canopy| canopy.fitting(&scope))
-                .is_some_and(|node| shadow_progress.wants(node))
-        {
+        if shadow_progress.mesh_work {
             wave.since = now;
         }
         for branch in shadow_progress.tiers.values_mut() {
@@ -1457,7 +1472,7 @@ fn dispatch(
         {
             if published && color_wake && probe_main {
                 if !main_current {
-                    match staged.resume_main(index, &state.previous[0], grant) {
+                    match staged.resume_main(index, &state.previous[0], scan_budget) {
                         Ok(true) => return,
                         Ok(false) => {}
                         Err(error) => warn!(%error, "forest main discovery continuation rejected"),
@@ -1587,9 +1602,6 @@ fn dispatch(
                     .filter(|(pass, regions)| regions.has_cut(*pass));
                 let covered =
                     |node| active_cut.is_some_and(|(pass, regions)| regions.covers(pass, node));
-                let regional = regional_pass.is_some()
-                    && active_cut.is_none()
-                    && canopy.as_ref().is_some_and(|canopy| canopy.enabled());
                 for candidate in &scan.candidates {
                     if covered(candidate.request.node) {
                         continue;
@@ -1598,7 +1610,6 @@ fn dispatch(
                         candidate.request.node,
                         view.position,
                         max_rows,
-                        regional,
                         |bounds| view.visible(bounds),
                         |page| {
                             *page_readiness
@@ -1636,7 +1647,7 @@ fn dispatch(
             // A scan that exhausted its work grant keeps its cursor. Advance
             // the rest after the admitted batch, including on a fixed pose.
             if shadow_wake && pages.is_some() {
-                match staged.resume_directional(index, grant) {
+                match staged.resume_directional(index, scan_budget) {
                     Ok(true) => return,
                     Ok(false) => {}
                     Err(error) => {
@@ -1645,7 +1656,7 @@ fn dispatch(
                 }
             }
             if runtime.is_some() && !main_current {
-                match staged.resume_main(index, &state.previous[0], grant) {
+                match staged.resume_main(index, &state.previous[0], scan_budget) {
                     Ok(true) => return,
                     Ok(false) => {}
                     Err(error) => warn!(%error, "forest main discovery continuation rejected"),
@@ -1828,16 +1839,13 @@ impl Scan {
         index: &ForestDiscovery,
         view: View,
         previous: &BTreeSet<HlodNode>,
-        grant: usize,
+        mut budget: ForestDiscoveryBudget,
     ) -> Result<(), WorldError> {
         if self.done {
             return Ok(());
         }
-        let max_candidates = grant.saturating_mul(UPDATES_PER_SWEEP);
-        let budget = ForestDiscoveryBudget {
-            max_visits: grant.saturating_mul(VISITS_PER_NODE_PER_UPDATE),
-            max_candidates: max_candidates.saturating_sub(self.candidates.len()),
-        };
+        let max_candidates = budget.max_candidates;
+        budget.max_candidates = max_candidates.saturating_sub(self.candidates.len());
         let mut push = |candidate: super::ForestDiscoveryCandidate, directional_rows| {
             let intent = if candidate.intent == ForestDiscoveryIntent::Prefetch {
                 ForestTierIntent::Prefetch
@@ -1920,7 +1928,7 @@ impl Sweep {
         &mut self,
         index: &ForestDiscovery,
         previous: &BTreeSet<HlodNode>,
-        grant: usize,
+        budget: ForestDiscoveryBudget,
     ) -> Result<bool, WorldError> {
         let scan = &mut self.scans[0];
         if scan.cap.take().is_some() {
@@ -1932,14 +1940,14 @@ impl Sweep {
         if scan.done {
             return Ok(false);
         }
-        scan.advance(index, self.views.main, previous, grant)?;
+        scan.advance(index, self.views.main, previous, budget)?;
         Ok(true)
     }
 
     fn resume_directional(
         &mut self,
         index: &ForestDiscovery,
-        grant: usize,
+        budget: ForestDiscoveryBudget,
     ) -> Result<bool, WorldError> {
         let mut advanced = false;
         for (view, scan) in self
@@ -1957,11 +1965,22 @@ impl Sweep {
                 scan.done = false;
             }
             if !scan.done {
-                scan.advance(index, view, &BTreeSet::new(), grant)?;
+                scan.advance(index, view, &BTreeSet::new(), budget)?;
                 advanced = true;
             }
         }
         Ok(advanced)
+    }
+}
+
+fn discovery_budget(grant: usize, phase: StreamingPhase) -> ForestDiscoveryBudget {
+    ForestDiscoveryBudget {
+        max_visits: if phase.is_initial_loading() {
+            usize::MAX
+        } else {
+            grant.saturating_mul(VISITS_PER_NODE_PER_UPDATE)
+        },
+        max_candidates: grant.saturating_mul(UPDATES_PER_SWEEP),
     }
 }
 
@@ -1972,7 +1991,7 @@ fn advance(
     staged: &mut Option<Sweep>,
     index: &ForestDiscovery,
     views: Views,
-    grant: usize,
+    budget: ForestDiscoveryBudget,
 ) -> Result<(), WorldError> {
     if sweep
         .as_ref()
@@ -2004,7 +2023,7 @@ fn advance(
             .filter(|old| old.eye == view.eye)
             .map_or(&empty, |_| &previous[slot]);
         let scan = &mut active.scans[slot];
-        scan.advance(index, view, previous, grant)?;
+        scan.advance(index, view, previous, budget)?;
         done &= scan.done;
     }
     if done {
@@ -2841,7 +2860,7 @@ mod tests {
                         mirror: None,
                         directional: [None; VIEW_COUNT - COLOR_VIEWS],
                     },
-                    256,
+                    discovery_budget(256, StreamingPhase::Gameplay),
                 )
                 .unwrap();
                 if state.sampled != previous {
@@ -2986,7 +3005,6 @@ mod tests {
                     root,
                     [x, 0., 0.],
                     u64::from(policy.max_rows_per_node()),
-                    false,
                     |_| true,
                     |_| true,
                     |candidate, rows| nominations.push(Candidate::directional(candidate, rows)),
@@ -3173,7 +3191,7 @@ mod tests {
                 &mut state.staged,
                 &index,
                 view(frame as f32),
-                1,
+                discovery_budget(1, StreamingPhase::Gameplay),
             )
             .unwrap();
         }

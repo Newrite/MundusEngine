@@ -26,7 +26,7 @@ use std::{
 
 use crate::{
     config::{DEFAULT_MESH_SCHEDULE_BUDGET_US, MeshAttachments},
-    frame_budget::{FrameBudget, PublicationBudget, Publisher},
+    frame_budget::{FrameBudget, PublicationBudget, Publisher, StreamingPhase},
     memory::staging::{self, StagingCost},
     stream::{PlacementDemand, Stream, ViewPixels},
     texture::Budgets,
@@ -2079,6 +2079,7 @@ pub fn update(
     device: Option<Res<RenderDevice>>,
     mut geometry: ResMut<MeshStream>,
     mut publication: Option<ResMut<PublicationBudget>>,
+    phase: Option<Res<StreamingPhase>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut inverse_bindposes: ResMut<Assets<SkinnedMeshInverseBindposes>>,
     mut commands: Commands,
@@ -2095,7 +2096,8 @@ pub fn update(
     });
     let mut color_lods = color_lods;
     geometry.frame += 1;
-    let mut budget = FrameBudget::new(geometry.schedule_budget, Instant::now);
+    let phase = phase.as_deref().copied().unwrap_or_default();
+    let mut budget = FrameBudget::new(phase.allowance(geometry.schedule_budget), Instant::now);
     if let Err(err) = geometry.collect_if_changed(&projected).and_then(|()| {
         geometry.reconcile_with_budget(&mut budget);
         geometry.poll_with_budget(
@@ -2149,6 +2151,7 @@ pub fn update(
         textures.as_deref(),
         &mut commands,
         color_lods.as_deref_mut(),
+        phase,
         Instant::now,
     ) {
         error!("mesh draw LOD trace: {err}");

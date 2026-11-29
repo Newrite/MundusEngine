@@ -36,6 +36,15 @@ impl From<ResourceFingerprint> for NodeTierPayload {
     }
 }
 
+impl From<NodeTierPayload> for ResourceFingerprint {
+    fn from(body: NodeTierPayload) -> Self {
+        Self {
+            len: body.len,
+            digest: body.digest,
+        }
+    }
+}
+
 /// One effective derived mesh variant and its exact material binding.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -311,6 +320,160 @@ impl NodeTierPlan {
         }
         Ok((record == *self.record).then(|| self.clone()))
     }
+
+    pub(crate) fn from_prepared(
+        node: HlodNode,
+        request: HlodRequest,
+        record: TierRecord,
+        world: &str,
+        space: &str,
+        available: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
+        grant: NodeTierGrant,
+    ) -> Result<Self, WorldError> {
+        if record.width_meters != node.level().width_meters()
+            || record.xz != node.xz()
+            || record.world != world
+            || record.space != space
+        {
+            return Err(invalid("prepared HLOD tier has a foreign address or scope"));
+        }
+        let (children, mut slabs) = prepared_children(node, request, world, space, available)?;
+        slabs.sort_unstable_by_key(|slab| slab.receipt().cell);
+        if !slabs.iter().map(|slab| slab.receipt()).eq(&record.slabs) {
+            return Err(invalid("prepared HLOD tier has a foreign slab roster"));
+        }
+        let rows = slabs
+            .iter()
+            .try_fold(0u32, |count, slab| count.checked_add(slab.receipt().rows))
+            .ok_or_else(|| invalid("prepared HLOD tier row count overflow"))?;
+        if record.children != children || record.membership != roll_up(node, children, rows)? {
+            return Err(invalid("prepared HLOD tier has invalid child membership"));
+        }
+        let plan = Self {
+            node,
+            request,
+            record: Arc::new(record),
+            donors: slab_donors(&slabs)?,
+        };
+        plan.admit(grant)?;
+        validate_prepared_runs(&plan, &slabs)?;
+        Ok(plan)
+    }
+}
+
+fn prepared_children<'a>(
+    node: HlodNode,
+    request: HlodRequest,
+    world: &str,
+    space: &str,
+    available: &'a BTreeMap<HlodNode, Arc<NodeTierSlab>>,
+) -> Result<([NodeChildMembership; 4], Vec<&'a NodeTierSlab>), WorldError> {
+    let mut slabs = Vec::new();
+    let children = prepared_membership(node, request, world, space, available, &mut slabs)?;
+    Ok((children, slabs))
+}
+
+fn prepared_membership<'a>(
+    node: HlodNode,
+    request: HlodRequest,
+    world: &str,
+    space: &str,
+    available: &'a BTreeMap<HlodNode, Arc<NodeTierSlab>>,
+    slabs: &mut Vec<&'a NodeTierSlab>,
+) -> Result<[NodeChildMembership; 4], WorldError> {
+    if node.level() == HlodLevel::Cell256 {
+        let slab = available
+            .get(&node)
+            .filter(|slab| {
+                let packet = slab.packet();
+                packet.parent() == node
+                    && packet.matches_request(request)
+                    && packet.world == world
+                    && packet.space == space
+            })
+            .ok_or_else(|| invalid("prepared HLOD tier requires its current slab"))?;
+        slabs.push(slab.as_ref());
+        return Ok(std::array::from_fn(|i| {
+            slab.packet().children()[i].membership
+        }));
+    }
+    let nodes = node
+        .children()
+        .filter(|_| matches!(node.level(), HlodLevel::Cell512 | HlodLevel::Cell1024))
+        .ok_or_else(|| invalid("prepared HLOD tier requires a 256–1024 m node"))?;
+    let mut children = [NodeChildMembership::Empty; 4];
+    for (index, child) in nodes.into_iter().enumerate() {
+        let start = slabs.len();
+        let members = prepared_membership(child, request, world, space, available, slabs)?;
+        let rows = slabs[start..]
+            .iter()
+            .try_fold(0u32, |count, slab| count.checked_add(slab.receipt().rows))
+            .ok_or_else(|| invalid("prepared HLOD tier child row count overflow"))?;
+        children[index] = roll_up(child, members, rows)?;
+    }
+    Ok(children)
+}
+
+fn validate_prepared_runs(plan: &NodeTierPlan, slabs: &[&NodeTierSlab]) -> Result<(), WorldError> {
+    if !plan.draws().is_sorted_by(|a, b| a.binding < b.binding) {
+        return Err(invalid("prepared HLOD tier draw bindings are unordered"));
+    }
+    let mut partitions = vec![Vec::new(); slabs.len()];
+    let mut bounds = None;
+    for draw in plan.draws() {
+        validate_id(&draw.binding.mesh)?;
+        if draw.binding.mesh_body.len == 0
+            || draw.binding.indices.get() % 3 != 0
+            || draw.runs.is_empty()
+            || !draw
+                .runs
+                .is_sorted_by(|a, b| (a.slab, a.rows.start) < (b.slab, b.rows.start))
+        {
+            return Err(invalid("invalid prepared HLOD tier draw"));
+        }
+        let mut extent = None;
+        for run in &draw.runs {
+            let index = run.slab as usize;
+            let packet = slabs
+                .get(index)
+                .ok_or_else(|| invalid("prepared HLOD tier run references a foreign slab"))?
+                .packet();
+            let buckets = packet.buckets();
+            let bucket = buckets
+                .get(buckets.partition_point(|bucket| bucket.parent.rows.end <= run.rows.start));
+            if run.rows.is_empty()
+                || bucket.is_none_or(|bucket| {
+                    run.rows.start < bucket.parent.rows.start
+                        || run.rows.end > bucket.parent.rows.end
+                        || bucket.material_fingerprint != draw.binding.material
+                        || bucket.parent.bounds != Some(run.bounds)
+                })
+            {
+                return Err(invalid("prepared HLOD tier run disagrees with its slab"));
+            }
+            partitions[index].push(run.rows.clone());
+            extent = union(extent, Some(run.bounds));
+        }
+        if extent != Some(draw.bounds) {
+            return Err(invalid(
+                "prepared HLOD tier draw bounds disagree with its runs",
+            ));
+        }
+        bounds = union(bounds, extent);
+    }
+    if bounds != plan.bounds() {
+        return Err(invalid("prepared HLOD tier bounds disagree with its draws"));
+    }
+    for (partition, slab) in partitions.iter_mut().zip(slabs) {
+        partition.sort_unstable_by_key(|run| run.start);
+        let covered = partition
+            .iter()
+            .try_fold(0, |start, run| (start == run.start).then_some(run.end));
+        if covered != Some(slab.receipt().rows) {
+            return Err(invalid("prepared HLOD tier runs do not partition the slab"));
+        }
+    }
+    Ok(())
 }
 
 fn slab_donors(slabs: &[&NodeTierSlab]) -> Result<Arc<[SlabDonor]>, WorldError> {

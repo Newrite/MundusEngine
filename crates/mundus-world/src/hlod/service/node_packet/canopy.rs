@@ -5,6 +5,7 @@ use crate::hlod::forest_canopy::{
 };
 use crate::hlod::forest_geometry::ForestGeometry;
 
+use super::super::retained_body;
 use super::*;
 
 impl NodePacketStore {
@@ -49,6 +50,24 @@ impl NodePacketStore {
         geometry: &ForestGeometry,
         grant: NodeTierGrant,
     ) -> Result<Option<ForestCanopyOutcome>, WorldError> {
+        let outcome = self.prepared_canopy_outcome(source, plan, geometry, grant)?;
+        if outcome.is_some() && !self.has_current_canopy_tier(source, plan, grant)? {
+            return Ok(None);
+        }
+        Ok(outcome)
+    }
+}
+
+impl NodePacketReader {
+    /// Authenticate a shipped outcome against an ordinary tier already checked
+    /// against the effective world and its exact pose slabs.
+    pub fn prepared_canopy_outcome(
+        &self,
+        source: NodePacketSource<'_>,
+        plan: &NodeTierPlan,
+        geometry: &ForestGeometry,
+        grant: NodeTierGrant,
+    ) -> Result<Option<ForestCanopyOutcome>, WorldError> {
         self.require_source(source)?;
         self.require_tier_scope(plan)?;
         let Some(recipe) = self.canopy_recipe(source, geometry)? else {
@@ -68,20 +87,19 @@ impl NodePacketStore {
         };
         if let ForestCanopyOutcome::Ready(proxy) = &outcome {
             let mesh = &proxy.mesh;
-            if mesh.key != mesh_key
-                || fingerprint(&self.derived, &mesh.key)?
-                    != Some(Body {
-                        len: mesh.body.len,
-                        digest: mesh.body.digest,
-                    })
-            {
-                return Err(invalid(
-                    "canopy mesh has a foreign address or catalog receipt",
-                ));
+            if mesh.key != mesh_key {
+                return Err(invalid("canopy mesh has a foreign address"));
             }
-        }
-        if !self.has_current_canopy_tier(source, plan, grant)? {
-            return Ok(None);
+            if !retained_body(
+                &self.derived,
+                &mesh.key,
+                Body {
+                    len: mesh.body.len,
+                    digest: mesh.body.digest,
+                },
+            )? {
+                return Ok(None);
+            }
         }
         Ok(Some(outcome))
     }
@@ -128,11 +146,14 @@ impl NodePacketStore {
                 if mesh.key != mesh_key {
                     return Err(invalid("canopy catalogue names a foreign mesh address"));
                 }
-                Ok(fingerprint(&self.derived, &mesh_key)?
-                    == Some(Body {
+                retained_body(
+                    &self.derived,
+                    &mesh_key,
+                    Body {
                         len: mesh.body.len,
                         digest: mesh.body.digest,
-                    }))
+                    },
+                )
             })
             .map(Some)
     }

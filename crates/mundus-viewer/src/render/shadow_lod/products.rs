@@ -16,8 +16,13 @@ use bevy::{
     },
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
-use mundus_cook::mesh::shadow::{CompileError, SHADOW_CACHE_DIRECTORY, ShadowCache, ShadowWork};
-use mundus_world::shadow_geometry::ShadowLayout;
+use mundus_cook::mesh::shadow::{
+    self, CompileError, SHADOW_CACHE_DIRECTORY, ShadowBuild, ShadowCache, ShadowWork,
+};
+use mundus_vfs::Vfs;
+use mundus_world::{
+    WorldIndex, hlod::donors::geometry::GroupPlacementBases, shadow_geometry::ShadowLayout,
+};
 
 use crate::{
     Pilot,
@@ -29,7 +34,12 @@ use crate::{
 #[derive(SystemSet, Clone, Debug, Eq, PartialEq, Hash)]
 pub(super) struct PublishCompactShadow;
 
-pub(crate) fn install(app: &mut App, paths: Paths, directional_error_texels: f32) {
+pub(crate) fn install(
+    app: &mut App,
+    paths: Paths,
+    directional_error_texels: f32,
+    prepared_forest: Option<PreparedForestCasters>,
+) {
     {
         let mut meshes = app.world_mut().resource_mut::<MeshStream>();
         meshes.enable_compact_shadow_sources();
@@ -38,6 +48,9 @@ pub(crate) fn install(app: &mut App, paths: Paths, directional_error_texels: f32
     crate::geometry::shadow::install_source_invalidation(app);
     let memory = app.world().resource::<Memory>();
     let account = memory.account(Consumer::Shadow, BackingKind::Dedicated);
+    let (prepared_forest, cache) = prepared_forest
+        .map(|prepared| (Some(prepared.recipes), Some(prepared.stores)))
+        .unwrap_or_default();
     app.sub_app_mut(RenderApp)
         .insert_resource(CompactShadowGeometry::new(
             crate::memory::dedicated_render_budget(account.clone()),
@@ -45,8 +58,9 @@ pub(crate) fn install(app: &mut App, paths: Paths, directional_error_texels: f32
         .insert_resource(Products {
             paths,
             account,
+            prepared_forest,
             directional_error_texels: f64::from(directional_error_texels),
-            cache: None,
+            cache,
             worker: None,
             pending: None,
             failed: HashMap::new(),
@@ -101,10 +115,43 @@ impl Stores {
     }
 }
 
+pub(crate) struct PreparedForestCasters {
+    recipes: shadow::PreparedForestCasters,
+    stores: Stores,
+}
+
+impl PreparedForestCasters {
+    pub(crate) fn stats(&self) -> &ShadowBuild {
+        self.recipes.stats()
+    }
+}
+
+pub(crate) fn prewarm_forest(
+    paths: &Paths,
+    source: &Vfs,
+    world: &WorldIndex,
+    bases: &GroupPlacementBases,
+    host_grant: u64,
+    current: impl Fn() -> bool,
+) -> Result<PreparedForestCasters, CompileError> {
+    let mut stores = Stores::open(paths, &current)?;
+    let recipes = shadow::prewarm_forest(
+        source,
+        world,
+        bases,
+        &mut stores.private,
+        &stores.prewarmed,
+        host_grant,
+        current,
+    )?;
+    Ok(PreparedForestCasters { recipes, stores })
+}
+
 #[derive(Resource)]
 struct Products {
     paths: Paths,
     account: Account,
+    prepared_forest: Option<shadow::PreparedForestCasters>,
     directional_error_texels: f64,
     cache: Option<Stores>,
     worker: Option<Task<Built>>,
@@ -245,22 +292,34 @@ fn request(
                 discovers_far_caster,
                 source.indices.saturating_sub(indices),
                 indices,
+                max_bytes,
             ))
         })
         .collect();
     // The first exact read discovers its generated tier. Protect that read for
     // demanded forest sources or unrelated large exact meshes can delay it.
-    candidates.sort_unstable_by_key(|&(_, alternate, discovers_far_caster, saved, indices)| {
+    candidates.sort_unstable_by_key(|&(_, alternate, discovers_far_caster, saved, indices, _)| {
         std::cmp::Reverse((alternate, discovers_far_caster, saved, indices))
     });
-    let Some((key, ticket, layout, work, staging)) =
-        candidates.into_iter().find_map(|(key, _, _, _, _)| {
+    let Some((key, ticket, layout, work, staging, may_generate)) =
+        candidates.into_iter().find_map(|(key, _, _, _, _, max_bytes)| {
             let ticket = meshes.compact_shadow_ticket(key.mesh)?;
             let layout = layout(key);
             let work = ShadowWork::for_asset(&ticket.asset, layout, ticket.far_vegetation)?;
-            let peak = ticket.capture_bytes().checked_add(work.working_bytes)?;
+            let may_generate = products
+                .prepared_forest
+                .as_ref()
+                .is_none_or(|prepared| !prepared.contains(&ticket.asset.id, layout));
+            // A sealed recipe only reads its header and the selected tier.
+            // The header range bound also covers one integrity-block scratch.
+            let scratch = if may_generate {
+                work.working_bytes
+            } else {
+                max_bytes.checked_add(work.product_header_bytes)?
+            };
+            let peak = ticket.capture_bytes().checked_add(scratch)?;
             let staging = products.account.reserve_staged(0, peak, 0)?;
-            Some((key, ticket, layout, work, staging))
+            Some((key, ticket, layout, work, staging, may_generate))
         })
     else {
         return;
@@ -281,6 +340,7 @@ fn request(
                 layout,
                 work,
                 staging,
+                may_generate,
             )
         })();
         Built {
@@ -357,6 +417,7 @@ fn prepare(
     layout: ShadowLayout,
     mut work: ShadowWork,
     staging: Lease,
+    may_generate: bool,
 ) -> Result<Option<Product>, CompileError> {
     let Some(source) = ticket.capture()? else {
         return Ok(None);
@@ -374,6 +435,9 @@ fn prepare(
     }
     let reused = product.is_some();
     if !reused {
+        if !may_generate {
+            return Err("sealed forest caster product disappeared during acquisition".into());
+        }
         let catalog_bytes = match fs::metadata(stores.private_path.join("active.idx")) {
             Ok(meta) => meta.len(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
@@ -444,6 +508,7 @@ fn prepare(
         recipe = product.key(),
         ?tier,
         reused,
+        sealed_forest = !may_generate,
         bytes = bytes.len(),
         "prepared compact caster geometry"
     );

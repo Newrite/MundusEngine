@@ -16,7 +16,10 @@ pub(crate) use wgpu_wrapper::wgpu_wrapper;
 use crate::{
     settings::{RenderResources, WgpuSettings, WgpuSettingsPriority},
     sync_world::MainEntity,
-    view::{screenshot::SubmitScreenshotCommandsState, ExtractedWindow, ViewTarget},
+    view::{
+        ExtractedWindow, ViewTarget, screenshot::SubmitScreenshotCommandsState,
+        window::WindowPresentDraws,
+    },
 };
 use bevy_camera::NormalizedRenderTarget;
 use bevy_ecs::schedule::ScheduleLabel;
@@ -24,8 +27,9 @@ use bevy_ecs::{prelude::*, system::SystemState};
 #[cfg(feature = "trace")]
 use bevy_log::info_span;
 use bevy_log::{debug, info, warn};
+use bevy_platform::time::Instant;
 use bevy_render::camera::ExtractedCamera;
-use bevy_window::RawHandleWrapperHolder;
+use bevy_window::{PrimaryWindow, RawHandleWrapperHolder};
 use wgpu::{
     Adapter, AdapterInfo, Backends, DeviceType, ForceShaderModelToken, Instance,
     RequestAdapterOptions, Trace,
@@ -85,8 +89,9 @@ pub fn render_system(
     world: &mut World,
     present_state: &mut SystemState<(
         Query<(&ViewTarget, &ExtractedCamera)>,
-        Query<(MainEntity, &mut ExtractedWindow)>,
+        Query<(MainEntity, &mut ExtractedWindow, Has<PrimaryWindow>)>,
         Res<RenderQueue>,
+        Option<ResMut<WindowPresentDraws>>,
     )>,
     screenshot_state: &mut SystemState<SubmitScreenshotCommandsState>,
 ) {
@@ -121,8 +126,8 @@ pub fn render_system(
         #[cfg(feature = "trace")]
         let _span = info_span!("present_frames").entered();
 
-        if let Ok((views, mut windows, render_queue)) = present_state.get_mut(world) {
-            for (window_entity, mut window) in &mut windows {
+        if let Ok((views, mut windows, render_queue, mut draws)) = present_state.get_mut(world) {
+            for (window_entity, mut window, primary) in &mut windows {
                 let view_needs_present = views.iter().any(|(view_target, camera)| {
                     matches!(
                         camera.target,
@@ -131,7 +136,22 @@ pub fn render_system(
                 });
 
                 if view_needs_present || window.needs_initial_present {
-                    window.present(&render_queue);
+                    let draw = draws.as_mut().and_then(|draws| {
+                        let acquired = window.swap_chain_texture.as_ref().and_then(|_| {
+                            window
+                                .swap_chain_texture_view
+                                .as_ref()
+                                .map(|view| view.id())
+                        });
+                        draws.take(window_entity, primary && view_needs_present, acquired)
+                    });
+                    if let Some(draw) = draw {
+                        let before = Instant::now();
+                        window.present(&render_queue);
+                        draw.finish(before, Instant::now());
+                    } else {
+                        window.present(&render_queue);
+                    }
                     window.needs_initial_present = false;
                 }
             }
@@ -145,6 +165,9 @@ pub fn render_system(
         );
     }
 
+    if let Some(mut draws) = world.get_resource_mut::<WindowPresentDraws>() {
+        draws.clear();
+    }
     crate::view::screenshot::collect_screenshots(world);
 }
 

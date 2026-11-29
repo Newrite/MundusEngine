@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use mundus_vfs::DeltaPublication;
 use serde::{Deserialize, Serialize};
@@ -79,7 +80,75 @@ pub struct PublishedNodePacketBatch {
     pub stats: DeltaPublishStats,
 }
 
+pub struct PublishedCanopies {
+    pub processed: usize,
+    pub serialization: Duration,
+    pub writing: Duration,
+    pub stats: DeltaPublishStats,
+}
+
+pub struct PublishedCanopyCatalogue {
+    pub construction: Duration,
+    pub serialization: Duration,
+    pub writing: Duration,
+    pub stats: DeltaPublishStats,
+}
+
 impl NodePacketStore {
+    /// Publish the prepared dependency inventory after each referenced product
+    /// has been completed. The optional visual catalogue travels in the same
+    /// immutable index as its inventory.
+    pub fn publish_forest_preparation_if_current(
+        &self,
+        source: NodePacketSource<'_>,
+        request: HlodRequest,
+        inventory: &[u8],
+        visual_catalogue: Option<&[u8]>,
+        current: impl Fn() -> bool,
+    ) -> Result<DeltaPublishStats, WorldError> {
+        let mut batch = self.prepare_batch(source, request, [])?;
+        let key = self.forest_preparation_key()?;
+        let mut records = vec![(key, inventory)];
+        if let Some(catalogue) = visual_catalogue {
+            records.push(("forest-visual/v1/catalogue.json".into(), catalogue));
+        }
+        for (key, bytes) in records {
+            if retained_body(&self.derived, &key, Body::of(bytes))? {
+                continue;
+            }
+            let mut file = stage_file(ensure_stage(&mut batch.prepared.stage)?, &key)?;
+            file.write_all(bytes)
+                .map_err(|error| resource_io(&key, error))?;
+            batch.prepared.changed.push(key);
+        }
+        Ok(batch.finish()?.publish_if_current(request, current)?.stats)
+    }
+
+    /// Publish content-addressed visual bodies prepared for the current
+    /// forest store. The sealed inventory is written separately and last.
+    pub fn publish_prepared_visual_if_current(
+        &self,
+        source: NodePacketSource<'_>,
+        request: HlodRequest,
+        product: [u8; 32],
+        bytes: &[u8],
+        current: impl Fn() -> bool,
+    ) -> Result<DeltaPublishStats, WorldError> {
+        let key = format!(
+            "forest-visual/v1/{}.mesh",
+            blake3::Hash::from_bytes(product).to_hex()
+        );
+        if retained_body(&self.derived, &key, Body::of(bytes))? {
+            return Ok(DeltaPublishStats::default());
+        }
+        let mut batch = self.prepare_batch(source, request, [])?;
+        let mut file = stage_file(ensure_stage(&mut batch.prepared.stage)?, &key)?;
+        file.write_all(bytes)
+            .map_err(|error| resource_io(&key, error))?;
+        batch.prepared.changed.push(key);
+        Ok(batch.finish()?.publish_if_current(request, current)?.stats)
+    }
+
     /// Publish standalone coverage after the cooker finishes the region or
     /// world. The v2 fit receipts and position bodies remain immutable inputs.
     pub fn publish_canopy_catalogue_if_current(
@@ -90,7 +159,8 @@ impl NodePacketStore {
         replace: Option<HlodNode>,
         max_bytes: u64,
         current: impl Fn() -> bool,
-    ) -> Result<DeltaPublishStats, WorldError> {
+    ) -> Result<PublishedCanopyCatalogue, WorldError> {
+        let before = Instant::now();
         let recipe = self
             .canopy_recipe_fingerprint(source)?
             .ok_or_else(|| invalid("canopy catalogue requires its current recipe"))?;
@@ -105,77 +175,162 @@ impl NodePacketStore {
         }
         .unwrap_or_else(|| CanopyCatalogueRecord::new(self.target.clone(), recipe));
         record.update(regions, replace)?;
-        let body = batch.prepared.stage_record_body(&key, &record, max_bytes)?;
-        if super::fingerprint(&self.derived, &key)? == Some(body) {
-            return Ok(DeltaPublishStats::default());
+        let construction = before.elapsed();
+        let before = Instant::now();
+        let bytes = serde_json::to_vec(&record).map_err(|source| WorldError::Json {
+            record: CanopyCatalogueRecord::NAME,
+            source,
+        })?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(invalid("canopy catalogue exceeds its publication grant"));
         }
+        let body = Body::of(&bytes);
+        let serialization = before.elapsed();
+        let before = Instant::now();
+        if retained_body(&self.derived, &key, body)? {
+            return Ok(PublishedCanopyCatalogue {
+                construction,
+                serialization,
+                writing: before.elapsed(),
+                stats: DeltaPublishStats::default(),
+            });
+        }
+        let mut file = stage_file(ensure_stage(&mut batch.prepared.stage)?, &key)?;
+        file.write_all(&bytes)
+            .map_err(|error| resource_io(&key, error))?;
         batch.prepared.changed.push(key);
-        Ok(batch.finish()?.publish_if_current(request, current)?.stats)
+        let stats = batch.finish()?.publish_if_current(request, current)?.stats;
+        Ok(PublishedCanopyCatalogue {
+            construction,
+            serialization,
+            writing: before.elapsed(),
+            stats,
+        })
     }
 
-    /// Commit one optional canopy outcome against an already published ordinary tier.
-    pub fn publish_canopy_if_current(
+    /// Commit the largest grant-admitted prefix against current ordinary tiers.
+    /// Every existing body outside this prefix keeps its immutable shard address.
+    pub fn publish_canopies_if_current<'p>(
         &self,
         source: NodePacketSource<'_>,
-        plan: &NodeTierPlan,
+        request: HlodRequest,
         geometry: &ForestGeometry,
         recipe: ResourceFingerprint,
-        canopy: Option<&ForestCanopyBuild>,
+        outcomes: impl IntoIterator<Item = (&'p NodeTierPlan, Option<&'p ForestCanopyBuild>)>,
         grant: NodeTierGrant,
         current: impl Fn() -> bool,
-    ) -> Result<DeltaPublishStats, WorldError> {
-        let request = plan.request();
-        if !current()
-            || self.canopy_recipe(source, geometry)? != Some(recipe)
-            || !self.has_current_canopy_tier(source, plan, grant)?
-        {
-            return Err(invalid(
-                "canopy publication requires its current ordinary tier and recipe",
-            ));
+    ) -> Result<PublishedCanopies, WorldError> {
+        if !current() || self.canopy_recipe(source, geometry)? != Some(recipe) {
+            return Err(invalid("canopy publication requires its current recipe"));
         }
         let mut batch = self.prepare_batch(source, request, [])?;
-        let (key, mesh_key) = self.canopy_keys(plan.node())?;
-        let limit = self
-            .grant
-            .product_bytes
-            .min(self.grant.staged_product_bytes);
-        let proxy = if let Some(canopy) = canopy {
-            let (bytes, bounds) = canopy.mesh.encode(limit)?;
-            let body = Body::of(&bytes);
-            let mesh = ForestCanopyMesh {
-                key: mesh_key.clone(),
-                body: ResourceFingerprint::from(body).into(),
-                vertices: canopy.mesh.positions.len() as u32,
-                indices: canopy.mesh.indices.len() as u32,
-                origin: canopy.origin,
-                bounds,
+        let mut processed = 0;
+        let mut serialization = Duration::ZERO;
+        let mut writing = Duration::ZERO;
+        let mut staged = BTreeSet::new();
+        let marker_bytes = serde_json::to_vec(&batch.next_marker()?)
+            .map_err(|source| WorldError::Json {
+                record: Publication::NAME,
+                source,
+            })?
+            .len() as u64;
+        for (plan, canopy) in outcomes {
+            if !current()
+                || plan.request() != request
+                || !staged.insert(plan.node())
+                || !self.has_current_canopy_tier(source, plan, grant)?
+            {
+                return Err(invalid(
+                    "canopy publication requires distinct current ordinary tiers",
+                ));
+            }
+            let (key, mesh_key) = self.canopy_keys(plan.node())?;
+            let before = Instant::now();
+            let (mesh_bytes, proxy) = if let Some(canopy) = canopy {
+                let (bytes, bounds) = canopy.mesh.encode(self.grant.product_bytes)?;
+                let body = Body::of(&bytes);
+                let mesh = ForestCanopyMesh {
+                    key: mesh_key.clone(),
+                    body: ResourceFingerprint::from(body).into(),
+                    vertices: canopy.mesh.positions.len() as u32,
+                    indices: canopy.mesh.indices.len() as u32,
+                    origin: canopy.origin,
+                    bounds,
+                };
+                (
+                    Some((bytes, body)),
+                    Some(CanopyProduct {
+                        mesh,
+                        quality: canopy.quality,
+                        source_draws: canopy.source_draws.clone(),
+                    }),
+                )
+            } else {
+                (None, None)
             };
-            if super::fingerprint(&self.derived, &mesh_key)? != Some(body) {
+            let record = CanopyRecord::new(plan, geometry, recipe, proxy)?;
+            let record = serde_json::to_vec(&record).map_err(|source| WorldError::Json {
+                record: CanopyRecord::NAME,
+                source,
+            })?;
+            let record_bytes = record.len() as u64;
+            if record_bytes > grant.record_bytes {
+                return Err(invalid("canopy receipt exceeds its record byte grant"));
+            }
+            serialization += before.elapsed();
+
+            let before = Instant::now();
+            let mut changed_mesh = None;
+            if let Some((bytes, body)) = mesh_bytes {
+                if !retained_body(&self.derived, &mesh_key, body)? {
+                    changed_mesh = Some(bytes);
+                }
+            }
+            let product_bytes = changed_mesh.as_ref().map_or(0, |bytes| bytes.len() as u64);
+            let stage_bytes = batch.staged_product_bytes.saturating_add(product_bytes);
+            let metadata_bytes = self.grant.metadata_bytes - batch.write_metadata;
+            let staged_bytes = metadata_bytes
+                .saturating_add(record_bytes)
+                .saturating_add(stage_bytes);
+            if stage_bytes > self.grant.staged_product_bytes
+                || record_bytes.saturating_add(marker_bytes) > batch.write_metadata
+                || staged_bytes.saturating_add(marker_bytes) > self.grant.write_bytes
+            {
+                if processed == 0 {
+                    return Err(invalid(
+                        "canopy outcome exceeds the publication batch grant",
+                    ));
+                }
+                break;
+            }
+            if let Some(bytes) = changed_mesh {
                 let mut file = stage_file(ensure_stage(&mut batch.prepared.stage)?, &mesh_key)?;
                 file.write_all(&bytes)
                     .map_err(|error| resource_io(&mesh_key, error))?;
                 batch.prepared.changed.push(mesh_key);
-            }
-            Some(CanopyProduct {
-                mesh,
-                quality: canopy.quality,
-                source_draws: canopy.source_draws.clone(),
-            })
-        } else {
-            if super::fingerprint(&self.derived, &mesh_key)?.is_some() {
+                batch.staged_product_bytes = stage_bytes;
+            } else if canopy.is_none() && super::fingerprint(&self.derived, &mesh_key)?.is_some() {
                 batch.prepared.removed.push(mesh_key);
             }
-            None
-        };
-        let record = CanopyRecord::new(plan, geometry, recipe, proxy)?;
-        let bytes = batch.prepared.stage_record(
-            &key,
-            &record,
-            grant.record_bytes.min(batch.write_metadata),
-        )?;
-        batch.write_metadata -= bytes;
-        batch.prepared.changed.push(key);
-        Ok(batch.finish()?.publish_if_current(request, current)?.stats)
+            if !retained_body(&self.derived, &key, Body::of(&record))? {
+                let mut file = stage_file(ensure_stage(&mut batch.prepared.stage)?, &key)?;
+                file.write_all(&record)
+                    .map_err(|error| resource_io(&key, error))?;
+                batch.prepared.changed.push(key);
+                batch.write_metadata -= record_bytes;
+            }
+            writing += before.elapsed();
+            processed += 1;
+        }
+        let before = Instant::now();
+        let stats = batch.finish()?.publish_if_current(request, current)?.stats;
+        writing += before.elapsed();
+        Ok(PublishedCanopies {
+            processed,
+            serialization,
+            writing,
+            stats,
+        })
     }
 
     /// Publish the selected tier plans with one CAS on the existing node-packet
@@ -248,6 +403,27 @@ impl NodePacketStore {
                 write_bytes: self.grant.write_bytes,
             },
         })
+    }
+}
+
+impl super::NodePacketReader {
+    fn forest_preparation_key(&self) -> Result<String, WorldError> {
+        Ok(format!("{}/prepared-forest.json", self.target.prefix()?))
+    }
+
+    pub fn forest_preparation_bytes(&self, max_bytes: u64) -> Result<Option<Vec<u8>>, WorldError> {
+        let key = self.forest_preparation_key()?;
+        let Some(body) = super::fingerprint(&self.derived, &key)? else {
+            return Ok(None);
+        };
+        if !retained_body(&self.derived, &key, body)? {
+            return Ok(None);
+        }
+        super::read_body(&self.derived, &key, body, max_bytes).map(Some)
+    }
+
+    pub fn prepared_product_snapshot(&self) -> &super::Vfs {
+        &self.derived
     }
 }
 
@@ -444,21 +620,25 @@ impl NodePacketBatch<'_> {
         if self.failed || !self.pending.is_empty() {
             return Err(invalid("HLOD node batch is incomplete"));
         }
-        if !self.prepared.changed.is_empty() {
-            let next = Publication {
-                version: Publication::CURRENT_VERSION,
-                target: self.store.target.clone(),
-                revision: self
-                    .revision
-                    .checked_add(1)
-                    .ok_or_else(|| invalid("HLOD node packet publication revision exhausted"))?,
-            };
+        if !self.prepared.changed.is_empty() || !self.prepared.removed.is_empty() {
+            let next = self.next_marker()?;
             let marker = self.prepared.marker.clone();
             self.prepared
                 .stage_record(&marker, &next, self.write_metadata)?;
             self.prepared.changed.push(marker);
         }
         Ok(self.prepared)
+    }
+
+    fn next_marker(&self) -> Result<Publication, WorldError> {
+        Ok(Publication {
+            version: Publication::CURRENT_VERSION,
+            target: self.store.target.clone(),
+            revision: self
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| invalid("HLOD node packet publication revision exhausted"))?,
+        })
     }
 }
 

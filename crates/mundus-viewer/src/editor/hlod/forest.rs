@@ -1,6 +1,6 @@
 //! Forest products on the editor's verified placement owner.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,19 +9,18 @@ use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
 use mundus_cook::hlod::EditorSourceGrant;
 use mundus_cook::hlod::forest_packets::{self, ForestPacketPolicy, ForestPacketReport};
-use mundus_cook::hlod::forest_tiers::ForestTierPolicy;
-#[cfg(test)]
-use mundus_cook::hlod::forest_tiers::ForestTierReport;
+use mundus_cook::hlod::forest_preprocess::{
+    ForestPreprocess, ForestPreprocessOptions, PreparedForestWindow,
+};
+use mundus_cook::hlod::forest_tiers::{ForestTierPolicy, ForestTierReport};
 use mundus_vfs::Vfs;
+use mundus_world::hlod::forest_canopy::FOREST_CANOPY_RECIPE_KEY;
 use mundus_world::hlod::service::HlodPublicationGrant;
 use mundus_world::hlod::{HlodLevel, HlodNode, HlodRequest};
 use mundus_world::{EditorPlacementSource, PlacementPage, PlacementPageId, PlacementPages};
 
 use super::source::Verified;
-use crate::forest_tier_startup::{
-    CurrentForestTiers,
-    cook::{EditorWindows, Prepared, Window},
-};
+use crate::forest_tier_startup::{CurrentForestTiers, cook::EditorWindows};
 
 #[derive(Clone)]
 struct Cut {
@@ -42,7 +41,9 @@ enum Publication {
     Lower(ForestPacketReport),
     Upper {
         root: HlodNode,
-        prepared: Box<Prepared>,
+        prepared: Box<PreparedForestWindow>,
+        report: Box<ForestTierReport>,
+        canopy: bool,
     },
 }
 
@@ -54,6 +55,7 @@ pub(super) struct Rebuild {
     pending_upper: BTreeSet<HlodNode>,
     visual_demand: Vec<HlodNode>,
     visual_windows: EditorWindows,
+    canopy_revision: u64,
     failed_upper: BTreeSet<HlodNode>,
     #[cfg(test)]
     upper_report: Option<ForestTierReport>,
@@ -73,6 +75,7 @@ impl Rebuild {
             pending_upper: BTreeSet::new(),
             visual_demand: Vec::new(),
             visual_windows: EditorWindows::default(),
+            canopy_revision: 0,
             failed_upper: BTreeSet::new(),
             #[cfg(test)]
             upper_report: None,
@@ -104,6 +107,16 @@ impl Rebuild {
     ) -> (&Arc<ForestPacketPolicy>, &Path, HlodPublicationGrant) {
         let grant = tiers.publication_grant(self.policy.publication_grant());
         (&self.policy, &self.output, grant)
+    }
+
+    pub(super) fn canopy_revision(&self) -> u64 {
+        self.canopy_revision
+    }
+
+    pub(super) fn canopy_rebuilding(&self) -> bool {
+        self.pending_upper
+            .iter()
+            .any(|root| !self.failed_upper.contains(root))
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -261,7 +274,7 @@ impl Rebuild {
             .forest_tiers
             .as_ref()
             .zip(self.next_upper())
-            .map(|(policy, root)| (policy.clone(), root));
+            .map(|(policy, root)| (policy.clone(), root, self.pending_upper.contains(&root)));
         let parents: BTreeSet<_> = if upper.is_none() {
             self.policy
                 .startup_parents()
@@ -288,24 +301,44 @@ impl Rebuild {
         self.worker = Some(Worker {
             request,
             cut,
-            upper_root: upper.as_ref().map(|(_, root)| *root),
+            upper_root: upper.as_ref().map(|(_, root, _)| *root),
             task: AsyncComputeTaskPool::get().spawn(async move {
                 let current = || sequence.load(Ordering::Acquire) == request.sequence;
                 let verify = || proof.current();
-                if let Some((tiers, root)) = upper {
-                    (Window {
-                        policy: &tiers,
-                        lower: &policy,
-                        output: &output,
-                        roots: &[root],
-                    })
-                    .reconcile(&pages, request, &BTreeMap::new(), current, verify)
-                    .map_err(|error| error.to_string())?
-                    .map(|prepared| Publication::Upper {
+                if let Some((tiers, root, dirty)) = upper {
+                    let canopy = if dirty {
+                        match pages.source().0.resource_len(FOREST_CANOPY_RECIPE_KEY) {
+                            Ok(_) => true,
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                            Err(error) => return Err(error.to_string()),
+                        }
+                    } else {
+                        false
+                    };
+                    let result = ForestPreprocess::validate(
+                        &pages,
+                        &policy,
+                        &tiers,
+                        &output,
+                        ForestPreprocessOptions {
+                            canopy,
+                            visual: false,
+                            host_budget_bytes: 0,
+                            selected: Some(root),
+                        },
+                        &current,
+                    )
+                    .and_then(|prepare| prepare.generate_for_editor(request, &current, &verify))
+                    .map_err(|error| error.to_string())?;
+                    let (prepared, report) = result
+                        .window
+                        .ok_or_else(|| "current forest tier window is unavailable".to_owned())?;
+                    Ok(Publication::Upper {
                         root,
                         prepared: Box::new(prepared),
+                        report: Box::new(report),
+                        canopy,
                     })
-                    .ok_or_else(|| "current forest tier window is unavailable".into())
                 } else {
                     forest_packets::reconcile(
                         &pages, &policy, &parents, &output, request, current, verify,
@@ -318,12 +351,19 @@ impl Rebuild {
     }
 
     fn accept_window(&mut self, publication: Publication, authority: [u8; 32]) {
-        let (root, prepared) = match publication {
+        let (root, prepared, report, canopy) = match publication {
             Publication::Lower(report) => return self.accept_publication(report, authority),
-            Publication::Upper { root, prepared } => (root, prepared),
+            Publication::Upper {
+                root,
+                prepared,
+                report,
+                canopy,
+            } => (root, prepared, report, canopy),
         };
         self.pending_upper.remove(&root);
-        let report = &prepared.report;
+        if canopy {
+            self.canopy_revision = self.canopy_revision.wrapping_add(1);
+        }
         let dirty = report.plans.len() - report.warm;
         let remaining = self
             .pending_upper
@@ -351,18 +391,16 @@ impl Rebuild {
             ?root,
             dirty_tiers = dirty,
             warm_tiers = report.warm,
-            placement_bytes = prepared.source_placement_bytes(),
+            slab_working_bytes = prepared.working_bytes,
             remaining,
             "editor forest CPU tier window ready"
         );
-        let _report = if self.visual_demand.contains(&root) {
-            self.visual_windows.insert(root, *prepared)
-        } else {
-            prepared.report
-        };
+        if self.visual_demand.contains(&root) {
+            self.visual_windows.insert(root, *prepared);
+        }
         #[cfg(test)]
         {
-            self.upper_report = Some(_report);
+            self.upper_report = Some(*report);
         }
     }
 

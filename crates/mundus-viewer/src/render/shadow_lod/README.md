@@ -2,7 +2,7 @@
 
 [shadow_lod.rs](../shadow_lod.rs) selects prepared rigid caster geometry for physical shadow views and integrates with Bevy shadow queues. A packed atlas can seed a current view only after physical depth, source generation, and caster membership are verified. Consumers independently validate the current stock writers.
 
-The main C3 pass can select authored geometry for an opaque rigid draw with one model row. The physical texel budget covers the transform-scaled error of both tiers. A compatible stock allocation can draw immediately. The compact caster owner can prepare a missing authored tier from the same certified source bytes while the draw uses ready stock geometry. A seeded layer and the cadence depth history retain their existing authority.
+The main C3 pass can select authored geometry for an opaque rigid draw with one model row. The physical texel budget covers the transform-scaled error of both tiers. A compatible stock allocation can draw immediately. Packed game startup seals the compact products for the effective forest roster. The runtime reads the demanded tiers and falls back to ready stock geometry if a sealed product becomes unavailable. The compact caster owner can still compile other demanded recipes from certified source bytes. A seeded layer and the cadence depth history retain their existing authority.
 
 ## Stock geometry and diagnostics
 

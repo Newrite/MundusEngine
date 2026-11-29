@@ -349,7 +349,7 @@ impl ForestDiscovery {
 
     /// Nominate a wider tier when its occupied slabs have current stock
     /// pages. Instanced tiers also require all slabs to intersect the caster
-    /// prism. Regional depth is clipped by the physical projection.
+    /// prism.
     /// Emit smaller choices for the shared work grant and
     /// for regions where only some branches can currently be replaced.
     /// Discovery has no physical receipt for a new proxy. The draw consumer
@@ -359,7 +359,6 @@ impl ForestDiscovery {
         root: HlodNode,
         eye: [f32; 3],
         max_rows: u64,
-        regional: bool,
         mut visible: impl FnMut(Bounds) -> bool,
         mut ready: impl FnMut(PlacementPageId) -> bool,
         mut visit: impl FnMut(ForestDiscoveryCandidate, u64),
@@ -369,7 +368,7 @@ impl ForestDiscovery {
             let Some(source) = self.nodes.get(&slab) else {
                 continue;
             };
-            let current = (regional || visible(source.bounds))
+            let current = visible(source.bounds)
                 && self.shards[source.shards.clone()]
                     .iter()
                     .copied()
@@ -389,9 +388,7 @@ impl ForestDiscovery {
                 continue;
             };
             // A canonical 256 m slab also supplies the lower 128 m tier.
-            let level = if regional {
-                HlodLevel::Cell256
-            } else if node.level() == HlodLevel::Cell256 {
+            let level = if node.level() == HlodLevel::Cell256 {
                 HlodLevel::Cell128
             } else {
                 node.level()

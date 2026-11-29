@@ -1,15 +1,11 @@
 //! Background CPU product startup against the game's sealed placement cut.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use bevy::prelude::*;
-use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
-use mundus_cook::hlod::forest_packets::{
-    self, ForestMainView, ForestPacketPolicy, ForestPacketReport,
-};
+use mundus_cook::hlod::forest_packets::{ForestMainView, ForestPacketPolicy, ForestPacketReport};
 use mundus_vfs::Vfs;
 use mundus_world::PlacementPages;
 use mundus_world::hlod::HlodRequest;
@@ -33,7 +29,6 @@ pub(crate) struct ForestStartup {
     authority: [u8; 32],
     request: HlodRequest,
     current: Arc<AtomicBool>,
-    worker: Option<Task<Result<ForestPacketReport, String>>>,
     report: Option<ForestPacketReport>,
     accepted: bool,
     started: Instant,
@@ -61,10 +56,6 @@ pub(crate) struct CurrentForestPacket<'a> {
 }
 
 impl ForestStartup {
-    pub(crate) fn worker_pending(&self) -> bool {
-        self.worker.is_some()
-    }
-
     /// CPU-tier preparation can share this verified slab before room mounting
     /// when both workers have the same selected source and request.
     pub(crate) fn shared_slab(
@@ -138,7 +129,7 @@ pub(crate) fn install(
     app: &mut App,
     vfs: &Arc<Vfs>,
     policy: Arc<ForestPacketPolicy>,
-    output: PathBuf,
+    report: ForestPacketReport,
 ) -> Result<(), String> {
     let space = policy.target().space.clone();
     let profile = policy.target().profile.clone();
@@ -147,7 +138,6 @@ pub(crate) fn install(
         .selected_placement_source(&space)
         .ok_or("missing sealed placement source for forest packets")?;
     let pages = pages.clone();
-    let input = pages.clone();
     let main = policy
         .read_main_view(pages.source().0)
         .map_err(|error| error.to_string())?
@@ -155,7 +145,6 @@ pub(crate) fn install(
             view,
             bases: policy.placement_bases().clone(),
         });
-    let retain = main.as_ref().map(|main| main.view.parent);
     let render_main = main.is_some();
     let steady_deferred = main.as_ref().is_some_and(|m| m.view.steady_deferred);
     if let Some(geometry) = main
@@ -201,21 +190,9 @@ pub(crate) fn install(
         sequence: 1,
     };
     let current = Arc::new(AtomicBool::new(true));
-    let worker_current = current.clone();
-    let started = Instant::now();
-    let worker = AsyncComputeTaskPool::get().spawn(async move {
-        forest_packets::reconcile_with_retention(
-            &input,
-            &policy,
-            policy.startup_parents(),
-            &output,
-            request,
-            retain,
-            || worker_current.load(Ordering::Acquire),
-            || true,
-        )
-        .map_err(|error| error.to_string())
-    });
+    if report.request != request {
+        return Err("forest packets belong to another startup request".into());
+    }
     app.insert_resource(ForestStartup {
         space,
         profile,
@@ -223,10 +200,9 @@ pub(crate) fn install(
         authority,
         request,
         current,
-        worker: Some(worker),
-        report: None,
+        report: Some(report),
         accepted: false,
-        started,
+        started: Instant::now(),
         main,
     })
     .add_systems(Update, poll.after(stream::stream_spaces));
@@ -237,32 +213,14 @@ pub(crate) fn install(
 }
 
 fn poll(stream: Res<Stream>, mut owner: ResMut<ForestStartup>) {
-    if (owner.accepted && owner.main.is_none())
-        || (owner.worker.is_none() && owner.report.is_none())
-    {
-        return;
-    }
     if !owner.selected_source_is_current(&stream) {
         owner.current.store(false, Ordering::Release);
-        owner.worker = None;
         owner.report = None;
         owner.accepted = false;
         return;
     }
     if owner.accepted {
         return;
-    }
-    if let Some(worker) = &mut owner.worker
-        && let Some(result) = block_on(poll_once(worker))
-    {
-        owner.worker = None;
-        match result {
-            Ok(report) if report.request == owner.request => owner.report = Some(report),
-            Ok(_) => {}
-            Err(error) => {
-                warn!(space = %owner.space, profile = %owner.profile, %error, "forest CPU node packets unavailable")
-            }
-        }
     }
     if stream.mounted_placement_authority(&owner.space) != Some(owner.authority) {
         return;

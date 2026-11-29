@@ -12,14 +12,15 @@ storage, and runtime admission with the packed world path.
   after moves and undo. [Upper-tier case](tests/README.md)
 
 Standalone C3 canopy selection uses the same verified editor placement
-snapshot. An edit withdraws the current snapshot before the next shadow
-selection. Catalogue validation on the new snapshot rejects affected
-regional bodies and reuses the unchanged regions. An undo can admit the
-original product again when its source pages match.
+snapshot. Changed roots regenerate through the shared forest preprocessor
+when the effective content has a canopy recipe. Current-source checks retire
+stale regions before publication and reload the catalogue when regeneration
+finishes. Unchanged bodies remain eligible, and Undo can restore a prior
+product when its source pages match.
 
-Visual forest demand uses the same current placement snapshot and ordinary
-upper-tier worker. Editor root requests admit the selected current tier plans
-and their shared canonical slabs. The visual product store can reuse a matching
+Visual forest demand prepares the selected tier closure through the same
+preprocessor. Editor root requests admit the current tier plans and their
+shared canonical slabs. The visual product store can reuse a matching
 content fingerprint across edits and Undo. The current editor request sequence
 controls whether that geometry is eligible to render.
 

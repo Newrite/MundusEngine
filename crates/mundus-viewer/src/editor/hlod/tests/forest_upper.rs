@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::Write;
 
 use mundus_cook::hlod::forest_packets;
+use mundus_cook::hlod::forest_preprocess::{ForestPreprocess, ForestPreprocessOptions};
 use mundus_cook::hlod::forest_tiers::{self, ForestTierPolicy, ForestTierReport};
 use mundus_cook::mesh::forest_lods;
 use mundus_world::hlod::node_packet::NodeChildMembership;
@@ -11,7 +12,6 @@ use mundus_world::{
 };
 
 use super::*;
-use crate::forest_tier_startup::cook::Window;
 use crate::placement_startup::{ForestStartupInputs, Startup, forest_product_store};
 
 const RECIPE: &str = "settings/forest-far-lods.json";
@@ -59,21 +59,27 @@ fn seedless_editor_moves_and_restores_current_upper_tiers_in_the_game_store() {
         source_generation: 1,
         sequence,
     };
-    let window = || Window {
-        policy: &tiers,
-        lower: &lower,
-        output: &store,
-        roots: std::slice::from_ref(&root),
-    };
     let open = |pages: &PlacementPages, sequence| {
-        window()
-            .reconcile(pages, request(sequence), &BTreeMap::new(), || true, || true)
-            .unwrap()
-            .unwrap()
-            .into_report()
+        let result = ForestPreprocess::validate(
+            pages,
+            &lower,
+            &tiers,
+            &store,
+            ForestPreprocessOptions {
+                canopy: false,
+                visual: false,
+                host_budget_bytes: 0,
+                selected: Some(root),
+            },
+            &|| true,
+        )
+        .unwrap()
+        .generate(request(sequence), &|| true)
+        .unwrap();
+        (result.window.unwrap().1, result.stats.regenerated_slabs)
     };
-    let (cold, bytes) = open(pages, 1);
-    assert!(bytes > 0);
+    let (cold, regenerated_slabs) = open(pages, 1);
+    assert!(regenerated_slabs > 0);
     assert_eq!((cold.warm, cold.plans.len()), (0, 21));
     assert!(cold.publication.is_some());
 
@@ -161,9 +167,9 @@ fn seedless_editor_moves_and_restores_current_upper_tiers_in_the_game_store() {
     let catalog = fs::read(store.join("active.idx")).unwrap();
     let game = start();
     let (pages, _) = game.cut.as_ref().unwrap().room(scope.1).unwrap();
-    let (reopened, bytes) = open(pages, 2);
+    let (reopened, regenerated_slabs) = open(pages, 2);
     assert_eq!(reopened.warm, 21);
-    assert_eq!(bytes, 0);
+    assert_eq!(regenerated_slabs, 0);
     assert!(reopened.publication.is_none());
     assert_eq!(fs::read(store.join("active.idx")).unwrap(), catalog);
 

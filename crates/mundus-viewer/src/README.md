@@ -6,6 +6,12 @@ options and opens VFS mounts or the editor baseline. [config.rs](config.rs)
 validates JSON and resolves launch settings before the world opens.
 [config profiles](config/README.md)
 
+Packed Game startup uses [startup.rs](startup.rs) to sequence effective content,
+cache validation, CPU generation, catalogue publication, world initialization,
+and initial streaming. The held main eye waits for its selected working set and
+an acknowledged primary-window handoff before gameplay starts. Host and GPU
+memory limits still apply while the gameplay publication deadlines are suspended.
+
 ## World and residency
 
 - [placement_startup.rs](placement_startup.rs) resolves the packed placement
@@ -25,9 +31,9 @@ validates JSON and resolves launch settings before the world opens.
   resumable work and carries overruns into later allowances.
 - [grass.rs](grass.rs) builds page-owned grass fields from terrain and authored
   style data. [skin.rs](skin.rs) stages complete rigs and animates their joints.
-- [forest_startup.rs](forest_startup.rs) prepares forest packet inputs.
-  [forest_tier_startup.rs](forest_tier_startup.rs) dispatches tier work and
-  publishes ready tiers. [forest_discovery.rs](forest_discovery.rs) enumerates
+- [forest_startup.rs](forest_startup.rs) installs prepared forest packet inputs.
+  [forest_tier_startup.rs](forest_tier_startup.rs) acquires prepared tiers and
+  publishes their readiness. [forest_discovery.rs](forest_discovery.rs) enumerates
   bounded preparation candidates from the current placement index.
   [forest_spatial.rs](forest_spatial.rs) resolves complete coverage cuts.
   [forest_view.rs](forest_view.rs) selects cuts per consumer and connects them

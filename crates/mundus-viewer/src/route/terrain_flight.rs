@@ -1542,7 +1542,7 @@ pub(crate) fn record(
                 room_ready,
                 &terrain,
                 capture_assets_ready,
-                probe.as_deref_mut(),
+                probe.as_deref_mut().filter(|probe| probe.is_diagnostic()),
                 startup_timeout,
             )
             .and_then(|complete| {

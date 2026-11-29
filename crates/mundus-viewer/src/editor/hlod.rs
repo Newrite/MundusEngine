@@ -79,6 +79,8 @@ pub(crate) struct RegionalCanopySource<'a> {
     pub(crate) grant: HlodPublicationGrant,
     pub(crate) request: HlodRequest,
     pub(crate) sequence: &'a Arc<AtomicU64>,
+    pub(crate) catalogue_revision: u64,
+    pub(crate) catalogue_rebuilding: bool,
 }
 
 impl Drop for Rebuild {
@@ -131,10 +133,9 @@ impl Rebuild {
             return None;
         }
         let pages = self.pages.as_ref()?;
-        let (policy, output, grant) = self
-            .forest
-            .as_ref()?
-            .canopy_store(self.verified.as_ref()?.forest_tiers.as_deref()?);
+        let forest = self.forest.as_ref()?;
+        let (policy, output, grant) =
+            forest.canopy_store(self.verified.as_ref()?.forest_tiers.as_deref()?);
         Some(RegionalCanopySource {
             pages,
             policy,
@@ -142,6 +143,8 @@ impl Rebuild {
             grant,
             request,
             sequence: &self.sequence,
+            catalogue_revision: forest.canopy_revision(),
+            catalogue_rebuilding: forest.canopy_rebuilding(),
         })
     }
 

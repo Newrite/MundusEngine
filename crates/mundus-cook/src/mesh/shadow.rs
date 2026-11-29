@@ -21,7 +21,7 @@ pub type CompileError = Box<dyn Error + Send + Sync>;
 pub use mundus_world::shadow_geometry::ShadowMeshSource;
 mod generated;
 mod offline;
-pub use offline::prewarm;
+pub use offline::{PreparedForestCasters, prewarm, prewarm_forest};
 #[cfg(test)]
 mod tests;
 const STORE_MARKER: &str = "shadow-geometry/store-v3";
@@ -218,7 +218,7 @@ impl ShadowCompiler {
             };
             planned.entry(recipe.key()).or_insert(recipe);
         }
-        cache.reconcile_recipes(planned, grant, current)
+        cache.reconcile_recipes(planned, &[], grant, current)
     }
 }
 
@@ -262,12 +262,13 @@ impl ShadowCache {
         current: impl Fn() -> bool,
     ) -> Result<ShadowBuild, CompileError> {
         let recipe = source.recipe(layout);
-        self.reconcile_recipes([(recipe.key(), recipe)], grant, current)
+        self.reconcile_recipes([(recipe.key(), recipe)], &[], grant, current)
     }
 
     fn reconcile_recipes<'a>(
         &mut self,
         planned: impl IntoIterator<Item = (String, ShadowRecipe<'a>)>,
+        prewarmed: &[ShadowCache],
         grant: ShadowWork,
         current: impl Fn() -> bool,
     ) -> Result<ShadowBuild, CompileError> {
@@ -278,7 +279,14 @@ impl ShadowCache {
         for (key, recipe) in planned {
             check_current(&current)?;
             // Missing keys cost no payload I/O. A hit reads just its bounded header.
-            if let Some(product) = self.lookup_recipe(&recipe, header_grant)? {
+            let mut existing = self.lookup_recipe(&recipe, header_grant)?;
+            for cache in prewarmed {
+                if existing.is_some() {
+                    break;
+                }
+                existing = cache.lookup_recipe(&recipe, header_grant)?;
+            }
+            if let Some(product) = existing {
                 header_grant -= product.header_read_bound();
                 stats.reused += 1;
                 stats.reused_generated += usize::from(product.generated_tier().is_some());

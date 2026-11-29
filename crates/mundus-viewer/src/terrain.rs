@@ -30,7 +30,7 @@ use std::{
 use crate::{
     Pilot,
     editor::Editor,
-    frame_budget::{FrameBudget, PublicationBudget, Publisher},
+    frame_budget::{FrameBudget, PublicationBudget, Publisher, StreamingPhase},
     geometry::handle_text,
     grass::{self, PageStats},
     render::Surface,
@@ -1914,6 +1914,7 @@ impl TerrainStream {
         index: &crate::SceneIndex,
         stream: &mut Stream,
         commands: &mut Commands,
+        phase: StreamingPhase,
     ) -> io::Result<()> {
         let from = Vec3::from_array(pilot.pose.translation);
         let Some(mut eye) = motion.filter(|eye| eye.translation != from) else {
@@ -1942,7 +1943,10 @@ impl TerrainStream {
         }) {
             return Ok(());
         }
-        let mut budget = FrameBudget::new(self.residency_budget, Instant::now as fn() -> Instant);
+        let mut budget = FrameBudget::new(
+            phase.allowance(self.residency_budget),
+            Instant::now as fn() -> Instant,
+        );
         self.publish_motion_core(space, center, stream, commands, &mut budget)?;
         self.motion_budget = Some(budget);
         Ok(())
@@ -2326,6 +2330,7 @@ pub(crate) fn publish_before_motion(
     mut exit: MessageWriter<AppExit>,
     mut recovery: recovery::DeviceRecovery,
     mut publication: Option<ResMut<PublicationBudget>>,
+    phase: Option<Res<StreamingPhase>>,
 ) {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.publish_before_motion.terrain").entered();
@@ -2339,7 +2344,14 @@ pub(crate) fn publish_before_motion(
         }
     }
     let start = terrain.trace.is_some().then(Instant::now);
-    if let Err(error) = terrain.publish_step(&pilot, motion.0, &index, &mut stream, &mut commands) {
+    if let Err(error) = terrain.publish_step(
+        &pilot,
+        motion.0,
+        &index,
+        &mut stream,
+        &mut commands,
+        phase.as_deref().copied().unwrap_or_default(),
+    ) {
         error!("terrain motion publication: {error}");
         exit.write(AppExit::error());
     }
@@ -2361,6 +2373,7 @@ pub(crate) fn publish_before_motion(
 pub(crate) fn update(
     mut terrain: ResMut<TerrainStream>,
     mut publication: Option<ResMut<PublicationBudget>>,
+    phase: Option<Res<StreamingPhase>>,
     mut stream: ResMut<Stream>,
     pilot: Res<Pilot>,
     surface: Res<Surface>,
@@ -2420,7 +2433,11 @@ pub(crate) fn update(
             || terrain.coarse_recovery.is_some()
         {
             let mut residency = motion_budget.unwrap_or_else(|| {
-                FrameBudget::new(terrain.residency_budget, Instant::now as fn() -> Instant)
+                let phase = phase.as_deref().copied().unwrap_or_default();
+                FrameBudget::new(
+                    phase.allowance(terrain.residency_budget),
+                    Instant::now as fn() -> Instant,
+                )
             });
             if changed {
                 terrain.withdraw_editor_terrain(&mut residency, &mut stream, &mut commands)?;

@@ -19,7 +19,7 @@ use mundus_world::{
 
 use crate::{
     forest_tier_startup::CurrentForestTiers,
-    frame_budget::FrameBudget,
+    frame_budget::{FrameBudget, StreamingPhase},
     stream::{
         Stream,
         forest_source::{
@@ -312,6 +312,7 @@ impl SourceProofs {
         installed: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
         tiers: &CurrentForestTiers<'_>,
         stream: &Stream,
+        phase: StreamingPhase,
     ) -> SourceProgress {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.forest.source_proof_step").entered();
@@ -357,11 +358,14 @@ impl SourceProofs {
                 *build = None;
             }
         }
-        let mut budget = FrameBudget::new(SOURCE_PROOF_BUDGET, Instant::now);
+        let mut budget = FrameBudget::new(phase.allowance(SOURCE_PROOF_BUDGET), Instant::now);
         let mut strict_progress = None;
+        let mut packed_waiting = false;
+        let loading = phase.is_initial_loading();
         let prefer_packed = self.prefer_packed;
         self.prefer_packed = !prefer_packed;
-        for _ in 0..MAX_SOURCE_STEPS {
+        let max_steps = if loading { usize::MAX } else { MAX_SOURCE_STEPS };
+        for _ in 0..max_steps {
             let Some((is_packed, progress)) = budget.run(|| {
                 let strict_node = || {
                     self.building[0].as_ref().map(|job| job.node).or_else(|| {
@@ -385,13 +389,19 @@ impl SourceProofs {
                     })
                 };
                 let strict = || {
-                    strict_progress
-                        .is_none()
+                    (strict_progress.is_none()
+                        || (loading
+                            && !matches!(strict_progress, Some(SourceProgress::PagePending(..)))))
                         .then(strict_node)
                         .flatten()
                         .map(|node| (node, false))
                 };
-                let packed_job = || packed_node().map(|node| (node, true));
+                let packed_job = || {
+                    (!packed_waiting)
+                        .then(packed_node)
+                        .flatten()
+                        .map(|node| (node, true))
+                };
                 let (node, is_packed) = if prefer_packed {
                     packed_job().or_else(strict)
                 } else {
@@ -408,9 +418,14 @@ impl SourceProofs {
                     }
                 }
                 let progress = match self.step(is_packed, tiers, stream, now) {
-                    SourceProgress::Prepared(proof) if is_packed => {
+                    SourceProgress::Prepared(proof) if loading || is_packed => {
                         if self.publish(proof, stream) {
-                            stale_packed.remove(&node);
+                            if is_packed {
+                                stale_packed.remove(&node);
+                            }
+                        } else if loading {
+                            self.pause(node, is_packed, now);
+                            return Some((is_packed, SourceProgress::MixedOrUnavailable));
                         }
                         SourceProgress::Advanced(node)
                     }
@@ -420,7 +435,9 @@ impl SourceProofs {
             }) else {
                 break;
             };
-            if !is_packed {
+            if is_packed {
+                packed_waiting = loading && matches!(progress, SourceProgress::PagePending(..));
+            } else {
                 strict_progress = Some(progress);
             }
         }

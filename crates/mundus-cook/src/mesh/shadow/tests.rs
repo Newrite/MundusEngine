@@ -285,6 +285,51 @@ fn generates_and_warm_reuses_a_certified_opaque_tier_with_an_authored_override()
 }
 
 #[test]
+fn forest_startup_reuses_only_the_selected_layouts_from_valid_stores() {
+    use mundus_world::hlod::donors::geometry::GroupPlacementBases;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (record, body) = grid(13);
+    let base = pack(
+        temp.path(),
+        "forest",
+        &[
+            (WORLD_INDEX_KEY, &serde_json::to_vec(&record).unwrap()),
+            (MESH_KEY, &body),
+        ],
+    );
+    let compiler = open(&[&base]);
+    let bases = GroupPlacementBases::try_from(BTreeSet::from(["masked".to_owned()])).unwrap();
+    let local = temp.path().join("local");
+    let mut cache = ShadowCache::open(&local, [base.as_path()], || true).unwrap();
+    let prepare = |cache: &mut ShadowCache, sidecars: &[ShadowCache], grant| {
+        prewarm_forest(
+            &compiler.source,
+            &compiler.world,
+            &bases,
+            cache,
+            sidecars,
+            grant,
+            || true,
+        )
+    };
+    let cold = prepare(&mut cache, &[], 1 << 20).unwrap();
+    assert_eq!((cold.stats().built, cold.stats().reused), (1, 0));
+    assert!(cold.contains("receiver-panel", ShadowLayout::PositionUv));
+    assert!(!cold.contains("receiver-panel", ShadowLayout::Position));
+    let warm = prepare(&mut cache, &[], 0).unwrap();
+    assert_eq!((warm.stats().built, warm.stats().reused), (0, 1));
+    assert_eq!(warm.stats().source_bytes, 0);
+
+    let alternate = temp.path().join("alternate");
+    let mut empty = ShadowCache::open(&alternate, [base.as_path()], || true).unwrap();
+    let seeded = prepare(&mut empty, &[cache], 0).unwrap();
+    assert_eq!((seeded.stats().built, seeded.stats().reused), (0, 1));
+    assert_eq!(seeded.stats().source_bytes, 0);
+    assert!(!alternate.exists());
+}
+
+#[test]
 fn a_locked_border_persists_an_exact_only_cache_hit_even_without_working_grant() {
     let temp = tempfile::tempdir().unwrap();
     let (record, body) = grid(2);

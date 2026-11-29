@@ -1,12 +1,17 @@
 use crate::{blit::BlitPipeline, upscaling::ViewUpscalingPipeline};
-use bevy_camera::{CameraOutputMode, ClearColor, ClearColorConfig};
+use bevy_camera::{CameraOutputMode, ClearColor, ClearColorConfig, NormalizedRenderTarget};
+use bevy_diagnostic::FrameCount;
 use bevy_ecs::prelude::*;
 use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
     render_resource::{BindGroup, PipelineCache, RenderPassDescriptor, TextureViewId},
     renderer::{RenderContext, ViewQuery},
-    view::ViewTarget,
+    sync_world::MainEntity,
+    view::{
+        ViewTarget,
+        window::{WindowPresentDraws, WindowPresentRequest},
+    },
 };
 
 #[derive(Default)]
@@ -19,14 +24,34 @@ pub fn upscaling(
         &ViewTarget,
         &ViewUpscalingPipeline,
         Option<&ExtractedCamera>,
+        Option<&MainEntity>,
+        Option<&WindowPresentRequest>,
     )>,
     pipeline_cache: Res<PipelineCache>,
     blit_pipeline: Res<BlitPipeline>,
     clear_color_global: Res<ClearColor>,
     mut cache: Local<UpscalingBindGroupCache>,
+    frame: Res<FrameCount>,
+    present_draws: Option<ResMut<WindowPresentDraws>>,
     mut ctx: RenderContext,
 ) {
-    let (target, upscaling_target, camera) = view.into_inner();
+    let (target, upscaling_target, camera, main_entity, present_request) = view.into_inner();
+    let window = match camera.and_then(|camera| camera.target.as_ref()) {
+        Some(NormalizedRenderTarget::Window(window)) => Some(window.entity()),
+        _ => None,
+    };
+    let main_entity = main_entity.map(MainEntity::id);
+
+    if let Some(request) = present_request
+        && request.gates_output()
+        && !window.zip(main_entity).is_some_and(|(window, camera)| {
+            present_draws
+                .as_deref()
+                .is_some_and(|draws| draws.allows_output(window, camera, frame.0, request))
+        })
+    {
+        return;
+    }
 
     let clear_color = if let Some(camera) = camera {
         match camera.output_mode {
@@ -102,4 +127,10 @@ pub fn upscaling(
     }
 
     time_span.end(ctx.command_encoder());
+    if let Some(mut draws) = present_draws
+        && let Some(window) = window
+        && let Some(output) = target.out_texture()
+    {
+        draws.record(window, main_entity, frame.0, output.id(), present_request);
+    }
 }

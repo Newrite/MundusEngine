@@ -60,6 +60,7 @@ use crate::{
         CurrentForestTiers, ForestTierPublication, ForestTierStartup, ForestTierWindow,
         visual::{VisualForestProducts, eligible_regional_color_distance},
     },
+    frame_budget::StreamingPhase,
     geometry::MeshStream,
     render::MainEye,
     stream::{DeferredReadiness, Stream, forest_source::ForestSourceDraw},
@@ -110,8 +111,8 @@ struct MainInputs<'w, 's> {
     shadow_casters: directional::visibility::CasterLists<'w, 's>,
     startup: Option<Res<'w, ForestTierStartup>>,
     editor: Option<ResMut<'w, Editor>>,
-    canopy_jobs: Option<ResMut<'w, crate::forest_tier_startup::CanopyJobs>>,
     visual: ResMut<'w, VisualForestProducts>,
+    phase: Option<Res<'w, StreamingPhase>>,
     regional_settings: Res<'w, RegionalLodOverrides>,
     stream: ResMut<'w, Stream>,
     pilot: Res<'w, Pilot>,
@@ -591,9 +592,14 @@ fn update(
     #[cfg(feature = "tracy")]
     let _zone = bevy::log::info_span!("streaming.forest.update").entered();
     let driver = &mut *driver;
-    if let Some(jobs) = input.canopy_jobs.as_deref_mut() {
-        jobs.set_wanted(Vec::new());
-    }
+    let phase = input.phase.as_deref().copied().unwrap_or_default();
+    owner.startup_required = phase.is_initial_loading()
+        && input.startup.as_ref().is_some_and(|startup| {
+            startup.owns_space(&input.pilot.space)
+                && startup.configured_distance_bands().is_some()
+                && startup.prepared().visual_catalogue().is_some()
+        });
+    owner.startup_ready = None;
     if let Some(progress) = shadow_progress.as_deref_mut() {
         progress.mesh_work(
             driver
@@ -844,6 +850,7 @@ fn update(
                     admitted: next_window.as_ref(),
                     early: early_window.as_ref(),
                 },
+                phase,
             ) {
                 SourceProgress::Prepared(proof) => completed = Some(proof),
                 SourceProgress::Advanced(node) => {
@@ -904,6 +911,8 @@ fn update(
     let mut directional_leads = Vec::new();
     let mut shadow_roots = BTreeSet::new();
     let mut directional_requests = 0;
+    let mut main_evaluated = false;
+    let mut startup_targets = BTreeSet::new();
     with_window(
         next_window.as_ref(),
         early_window.as_ref(),
@@ -989,6 +998,7 @@ fn update(
                 let Some(view) = view else { continue };
                 #[cfg(feature = "tracy")]
                 let _zone = info_span!("streaming.forest.select_eye").entered();
+                main_evaluated |= index == 0;
                 eye.resolve(&visible, &driver.canonical, &mut driver.generation);
                 select_eye(
                     eye,
@@ -1007,6 +1017,15 @@ fn update(
                     &mut commands,
                     driver.trace_frames,
                 );
+                if owner.startup_required && index == 0 {
+                    startup_targets = selected_startup_regional_targets(
+                        eye,
+                        view,
+                        &tiers,
+                        &input.visual,
+                        &input.stream,
+                    );
+                }
             }
             regional_demand.sort_unstable_by_key(|&(intent, node)| {
                 (intent, std::cmp::Reverse(node.level()), node)
@@ -1018,9 +1037,12 @@ fn update(
                     .get(&stable_root(node))
                     .is_some_and(|root| root.color_intent.wants_regional(node))
             };
-            input
-                .visual
-                .set_demand(&tiers, regional_demand.iter().copied(), desired_regional);
+            input.visual.set_demand(
+                &tiers,
+                regional_demand.iter().copied(),
+                desired_regional,
+                phase,
+            );
             regional_stages.extend(regional_demand.iter().filter_map(|&(_, node)| {
                 input
                     .visual
@@ -1033,8 +1055,8 @@ fn update(
                     desired_regional(region) && input.visual.color_preparing(region, now)
                 })
             };
-            let shadow_demand = match (directional_views, input.canopy_jobs.as_deref()) {
-                (Some((policy, views)), Some(jobs)) => driver.directional.select(
+            let shadow_demand = match directional_views {
+                Some((policy, views)) => driver.directional.select(
                     views,
                     Driver::directional_roots(&driver.canonical, &shadow_roots),
                     bands,
@@ -1050,8 +1072,6 @@ fn update(
                         models: &driver.models,
                         stream: &input.stream,
                         geometry: &input.geometry,
-                        index: &input.index,
-                        canopies: jobs,
                         regional: regional.as_deref(),
                         caster_lists: &input.shadow_casters,
                     },
@@ -1059,9 +1079,6 @@ fn update(
                 _ => directional::Demand::default(),
             };
             directional_requests = shadow_demand.models.len();
-            if let Some(jobs) = input.canopy_jobs.as_deref_mut() {
-                jobs.set_wanted(shadow_demand.canopies);
-            }
             if let Some(progress) = shadow_progress.as_deref_mut() {
                 progress.offered(|node| driver.directional.offered_groups(node));
             }
@@ -1115,7 +1132,7 @@ fn update(
                     &mut commands,
                     driver.retired.get_mut().unwrap(),
                 );
-                driver.models.resolve_one(
+                driver.models.resolve(
                     directional_leads
                         .iter()
                         .chain(&stages)
@@ -1132,12 +1149,13 @@ fn update(
                     &input.index,
                     &mut commands,
                     driver.retired.get_mut().unwrap(),
+                    phase,
                 );
             }
             driver.directional_source_slabs = shadow_demand.slabs;
             for (eye, view) in driver.eyes.iter_mut().zip(&mut views) {
                 let Some(view) = view else { continue };
-                if install_one(
+                if install_ready(
                     eye,
                     view,
                     &tiers,
@@ -1150,6 +1168,7 @@ fn update(
                     &mut driver.generation,
                     &mut commands,
                     driver.trace_frames,
+                    phase,
                 ) {
                     break;
                 }
@@ -1159,6 +1178,44 @@ fn update(
     for (eye, view) in driver.eyes.iter_mut().zip(&mut views) {
         let Some(view) = view else { continue };
         restore_near_stock(eye, view, &mut owner, &input.stream, &mut commands);
+    }
+    if owner.startup_required
+        && (!has_game_window || main_evaluated)
+        && let Some(game) = input.startup.as_ref()
+        && let Some(main) = driver.eyes[0].current.as_ref()
+        && game_scope == Some(main.scope)
+        && let Some(submitted_nodes) = startup_main_coverage(
+            &owner,
+            &input.visual,
+            game.prepared(),
+            main,
+            has_game_window,
+            &startup_targets,
+        )
+    {
+        let required = startup_targets.len();
+        let submitted = submitted_nodes.len();
+        let progress = (
+            main.camera,
+            main.scope.room,
+            startup_targets,
+            submitted_nodes,
+        );
+        if owner.startup_progress.as_ref() != Some(&progress) {
+            debug!(
+                room = ?main.scope.room,
+                camera = ?main.camera,
+                required,
+                submitted,
+                targets = ?progress.2,
+                missing = ?progress.2.difference(&progress.3).collect::<Vec<_>>(),
+                "initial main forest regional coverage"
+            );
+            owner.startup_progress = Some(progress);
+        }
+        if required == submitted {
+            owner.startup_ready = Some((main.camera, main.scope.room));
+        }
     }
     let keep = stages
         .iter()
@@ -1205,7 +1262,9 @@ fn update(
         ) {
             Ok(true) => {
                 owner.note_forest_preparation(node, None);
-                break;
+                if !phase.is_initial_loading() {
+                    break;
+                }
             }
             Err(ModelStageError::Admission { gpu, host }) => {
                 owner.note_forest_preparation(node, Some((gpu, host)));
@@ -1216,7 +1275,7 @@ fn update(
         }
     }
     let requested_nodes = stages.len();
-    let staged = driver.models.stage_one(
+    let staged = driver.models.stage_ready(
         stages,
         directional_leads,
         scope.room,
@@ -1227,10 +1286,14 @@ fn update(
         &input.device,
         &mut commands,
         frame,
+        phase,
+        |node| {
+            owner.note_forest_preparation(node, None);
+            if let Some(progress) = shadow_progress.as_deref_mut() {
+                progress.advanced(node);
+            }
+        },
     );
-    if let Some(node) = staged.staged {
-        owner.note_forest_preparation(node, None);
-    }
     if let Some((node, gpu, host)) = staged.denied {
         owner.note_forest_preparation(node, Some((gpu, host)));
         allocation_need = Some((gpu, host));
@@ -1248,9 +1311,6 @@ fn update(
         requested_nodes,
     );
     if let Some(progress) = shadow_progress.as_deref_mut() {
-        if let Some(node) = staged.staged {
-            progress.advanced(node);
-        }
         if let Some(node) = staged.waiting_texture {
             progress.texture_work(node);
         }
@@ -1266,6 +1326,99 @@ fn update(
                     .filter_map(|model| model.regional_product().is_some().then_some(model.node))
             })
         }));
+}
+
+/// Startup owns the admitted, visible part of the primary colour cut.
+fn selected_startup_regional_targets(
+    eye: &EyeRoots,
+    view: &CameraView,
+    tiers: &CurrentForestTiers<'_>,
+    visual: &VisualForestProducts,
+    stream: &Stream,
+) -> BTreeSet<HlodNode> {
+    let Some(prepared) = tiers.prepared else {
+        return BTreeSet::new();
+    };
+    eye.roots
+        .values()
+        .filter_map(|root| Some((root, root.canonical.as_ref()?.footprint.as_ref()?)))
+        .flat_map(|(root, footprint)| {
+            let incumbent = root.installed.as_ref().filter(|installed| {
+                installed.authoritative
+                    && installed.pending.packet.coverage_frame().is_some()
+                    && installed.pending.cut().current(stream)
+            });
+            // A mixed transaction needs the canonical plans for all regional
+            // members, including an incumbent kept beside the new product.
+            let blocked_successor = incumbent.is_some()
+                && root.incoming.as_ref().is_some_and(|incoming| {
+                    incoming.entries().iter().any(|entry| {
+                        matches!(entry, ForestFrontierEntry::Drawable(draw)
+                            if draw.member.kind == ForestFrontierKind::Regional
+                                && !tiers.plans.contains_key(&draw.member.node))
+                    })
+                });
+            let fallback = incumbent
+                .filter(|_| blocked_successor)
+                .into_iter()
+                .flat_map(|installed| installed.pending.cut().models())
+                .filter(|model| {
+                    model.regional_product().is_some() && model.intersects(&view.frustum)
+                })
+                .map(|model| model.node);
+            let desired = root.color_intent.members().filter_map(move |member| {
+                let node = member.node;
+                if blocked_successor
+                    || member.kind != ForestFrontierKind::Regional
+                    || prepared.visual(node).is_none()
+                {
+                    return None;
+                }
+                let plan = tiers.plans.get(&node)?;
+                let bounds = visual
+                    .ready_for(plan)
+                    .map(|product| Bounds {
+                        min: std::array::from_fn(|axis| {
+                            product.origin[axis] + product.bounds.min[axis]
+                        }),
+                        max: std::array::from_fn(|axis| {
+                            product.origin[axis] + product.bounds.max[axis]
+                        }),
+                    })
+                    .or_else(|| footprint.bounds(node))?;
+                view.frustum
+                    .intersects_obb_identity(&aabb(bounds))
+                    .then_some(node)
+            });
+            fallback.chain(desired)
+        })
+        .collect()
+}
+
+/// Dormant/prefetch products and acknowledged predecessors do not replace a
+/// receipt for the selected target. Out-of-view wishes and roots displaced
+/// from this admitted window continue to use the renderer's existing coverage.
+fn startup_main_coverage(
+    owner: &ForestRuntime,
+    visual: &VisualForestProducts,
+    prepared: &mundus_cook::hlod::forest_preprocess::PreparedForest,
+    main: &EyeOwner,
+    has_window: bool,
+    required: &BTreeSet<HlodNode>,
+) -> Option<BTreeSet<HlodNode>> {
+    let scope = main.scope;
+    if prepared.visual_catalogue().is_some() {
+        let candidates = visual.startup_targets(scope)?;
+        if !candidates.is_empty() && !has_window {
+            return None;
+        }
+    }
+    Some(
+        owner
+            .submitted_regional_nodes(main.camera, scope.room, scope.authority, scope.request)
+            .filter(|node| required.contains(node))
+            .collect(),
+    )
 }
 
 fn with_window(
@@ -2126,9 +2279,9 @@ fn stock_ready(cut: &Attachment, stream: &Stream, frustum: &Frustum) -> bool {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "one newly eligible scope under the existing total installation budget"
+    reason = "install independently certified scopes against the existing cut owners"
 )]
-fn install_one(
+fn install_ready(
     eye: &mut EyeRoots,
     view: &mut CameraView,
     tiers: &CurrentForestTiers<'_>,
@@ -2141,6 +2294,7 @@ fn install_one(
     generation: &mut u64,
     commands: &mut Commands,
     trace: bool,
+    phase: StreamingPhase,
 ) -> bool {
     for root in eye.roots.values_mut() {
         let Some(incoming) = root.incoming.clone() else {
@@ -2255,7 +2409,10 @@ fn install_one(
                 root.incoming = None;
                 root.prepared = None;
                 root.near_stock = false;
-                return true;
+                if !phase.is_initial_loading() {
+                    return true;
+                }
+                continue;
             }
             if prepared.is_regional() || outgoing.pending.cut().is_regional() {
                 // Coverage changes still need the ordinary handover until the
@@ -2353,7 +2510,10 @@ fn install_one(
                     }));
                     root.incoming = None;
                     root.prepared = None;
-                    return true;
+                    if !phase.is_initial_loading() {
+                        return true;
+                    }
+                    continue;
                 }
                 let cut = view.cut.as_mut().unwrap();
                 if let Some(submitted) = &root.submitted
@@ -2371,7 +2531,9 @@ fn install_one(
                     root.preview = Some(Arc::new(preview));
                     root.incoming = None;
                     root.prepared = None;
-                    return true;
+                    if !phase.is_initial_loading() {
+                        return true;
+                    }
                 }
                 continue;
             }
@@ -2448,7 +2610,9 @@ fn install_one(
             stock_gate: trace.then(Mutex::default),
             grazing,
         }));
-        return true;
+        if !phase.is_initial_loading() {
+            return true;
+        }
     }
     false
 }

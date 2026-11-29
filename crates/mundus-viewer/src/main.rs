@@ -22,6 +22,7 @@ mod route;
 mod rtgi;
 mod skin;
 mod spawn_capture;
+mod startup;
 mod startup_coverage;
 mod stream;
 mod terrain;
@@ -201,6 +202,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         launch::print_usage();
         return Ok(AppExit::Success);
     };
+    let timeline = startup::Timeline::new(started);
     if hlod_editor_base.is_some() && (user_dir.is_none() || hlod_cache.is_none()) {
         return Err("--hlod-editor-base requires --editor and --hlod-cache".into());
     }
@@ -269,6 +271,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         .transpose()?;
     let (mut vfs, mut author, mut authored_mounts) =
         launch::open_inputs(&sources, user_dir.as_deref())?;
+    timeline.enter(startup::Stage::EffectiveContent);
     let restored_vegetation = launch::restore_packed_vegetation(&sources, &vfs)?;
     if let Some(products) = &restored_vegetation {
         authored_mounts.push(products.mount.clone());
@@ -327,147 +330,297 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             water.resolve_planar_mesh_lods(&vfs)?;
         }
     }
-    let (index, placements, donor, forest, forest_tiers) = if let Some(editor) = &mut author {
-        if let (Some(pack), Some(cache)) = (hlod_editor_base.as_deref(), hlod_cache.as_deref()) {
-            let [Source::Loose(source)] = sources.as_slice() else {
-                return Err("--hlod-editor-base requires one loose authoring source".into());
-            };
-            let authored: Vec<_> = [source.as_path(), pack]
-                .into_iter()
-                .chain(user_dir.as_deref())
-                .chain(hlod_recipe_root.as_deref())
-                .collect();
-            let output = mundus_cook::hlod::dedicated_output(cache, authored.iter().copied())?;
-            let forest =
-                mundus_cook::hlod::forest_packets::ForestPacketPolicy::read_editor_optional(
+    let mut compact_paths = render::shadow_lod::products::Paths {
+        authored: sources
+            .iter()
+            .map(|source| source.path().to_owned())
+            .collect(),
+        prewarmed: sources
+            .iter()
+            .rev()
+            .filter_map(|source| match source {
+                Source::Packed(path) => Some(path.clone()),
+                Source::Loose(_) => None,
+            })
+            .chain(hlod_editor_base.iter().cloned())
+            .collect(),
+        private_root: hlod_cache.clone(),
+    };
+    if sources.is_empty() {
+        let default_pack = PathBuf::from(DEFAULT_PACK);
+        compact_paths.authored.push(default_pack.clone());
+        compact_paths.prewarmed.push(default_pack);
+    }
+    compact_paths.authored.extend(
+        user_dir
+            .iter()
+            .chain(&hlod_editor_base)
+            .chain(&hlod_recipe_root)
+            .cloned(),
+    );
+    let (index, placements, donor, forest, forest_tiers, prepared_forest_casters) =
+        if let Some(editor) = &mut author {
+            if let (Some(pack), Some(cache)) = (hlod_editor_base.as_deref(), hlod_cache.as_deref())
+            {
+                let [Source::Loose(source)] = sources.as_slice() else {
+                    return Err("--hlod-editor-base requires one loose authoring source".into());
+                };
+                let authored: Vec<_> = [source.as_path(), pack]
+                    .into_iter()
+                    .chain(user_dir.as_deref())
+                    .chain(hlod_recipe_root.as_deref())
+                    .collect();
+                let output = mundus_cook::hlod::dedicated_output(cache, authored.iter().copied())?;
+                let forest =
+                    mundus_cook::hlod::forest_packets::ForestPacketPolicy::read_editor_optional(
+                        &vfs,
+                        hlod_recipe_root.as_deref(),
+                    )?;
+                let recipe = match mundus_cook::hlod::HlodCookRecipe::read_overlay(
                     &vfs,
                     hlod_recipe_root.as_deref(),
-                )?;
-            let recipe = match mundus_cook::hlod::HlodCookRecipe::read_overlay(
-                &vfs,
-                hlod_recipe_root.as_deref(),
-                "settings/compact-planar-hlod.json",
-            ) {
-                Ok(recipe) => Some(recipe),
-                Err(mundus_world::WorldError::Io { source, .. })
-                    if source.kind() == io::ErrorKind::NotFound && forest.is_some() =>
-                {
-                    None
-                }
-                Err(error) => return Err(error.into()),
-            };
-            let forest = forest
-                .map(|policy| {
-                    placement_startup::forest_product_store(&output, pack, &authored)
-                        .map(|store| (policy, store))
-                })
-                .transpose()?;
-            editor.enable_hlod_products(recipe, forest, output)?;
-            editor.attach_hlod_base(pack, source, vfs.clone())?;
-        }
-        (
-            editor_vegetation.as_ref().map_or_else(
-                || Arc::new(editor.world.index().clone()),
-                |products| products.index.clone(),
-            ),
-            None,
-            None,
-            None,
-            None,
-        )
-    } else {
-        let base = sources
-            .first()
-            .map_or(Path::new(DEFAULT_PACK), Source::path);
-        let authored: Vec<_> = sources
-            .iter()
-            .map(Source::path)
-            .chain(sources.is_empty().then_some(base))
-            .chain(hlod_recipe_root.as_deref())
-            .collect();
-        let policy = water_settings
-            .and_then(|water| water.compact_planar)
-            .map(|p| p.donor_cache);
-        if hlod_recipe_root.is_some() && policy.is_none() {
-            return Err("game --hlod-recipe-root requires a compact donor cache policy".into());
-        }
-        let recipe = policy
-            .map(|_| render::water::cache::read_recipe(&vfs, hlod_recipe_root.as_deref()))
-            .transpose()?;
-        let target = recipe.as_ref().map(|recipe| recipe.target()).transpose()?;
-        let forest_tiers = mundus_cook::hlod::forest_tiers::ForestTierPolicy::read_optional(&vfs)?;
-        let forest = mundus_cook::hlod::forest_packets::ForestPacketPolicy::read_optional(&vfs)?
-            .filter(|policy| forest_tiers.is_some() || !policy.startup_parents().is_empty())
-            .map(Arc::new);
-        if let Some(tiers) = &forest_tiers {
-            let lower = forest
-                .as_ref()
-                .ok_or("forest tiers require the canonical forest packet policy")?;
-            let target = lower.target();
-            if tiers.scope() != (target.world.as_str(), target.space.as_str()) {
-                return Err(
-                    "forest tier and canonical packet policies must select the same room".into(),
-                );
+                    "settings/compact-planar-hlod.json",
+                ) {
+                    Ok(recipe) => Some(recipe),
+                    Err(mundus_world::WorldError::Io { source, .. })
+                        if source.kind() == io::ErrorKind::NotFound && forest.is_some() =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                let forest = forest
+                    .map(|policy| {
+                        placement_startup::forest_product_store(&output, pack, &authored)
+                            .map(|store| (policy, store))
+                    })
+                    .transpose()?;
+                editor.enable_hlod_products(recipe, forest, output)?;
+                editor.attach_hlod_base(pack, source, vfs.clone())?;
             }
-        }
-        let forest_source = forest.as_ref().map(|policy| {
-            let target = policy.target();
-            placement_startup::ForestStartupInputs {
-                scope: (target.world.as_str(), target.space.as_str()),
-                tiers: forest_tiers.as_ref(),
-                mounts: &authored_mounts,
-            }
-        });
-        let placements = placement_startup::Startup::prepare_game(
-            vfs.clone(),
-            base,
-            &authored,
-            hlod_cache.as_deref(),
-            target
-                .as_ref()
-                .map(|t| (t.world.as_str(), t.space.as_str())),
-            forest_source,
-        )?;
-        if hlod_cache.is_some() && placements.cut.is_none() {
-            return Err(
-                "--hlod-cache requires settings/packed-placements.json in the packed game".into(),
-            );
-        }
-        let donor = if let Some((recipe, policy)) = recipe.zip(policy) {
-            Some(render::water::cache::Startup::prepare(
-                placements.cut.as_ref().ok_or("missing packed donor room")?,
-                recipe,
-                placements
-                    .products
-                    .as_deref()
-                    .ok_or("missing packed donor store")?,
-                policy,
-            )?)
+            timeline.enter(startup::Stage::CacheValidation);
+            timeline.enter(startup::Stage::Generation);
+            timeline.enter(startup::Stage::Publication);
+            (
+                editor_vegetation.as_ref().map_or_else(
+                    || Arc::new(editor.world.index().clone()),
+                    |products| products.index.clone(),
+                ),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
         } else {
-            None
+            startup::prepare(&timeline, |alive| -> Result<_, Box<dyn Error>> {
+                use mundus_cook::hlod::{
+                    forest_packets,
+                    forest_preprocess::{ForestPreprocess, ForestPreprocessOptions},
+                };
+                use mundus_world::hlod::HlodRequest;
+                use std::sync::atomic::Ordering;
+
+                let current = || alive.load(Ordering::Acquire);
+                let base = sources
+                    .first()
+                    .map_or(Path::new(DEFAULT_PACK), Source::path);
+                let authored: Vec<_> = sources
+                    .iter()
+                    .map(Source::path)
+                    .chain(sources.is_empty().then_some(base))
+                    .chain(hlod_recipe_root.as_deref())
+                    .collect();
+                let policy = water_settings
+                    .and_then(|water| water.compact_planar)
+                    .map(|p| p.donor_cache);
+                if hlod_recipe_root.is_some() && policy.is_none() {
+                    return Err(
+                        "game --hlod-recipe-root requires a compact donor cache policy".into(),
+                    );
+                }
+                let recipe = policy
+                    .map(|_| render::water::cache::read_recipe(&vfs, hlod_recipe_root.as_deref()))
+                    .transpose()?;
+                let target = recipe.as_ref().map(|recipe| recipe.target()).transpose()?;
+                let forest_tiers =
+                    mundus_cook::hlod::forest_tiers::ForestTierPolicy::read_optional(&vfs)?;
+                let forest =
+                    mundus_cook::hlod::forest_packets::ForestPacketPolicy::read_optional(&vfs)?
+                        .filter(|policy| {
+                            forest_tiers.is_some() || !policy.startup_parents().is_empty()
+                        })
+                        .map(Arc::new);
+                if let Some(tiers) = &forest_tiers {
+                    let lower = forest
+                        .as_ref()
+                        .ok_or("forest tiers require the canonical forest packet policy")?;
+                    let target = lower.target();
+                    if tiers.scope() != (target.world.as_str(), target.space.as_str()) {
+                        return Err(
+                            "forest tier and canonical packet policies must select the same room"
+                                .into(),
+                        );
+                    }
+                }
+                let forest_source = forest.as_ref().map(|policy| {
+                    let target = policy.target();
+                    placement_startup::ForestStartupInputs {
+                        scope: (target.world.as_str(), target.space.as_str()),
+                        tiers: forest_tiers.as_ref(),
+                        mounts: &authored_mounts,
+                    }
+                });
+                let placements = placement_startup::Startup::prepare_game(
+                    vfs.clone(),
+                    base,
+                    &authored,
+                    hlod_cache.as_deref(),
+                    target
+                        .as_ref()
+                        .map(|t| (t.world.as_str(), t.space.as_str())),
+                    forest_source,
+                )?;
+                if hlod_cache.is_some() && placements.cut.is_none() {
+                    return Err(
+                        "--hlod-cache requires settings/packed-placements.json in the packed game"
+                            .into(),
+                    );
+                }
+                let forest = forest
+                    .map(|policy| {
+                        placements
+                            .forest_products
+                            .clone()
+                            .ok_or("missing private forest packet store")
+                            .map(|output| (policy, output))
+                    })
+                    .transpose()?;
+                if forest_tiers.is_some() && !placements.forest_geometry_ready() {
+                    return Err("required forest geometry preparation failed".into());
+                }
+                let forest_pages = forest
+                    .as_ref()
+                    .map(|(policy, _)| {
+                        placements
+                            .cut
+                            .as_ref()
+                            .and_then(|cut| cut.room(&policy.target().space))
+                            .map(|(pages, _)| pages)
+                            .ok_or("missing effective forest placement pages")
+                    })
+                    .transpose()?;
+                timeline.enter(startup::Stage::CacheValidation);
+                let request = HlodRequest {
+                    source_generation: 1,
+                    sequence: 1,
+                };
+                let tiers = forest_tiers.zip(forest.as_ref());
+                let preprocess = tiers
+                    .as_ref()
+                    .zip(forest_pages)
+                    .map(|((policy, (lower, output)), pages)| {
+                        ForestPreprocess::validate(
+                            pages,
+                            lower,
+                            policy,
+                            output,
+                            ForestPreprocessOptions {
+                                canopy: settings
+                                    .exterior_view
+                                    .shadows
+                                    .and_then(|shadows| shadows.forest_hlod)
+                                    .is_some(),
+                                visual: true,
+                                host_budget_bytes: startup::host_budget(settings.memory),
+                                selected: None,
+                            },
+                            &current,
+                        )
+                    })
+                    .transpose()?;
+                timeline.enter(startup::Stage::Generation);
+                let donor = if let Some((recipe, policy)) = recipe.zip(policy) {
+                    Some(render::water::cache::Startup::prepare(
+                        placements.cut.as_ref().ok_or("missing packed donor room")?,
+                        recipe,
+                        placements
+                            .products
+                            .as_deref()
+                            .ok_or("missing packed donor store")?,
+                        policy,
+                    )?)
+                } else {
+                    None
+                };
+                let prepared_forest_casters = forest
+                    .as_ref()
+                    .map(|(policy, _)| {
+                        render::shadow_lod::products::prewarm_forest(
+                            &compact_paths,
+                            &placements.vfs,
+                            &placements.world,
+                            policy.placement_bases(),
+                            startup::host_budget(settings.memory),
+                            &current,
+                        )
+                    })
+                    .transpose()
+                    .map_err(|error| format!("preparing compact forest casters: {error}"))?;
+                if let Some(casters) = &prepared_forest_casters {
+                    eprintln!(
+                        "mundus_startup event=compact_forest_casters stats={:?}",
+                        casters.stats()
+                    );
+                }
+                let legacy = forest
+                    .as_ref()
+                    .zip(forest_pages)
+                    .filter(|((policy, _), _)| !policy.startup_parents().is_empty())
+                    .map(|((policy, output), pages)| {
+                        let report = forest_packets::reconcile_with_retention(
+                            pages,
+                            policy,
+                            policy.startup_parents(),
+                            output,
+                            request,
+                            policy
+                                .read_main_view(pages.source().0)?
+                                .map(|view| view.parent),
+                            &current,
+                            &current,
+                        )?;
+                        Ok::<_, mundus_world::WorldError>((policy.clone(), report))
+                    })
+                    .transpose()?;
+                let forest_tiers = if let Some(preprocess) = preprocess {
+                    let report = preprocess.generate_with_publication(request, &current, || {
+                        timeline.enter(startup::Stage::Publication);
+                    })?;
+                    eprintln!(
+                        "mundus_startup event=forest_preprocess stats={:?}",
+                        report.stats
+                    );
+                    let prepared = report
+                        .prepared
+                        .ok_or("forest preprocessing did not seal its products")?;
+                    let (policy, (lower, output)) = tiers.expect("validated forest tiers");
+                    Some((policy, lower.clone(), output.clone(), prepared))
+                } else {
+                    timeline.enter(startup::Stage::Publication);
+                    None
+                };
+                Ok((
+                    placements.world.clone(),
+                    Some(placements),
+                    donor,
+                    legacy,
+                    forest_tiers,
+                    prepared_forest_casters,
+                ))
+            })?
         };
-        let forest = forest
-            .map(|policy| {
-                placements
-                    .forest_products
-                    .clone()
-                    .ok_or("missing private forest packet store")
-                    .map(|output| (policy, output))
-            })
-            .transpose()?;
-        let forest_tiers = forest_tiers
-            .filter(|_| placements.forest_geometry_ready())
-            .zip(forest.as_ref())
-            .map(|(policy, (lower, output))| (policy, lower.clone(), output.clone()));
-        let forest = forest.filter(|(policy, _)| !policy.startup_parents().is_empty());
-        (
-            placements.world.clone(),
-            Some(placements),
-            donor,
-            forest,
-            forest_tiers,
-        )
-    };
+    timeline.enter(startup::Stage::WorldInitialization);
     let vfs = placements
         .as_ref()
         .map(|startup| startup.vfs.clone())
@@ -785,8 +938,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     .add_systems(
         Update,
         (
-            route::drive,
+            route::drive.run_if(startup::gameplay),
             portal::fly
+                .run_if(startup::gameplay)
                 .run_if(not(resource_exists::<rtgi::editor_route::Route>))
                 .run_if(not(resource_exists::<editor::lighting::proof::Route>))
                 .run_if(not(resource_exists::<route::TerrainEditRoute>))
@@ -795,7 +949,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 .run_if(not(resource_exists::<route::LargeTerrainEditRoute>))
                 .run_if(not(resource_exists::<local_shadow_motion::Route>))
                 .run_if(not(resource_exists::<spawn_capture::SpawnCapture>)),
-            portal::advance,
+            portal::advance.run_if(startup::gameplay),
             stream::stream_spaces,
             stream::apply_sun_edits,
             skin::animate,
@@ -822,8 +976,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     if let Some(placements) = placements {
         placements.install(&mut app)?;
     }
-    if let Some((policy, output)) = forest {
-        forest_startup::install(&mut app, &vfs, policy, output)?;
+    if let Some((policy, report)) = forest {
+        forest_startup::install(&mut app, &vfs, policy, report)?;
     }
     let cull_receivers = settings
         .exterior_view
@@ -853,8 +1007,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         app.insert_resource(mode);
     }
     app.insert_resource(settings.main_forest_regional_lod);
-    if let Some((policy, lower, cache)) = forest_tiers {
-        forest_tier_startup::install(&mut app, &vfs, policy, lower, cache)?;
+    if let Some((policy, lower, cache, prepared)) = forest_tiers {
+        forest_tier_startup::install(&mut app, &vfs, policy, lower, cache, prepared)?;
         if let Some(spatial) = app
             .world()
             .resource::<forest_tier_startup::ForestTierStartup>()
@@ -973,39 +1127,12 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     if let Some(policy) = settings.static_shadow_lod {
         render::shadow_lod::install(&mut app, policy, terrain_omission, cull_receivers);
     }
-    let mut compact_paths = render::shadow_lod::products::Paths {
-        authored: sources
-            .iter()
-            .map(|source| source.path().to_owned())
-            .collect(),
-        prewarmed: sources
-            .iter()
-            .rev()
-            .filter_map(|source| match source {
-                Source::Packed(path) => Some(path.clone()),
-                Source::Loose(_) => None,
-            })
-            .chain(hlod_editor_base.iter().cloned())
-            .collect(),
-        private_root: hlod_cache.clone(),
-    };
-    if sources.is_empty() {
-        let default_pack = PathBuf::from(DEFAULT_PACK);
-        compact_paths.authored.push(default_pack.clone());
-        compact_paths.prewarmed.push(default_pack);
-    }
-    compact_paths.authored.extend(
-        user_dir
-            .iter()
-            .chain(&hlod_editor_base)
-            .chain(&hlod_recipe_root)
-            .cloned(),
-    );
     let shadow_policy = settings.exterior_view.shadows.unwrap_or_default();
     render::shadow_lod::products::install(
         &mut app,
         compact_paths,
         shadow_policy.directional_lod_error_texels,
+        prepared_forest_casters,
     );
     render::shadow_lod::local::install(&mut app, shadow_policy.local_lod_error_texels);
     if let Some(policy) = shadow_policy.mixed_local_seed {
@@ -1107,6 +1234,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             app.add_systems(
                 Update,
                 route::drive_flight_sun
+                    .run_if(startup::gameplay)
                     .after(portal::advance)
                     .before(stream::stream_spaces),
             );
@@ -1130,7 +1258,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                     .after(route::drive_terrain_flight)
                     .before(portal::advance),
                 route::record_terrain_flight.after(terrain::update),
-            ),
+            )
+                .run_if(startup::gameplay),
         );
     }
     if let Some(route) = large_edit_route {
@@ -1237,6 +1366,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             fixture,
         )
     });
+    if user_dir.is_none() && !settings.startup_coverage {
+        startup::install(&mut app, timeline);
+    }
     let exit = app.run();
     if exit == AppExit::Success
         && captured.is_some_and(|complete| !complete.load(std::sync::atomic::Ordering::Relaxed))

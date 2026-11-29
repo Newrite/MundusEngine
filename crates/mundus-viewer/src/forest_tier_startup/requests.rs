@@ -13,8 +13,7 @@ use mundus_world::hlod::selection::HlodDistanceBands;
 use super::{
     Arc, AsyncComputeTaskPool, AtomicBool, CurrentForestTiers, Entity, ForestStartup,
     ForestTierPolicy, ForestTierStartup, HlodNode, HlodRequest, Instant, Ordering, PlacementPages,
-    ReadyTiers, Stream, Task, TierState, Vfs, WorldError, block_on, cook, finish_tiers, poll_once,
-    prepare_tiers,
+    ReadyTiers, Stream, Task, TierState, Vfs, WorldError, block_on, poll_once, prepare_tiers,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -275,7 +274,7 @@ impl ForestTierStartup {
             .then(|| published.clone())
     }
 
-    /// Start one exact read-only packed window without waiting on the private store writer.
+    /// Start an exact read-only window for the selected coarse color product.
     /// The rolling scheduler remains responsible for its ordinary discovery window.
     pub(crate) fn request_early_window(
         &mut self,
@@ -284,7 +283,7 @@ impl ForestTierStartup {
         node: HlodNode,
         geometry: ResourceFingerprint,
     ) {
-        if !self.vfs.is_packed_snapshot() || !scope.is_current(stream) {
+        if !scope.is_current(stream) {
             return;
         }
         let requests = &mut self.requests;
@@ -303,28 +302,16 @@ impl ForestTierStartup {
         let live = Arc::new(AtomicBool::new(true));
         let task = AsyncComputeTaskPool::get().spawn({
             let job = self.job.clone();
-            let vfs = self.vfs.clone();
             let scope = scope.clone();
             let roots = roots.clone();
             let live = live.clone();
             async move {
-                let prepared = (cook::Window {
-                    policy: &job.policy,
-                    lower: &job.lower,
-                    output: &job.output,
-                    roots: &roots,
-                })
-                .read_mounted(
-                    &scope.source,
-                    &vfs,
-                    scope.request,
-                    &BTreeMap::new(),
-                    || scope.owner_live.load(Ordering::Acquire) && live.load(Ordering::Acquire),
-                )?;
-                prepared
-                    .filter(|prepared| prepared.report.geometry.fingerprint() == geometry)
-                    .map(|prepared| finish_tiers(&job, prepared))
-                    .transpose()
+                Ok(
+                    prepare_tiers(&job, scope.request, &roots, &BTreeMap::new(), || {
+                        scope.owner_live.load(Ordering::Acquire) && live.load(Ordering::Acquire)
+                    })?
+                    .filter(|ready| ready.geometry.fingerprint() == geometry),
+                )
             }
         });
         requests.early.attempted = Some((scope.clone(), node));
@@ -349,7 +336,7 @@ impl ForestTierStartup {
         let requests = &mut self.requests;
         requests.collect(stream, &self.vfs, &self.job.output, Instant::now());
         requests.collect_early(stream, &self.vfs, &self.job.output);
-        if requests.worker.is_some() || lower.is_some_and(ForestStartup::worker_pending) {
+        if requests.worker.is_some() {
             return;
         }
         let Some(desired) = &requests.desired else {
@@ -411,7 +398,7 @@ impl ForestTierStartup {
             let roots = roots.clone();
             let live = live.clone();
             async move {
-                prepare_tiers(&scope.source, &job, scope.request, &roots, &shared, || {
+                prepare_tiers(&job, scope.request, &roots, &shared, || {
                     scope.owner_live.load(Ordering::Acquire) && live.load(Ordering::Acquire)
                 })
             }
@@ -461,7 +448,7 @@ impl Requests {
             Ok(Some(ready)) => {
                 bevy::log::debug!(room = ?worker.scope.room, ?node,
                     tiers = ready.plans.len(), slabs = ready.slabs.len(),
-                    "forest mounted early CPU window ready");
+                    "forest early CPU window ready");
                 self.early.published = Some(ForestTierWindow {
                     scope: worker.scope.clone(),
                     requested: worker.roots.clone(),
@@ -544,10 +531,6 @@ impl Requests {
                     slabs = ready.slabs.len(),
                     slab_working_bytes = ready.slab_working_bytes,
                     shared_slabs = ready.shared_slabs,
-                    mounted = ready.mounted,
-                    cold_slabs = ready.cold_slabs,
-                    source_placement_bytes = ready.source_placement_bytes,
-                    written_tier_bytes = ready.written_tier_bytes,
                     "forest CPU request window ready"
                 );
                 self.published = Some(ForestTierWindow {

@@ -1,0 +1,315 @@
+//! Startup stage ownership shared by the CPU preparation and the first present.
+
+use std::{
+    error::Error,
+    sync::{Arc, Mutex, atomic::AtomicBool},
+    time::Instant,
+};
+
+#[cfg(windows)]
+mod native;
+
+use bevy::{
+    prelude::*,
+    render::view::window::{WindowPresentPlugin, WindowPresentRequest},
+    window::PrimaryWindow,
+};
+
+use crate::{
+    frame_budget::{StreamingPhase, begin_publication_frame},
+    render::MainEye,
+    startup_coverage::StartupCoverage,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+    EngineVfs,
+    EffectiveContent,
+    CacheValidation,
+    Generation,
+    Publication,
+    WorldInitialization,
+    InitialStreaming,
+    FirstWorldFrame,
+    Gameplay,
+}
+
+impl Stage {
+    fn name(self) -> &'static str {
+        match self {
+            Self::EngineVfs => "engine_vfs",
+            Self::EffectiveContent => "effective_content",
+            Self::CacheValidation => "cache_validation",
+            Self::Generation => "generation",
+            Self::Publication => "publication",
+            Self::WorldInitialization => "world_initialization",
+            Self::InitialStreaming => "initial_streaming",
+            Self::FirstWorldFrame => "first_world_frame",
+            Self::Gameplay => "gameplay",
+        }
+    }
+
+    fn follows(self, previous: Self) -> bool {
+        self as u8 == previous as u8 + 1
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Timeline {
+    origin: Instant,
+    state: Arc<Mutex<(Stage, Instant)>>,
+}
+
+impl Timeline {
+    pub(crate) fn new(origin: Instant) -> Self {
+        #[cfg(windows)]
+        native::clock_anchor(origin);
+        eprintln!("mundus_startup event=stage_started stage=engine_vfs elapsed_us=0");
+        Self {
+            origin,
+            state: Arc::new(Mutex::new((Stage::EngineVfs, origin))),
+        }
+    }
+
+    pub(crate) fn enter(&self, next: Stage) {
+        let mut stage = self.state.lock().expect("startup timeline");
+        assert!(next.follows(stage.0), "{next:?} after {:?}", stage.0);
+        let now = Instant::now();
+        let elapsed = self.elapsed_us(now);
+        eprintln!(
+            "mundus_startup event=stage_finished stage={} elapsed_us={} duration_us={}",
+            stage.0.name(),
+            elapsed,
+            now.duration_since(stage.1).as_micros(),
+        );
+        *stage = (next, now);
+        eprintln!(
+            "mundus_startup event=stage_started stage={} elapsed_us={elapsed}",
+            next.name(),
+        );
+    }
+
+    pub(crate) fn stage(&self) -> Stage {
+        self.state.lock().expect("startup timeline").0
+    }
+
+    pub(crate) fn elapsed_us(&self, at: Instant) -> u128 {
+        at.saturating_duration_since(self.origin).as_micros()
+    }
+}
+
+/// CPU preparation returns data only. The loading window remains owned and
+/// pumped by the platform event thread, with no world or GPU scene installed.
+pub(crate) fn prepare<T: Send>(
+    timeline: &Timeline,
+    work: impl FnOnce(&AtomicBool) -> Result<T, Box<dyn Error>> + Send,
+) -> Result<T, Box<dyn Error>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = timeline;
+        work(&AtomicBool::new(true))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::{
+            sync::{
+                atomic::Ordering,
+                mpsc::{RecvTimeoutError, sync_channel},
+            },
+            time::Duration,
+        };
+        let alive = AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            let (sender, receiver) = sync_channel(1);
+            #[cfg(windows)]
+            let mut shell = native::LoadingShell::open();
+            #[cfg(not(windows))]
+            let _ = timeline;
+
+            let alive = &alive;
+            scope.spawn(move || {
+                let _ = sender.send(work(alive).map_err(|error| error.to_string()));
+            });
+            loop {
+                match receiver.recv_timeout(Duration::from_millis(16)) {
+                    Ok(result) => return result.map_err(Into::into),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err("startup worker stopped without a prepared world".into());
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        #[cfg(windows)]
+                        if let Some(shell) = &mut shell
+                            && !shell.update(timeline.stage())
+                        {
+                            alive.store(false, Ordering::Release);
+                        }
+                        #[cfg(not(windows))]
+                        let _ = Ordering::Release;
+                    }
+                }
+            }
+        })
+    }
+}
+
+pub(crate) fn host_budget(settings: crate::memory::Settings) -> u64 {
+    let mut host = sysinfo::System::new();
+    host.refresh_memory();
+    let available = if host.total_memory() == 0 {
+        settings.fallback_host_bytes.get()
+    } else {
+        let physical = host.available_memory();
+        host.cgroup_limits()
+            .map_or(physical, |group| physical.min(group.free_memory))
+            .saturating_sub(settings.host_headroom_bytes)
+    };
+    settings
+        .host_limit_bytes
+        .map_or(available, |limit| available.min(limit.get()))
+}
+
+#[derive(Resource)]
+pub(crate) struct InitialLoad {
+    timeline: Timeline,
+    present: Option<PendingPresent>,
+    approved_generation: Option<u64>,
+    next_token: u64,
+}
+
+struct PendingPresent {
+    camera: Entity,
+    window: Entity,
+    request: WindowPresentRequest,
+    window_title: String,
+}
+
+impl InitialLoad {
+    pub(crate) fn render_approval(&self) -> Option<(Entity, u64, WindowPresentRequest)> {
+        let pending = self.present.as_ref()?;
+        Some((
+            pending.camera,
+            self.approved_generation?,
+            pending.request.clone(),
+        ))
+    }
+}
+
+pub(crate) fn install(app: &mut App, timeline: Timeline) {
+    crate::startup_coverage::install_initial(app, timeline.origin);
+    app.insert_resource(StreamingPhase::InitialLoading)
+        .insert_resource(InitialLoad {
+            timeline,
+            present: None,
+            approved_generation: None,
+            next_token: 1,
+        })
+        .add_plugins(WindowPresentPlugin)
+        .add_systems(
+            First,
+            (
+                initial_streaming.run_if(run_once),
+                consume_present.run_if(initial_loading),
+            )
+                .chain()
+                .before(begin_publication_frame),
+        )
+        .add_systems(PostUpdate, request_present.run_if(initial_loading));
+}
+
+fn initial_loading(phase: Res<StreamingPhase>) -> bool {
+    phase.is_initial_loading()
+}
+
+pub(crate) fn gameplay(phase: Option<Res<StreamingPhase>>) -> bool {
+    phase.is_none_or(|phase| !phase.is_initial_loading())
+}
+
+fn initial_streaming(load: Res<InitialLoad>) {
+    load.timeline.enter(Stage::InitialStreaming);
+}
+
+fn request_present(
+    mut commands: Commands,
+    mut load: ResMut<InitialLoad>,
+    coverage: Res<StartupCoverage>,
+    main: Query<Entity, With<MainEye>>,
+    mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
+) {
+    let (Ok(camera), Ok((window, mut window_state))) = (main.single(), windows.single_mut()) else {
+        load.approved_generation = None;
+        return;
+    };
+    if load
+        .present
+        .as_ref()
+        .is_some_and(|pending| pending.camera != camera || pending.window != window)
+        && let Some(pending) = load.present.take()
+    {
+        pending.request.cancel();
+        commands
+            .entity(pending.camera)
+            .remove::<WindowPresentRequest>();
+    }
+    if load.present.is_none() {
+        let request = WindowPresentRequest::new(window, load.next_token).gate_output();
+        load.next_token += 1;
+        commands.entity(camera).insert(request.clone());
+        let title = std::mem::replace(&mut window_state.title, "Mundus · Loading world".into());
+        load.present = Some(PendingPresent {
+            camera,
+            window,
+            request,
+            window_title: title,
+        });
+    }
+    load.approved_generation = coverage.target_generation();
+    if load.approved_generation.is_some() && load.timeline.stage() == Stage::InitialStreaming {
+        load.timeline.enter(Stage::FirstWorldFrame);
+    }
+}
+
+fn consume_present(
+    mut commands: Commands,
+    mut load: ResMut<InitialLoad>,
+    mut phase: ResMut<StreamingPhase>,
+    mut windows: Query<&mut Window>,
+) {
+    let Some(pending) = &load.present else {
+        return;
+    };
+    let Some(receipt) = pending.request.take() else {
+        return;
+    };
+    if receipt.camera != pending.camera || receipt.window != pending.window {
+        return;
+    }
+    if let Ok(mut window) = windows.get_mut(pending.window) {
+        window.title.clone_from(&pending.window_title);
+    }
+    eprintln!(
+        "mundus_startup event=loaded_frame_handoff render_frame={} token={} before_us={} after_us={}",
+        receipt.render_frame,
+        receipt.token,
+        load.timeline.elapsed_us(receipt.before),
+        load.timeline.elapsed_us(receipt.after),
+    );
+    commands
+        .entity(pending.camera)
+        .remove::<WindowPresentRequest>();
+    load.present = None;
+    *phase = StreamingPhase::Gameplay;
+    load.timeline.enter(Stage::Gameplay);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gameplay_follows_the_loaded_frame_handoff_stage() {
+        assert!(Stage::Gameplay.follows(Stage::FirstWorldFrame));
+        assert!(!Stage::Gameplay.follows(Stage::InitialStreaming));
+        assert!(Stage::WorldInitialization.follows(Stage::Publication));
+        assert!(!Stage::WorldInitialization.follows(Stage::Generation));
+    }
+}

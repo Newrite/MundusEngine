@@ -318,16 +318,26 @@ impl<'source> ForestTierWork<'source> {
         requested: impl IntoIterator<Item = HlodNode>,
         request: HlodRequest,
     ) -> Result<Option<Self>, WorldError> {
-        let ordered = policy.dependency_window(requested)?;
-        let lower_count = ordered.partition_point(|node| node.level() == HlodLevel::Cell256);
         policy.validate_source(source.pages, source.recipe)?;
         let (vfs, world) = source.pages.source();
         let Some(geometry) = policy.open_geometry(Arc::new(vfs.clone()), world.clone())? else {
             return Ok(None);
         };
-        Ok(Some(Self {
+        Self::with_geometry(policy, source, requested, request, Arc::new(geometry)).map(Some)
+    }
+
+    pub(super) fn with_geometry(
+        policy: &ForestTierPolicy,
+        source: NodePacketSource<'source>,
+        requested: impl IntoIterator<Item = HlodNode>,
+        request: HlodRequest,
+        geometry: Arc<ForestGeometry>,
+    ) -> Result<Self, WorldError> {
+        let ordered = policy.dependency_window(requested)?;
+        let lower_count = ordered.partition_point(|node| node.level() == HlodLevel::Cell256);
+        Ok(Self {
             source,
-            geometry: Arc::new(geometry),
+            geometry,
             limits: policy.limits,
             request,
             ordered,
@@ -336,7 +346,7 @@ impl<'source> ForestTierWork<'source> {
             missing: Vec::new(),
             planned_rows: 0,
             cancelled: false,
-        }))
+        })
     }
 
     /// Fetch these authenticated lower packets from the ordinary packet store.
@@ -534,7 +544,7 @@ impl<'source> ForestTierWork<'source> {
     }
 }
 
-fn local_closure(
+pub(super) fn local_closure(
     requested: impl IntoIterator<Item = HlodNode>,
     max_nodes: usize,
 ) -> Result<Vec<HlodNode>, WorldError> {

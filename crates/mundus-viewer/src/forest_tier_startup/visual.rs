@@ -53,7 +53,8 @@ mod catalogue;
 mod retention;
 pub(crate) use retention::CoarseRetentionMode;
 
-use super::CurrentForestTiers;
+use super::{CurrentForestTiers, PreparedForest};
+use crate::frame_budget::StreamingPhase;
 use crate::{
     config::forest_lod::RegionalLodBands,
     forest_spatial::ForestTierScope,
@@ -610,11 +611,16 @@ impl VisualForestProducts {
             .filter(|product| product.coverage == Coverage::from(plan))
     }
 
+    pub(crate) fn startup_targets(&self, scope: ForestTierScope) -> Option<&HashSet<HlodNode>> {
+        self.early.startup_targets(scope)
+    }
+
     pub(crate) fn set_demand(
         &mut self,
         tiers: &CurrentForestTiers<'_>,
         nodes: impl IntoIterator<Item = (ForestPreparationIntent, HlodNode)>,
         can_lead_stock: impl Fn(HlodNode) -> bool,
+        phase: StreamingPhase,
     ) {
         self.wanted.clear();
         let scope = ForestTierScope {
@@ -626,7 +632,13 @@ impl VisualForestProducts {
         self.enter_scope(scope, tiers.source, tiers.editor_sequence);
         let now = Instant::now();
         let pool = AsyncComputeTaskPool::get();
-        let admitted = pool.thread_num().div_ceil(2).max(1);
+        let workers = pool.thread_num();
+        let admitted = if phase.is_initial_loading() {
+            workers
+        } else {
+            workers.div_ceil(2)
+        }
+        .max(1);
         let mut growth = None;
         for (intent, node) in nodes {
             if node.level() == HlodLevel::Cell128 || !self.wanted.insert(node) {
@@ -639,6 +651,13 @@ impl VisualForestProducts {
             let Some(plan) = tiers.plans.get(&node) else {
                 continue;
             };
+            if tiers
+                .prepared
+                .is_some_and(|prepared| prepared.visual(node).is_none())
+            {
+                self.unavailable.insert(node);
+                continue;
+            }
             if current {
                 self.early.observe_current_demand(scope, node, now);
             }
@@ -703,6 +722,7 @@ impl VisualForestProducts {
             let input = Work {
                 receipt: receipt.clone(),
                 plan: plan.clone(),
+                prepared: tiers.prepared.cloned(),
                 slabs,
                 geometry: tiers.geometry.clone(),
                 vfs: tiers.vfs.clone(),
@@ -1223,6 +1243,7 @@ enum BackingUse {
 struct Work {
     receipt: Option<Arc<retention::WorkReceipt>>,
     plan: NodeTierPlan,
+    prepared: Option<Arc<PreparedForest>>,
     slabs: BTreeMap<HlodNode, Arc<NodeTierSlab>>,
     geometry: Arc<ForestGeometry>,
     vfs: Arc<Vfs>,
@@ -1238,6 +1259,27 @@ impl Work {
         let current = || self.authority.current();
         if !current() {
             return Ok(Preparation::Deferred(RetryCause::Cooldown));
+        }
+        if let Some(prepared) = &self.prepared {
+            let node = self.plan.node();
+            let Some(item) = prepared.visual(node) else {
+                return Ok(Preparation::Unavailable);
+            };
+            return catalogue::read_product(
+                catalogue::ProductRead {
+                    node,
+                    identity: item.product,
+                    coverage: Coverage::from(&self.plan),
+                    draws: item.draws.as_slice().into(),
+                    source_rows: item.source_rows,
+                    bytes: item.body.len,
+                },
+                || prepared.read_visual(node, item.body.len),
+                &self.account,
+                self.resident_identities.contains(&item.product),
+                self.receipt.as_deref(),
+                current,
+            );
         }
         let Some(input) = VisualForestInput::new(&self.plan, &self.slabs, &self.geometry)? else {
             return Ok(Preparation::Unavailable);
@@ -1441,14 +1483,19 @@ fn extract_pipeline_view(
     warmup.set_view(camera.single().ok().map(|view| view.id()));
 }
 
-fn poll(mut products: ResMut<VisualForestProducts>, mut meshes: ResMut<Assets<Mesh>>) {
+fn poll(
+    mut products: ResMut<VisualForestProducts>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    phase: Option<Res<StreamingPhase>>,
+) {
     #[cfg(feature = "tracy")]
     let _zone = bevy::log::info_span!("streaming.forest.visual_workers").entered();
     let _span = bevy::log::info_span!("streaming.forest_visual.poll").entered();
     let products = &mut *products;
     products.reclaim_native_grant();
     products.reclaim();
-    let mut budget = FrameBudget::new(Duration::from_micros(150), Instant::now);
+    let phase = phase.as_deref().copied().unwrap_or_default();
+    let mut budget = FrameBudget::new(phase.allowance(Duration::from_micros(150)), Instant::now);
     let nodes: Vec<_> = products.workers.keys().copied().collect();
     for node in nodes {
         if !budget.has_time() {
