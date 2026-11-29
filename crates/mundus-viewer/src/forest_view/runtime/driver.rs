@@ -1007,6 +1007,7 @@ fn update(
                 select_eye(
                     eye,
                     view,
+                    &visible,
                     &bands,
                     regional_bands,
                     &layers,
@@ -1044,7 +1045,6 @@ fn update(
                         &tiers,
                         &input.visual,
                         &input.stream,
-                        &owner.source,
                         driver.stock_control.is_none(),
                     );
                 }
@@ -1373,7 +1373,6 @@ fn selected_startup_regional_targets(
     tiers: &CurrentForestTiers<'_>,
     visual: &VisualForestProducts,
     stream: &Stream,
-    source: &super::SourceProofs,
     allow_absent_stock: bool,
 ) -> StartupRegionalTargets {
     let mut targets = StartupRegionalTargets::default();
@@ -1433,7 +1432,7 @@ fn selected_startup_regional_targets(
                 if !view.frustum.intersects_obb_identity(&aabb(bounds)) {
                     return None;
                 }
-                if let Some(page) = source.startup_outside_page(plan, tiers, stream, packed) {
+                if let Some(page) = super::source::startup_outside_page(plan, tiers, stream, packed) {
                     targets.outside_pages.insert(node, page);
                     return None;
                 }
@@ -1874,6 +1873,7 @@ fn refresh_stock(
 fn select_eye(
     eye: &mut EyeRoots,
     view: &mut CameraView,
+    visible: &BTreeSet<HlodNode>,
     bands: &HlodDistanceBands,
     regional_bands: RegionalLodBands,
     layers: &bevy::camera::visibility::RenderLayers,
@@ -1888,6 +1888,7 @@ fn select_eye(
     commands: &mut Commands,
     trace: bool,
 ) {
+    let startup_visual = visual.filter(|_| owner.startup_required);
     for root in eye.roots.values_mut() {
         // Pending coverage must be nominated from this frame's own view.
         root.incoming = None;
@@ -1992,27 +1993,48 @@ fn select_eye(
             });
         let scope = footprint.scope_for(view.camera);
         let mut needs_proxy = false;
+        // An installed root can outlive admission. Check current slabs when
+        // proposing a cut in the active window and keep off-window ownership.
+        let startup_visual = startup_visual.filter(|_| visible.contains(&scope.root));
+        let missing_startup_slab = |member: ForestFrontierMember| {
+            let (_, tiers) = startup_visual?;
+            super::source::missing_source_slab(member.node, tiers)
+        };
         let current = |ready: &ForestFrontierReady<PreparedMember>| match &*ready.token {
             PreparedMember::Source => true,
-            PreparedMember::Proxy(models) => models.iter().all(|model| {
-                if model.regional_product().is_some() {
-                    footprint.bounds(model.node).is_some_and(|bounds| {
-                        eligible_regional_color_distance(
-                            model.node,
-                            bounds,
-                            view.position.to_array(),
-                            regional_bands,
-                            true,
-                        )
-                        .is_some()
-                    }) && model_current(model, None, bindings)
-                } else {
-                    model_current(model, (!allow_grazing).then_some(&view.frustum), bindings)
-                }
-            }),
+            PreparedMember::Proxy(models) => {
+                missing_startup_slab(ready.member).is_none()
+                    && models.iter().all(|model| {
+                        if model.regional_product().is_some() {
+                            footprint.bounds(model.node).is_some_and(|bounds| {
+                                eligible_regional_color_distance(
+                                    model.node,
+                                    bounds,
+                                    view.position.to_array(),
+                                    regional_bands,
+                                    true,
+                                )
+                                .is_some()
+                            }) && model_current(model, None, bindings)
+                        } else {
+                            model_current(model, (!allow_grazing).then_some(&view.frustum), bindings)
+                        }
+                    })
+            }
         };
         let geometry_gates = &mut root.geometry_gates;
         let prepare = |scope: ForestFrontierScope, member: ForestFrontierMember| {
+            if member.kind.is_proxy()
+                && let Some(slab) = missing_startup_slab(member)
+            {
+                needs_proxy = true;
+                let state = GeometryGate::SourceSlabPending(slab);
+                if trace && geometry_gates.insert(member.node, state) != Some(state) {
+                    info!(camera = ?view.camera, root = ?scope.root, node = ?member.node,
+                        ?state, "forest runtime model preparation gate");
+                }
+                return None;
+            }
             let token = match member.kind {
                 ForestFrontierKind::Source => PreparedMember::Source,
                 ForestFrontierKind::Regional => {

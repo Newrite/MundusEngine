@@ -14,6 +14,14 @@ classification is resumable by published shard. A completed proof is shared
 across regional candidates while its canonical slab and page roots are current.
 Installed rosters get renewal priority when their physical stock changes. The
 renderer can withdraw stale physical coverage while a new roster is pending.
+Initial color readiness checks the admitted plan's authenticated shard roster
+against live placement demand. A shard outside the main color demand can block
+a regional replacement. Startup excludes that replacement as soon as the
+current page state establishes the blocker. In-view stock coverage and
+independent shadow submissions still require their own render checks.
+During startup, a new primary cut selects proxy branches whose source slabs
+are admitted in the current window. A cached model can stay resident while
+the selector uses ordinary stock for that branch.
 
 The renderer grants coverage after checking the current mesh slices, model
 storage, deferred material and pipeline. It records physical submission

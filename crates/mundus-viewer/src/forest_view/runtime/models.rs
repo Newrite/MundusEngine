@@ -219,6 +219,7 @@ pub(super) struct ModelStage {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum GeometryGate {
+    SourceSlabPending(HlodNode),
     LayoutPending,
     ForeignBasis,
     Empty,

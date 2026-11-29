@@ -19,6 +19,7 @@ use mundus_world::{Placement, PlacementPage, PlacementPageId, PlacementPages, Po
 
 use crate::forest_tier_startup::regional::CanopyDonorPage;
 
+use super::placement_pages::PageDraws;
 use super::{PageRoom, PlacementDraws, PlacementIndex, Stream};
 
 #[cfg(test)]
@@ -278,6 +279,24 @@ fn current_packet_shards<'a>(
     Ok(descriptors)
 }
 
+fn waits_for_forest_section(
+    page: Option<&PageDraws>,
+    allow_unpublished: bool,
+    packet: &NodePacket,
+) -> bool {
+    let omission = page.and_then(|page| page.omission.as_ref());
+    if omission.is_some_and(|coverage| coverage.visual_identity().is_none()) {
+        // Shadow-only omissions can choose a different whole-base cohort.
+        return true;
+    }
+    if page.is_some_and(|page| page.forest_section().is_some()) {
+        return false;
+    }
+    !allow_unpublished
+        || page.is_some()
+            && omission.is_none_or(|coverage| coverage.visual_identity() != Some(identity(packet)))
+}
+
 /// Exact donor membership under the effective packed placement snapshot.
 #[derive(Clone)]
 pub(crate) struct PackedForestCoverage {
@@ -444,17 +463,20 @@ impl Stream {
             .is_some()
     }
 
-    pub(crate) fn forest_page_outside_main_color(
+    /// Find a shard that would block this cut but is outside the main color demand.
+    pub(crate) fn forest_source_outside_main_color(
         &self,
         room: Entity,
-        source: &Arc<PlacementPages>,
-        authority: [u8; 32],
-        request: HlodRequest,
-        page: PlacementPageId,
-    ) -> bool {
-        self.forest_coverage_pages(room, source, authority, request)
-            .and_then(|pages| pages.page_needed_for_main_color(page))
-            == Some(false)
+        input: ForestSourceInput<'_>,
+        packet: &NodePacket,
+        allow_unpublished: bool,
+    ) -> Option<PlacementPageId> {
+        let pages = self.forest_coverage_pages(room, input.source, input.authority, input.request)?;
+        pages.packed_source()?;
+        let shards = current_packet_shards(input.source, input.request, input.bases, packet).ok()?;
+        pages.first_page_outside_main_color(shards.iter().map(|shard| shard.id).filter(|&page| {
+            waits_for_forest_section(pages.current_forest_page(page), allow_unpublished, packet)
+        }))
     }
 
     fn forest_coverage_pages(
@@ -647,11 +669,7 @@ impl ForestSourcePartitionBuild {
                 return Ok(ForestSourceStep::Ready);
             };
             let page = pages.current_forest_page(shard.id);
-            if page.and_then(|page| page.omission.as_ref()).is_some_and(|coverage| {
-                coverage.visual_identity().is_none()
-            }) {
-                // A canopy section can select a different whole-base cohort.
-                // Its donor and residual roots together provide ordinary stock.
+            if waits_for_forest_section(page, self.packed_bases.is_some(), &self.packet) {
                 return Ok(ForestSourceStep::WaitingForPage(shard.id));
             }
             let (ordinary_rows, ordinary_draws) = page
@@ -659,13 +677,6 @@ impl ForestSourcePartitionBuild {
                 .map_or((0, 0), |page| (page.draws.index.len(), page.draws.assets.len()));
             if let Some((draws, _)) = page.and_then(|page| page.forest_section()) {
                 break (shard, draws, ordinary_rows, ordinary_draws);
-            }
-            if self.packed_bases.is_none()
-                || page.is_some_and(|page| page.omission.as_ref().is_none_or(|coverage| {
-                    coverage.visual_identity() != Some(identity(&self.packet))
-                }))
-            {
-                return Ok(ForestSourceStep::WaitingForPage(shard.id));
             }
             let unpublished = shard.rows.checked_sub(ordinary_rows)
                 .ok_or("forest residual contains more rows than its packed shard")?;

@@ -183,6 +183,68 @@ fn bases(base: &str) -> GroupPlacementBases {
 }
 
 #[test]
+fn startup_can_find_an_outside_source_page_before_preparing_the_cut() {
+    use crate::stream::placement_pages::ViewSettings;
+
+    let mut fixture = Fixture::new();
+    let packet = fixture.packet(&fixture.bases);
+    let space = fixture.source.space().id.clone();
+    let room = fixture.stream().resident[&space].root;
+    let demand = |fixture: &mut Fixture, eye_z| {
+        let mut stream = fixture.app.world_mut().resource_mut::<Stream>();
+        let pages = stream
+            .resident
+            .get_mut(&space)
+            .unwrap()
+            .pages
+            .as_mut()
+            .unwrap();
+        pages.demand(
+            &space,
+            Pose {
+                translation: [128., 1., eye_z],
+                ..Pose::IDENTITY
+            },
+            None,
+            ViewSettings {
+                aspect: 2.,
+                far: 512.,
+                mirror_height: None,
+                sun: None,
+                proposed_sun: None,
+                motion_sun: None,
+                shadow_map_size: 2048,
+                all: false,
+            },
+        );
+    };
+    let outside_page = |fixture: &Fixture, allow_unpublished| {
+        fixture.stream().forest_source_outside_main_color(
+            room,
+            ForestSourceInput {
+                source: &fixture.source,
+                authority: AUTHORITY,
+                request: REQUEST,
+                bases: &fixture.bases,
+            },
+            &packet,
+            allow_unpublished,
+        )
+    };
+
+    demand(&mut fixture, -200.);
+    assert_eq!(outside_page(&fixture, false), Some(fixture.page));
+    assert_eq!(outside_page(&fixture, true), None);
+
+    demand(&mut fixture, 200.);
+    assert_eq!(outside_page(&fixture, false), None);
+
+    demand(&mut fixture, -200.);
+    fixture.publish();
+    assert_eq!(outside_page(&fixture, false), None);
+}
+
+#[test]
 fn packed_stock_reconciles_before_mesh_binding_and_keeps_logical_authority() {
     let mut fixture = Fixture::new();
     let packet = fixture.packet(&fixture.bases);
