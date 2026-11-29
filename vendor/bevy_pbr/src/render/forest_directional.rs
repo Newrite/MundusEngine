@@ -24,7 +24,9 @@ use std::sync::{
 
 #[path = "forest_directional_comparison.rs"]
 mod comparison;
-use comparison::{CostInputs, CostProbe, CostRoute, DrawCost, LosingCohort};
+use comparison::{
+    Comparison, CostInputs, CostObservations, CostProbe, CostRoute, DrawCost, LosingCohort,
+};
 
 #[path = "forest_directional_queue.rs"]
 mod queue;
@@ -134,7 +136,7 @@ impl ForestDirectionalGroup {
 #[derive(Default)]
 pub struct ForestDirectionalReceipt {
     submission: AtomicU64,
-    comparison: Mutex<Option<comparison::Compared>>,
+    comparison: Mutex<Option<Comparison>>,
 }
 
 impl ForestDirectionalReceipt {
@@ -273,7 +275,7 @@ pub struct ForestDirectionalCuts {
     canopies: Vec<ForestDirectionalCanopyOffer>,
     regional: Vec<RegionalCanopyOffer>,
     retained_losses: bevy_platform::collections::HashMap<
-        RetainedViewEntity,
+        (RetainedViewEntity, CostRoute),
         smallvec::SmallVec<[Arc<ForestDirectionalReceipt>; 4]>,
     >,
 }
@@ -286,41 +288,23 @@ impl ForestDirectionalCuts {
     ) {
         self.retained_losses.clear();
         for receipt in receipts {
-            if let Some(view) = receipt.compared_view() {
-                self.retained_losses.entry(view).or_default().push(receipt);
+            if let Some(scope) = receipt.compared_scope() {
+                self.retained_losses.entry(scope).or_default().push(receipt);
             }
         }
     }
 
     fn observe_retained_losses(
         &self,
-        world: &World,
-        view: &ShadowOverlayView,
-        route: CostRoute,
-        eligible: bool,
-        exact: Option<&CoveredShadowCasters>,
-    ) {
-        if let Some(receipts) = self.retained_losses.get(&view.retained)
-            && let Some(inputs) = CostInputs::new(world, view, route)
-        {
-            for receipt in receipts {
-                receipt.forget_changed_cost(&inputs, eligible, exact);
-            }
-        }
-    }
-
-    pub(in crate::render) fn observe_draw_losses(
-        &self,
-        world: &World,
-        view: Entity,
+        inputs: &CostInputs<'_>,
         retained: RetainedViewEntity,
         eligible: bool,
         exact: Option<&CoveredShadowCasters>,
     ) {
-        if self.retained_losses.contains_key(&retained)
-            && let Some(view) = ShadowOverlayView::current(world, view)
-        {
-            self.observe_retained_losses(world, &view, CostRoute::Draw, eligible, exact);
+        if let Some(receipts) = self.retained_losses.get(&(retained, inputs.route())) {
+            for receipt in receipts {
+                receipt.forget_changed_cost(inputs, eligible, exact);
+            }
         }
     }
 
@@ -450,13 +434,27 @@ impl ForestDirectionalCuts {
         &'w self,
         world: &'w World,
         view: Entity,
+        retained: RetainedViewEntity,
         phase: &BinnedRenderPhase<Shadow>,
+        eligible: bool,
         exact: Option<&CoveredShadowCasters>,
     ) -> Option<PreparedForestDirectional<'w>> {
-        if self.offers.is_empty() {
+        let offer_possible = eligible && !self.offers.is_empty();
+        let watch_losses = self
+            .retained_losses
+            .contains_key(&(retained, CostRoute::Draw));
+        if !offer_possible && !watch_losses {
             return None;
         }
         let stamp = ShadowOverlayView::current(world, view)?;
+        let observations = std::cell::RefCell::default();
+        let cost_inputs = CostInputs::new(world, &stamp, CostRoute::Draw, &observations);
+        if watch_losses && let Some(inputs) = &cost_inputs {
+            self.observe_retained_losses(inputs, stamp.retained, eligible, exact);
+        }
+        if !offer_possible {
+            return None;
+        }
         if world
             .get_resource::<crate::ShadowMaskBypass>()
             .is_some_and(|bypass| bypass.view == Some(stamp.retained))
@@ -509,7 +507,6 @@ impl ForestDirectionalCuts {
             prepare_us: 0,
         };
         let mut candidates = 0;
-        let cost_inputs = CostInputs::new(world, &stamp, CostRoute::Draw);
         for offer in offers {
             let mut qualify = |selection: &'w ForestDirectionalSelection| {
                 let complete = exact.is_none_or(|exact| {

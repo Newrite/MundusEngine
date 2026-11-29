@@ -613,9 +613,13 @@ impl QueuedDirectionalForest {
         (legacy, regional)
     }
 
-    pub(crate) fn prepare(world: &mut World) {
-        let started = tracing::enabled!(target: "bevy_pbr::directional_work", tracing::Level::DEBUG)
-            .then(std::time::Instant::now);
+    pub(crate) fn prepare(
+        world: &mut World,
+        mut observations: Local<std::cell::RefCell<CostObservations>>,
+    ) {
+        let started =
+            tracing::enabled!(target: "bevy_pbr::directional_work", tracing::Level::DEBUG)
+                .then(std::time::Instant::now);
         let mut regional_work = std::time::Duration::ZERO;
         let mut legacy_work = std::time::Duration::ZERO;
         let mut queued = world.remove_resource::<Self>().unwrap_or_default();
@@ -696,8 +700,12 @@ impl QueuedDirectionalForest {
                     && world
                         .get_resource::<StaticMeshShadowLods>()
                         .is_some_and(|lods| lods.primary_current(stamp.view, stamp.frame));
-                cuts.observe_retained_losses(world, &stamp, CostRoute::Queue, !late, None);
                 let legacy_started = started.map(|_| std::time::Instant::now());
+                observations.get_mut().clear();
+                let cost_inputs = CostInputs::new(world, &stamp, CostRoute::Queue, &observations);
+                if let Some(inputs) = &cost_inputs {
+                    cuts.observe_retained_losses(inputs, stamp.retained, !late, None);
+                }
                 if let Some(view) = Self::prepare_view(
                     world,
                     cuts,
@@ -705,6 +713,7 @@ impl QueuedDirectionalForest {
                     canopy_geometry.as_mut(),
                     previous.get(&entity),
                     regional.as_mut(),
+                    cost_inputs.as_ref(),
                 ) {
                     queued.0.insert(entity, view);
                 }
@@ -740,6 +749,7 @@ impl QueuedDirectionalForest {
         canopy_geometry: Option<&mut ForestCanopyGeometry>,
         previous: Option<&View>,
         regional: Option<&mut RegionalView>,
+        cost_inputs: Option<&CostInputs<'_>>,
     ) -> Option<View> {
         let mut offers = cuts
             .offers_for(stamp.retained, stamp.clip_from_world)
@@ -954,7 +964,6 @@ impl QueuedDirectionalForest {
             },
             |prior| prior.canopy_covered.clone(),
         );
-        let cost_inputs = CostInputs::new(world, stamp, CostRoute::Queue);
         for offer in offers.filter(|_| !fragment_probe) {
             for choice in core::iter::once(&offer.primary).chain(offer.standby.iter()) {
                 let report_rejection = |reason, source: Option<MainEntity>| {
@@ -974,7 +983,7 @@ impl QueuedDirectionalForest {
                     report_rejection("canopy_overlap", None);
                     continue;
                 }
-                let retained = cost_inputs.as_ref().and_then(|inputs| {
+                let retained = cost_inputs.and_then(|inputs| {
                     choice
                         .receipt
                         .retained_cost(inputs, CostRoute::Queue, choice)
@@ -1278,7 +1287,7 @@ impl QueuedDirectionalForest {
                     } else {
                         let cost = cohort_start;
                         let cohort = losing.for_total(cost);
-                        if let (Some(inputs), Some(probe)) = (&cost_inputs, probe) {
+                        if let (Some(inputs), Some(probe)) = (cost_inputs, probe) {
                             choice.receipt.remember_cost(
                                 inputs,
                                 CostRoute::Queue,

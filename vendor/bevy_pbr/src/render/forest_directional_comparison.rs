@@ -5,10 +5,11 @@ use crate::render::mesh::{
     CompactShadowCertificate, CompactShadowLayout, GeneratedCasterTier, ShadowGroupLod,
     ShadowLodCostInput, StaticMeshShadowLods,
 };
-use bevy_platform::collections::HashSet;
+use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::{
     camera::DirtySpecializations, mesh::allocator::MeshAllocator, render_resource::RenderPipelineId,
 };
+use std::cell::RefCell;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct DrawCost {
@@ -65,7 +66,7 @@ impl LosingCohort {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub(super) enum CostRoute {
     Queue,
     Draw,
@@ -75,6 +76,8 @@ pub(super) struct CostInputs<'w> {
     view: &'w ShadowOverlayView,
     route: CostRoute,
     allocator: &'w MeshAllocator,
+    allocator_generation: u64,
+    observations: &'w RefCell<CostObservations>,
     meshes: &'w RenderAssets<RenderMesh>,
     materials: &'w ErasedRenderAssets<PreparedMaterial>,
     pipelines: &'w PipelineCache,
@@ -85,7 +88,23 @@ pub(super) struct CostInputs<'w> {
     specialized: Option<&'w SpecializedShadowMaterialPipelineCache>,
 }
 
-#[derive(PartialEq)]
+/// Observations belong to one immutable render stage and physical view.
+#[derive(Default)]
+pub(crate) struct CostObservations {
+    meshes: HashMap<AssetId<Mesh>, MeshInput>,
+    pipelines: HashMap<CachedRenderPipelineId, PipelineInput>,
+    materials: HashMap<AssetId<StandardMaterial>, Option<MaterialInput>>,
+}
+
+impl CostObservations {
+    pub(super) fn clear(&mut self) {
+        self.meshes.clear();
+        self.pipelines.clear();
+        self.materials.clear();
+    }
+}
+
+#[derive(Clone, PartialEq)]
 struct MeshInput {
     upload: Option<u64>,
     indices: Option<u32>,
@@ -102,17 +121,24 @@ type PipelineInput = [Option<RenderPipelineId>; 4];
 type MaterialInput = (u32, u32, bool, AlphaMode, Option<PreparedStandardMask>);
 
 impl<'w> CostInputs<'w> {
+    pub(super) fn route(&self) -> CostRoute {
+        self.route
+    }
+
     pub(super) fn new(
         world: &'w World,
         view: &'w ShadowOverlayView,
         route: CostRoute,
+        observations: &'w RefCell<CostObservations>,
     ) -> Option<Self> {
         let allocator = world.get_resource::<MeshAllocator>()?;
-        allocator.content_generation()?;
+        let allocator_generation = allocator.content_generation()?;
         Some(Self {
             view,
             route,
             allocator,
+            allocator_generation,
+            observations,
             meshes: world.get_resource()?,
             materials: world.get_resource()?,
             pipelines: world.get_resource()?,
@@ -124,7 +150,17 @@ impl<'w> CostInputs<'w> {
         })
     }
 
-    fn mesh(&self, mesh: AssetId<Mesh>) -> MeshInput {
+    fn mesh<T>(&self, mesh: AssetId<Mesh>, read: impl FnOnce(&MeshInput) -> T) -> T {
+        let mut observations = self.observations.borrow_mut();
+        read(
+            observations
+                .meshes
+                .entry(mesh)
+                .or_insert_with(|| self.read_mesh(mesh)),
+        )
+    }
+
+    fn read_mesh(&self, mesh: AssetId<Mesh>) -> MeshInput {
         let indices = self
             .meshes
             .get(mesh)
@@ -156,6 +192,15 @@ impl<'w> CostInputs<'w> {
     }
 
     fn pipeline(&self, pipeline: CachedRenderPipelineId) -> PipelineInput {
+        *self
+            .observations
+            .borrow_mut()
+            .pipelines
+            .entry(pipeline)
+            .or_insert_with(|| self.read_pipeline(pipeline))
+    }
+
+    fn read_pipeline(&self, pipeline: CachedRenderPipelineId) -> PipelineInput {
         let ready = |id| {
             self.pipelines
                 .get_render_pipeline(id)
@@ -201,6 +246,10 @@ impl<'w> CostInputs<'w> {
 
     fn same_specializations(&self, members: &MainEntityHashMap<StockBinding>) -> bool {
         let Some(dirty) = self.dirty else { return true };
+        let wipe = dirty.must_wipe_specializations_for_view(self.view.retained);
+        if !wipe && dirty.changed_renderables.is_empty() && dirty.removed_renderables.is_empty() {
+            return true;
+        }
         let specialized = self
             .specialized
             .and_then(|cache| cache.get(&self.view.retained));
@@ -209,7 +258,7 @@ impl<'w> CostInputs<'w> {
                 .and_then(|current| current.get(main))
                 .is_some_and(|current| current.0 == binding.pipeline)
         };
-        if dirty.must_wipe_specializations_for_view(self.view.retained) {
+        if wipe {
             members.iter().all(|(main, binding)| same(main, binding))
         } else if dirty.changed_renderables.len() + dirty.removed_renderables.len() < members.len()
         {
@@ -226,6 +275,15 @@ impl<'w> CostInputs<'w> {
     }
 
     fn material(&self, material: AssetId<StandardMaterial>) -> Option<MaterialInput> {
+        *self
+            .observations
+            .borrow_mut()
+            .materials
+            .entry(material)
+            .or_insert_with(|| self.read_material(material))
+    }
+
+    fn read_material(&self, material: AssetId<StandardMaterial>) -> Option<MaterialInput> {
         let material = self.materials.get(material.untyped())?;
         Some((
             material.binding.group.0,
@@ -309,12 +367,26 @@ pub(super) struct Compared {
     groups: Box<[Weak<ForestDirectionalGroup>]>,
     stock: Box<[(AssetId<Mesh>, MeshInput)]>,
     proxy: Box<[(AssetId<Mesh>, Option<u64>)]>,
+    proxy_generation: AtomicU64,
     pipelines: Box<[(CachedRenderPipelineId, PipelineInput)]>,
     materials: Box<[(AssetId<StandardMaterial>, Option<MaterialInput>)]>,
     group_lods: MainEntityHashMap<ShadowGroupLod>,
     compact_error: Option<(f64, bool)>,
     result: RetainedCost,
+}
+
+pub(super) struct Comparison {
+    proof: Arc<Compared>,
     committed: bool,
+}
+
+impl Comparison {
+    fn new(proof: Compared) -> Self {
+        Self {
+            proof: Arc::new(proof),
+            committed: false,
+        }
+    }
 }
 
 impl Compared {
@@ -333,13 +405,15 @@ impl Compared {
         let mut stock = probe.stock;
         let mut alternatives = Vec::new();
         for &mesh in &stock {
-            if let Some(lod) = inputs.mesh(mesh).lod {
-                alternatives.extend(lod.mesh);
-                alternatives.extend(lod.opaque);
-                if let Some(family) = lod.family {
-                    alternatives.extend(family.iter().filter_map(|tier| tier.mesh));
+            inputs.mesh(mesh, |input| {
+                if let Some(lod) = &input.lod {
+                    alternatives.extend(lod.mesh);
+                    alternatives.extend(lod.opaque);
+                    if let Some(family) = &lod.family {
+                        alternatives.extend(family.iter().filter_map(|tier| tier.mesh));
+                    }
                 }
-            }
+            });
         }
         stock.extend(alternatives);
         stock.extend(group_lods.values().map(ShadowGroupLod::target));
@@ -347,12 +421,16 @@ impl Compared {
             view: inputs.view.clone(),
             route,
             groups: selection.groups.iter().map(Arc::downgrade).collect(),
-            stock: stock.into_iter().map(|id| (id, inputs.mesh(id))).collect(),
+            stock: stock
+                .into_iter()
+                .map(|id| (id, inputs.mesh(id, Clone::clone)))
+                .collect(),
             proxy: probe
                 .proxy
                 .into_iter()
                 .map(|id| (id, inputs.allocator.mesh_content_generation(id)))
                 .collect(),
+            proxy_generation: AtomicU64::new(inputs.allocator_generation),
             pipelines: probe
                 .pipelines
                 .into_iter()
@@ -365,7 +443,6 @@ impl Compared {
                 .collect(),
             group_lods,
             compact_error: inputs.compact_error(),
-            committed: false,
             result: RetainedCost {
                 cost,
                 cohort,
@@ -378,7 +455,10 @@ impl Compared {
     fn current(&self, inputs: &CostInputs<'_>) -> bool {
         self.view.same_layout(inputs.view)
             && self.compact_error == inputs.compact_error()
-            && self.stock.iter().all(|(id, old)| *old == inputs.mesh(*id))
+            && self
+                .stock
+                .iter()
+                .all(|(id, old)| inputs.mesh(*id, |live| old == live))
             && self
                 .pipelines
                 .iter()
@@ -389,12 +469,23 @@ impl Compared {
                 .all(|(id, old)| *old == inputs.material(*id))
             && inputs.same_specializations(&self.result.bindings)
             && self.group_lods_current(inputs)
-            && self.proxy.iter().all(|(id, old)| {
-                let current = inputs.allocator.mesh_content_generation(*id);
-                // A refused proxy can be reclaimed under pressure. Its authored
-                // recipe stays the same when the dormant physical copy goes away.
-                (self.result.cohort.is_some() && current.is_none()) || *old == current
-            })
+            && self.proxy_current(inputs)
+    }
+
+    fn proxy_current(&self, inputs: &CostInputs<'_>) -> bool {
+        let generation = inputs.allocator_generation;
+        if self.proxy_generation.load(Ordering::Relaxed) == generation {
+            return true;
+        }
+        let current = self.proxy.iter().all(|(id, old)| {
+            let live = inputs.allocator.mesh_content_generation(*id);
+            // Reclaiming an unneeded proxy preserves the authored cost.
+            (self.result.cohort.is_some() && live.is_none()) || *old == live
+        });
+        if current {
+            self.proxy_generation.store(generation, Ordering::Relaxed);
+        }
+        current
     }
 
     fn group_lods_current(&self, inputs: &CostInputs<'_>) -> bool {
@@ -427,8 +518,8 @@ impl ForestDirectionalReceipt {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         comparison
             .as_ref()
-            .filter(|proof| proof.committed && proof.result.cohort == Some(cohort))
-            .map(|proof| (cohort, proof.view.clip_from_world))
+            .filter(|proof| proof.committed && proof.proof.result.cohort == Some(cohort))
+            .map(|entry| (cohort, entry.proof.view.clip_from_world))
     }
 
     pub(super) fn commit_loss(&self, cohort: usize) {
@@ -438,18 +529,18 @@ impl ForestDirectionalReceipt {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(proof) = comparison
             .as_mut()
-            .filter(|proof| proof.result.cohort == Some(cohort))
+            .filter(|entry| entry.proof.result.cohort == Some(cohort))
         {
             proof.committed = true;
         }
     }
 
-    pub(super) fn compared_view(&self) -> Option<RetainedViewEntity> {
+    pub(super) fn compared_scope(&self) -> Option<(RetainedViewEntity, CostRoute)> {
         self.comparison
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map(|proof| proof.view.retained)
+            .map(|entry| (entry.proof.view.retained, entry.proof.route))
     }
 
     pub(super) fn forget_changed_cost(
@@ -458,24 +549,50 @@ impl ForestDirectionalReceipt {
         eligible: bool,
         exact: Option<&CoveredShadowCasters>,
     ) {
-        let mut comparison = self
-            .comparison
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if comparison.as_ref().is_some_and(|proof| {
-            proof.route == inputs.route
-                && (!eligible
-                    || !proof.current(inputs)
-                    || exact.is_some_and(|covered| {
-                        proof
-                            .result
-                            .bindings
-                            .keys()
-                            .any(|main| covered.contains_key(main))
-                    }))
-        }) {
-            *comparison = None;
+        let Some(proof) = self.comparison_snapshot() else {
+            return;
+        };
+        if proof.route == inputs.route
+            && (!eligible
+                || !proof.current(inputs)
+                || exact.is_some_and(|covered| {
+                    proof
+                        .result
+                        .bindings
+                        .keys()
+                        .any(|main| covered.contains_key(main))
+                }))
+        {
+            self.replace_comparison(Some(&proof), None);
         }
+    }
+
+    fn comparison_snapshot(&self) -> Option<Arc<Compared>> {
+        self.comparison
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|entry| entry.proof.clone())
+    }
+
+    // Only the render stage that inspected this snapshot may withdraw it.
+    // The shared lock protects publication and loss commit, with no dependency walk.
+    fn replace_comparison(&self, expected: Option<&Arc<Compared>>, next: Option<Comparison>) {
+        let removed = {
+            let mut current = self
+                .comparison
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if expected.is_some_and(|expected| {
+                current
+                    .as_ref()
+                    .is_none_or(|entry| !Arc::ptr_eq(expected, &entry.proof))
+            }) {
+                return;
+            }
+            std::mem::replace(&mut *current, next)
+        };
+        drop(removed);
     }
 
     pub(super) fn retained_cost(
@@ -484,20 +601,13 @@ impl ForestDirectionalReceipt {
         route: CostRoute,
         selection: &ForestDirectionalSelection,
     ) -> Option<RetainedCost> {
-        let comparison = self
-            .comparison
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let proof = comparison.as_ref()?;
+        let proof = self.comparison_snapshot()?;
         (proof.route == route && proof.matches_selection(selection) && proof.current(inputs))
             .then(|| proof.result.clone())
     }
 
     pub(super) fn clear_comparison(&self) {
-        *self
-            .comparison
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.replace_comparison(None, None);
     }
 
     pub(super) fn remember_cost(
@@ -509,11 +619,8 @@ impl ForestDirectionalReceipt {
         cost: DrawCost,
         cohort: Option<usize>,
     ) {
-        *self
-            .comparison
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(Compared::new(inputs, route, selection, probe, cost, cohort));
+        let proof = Compared::new(inputs, route, selection, probe, cost, cohort);
+        self.replace_comparison(None, Some(Comparison::new(proof)));
     }
 }
 
@@ -554,11 +661,11 @@ mod tests {
             groups: Box::new([]),
             stock: Box::new([]),
             proxy: Box::new([]),
+            proxy_generation: AtomicU64::new(0),
             pipelines: Box::new([]),
             materials: Box::new([]),
             group_lods: MainEntityHashMap::default(),
             compact_error: None,
-            committed: false,
             result: RetainedCost {
                 cost: DrawCost::default(),
                 cohort: Some(0),
@@ -571,12 +678,12 @@ mod tests {
     #[test]
     fn only_the_committed_comparison_can_publish_a_loss_projection() {
         let receipt = ForestDirectionalReceipt::default();
-        *receipt.comparison.lock().unwrap() = Some(loss([1; 16]));
+        receipt.replace_comparison(None, Some(Comparison::new(loss([1; 16]))));
         assert_eq!(receipt.current_loss(), None);
         receipt.decline_unprofitable(6, 0);
         assert_eq!(receipt.current_loss(), Some((0, [1; 16])));
 
-        *receipt.comparison.lock().unwrap() = Some(loss([2; 16]));
+        receipt.replace_comparison(None, Some(Comparison::new(loss([2; 16]))));
         assert_eq!(receipt.current_loss(), None);
         receipt.decline_unprofitable(7, 0);
         assert_eq!(receipt.current_loss(), Some((0, [2; 16])));
@@ -584,5 +691,17 @@ mod tests {
         assert_eq!(receipt.current_loss(), Some((0, [2; 16])));
         receipt.refuse(8);
         assert_eq!(receipt.current_loss(), None);
+    }
+
+    #[test]
+    fn stale_validation_does_not_withdraw_new_comparison() {
+        let receipt = ForestDirectionalReceipt::default();
+        receipt.replace_comparison(None, Some(Comparison::new(loss([1; 16]))));
+        let previous = receipt.comparison_snapshot().unwrap();
+        assert!(receipt.comparison.try_lock().is_ok());
+        receipt.replace_comparison(None, Some(Comparison::new(loss([2; 16]))));
+        receipt.decline_unprofitable(7, 0);
+        receipt.replace_comparison(Some(&previous), None);
+        assert_eq!(receipt.current_loss(), Some((0, [2; 16])));
     }
 }

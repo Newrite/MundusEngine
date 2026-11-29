@@ -122,6 +122,20 @@ impl Selection {
         })
     }
 
+    pub(super) fn same_coverage(
+        &self,
+        views: &[DirectionalForestView],
+        regional: Option<&RegionalCanopies>,
+    ) -> bool {
+        self.views.len() == views.len()
+            && self.views.iter().zip(views).all(|(cached, &live)| {
+                let regional = active_region(regional, live);
+                cached.receiver.pass == live.pass
+                    && cached.regional == regional.is_some()
+                    && applied_regions(regional, live).eq(cached.covered.iter().copied())
+            })
+    }
+
     pub(super) fn current<'a>(
         &self,
         selection: &Directional,
@@ -138,14 +152,11 @@ impl Selection {
             && same_publication(input.windows.admitted, self.admitted.as_ref())
             && same_publication(input.windows.early, self.early.as_ref())
             && self.roots.iter().copied().eq(roots.map(root_scope))
-            && self.views.len() == views.len()
-            && self.views.iter().zip(views).all(|(cached, &live)| {
-                same_receiver(cached.receiver, live) && {
-                    let regional = active_region(input.regional, live);
-                    cached.regional == regional.is_some()
-                        && applied_regions(regional, live).eq(cached.covered.iter().copied())
-                }
-            })
+            && self
+                .views
+                .iter()
+                .zip(views)
+                .all(|(cached, &live)| same_receiver(cached.receiver, live))
             && selection.cuts.iter().all(|(&(pass, root), cut)| {
                 // Applied cuts can remain outside the current rolling window.
                 cut.receipt.frame().is_some()

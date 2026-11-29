@@ -4194,22 +4194,18 @@ fn view_shadow_pass<const IS_LATE: bool>(
         && world
             .get_resource::<ShadowDepthSeedOmissions>()
             .is_none_or(|plan| plan.view.view != view_light_entity);
-    let forest = world
-        .get_resource::<ForestDirectionalCuts>()
-        .and_then(|cuts| {
-            if !IS_LATE {
-                cuts.observe_draw_losses(
-                    world,
-                    view_light_entity,
-                    extracted_light_view.retained_view_entity,
-                    draw_forest,
-                    exact,
-                );
-            }
-            draw_forest
-                .then(|| cuts.prepare(world, view_light_entity, shadow_phase, exact))
-                .flatten()
-        });
+    let forest = (!IS_LATE)
+        .then(|| {
+            world.get_resource::<ForestDirectionalCuts>()?.prepare(
+                world,
+                view_light_entity,
+                extracted_light_view.retained_view_entity,
+                shadow_phase,
+                draw_forest,
+                exact,
+            )
+        })
+        .flatten();
     // Inspect phase membership only for the requested, actually selected physical pass.
     let fragment_sample = world
         .get_resource::<super::ShadowFragmentProbe>()

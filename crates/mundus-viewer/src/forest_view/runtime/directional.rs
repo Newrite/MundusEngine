@@ -104,17 +104,23 @@ impl Declined {
             receipt: cut.receipt.clone(),
             cohort,
         };
-        declined.current(view, input).then_some(declined)
+        declined.current(view, input, false).then_some(declined)
     }
 
-    fn current(&self, view: DirectionalForestView, input: &Inputs<'_>) -> bool {
+    fn current(
+        &self,
+        view: DirectionalForestView,
+        input: &Inputs<'_>,
+        same_coverage: bool,
+    ) -> bool {
         settled::same_receiver(self.view, view)
             && self.receipt.current_loss() == Some((self.cohort, view.clip_from_world))
             && self.scope.tier == super::tier_scope(input.tiers)
             && self.sources.iter().all(|(node, source)| {
-                !input
-                    .regional
-                    .is_some_and(|regions| regions.overlaps(view.pass, *node))
+                (same_coverage
+                    || !input
+                        .regional
+                        .is_some_and(|regions| regions.overlaps(view.pass, *node)))
                     && source.current(input.stream, input.tiers)
             })
     }
@@ -136,7 +142,7 @@ enum Member {
     Proxy(Arc<Group>),
 }
 
-struct Group {
+pub(super) struct Group {
     node: HlodNode,
     bounds: Bounds,
     source: SourceRoster,
@@ -187,6 +193,10 @@ impl Directional {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.forest.directional_selection").entered();
         let views: Vec<_> = views.into_iter().collect();
+        let same_coverage = self
+            .settled
+            .as_ref()
+            .is_some_and(|settled| settled.same_coverage(&views, input.regional));
         let previous_refusals = self.refused.len();
         self.refused.retain(|&(pass, node), refusal| {
             let Some(&view) = views.iter().find(|view| view.pass == pass) else {
@@ -195,7 +205,7 @@ impl Directional {
             match refusal {
                 Refusal::Binding(at) => frame.wrapping_sub(*at) < REFUSAL_RETRY_FRAMES,
                 Refusal::Unprofitable(declined) => {
-                    let current = declined.current(view, input);
+                    let current = declined.current(view, input, same_coverage);
                     if !current {
                         debug!(target: "mundus_forest_directional_admission", frame, ?pass, ?node,
                             receipt = ?Arc::as_ptr(&declined.receipt), "directional forest comparison invalidated");
@@ -215,7 +225,8 @@ impl Directional {
                     .any(|(&(pass, _), witness)| pass == view.pass && list.recovered(witness))
             })
         });
-        if !visibility_recovered
+        if same_coverage
+            && !visibility_recovered
             && !refusals_changed
             && let Some(settled) = &self.settled
             && settled.current(self, roots.clone(), &views, bands, policy, input)
@@ -586,15 +597,15 @@ impl Directional {
             .count()
     }
 
-    pub(super) fn rosters<'a>(
+    pub(super) fn roster_groups<'a>(
         &'a self,
         roots: &'a BTreeSet<HlodNode>,
-    ) -> impl Iterator<Item = &'a SourceRoster> + 'a {
+    ) -> impl Iterator<Item = &'a Arc<Group>> + Clone + 'a {
         self.cuts
             .iter()
             .chain(&self.incumbents)
             .filter(|((_, root), _)| roots.contains(root))
-            .flat_map(|(_, cut)| cut.groups.iter().map(|group| &group.source))
+            .flat_map(|(_, cut)| cut.groups.iter())
     }
 }
 
@@ -692,6 +703,10 @@ impl Cut {
 }
 
 impl Group {
+    pub(super) fn source(&self) -> &SourceRoster {
+        &self.source
+    }
+
     fn current(&self, input: &Inputs<'_>) -> bool {
         input.models.directional_prepared(self.node)
             && self.source_current(input)

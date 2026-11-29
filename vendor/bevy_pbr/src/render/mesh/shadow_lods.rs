@@ -365,7 +365,7 @@ pub(crate) struct ShadowLodTargets {
     pub(crate) generated_error: HashMap<AssetId<Mesh>, OpaqueCaster>,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct ShadowLodCostInput {
     pub(crate) mesh: Option<AssetId<Mesh>>,
     pub(crate) opaque: Option<AssetId<Mesh>>,

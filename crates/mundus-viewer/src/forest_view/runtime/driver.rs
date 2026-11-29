@@ -843,7 +843,9 @@ fn update(
             match owner.prepare_sources(
                 requested,
                 &driver.directional_source_slabs,
-                driver.directional.rosters(&driver.canonical_window.roots),
+                driver
+                    .directional
+                    .roster_groups(&driver.canonical_window.roots),
                 preferred_shadows,
                 &tiers,
                 &input.stream,

@@ -164,7 +164,7 @@ struct SettledSources {
     early: Option<ForestTierPublication>,
     incoming: Box<[(Weak<ForestFrontier<PreparedMember>>, bool)]>,
     directional: BTreeSet<HlodNode>,
-    retained_directional: BTreeSet<HlodNode>,
+    retained_directional: Box<[Weak<directional::Group>]>,
     shadow_leads: BTreeSet<HlodNode>,
 }
 
@@ -389,7 +389,7 @@ impl ForestRuntime {
         &mut self,
         incoming: impl IntoIterator<Item = (&'a Arc<ForestFrontier<PreparedMember>>, bool)>,
         directional: &BTreeSet<HlodNode>,
-        directional_rosters: impl IntoIterator<Item = &'a source::SourceRoster>,
+        directional_groups: impl Iterator<Item = &'a Arc<directional::Group>> + Clone,
         shadow_leads: BTreeSet<HlodNode>,
         tiers: &CurrentForestTiers<'_>,
         stream: &Stream,
@@ -397,13 +397,6 @@ impl ForestRuntime {
         phase: StreamingPhase,
     ) -> SourceProgress {
         let incoming: Vec<_> = incoming.into_iter().collect();
-        let mut retained_directional = BTreeMap::new();
-        for roster in directional_rosters {
-            if roster.matches_window(tiers) && roster.current(stream, tiers.request) {
-                self.source.share(roster);
-                roster.retain_slabs(&mut retained_directional);
-            }
-        }
         let can_prepare_packed = stream.can_prepare_packed_forest_stock(tiers.source);
         let publication = (tiers.editor_sequence.is_none()
             && (windows.admitted.is_some() || windows.early.is_some())
@@ -429,7 +422,8 @@ impl ForestRuntime {
             && settled
                 .retained_directional
                 .iter()
-                .eq(retained_directional.keys())
+                .map(Weak::as_ptr)
+                .eq(directional_groups.clone().map(Arc::as_ptr))
             && settled.shadow_leads == shadow_leads
             && settled.incoming.len() == incoming.len()
             && settled.incoming.iter().zip(&incoming).all(
@@ -441,6 +435,15 @@ impl ForestRuntime {
             return SourceProgress::Complete;
         }
         self.settled_sources = None;
+
+        let mut retained_directional = BTreeMap::new();
+        for group in directional_groups.clone() {
+            let roster = group.source();
+            if roster.matches_window(tiers) && roster.current(stream, tiers.request) {
+                self.source.share(roster);
+                roster.retain_slabs(&mut retained_directional);
+            }
+        }
 
         let mut preferred = BTreeSet::new();
         let mut packed = BTreeSet::new();
@@ -492,7 +495,7 @@ impl ForestRuntime {
                     .map(|(frontier, allow)| (Arc::downgrade(frontier), allow))
                     .collect(),
                 directional: directional.clone(),
-                retained_directional: retained_directional.into_keys().collect(),
+                retained_directional: directional_groups.map(Arc::downgrade).collect(),
                 shadow_leads,
             });
         }
