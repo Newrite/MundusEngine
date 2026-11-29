@@ -357,6 +357,7 @@ fn install_probe(
     initial_origin: Option<Instant>,
 ) {
     let scoped = witness.is_some();
+    let diagnostic = path.is_some();
     app.insert_resource(StartupCoverage {
         path,
         report: Report::default(),
@@ -382,7 +383,7 @@ fn install_probe(
                 .before(crate::route::record_terrain_flight)
                 .run_if(pending),
         );
-    } else {
+    } else if diagnostic {
         app.add_systems(
             Update,
             sample
@@ -390,6 +391,9 @@ fn install_probe(
                 .before(crate::route::record_terrain_flight)
                 .run_if(pending),
         );
+    } else {
+        // Forest color and C3 select their actual targets in PostUpdate.
+        app.add_systems(Last, sample.run_if(pending));
     }
     let render = app.sub_app_mut(RenderApp);
     render
@@ -422,7 +426,7 @@ fn install_probe(
     clippy::too_many_arguments,
     reason = "Startup readiness joins the streaming owners at the held main view"
 )]
-fn sample(
+pub(crate) fn sample(
     mut probe: ResMut<StartupCoverage>,
     pilot: Res<Pilot>,
     stream: Res<Stream>,

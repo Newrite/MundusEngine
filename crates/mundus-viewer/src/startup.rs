@@ -213,7 +213,12 @@ pub(crate) fn install(app: &mut App, timeline: Timeline) {
                 .chain()
                 .before(begin_publication_frame),
         )
-        .add_systems(PostUpdate, request_present.run_if(initial_loading));
+        .add_systems(
+            Last,
+            request_present
+                .after(crate::startup_coverage::sample)
+                .run_if(initial_loading),
+        );
 }
 
 fn initial_loading(phase: Res<StreamingPhase>) -> bool {
