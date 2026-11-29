@@ -1102,6 +1102,20 @@ impl MeshStream {
             .filter_map(|(&slot, d)| d.main.map(|_| slot))
     }
 
+    pub(crate) fn startup_main_residency(&self) -> (usize, usize) {
+        self.demand
+            .iter()
+            .fold((0, 0), |(ready, total), (&slot, demand)| {
+                let Some(required) = demand.main else {
+                    return (ready, total);
+                };
+                let resident = self
+                    .active(slot)
+                    .is_some_and(|mesh| mesh.allocation.tier.level <= required);
+                (ready + usize::from(resident), total + 1)
+            })
+    }
+
     pub fn flush(&mut self) -> io::Result<()> {
         if let Some(trace) = &mut self.trace {
             trace.out.flush()?;

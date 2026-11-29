@@ -79,7 +79,7 @@ use super::{
     PreparedCut, PreparedMember, SourceProgress, SubmittedCut,
     canonical::CanonicalSlabs,
     directional, grazing, mirror,
-    models::{GeometryGate, ModelProbe, Models},
+    models::{GeometryGate, ModelProbe, Models, color_model_outside},
     promotion::{ExtractedPreview, Preview},
     source::RegionalStockDelta,
 };
@@ -911,6 +911,7 @@ fn update(
     let mut directional_leads = Vec::new();
     let mut shadow_roots = BTreeSet::new();
     let mut directional_requests = 0;
+    let mut outside_color_requests = [0; 2];
     let mut main_evaluated = false;
     let mut startup_targets = StartupRegionalTargets::default();
     with_window(
@@ -1017,6 +1018,22 @@ fn update(
                     &mut commands,
                     driver.trace_frames,
                 );
+                if has_game_window && phase.is_initial_loading() {
+                    // Resolve each eye's eligibility before sharing model demand with
+                    // other eyes and cascades. The complete cut still owns its routing.
+                    demand[index].retain(|&(_, node)| {
+                        let footprint = || {
+                            eye.roots
+                                .get(&stable_root(node))
+                                .and_then(|root| root.canonical.as_ref())
+                                .and_then(|root| root.footprint.as_ref())
+                                .and_then(|footprint| footprint.bounds(node))
+                        };
+                        let outside = color_model_outside(&tiers, node, footprint, &view.frustum);
+                        outside_color_requests[index] += usize::from(outside);
+                        !outside
+                    });
+                }
                 if owner.startup_required && index == 0 {
                     startup_targets = selected_startup_regional_targets(
                         eye,
@@ -1313,6 +1330,10 @@ fn update(
         [demand[0].len(), demand[1].len(), directional_requests],
         requested_nodes,
     );
+    if frame.is_multiple_of(60) && outside_color_requests != [0; 2] {
+        debug!(target: super::models::LIFECYCLE, event = "outside_color_demand", frame,
+            main = outside_color_requests[0], mirror = outside_color_requests[1], directional_requests);
+    }
     if let Some(progress) = shadow_progress.as_deref_mut() {
         if let Some(node) = staged.waiting_texture {
             progress.texture_work(node);

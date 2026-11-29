@@ -11,7 +11,7 @@ mod native;
 
 use bevy::{
     prelude::*,
-    render::view::window::{WindowPresentPlugin, WindowPresentRequest},
+    render::view::window::{WindowPresentDraws, WindowPresentPlugin, WindowPresentRequest},
     window::PrimaryWindow,
 };
 
@@ -172,7 +172,7 @@ pub(crate) fn host_budget(settings: crate::memory::Settings) -> u64 {
 pub(crate) struct InitialLoad {
     timeline: Timeline,
     present: Option<PendingPresent>,
-    approved_generation: Option<u64>,
+    candidate_generation: Option<u64>,
     next_token: u64,
 }
 
@@ -183,14 +183,33 @@ struct PendingPresent {
     window_title: String,
 }
 
+pub(crate) struct PresentCandidate {
+    camera: Entity,
+    pub(crate) generation: u64,
+    request: WindowPresentRequest,
+    timeline: Timeline,
+}
+
+impl PresentCandidate {
+    pub(crate) fn approve(&self, frame: u32, draws: &mut WindowPresentDraws) -> bool {
+        draws.approve(self.camera, frame, &self.request);
+        if self.timeline.stage() != Stage::InitialStreaming {
+            return false;
+        }
+        self.timeline.enter(Stage::FirstWorldFrame);
+        true
+    }
+}
+
 impl InitialLoad {
-    pub(crate) fn render_approval(&self) -> Option<(Entity, u64, WindowPresentRequest)> {
+    pub(crate) fn present_candidate(&self) -> Option<PresentCandidate> {
         let pending = self.present.as_ref()?;
-        Some((
-            pending.camera,
-            self.approved_generation?,
-            pending.request.clone(),
-        ))
+        Some(PresentCandidate {
+            camera: pending.camera,
+            generation: self.candidate_generation?,
+            request: pending.request.clone(),
+            timeline: self.timeline.clone(),
+        })
     }
 }
 
@@ -200,7 +219,7 @@ pub(crate) fn install(app: &mut App, timeline: Timeline) {
         .insert_resource(InitialLoad {
             timeline,
             present: None,
-            approved_generation: None,
+            candidate_generation: None,
             next_token: 1,
         })
         .add_plugins(WindowPresentPlugin)
@@ -241,7 +260,7 @@ fn request_present(
     mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
 ) {
     let (Ok(camera), Ok((window, mut window_state))) = (main.single(), windows.single_mut()) else {
-        load.approved_generation = None;
+        load.candidate_generation = None;
         return;
     };
     if load
@@ -267,10 +286,7 @@ fn request_present(
             window_title: title,
         });
     }
-    load.approved_generation = coverage.target_generation();
-    if load.approved_generation.is_some() && load.timeline.stage() == Stage::InitialStreaming {
-        load.timeline.enter(Stage::FirstWorldFrame);
-    }
+    load.candidate_generation = coverage.present_candidate_generation();
 }
 
 fn consume_present(

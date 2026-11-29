@@ -42,6 +42,7 @@ use serde::Serialize;
 type MaterialId = AssetId<StandardMaterial>;
 type MaterialSlot = (MaterialId, TextureFormat);
 type StaticGroup = (Entity, Option<AssetId<Mesh>>, u32);
+const READINESS_TRACE: &str = "mundus_startup_readiness";
 
 #[derive(Clone, PartialEq)]
 struct Binding {
@@ -136,6 +137,17 @@ struct Acknowledgement {
     witness_ready: bool,
 }
 
+impl Acknowledgement {
+    fn proves(&self, query: &Request) -> bool {
+        self.generation == query.generation
+            && self.groups == query.groups.len()
+            && self.color_lods.confirmed() == query.color_lods.len()
+            && query.bindings.iter().all(|binding| {
+                self.materials.get(&binding.slot) == Some(&(binding.image, binding.gpu))
+            })
+    }
+}
+
 #[derive(Clone, Default, Serialize)]
 struct TextureSlot {
     id: String,
@@ -153,17 +165,23 @@ struct TextureSlot {
 }
 
 impl TextureSlot {
+    fn cpu_bound(&self) -> bool {
+        self.resident_mip.is_some() && self.bindings != 0 && self.cpu_confirmed == self.bindings
+    }
+
     fn textured(&self) -> bool {
-        self.resident_mip.is_some()
-            && self.bindings != 0
-            && self.cpu_confirmed == self.bindings
-            && self.render_confirmed == self.bindings
+        self.cpu_bound() && self.render_confirmed == self.bindings
+    }
+
+    fn cpu_ready(&self) -> bool {
+        self.cpu_bound()
+            && self
+                .resident_mip
+                .is_some_and(|mip| mip <= self.required_mip)
     }
 
     fn ready(&self) -> bool {
-        self.resident_mip
-            .is_some_and(|mip| mip <= self.required_mip)
-            && self.textured()
+        self.cpu_ready() && self.render_confirmed == self.bindings
     }
 }
 
@@ -228,9 +246,14 @@ pub(crate) struct StartupCoverage {
     initial_origin: Option<Instant>,
     last_status: Option<Instant>,
     reported_geometry: bool,
+    present_candidate: Option<u64>,
 }
 
 impl StartupCoverage {
+    pub(crate) fn present_candidate_generation(&self) -> Option<u64> {
+        self.present_candidate
+    }
+
     pub(crate) fn is_diagnostic(&self) -> bool {
         self.path.is_some()
     }
@@ -370,6 +393,7 @@ fn install_probe(
         initial_origin,
         last_status: None,
         reported_geometry: false,
+        present_candidate: None,
     });
     let pending = |p: Res<StartupCoverage>,
                    phase: Option<Res<crate::frame_budget::StreamingPhase>>| {
@@ -444,11 +468,64 @@ pub(crate) fn sample(
     canopies: Option<Res<crate::forest_tier_startup::regional::RegionalCanopies>>,
     mut exit: MessageWriter<AppExit>,
 ) {
+    let trace = bevy::log::tracing::enabled!(target: READINESS_TRACE, bevy::log::Level::DEBUG)
+        .then(Instant::now);
     let space = &pilot.space;
     let evaluated = projected.evaluated_for(&stream, space);
     let terrain = terrain.revealed_coverage(space, Vec3::from_array(pilot.pose.translation));
     let eye = camera.single().ok();
     let camera = eye.map(|(_, render)| render.id());
+    let color_pages_published = evaluated && stream.startup_color_pages_published(space);
+    let forest_ready = eye.is_some_and(|(camera, _)| {
+        let room = stream.ready_forest_room(space, camera);
+        forest
+            .as_ref()
+            .is_none_or(|forest| room.is_some_and(|room| forest.startup_ready(camera, room)))
+            && canopies.as_ref().is_none_or(|canopies| {
+                room.is_some_and(|room| canopies.startup_ready(room, camera))
+            })
+    });
+    probe.present_candidate = None;
+    if let Some(origin) = probe.initial_origin {
+        // The full physical draw and binding proof cannot succeed until these
+        // resident inputs exist. Keep it off the acquisition path until then.
+        let (mesh_ready, mesh_total) = meshes.startup_main_residency();
+        let (texture_ready, texture_total) =
+            textures
+                .startup_main_targets()
+                .fold((0, 0), |(ready, total), target| {
+                    let resident = target
+                        .allocation
+                        .is_some_and(|(mip, _, _)| mip <= target.required);
+                    (ready + usize::from(resident), total + 1)
+                });
+        if !(color_pages_published
+            && terrain.ready
+            && stream.ready(space)
+            && forest_ready
+            && mesh_ready == mesh_total
+            && texture_ready == texture_total)
+        {
+            probe.query = None;
+            probe.ack = None;
+            probe.report.current = None;
+            let now = Instant::now();
+            if probe
+                .last_status
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
+            {
+                eprintln!(
+                    "mundus_startup event=initial_residency frame={} elapsed_us={} placement_ready={color_pages_published} terrain_ready={} room_ready={} forest_ready={forest_ready} resident_meshes={mesh_ready}/{mesh_total} resident_texture_mips={texture_ready}/{texture_total}",
+                    frame.0,
+                    now.duration_since(origin).as_micros(),
+                    terrain.ready,
+                    stream.ready(space)
+                );
+                probe.last_status = Some(now);
+            }
+            return;
+        }
+    }
     let mut color_lods = Vec::new();
     let meshes = stream.startup_mesh_coverage(space, &meshes, &physical_meshes, &mut color_lods);
     let mut by_slot = BTreeMap::<_, Vec<MaterialSlot>>::new();
@@ -518,12 +595,10 @@ pub(crate) fn sample(
                 a.id == b.id && a.required_mip == b.required_mip && a.bindings == b.bindings
             })
     });
-    if !(same_sample
-        && same_groups
-        && previous.is_some_and(|p| {
-            p.bindings == bindings && p.camera == camera && p.color_lods == color_lods
-        }))
-    {
+    let same_bindings = previous.is_some_and(|p| p.bindings == bindings);
+    let same_eye = previous.is_some_and(|p| p.camera == camera);
+    let same_colors = previous.is_some_and(|p| p.color_lods == color_lods);
+    if !(same_sample && same_groups && same_bindings && same_eye && same_colors) {
         let generation = previous.map_or(1, |p| p.generation + 1);
         let groups = if same_groups {
             Arc::clone(&previous.unwrap().groups)
@@ -581,16 +656,13 @@ pub(crate) fn sample(
     let color_lods_required = query.color_lods.len();
     let color_lods = ack.map_or_else(StaticColorCoverage::default, |a| a.color_lods);
     let color_lods_confirmed = color_lods.confirmed();
-    let color_pages_published = evaluated && stream.startup_color_pages_published(space);
-    let forest_ready = eye.is_some_and(|(camera, _)| {
-        let room = stream.ready_forest_room(space, camera);
-        forest
-            .as_ref()
-            .is_none_or(|forest| room.is_some_and(|room| forest.startup_ready(camera, room)))
-            && canopies.as_ref().is_none_or(|canopies| {
-                room.is_some_and(|room| canopies.startup_ready(room, camera))
-            })
-    });
+    let present_candidate = (probe.initial_origin.is_some()
+        && color_pages_published
+        && terrain.ready
+        && meshes.ready
+        && forest_ready
+        && slots.iter().all(TextureSlot::cpu_ready))
+    .then_some(query.generation);
     let geometry_ready = color_pages_published
         && terrain.ready
         && meshes
@@ -646,6 +718,14 @@ pub(crate) fn sample(
         color_detail_pending: color_lods.detail_pending,
         reason,
     };
+    if let Some(start) = trace {
+        debug!(target: READINESS_TRACE, phase = "sample", frame = frame.0,
+            generation = sample.generation, ack_generation = probe.ack.as_ref().map_or(0, |a| a.generation),
+            same_sample, same_groups, same_bindings, same_eye, same_colors,
+            reason, meshes_ready = sample.meshes.ready, textures_confirmed,
+            textures_required = sample.textures_required, color_lods_required,
+            elapsed_us = start.elapsed().as_micros() as u64);
+    }
     if let Some(origin) = probe.initial_origin {
         let now = Instant::now();
         let elapsed_us = now.duration_since(origin).as_micros();
@@ -679,6 +759,7 @@ pub(crate) fn sample(
         }
     }
     probe.report.current = Some(sample);
+    probe.present_candidate = present_candidate;
 
     let Some(route) = route.filter(|_| probe.path.is_some()) else {
         return;
@@ -709,11 +790,7 @@ struct RenderProof {
     ack: Option<Acknowledgement>,
     finished: bool,
     shot: Option<Arc<ShotTicket>>,
-    startup: Option<(
-        Entity,
-        u64,
-        bevy::render::view::window::WindowPresentRequest,
-    )>,
+    startup: Option<crate::startup::PresentCandidate>,
 }
 
 fn transfer(mut main: ResMut<MainWorld>, mut proof: ResMut<RenderProof>) {
@@ -725,7 +802,7 @@ fn transfer(mut main: ResMut<MainWorld>, mut proof: ResMut<RenderProof>) {
         .is_some_and(|phase| !phase.is_initial_loading());
     proof.startup = main
         .get_resource::<crate::startup::InitialLoad>()
-        .and_then(crate::startup::InitialLoad::render_approval);
+        .and_then(crate::startup::InitialLoad::present_candidate);
     let mut probe = main.resource_mut::<StartupCoverage>();
     probe.ack = proof.ack.take();
     proof.query = probe.query.clone();
@@ -742,7 +819,7 @@ fn observe_extracted(
     mut proof: ResMut<RenderProof>,
     extracted: Res<ExtractedAssets<MeshMaterial3d<StandardMaterial>>>,
 ) {
-    if proof.query.is_none() {
+    if proof.finished {
         return;
     }
     for role in [
@@ -767,26 +844,21 @@ fn observe_extracted(
 fn confirm(world: &mut World) {
     world.resource_scope(|world, mut proof: Mut<RenderProof>| {
         confirm_request(world, &mut proof);
-        let Some((camera, generation, receipt)) = &proof.startup else {
+        let Some(candidate) = &proof.startup else {
             return;
         };
         let Some((query, ack)) = proof.query.as_ref().zip(proof.ack.as_ref()) else {
             return;
         };
-        if query.generation != *generation
-            || ack.generation != *generation
-            || ack.groups != query.groups.len()
-            || ack.color_lods.confirmed() != query.color_lods.len()
-            || !query.bindings.iter().all(|binding| {
-                ack.materials.get(&binding.slot) == Some(&(binding.image, binding.gpu))
-            })
-        {
+        if query.generation != candidate.generation || !ack.proves(query) {
             return;
         }
         if let Some(mut draws) =
             world.get_resource_mut::<bevy::render::view::window::WindowPresentDraws>()
+            && candidate.approve(ack.render_frame, &mut draws)
         {
-            draws.approve(*camera, ack.render_frame, receipt);
+            eprintln!("mundus_startup event=initial_render_ready render_frame={} generation={} bindings={} groups={} color_lods={}",
+                ack.render_frame, ack.generation, query.bindings.len(), ack.groups, ack.color_lods.confirmed());
         }
     });
 }
@@ -795,6 +867,8 @@ fn confirm_request(world: &World, proof: &mut RenderProof) {
     let Some(q) = &proof.query else {
         return;
     };
+    let trace = bevy::log::tracing::enabled!(target: READINESS_TRACE, bevy::log::Level::DEBUG)
+        .then(Instant::now);
     let prepared = world.resource::<ErasedRenderAssets<PreparedMaterial>>();
     let images = world.resource::<RenderAssets<GpuImage>>();
     let buffers = world.get_resource::<StaticMeshInstanceBuffers>();
@@ -827,6 +901,19 @@ fn confirm_request(world: &World, proof: &mut RenderProof) {
         .map_or_else(StaticColorCoverage::default, |camera| {
             static_color_lods_confirmed(world, camera, &q.color_lods)
         });
+    if let Some(start) = trace {
+        let bindings_confirmed = q
+            .bindings
+            .iter()
+            .filter(|binding| materials.get(&binding.slot) == Some(&(binding.image, binding.gpu)))
+            .count();
+        debug!(target: READINESS_TRACE, phase = "render", frame, generation = q.generation,
+            bindings_confirmed, bindings_required = q.bindings.len(),
+            groups_confirmed = groups, groups_required = q.groups.len(),
+            color_prepared = color_lods.prepared, color_outside = color_lods.outside_scope,
+            color_detail_pending = color_lods.detail_pending, color_required = q.color_lods.len(),
+            elapsed_us = start.elapsed().as_micros() as u64);
+    }
     if let Some(shot) = &proof.shot {
         let ready = groups == q.groups.len()
             && color_lods.confirmed() == q.color_lods.len()
@@ -862,6 +949,7 @@ mod tests {
         slot.bindings = 2;
         slot.cpu_confirmed = 2;
         slot.render_confirmed = 1;
+        assert!(slot.cpu_ready());
         assert!(!slot.ready());
         slot.render_confirmed = 2;
         assert!(slot.ready());
@@ -869,6 +957,54 @@ mod tests {
         assert!(!slot.ready());
         slot.resident_mip = None;
         assert!(!slot.ready());
+    }
+
+    #[test]
+    fn presentation_requires_the_exact_current_render_proof() {
+        let mut world = World::new();
+        let owner = world.spawn_empty().id();
+        let binding = Binding {
+            slot: (AssetId::default(), TextureFormat::BaseColorSrgb),
+            image: AssetId::default(),
+            gpu: TextureId::new(),
+        };
+        let request = Request {
+            generation: 2,
+            bindings: vec![binding.clone()],
+            groups: Arc::from([(owner, None, 1)]),
+            camera: Some(owner),
+            color_lods: vec![StaticColorRequirement {
+                owner,
+                selection: None,
+                detail_ready: true,
+            }],
+            witness: None,
+        };
+        let mut proof = Acknowledgement {
+            generation: 1,
+            render_frame: 5,
+            materials: HashMap::from([(binding.slot, (binding.image, binding.gpu))]),
+            group_query: Arc::clone(&request.groups),
+            groups: 1,
+            color_lods: StaticColorCoverage {
+                prepared: 1,
+                ..default()
+            },
+            witness_ready: false,
+        };
+        assert!(!proof.proves(&request));
+        proof.generation = 2;
+        assert!(proof.proves(&request));
+        proof.color_lods.prepared = 0;
+        assert!(!proof.proves(&request));
+        proof.color_lods.prepared = 1;
+        proof.groups = 0;
+        assert!(!proof.proves(&request));
+        proof.groups = 1;
+        proof
+            .materials
+            .insert(binding.slot, (binding.image, TextureId::new()));
+        assert!(!proof.proves(&request));
     }
 
     #[test]

@@ -13,3 +13,8 @@ color check joins the selected geometry and material against the active
 G-buffer run and requires the requested authored material detail. Outside
 that scope, the stock owner can serve its other consumers without upgrading
 the held eye's color choice.
+
+Game startup waits for the resident prerequisites before building the physical
+draw and material proof. The renderer checks the current extracted requirements
+after its binding and G-buffer preparation and approves the primary output for
+that render frame. Diagnostic readbacks retain their generation acknowledgement.

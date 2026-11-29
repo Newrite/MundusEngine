@@ -8,10 +8,20 @@ use std::{
     },
 };
 
-use bevy::{camera::visibility::RenderLayers, prelude::*, render::renderer::RenderDevice};
-use mundus_world::hlod::{
-    HlodLevel, HlodNode,
-    node_packet::tier::{NodeTierBinding, NodeTierPlan},
+use bevy::{
+    camera::{
+        primitives::{Aabb, Frustum},
+        visibility::RenderLayers,
+    },
+    prelude::*,
+    render::renderer::RenderDevice,
+};
+use mundus_world::{
+    Bounds,
+    hlod::{
+        HlodLevel, HlodNode,
+        node_packet::tier::{NodeTierBinding, NodeTierPlan},
+    },
 };
 
 use crate::{
@@ -73,6 +83,88 @@ struct Node {
     by_eye: BTreeMap<Entity, ColorModels>,
     ready: Arc<ModelReadiness>,
     prepared_before_activation: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColorModelVisibility {
+    Outside,
+    Grazing,
+    Inside,
+}
+
+fn color_model_visibility(
+    bounds: Bounds,
+    draw_bounds: impl IntoIterator<Item = Bounds>,
+    frustum: &Frustum,
+) -> ColorModelVisibility {
+    use ColorModelVisibility::*;
+    let aabb = |bounds: Bounds| {
+        Aabb::from_min_max(Vec3::from_array(bounds.min), Vec3::from_array(bounds.max))
+    };
+    let group = aabb(bounds);
+    if frustum.contains_aabb_identity(&group) {
+        return Inside;
+    }
+    if !frustum.intersects_obb_identity(&group) {
+        return Outside;
+    }
+    let mut grazing = false;
+    let mut visible = false;
+    for bounds in draw_bounds {
+        let bounds = aabb(bounds);
+        let inside = frustum.contains_aabb_identity(&bounds);
+        grazing |= !inside;
+        visible |= inside || frustum.intersects_obb_identity(&bounds);
+        if grazing && visible {
+            return Grazing;
+        }
+    }
+    if visible { Inside } else { Outside }
+}
+
+/// Prove that a color eye cannot use this candidate before preparing its bindings.
+pub(super) fn color_model_outside(
+    tiers: &CurrentForestTiers<'_>,
+    node: HlodNode,
+    footprint: impl FnOnce() -> Option<Bounds>,
+    frustum: &Frustum,
+) -> bool {
+    if node.level() != HlodLevel::Cell128 {
+        let Some(plan) = tiers
+            .plans
+            .get(&node)
+            .filter(|plan| plan.request() == tiers.request)
+        else {
+            return false;
+        };
+        return plan.bounds().is_some_and(|bounds| {
+            color_model_visibility(bounds, plan.draws().iter().map(|draw| draw.bounds), frustum)
+                == ColorModelVisibility::Outside
+        });
+    }
+    let Some((bounds, parent)) = footprint().zip(node.parent()) else {
+        return false;
+    };
+    let Some(slab) = tiers.slabs.get(&parent) else {
+        return false;
+    };
+    let packet = slab.packet();
+    if packet.parent() != parent || !packet.matches_request(tiers.request) {
+        return false;
+    }
+    let Some(ordinal) = packet
+        .children()
+        .iter()
+        .position(|child| child.node == node)
+    else {
+        return false;
+    };
+    // The authenticated leaf footprint and layout enclose the same occupied spans.
+    let draws = packet
+        .buckets()
+        .iter()
+        .filter_map(|bucket| bucket.children[ordinal].bounds);
+    color_model_visibility(bounds, draws, frustum) == ColorModelVisibility::Outside
 }
 
 struct ColorModels {
@@ -182,12 +274,7 @@ impl Node {
         }));
     }
 
-    fn gate(
-        &self,
-        basis: &CanonicalSlabs,
-        frustum: &bevy::camera::primitives::Frustum,
-        allow_grazing: bool,
-    ) -> GeometryGate {
+    fn gate(&self, basis: &CanonicalSlabs, frustum: &Frustum, allow_grazing: bool) -> GeometryGate {
         use GeometryGate::*;
         if !self.basis.same_basis(basis)
             && !self
@@ -200,32 +287,16 @@ impl Node {
         let Some(bounds) = self.layout.bounds else {
             return Empty;
         };
-        let aabb = bevy::camera::primitives::Aabb::from_min_max(
-            Vec3::from_array(bounds.min),
-            Vec3::from_array(bounds.max),
-        );
-        let mut grazing = false;
-        if !frustum.contains_aabb_identity(&aabb) {
-            if !frustum.intersects_obb_identity(&aabb) {
-                return Outside;
-            }
-            let mut visible = false;
-            for draw in self.layout.draws.values() {
-                let bounds = bevy::camera::primitives::Aabb::from_min_max(
-                    Vec3::from_array(draw.bounds.min),
-                    Vec3::from_array(draw.bounds.max),
-                );
-                let inside = frustum.contains_aabb_identity(&bounds);
-                grazing |= !inside;
-                visible = visible || inside || frustum.intersects_obb_identity(&bounds);
-            }
-            if !visible {
-                return Outside;
-            }
-            if grazing && !allow_grazing {
-                return Grazing;
-            }
-        }
+        let grazing = match color_model_visibility(
+            bounds,
+            self.layout.draws.values().map(|draw| draw.bounds),
+            frustum,
+        ) {
+            ColorModelVisibility::Outside => return Outside,
+            ColorModelVisibility::Grazing if !allow_grazing => return Grazing,
+            ColorModelVisibility::Grazing => true,
+            ColorModelVisibility::Inside => false,
+        };
         if self.buffers.len() != self.layout.draws.len() {
             return Allocations {
                 ready: self.buffers.len(),
@@ -371,7 +442,10 @@ impl Models {
                 node.gate(basis, frustum, allow_grazing)
             })
     }
-    #[expect(clippy::too_many_arguments, reason = "resolve against existing resource owners")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "resolve against existing resource owners"
+    )]
     pub(super) fn resolve(
         &mut self,
         order: impl IntoIterator<Item = (HlodNode, Arc<CanonicalSlabs>)>,
@@ -1053,7 +1127,33 @@ fn current_plan<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::ModelReadiness;
+    use super::*;
+    use bevy::shape::ViewFrustum;
+
+    #[test]
+    fn color_visibility_checks_individual_draws_inside_an_intersecting_group() {
+        let frustum = Frustum(ViewFrustum::from_clip_from_world(&Mat4::IDENTITY));
+        let bounds = |left, right| Bounds {
+            min: [left, -0.1, 0.25],
+            max: [right, 0.1, 0.5],
+        };
+        let group = bounds(-3.0, 3.0);
+        let left = bounds(-3.0, -2.0);
+        let right = bounds(2.0, 3.0);
+        assert_eq!(
+            color_model_visibility(group, [left, right], &frustum),
+            ColorModelVisibility::Outside,
+        );
+        assert_eq!(
+            color_model_visibility(group, [left, bounds(0.9, 1.1), right], &frustum),
+            ColorModelVisibility::Grazing,
+        );
+        let visible = bounds(-0.1, 0.1);
+        assert_eq!(
+            color_model_visibility(visible, [visible], &frustum),
+            ColorModelVisibility::Inside,
+        );
+    }
 
     #[test]
     fn unobserved_preparation_differs_from_checked_unavailability() {
