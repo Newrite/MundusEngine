@@ -444,6 +444,19 @@ impl Stream {
             .is_some()
     }
 
+    pub(crate) fn forest_page_outside_main_color(
+        &self,
+        room: Entity,
+        source: &Arc<PlacementPages>,
+        authority: [u8; 32],
+        request: HlodRequest,
+        page: PlacementPageId,
+    ) -> bool {
+        self.forest_coverage_pages(room, source, authority, request)
+            .and_then(|pages| pages.page_needed_for_main_color(page))
+            == Some(false)
+    }
+
     fn forest_coverage_pages(
         &self,
         root: Entity,

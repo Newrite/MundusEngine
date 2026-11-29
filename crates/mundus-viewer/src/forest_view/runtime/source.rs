@@ -14,10 +14,14 @@ use bevy::{
 };
 use mundus_world::{
     PlacementPageId,
-    hlod::{HlodLevel, HlodNode, HlodRequest, node_packet::tier::NodeTierSlab},
+    hlod::{
+        HlodLevel, HlodNode, HlodRequest,
+        node_packet::tier::{NodeTierPlan, NodeTierSlab, NodeTierSlabReceipt},
+    },
 };
 
 use crate::{
+    forest_spatial::ForestTierScope,
     forest_tier_startup::CurrentForestTiers,
     frame_budget::{FrameBudget, StreamingPhase},
     stream::{
@@ -196,7 +200,14 @@ pub(super) struct SourceProofs {
     building: [Option<SourceBuild>; 2],
     revision: u64,
     prefer_packed: bool,
+    startup_waiting_pages: BTreeMap<(HlodNode, bool), StartupWaitingPage>,
     trace: Option<Mutex<BTreeMap<HlodNode, SourceGate>>>,
+}
+
+struct StartupWaitingPage {
+    scope: ForestTierScope,
+    slab: NodeTierSlabReceipt,
+    page: PlacementPageId,
 }
 
 struct SourceBuild {
@@ -301,6 +312,32 @@ impl SourceProofs {
         self.revision
     }
 
+    pub(super) fn startup_outside_page(
+        &self,
+        plan: &NodeTierPlan,
+        tiers: &CurrentForestTiers<'_>,
+        stream: &Stream,
+        packed: bool,
+    ) -> Option<PlacementPageId> {
+        let scope = super::tier_scope(tiers);
+        plan.slabs().iter().find_map(|slab| {
+            let node = HlodNode::new(HlodLevel::Cell256, slab.cell).ok()?;
+            let waiting = self.startup_waiting_pages.get(&(node, packed))?;
+            if waiting.scope != scope || waiting.slab != *slab {
+                return None;
+            }
+            stream
+                .forest_page_outside_main_color(
+                    tiers.room,
+                    tiers.source,
+                    tiers.authority,
+                    tiers.request,
+                    waiting.page,
+                )
+                .then_some(waiting.page)
+        })
+    }
+
     /// Advance all consumers under the same allowance. A published shard is
     /// indivisible, so its existing row grant still bounds one overrun.
     pub(super) fn advance(
@@ -333,6 +370,21 @@ impl SourceProofs {
                     .or_else(|| installed.get(node))
                     .is_some_and(|current| current.receipt() == old.receipt())
         };
+        let loading = phase.is_initial_loading();
+        self.startup_waiting_pages
+            .retain(|(node, packed), waiting| {
+                loading
+                    && waiting.scope == super::tier_scope(tiers)
+                    && (if *packed {
+                        wanted(node)
+                    } else {
+                        preferred.contains(node)
+                    })
+                    && tiers
+                        .slabs
+                        .get(node)
+                        .is_some_and(|slab| slab.receipt() == &waiting.slab)
+            });
         let previous_proofs = (self.ready.len(), self.packed.len());
         self.ready.retain(|node, proof| {
             matches(node, &proof.slab) && proof.current(stream, tiers.request)
@@ -361,10 +413,13 @@ impl SourceProofs {
         let mut budget = FrameBudget::new(phase.allowance(SOURCE_PROOF_BUDGET), Instant::now);
         let mut strict_progress = None;
         let mut packed_waiting = false;
-        let loading = phase.is_initial_loading();
         let prefer_packed = self.prefer_packed;
         self.prefer_packed = !prefer_packed;
-        let max_steps = if loading { usize::MAX } else { MAX_SOURCE_STEPS };
+        let max_steps = if loading {
+            usize::MAX
+        } else {
+            MAX_SOURCE_STEPS
+        };
         for _ in 0..max_steps {
             let Some((is_packed, progress)) = budget.run(|| {
                 let strict_node = || {
@@ -392,9 +447,9 @@ impl SourceProofs {
                     (strict_progress.is_none()
                         || (loading
                             && !matches!(strict_progress, Some(SourceProgress::PagePending(..)))))
-                        .then(strict_node)
-                        .flatten()
-                        .map(|node| (node, false))
+                    .then(strict_node)
+                    .flatten()
+                    .map(|node| (node, false))
                 };
                 let packed_job = || {
                     (!packed_waiting)
@@ -431,6 +486,23 @@ impl SourceProofs {
                     }
                     progress => progress,
                 };
+                if loading {
+                    let key = (node, is_packed);
+                    if let SourceProgress::PagePending(_, page) = &progress
+                        && let Some(slab) = tiers.slabs.get(&node)
+                    {
+                        self.startup_waiting_pages.insert(
+                            key,
+                            StartupWaitingPage {
+                                scope: super::tier_scope(tiers),
+                                slab: *slab.receipt(),
+                                page: *page,
+                            },
+                        );
+                    } else {
+                        self.startup_waiting_pages.remove(&key);
+                    }
+                }
                 Some((is_packed, progress))
             }) else {
                 break;

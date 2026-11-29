@@ -106,7 +106,7 @@ pub(crate) struct ForestRuntime {
     preparation_signals: PreparationSignals,
     startup_required: bool,
     startup_ready: Option<(Entity, Entity)>,
-    startup_progress: Option<(Entity, Entity, BTreeSet<HlodNode>, BTreeSet<HlodNode>)>,
+    startup_progress: Option<driver::StartupRegionalProgress>,
 }
 
 #[derive(Default)]

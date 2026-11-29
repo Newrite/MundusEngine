@@ -1538,6 +1538,13 @@ impl PageRoom {
                 .is_some_and(|d| d.required.iter().all(|&i| self.prepared(i)))
     }
 
+    pub(super) fn page_needed_for_main_color(&self, page: PlacementPageId) -> Option<bool> {
+        let demand = self.demand.as_ref()?;
+        let descriptor = self.source.descriptor(self.source.index_of(page)?);
+        let volume = coverage::Volume::new(demand.pose, demand.settings, &[]);
+        Some(volume.sees_main(descriptor.bounds))
+    }
+
     pub(super) fn main_color_published(&self) -> bool {
         let Some(demand) = &self.demand else {
             return false;

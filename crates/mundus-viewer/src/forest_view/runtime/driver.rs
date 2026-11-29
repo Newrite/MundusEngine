@@ -912,7 +912,7 @@ fn update(
     let mut shadow_roots = BTreeSet::new();
     let mut directional_requests = 0;
     let mut main_evaluated = false;
-    let mut startup_targets = BTreeSet::new();
+    let mut startup_targets = StartupRegionalTargets::default();
     with_window(
         next_window.as_ref(),
         early_window.as_ref(),
@@ -1024,6 +1024,8 @@ fn update(
                         &tiers,
                         &input.visual,
                         &input.stream,
+                        &owner.source,
+                        driver.stock_control.is_none(),
                     );
                 }
             }
@@ -1190,25 +1192,26 @@ fn update(
             game.prepared(),
             main,
             has_game_window,
-            &startup_targets,
+            &startup_targets.required,
         )
     {
-        let required = startup_targets.len();
+        let required = startup_targets.required.len();
         let submitted = submitted_nodes.len();
-        let progress = (
-            main.camera,
-            main.scope.room,
-            startup_targets,
-            submitted_nodes,
-        );
+        let progress = StartupRegionalProgress {
+            camera: main.camera,
+            room: main.scope.room,
+            targets: startup_targets,
+            submitted: submitted_nodes,
+        };
         if owner.startup_progress.as_ref() != Some(&progress) {
             debug!(
                 room = ?main.scope.room,
                 camera = ?main.camera,
                 required,
                 submitted,
-                targets = ?progress.2,
-                missing = ?progress.2.difference(&progress.3).collect::<Vec<_>>(),
+                targets = ?progress.targets.required,
+                missing = ?progress.targets.required.difference(&progress.submitted).collect::<Vec<_>>(),
+                skipped_outside_pages = ?progress.targets.outside_pages,
                 "initial main forest regional coverage"
             );
             owner.startup_progress = Some(progress);
@@ -1328,6 +1331,20 @@ fn update(
         }));
 }
 
+#[derive(Default, PartialEq)]
+struct StartupRegionalTargets {
+    required: BTreeSet<HlodNode>,
+    outside_pages: BTreeMap<HlodNode, mundus_world::PlacementPageId>,
+}
+
+#[derive(PartialEq)]
+pub(super) struct StartupRegionalProgress {
+    camera: Entity,
+    room: Entity,
+    targets: StartupRegionalTargets,
+    submitted: BTreeSet<HlodNode>,
+}
+
 /// Startup owns the admitted, visible part of the primary colour cut.
 fn selected_startup_regional_targets(
     eye: &EyeRoots,
@@ -1335,38 +1352,44 @@ fn selected_startup_regional_targets(
     tiers: &CurrentForestTiers<'_>,
     visual: &VisualForestProducts,
     stream: &Stream,
-) -> BTreeSet<HlodNode> {
+    source: &super::SourceProofs,
+    allow_absent_stock: bool,
+) -> StartupRegionalTargets {
+    let mut targets = StartupRegionalTargets::default();
     let Some(prepared) = tiers.prepared else {
-        return BTreeSet::new();
+        return targets;
     };
-    eye.roots
+    let packed = allow_absent_stock && stream.can_prepare_packed_forest_stock(tiers.source);
+    for (root, footprint) in eye
+        .roots
         .values()
         .filter_map(|root| Some((root, root.canonical.as_ref()?.footprint.as_ref()?)))
-        .flat_map(|(root, footprint)| {
-            let incumbent = root.installed.as_ref().filter(|installed| {
-                installed.authoritative
-                    && installed.pending.packet.coverage_frame().is_some()
-                    && installed.pending.cut().current(stream)
-            });
-            // A mixed transaction needs the canonical plans for all regional
-            // members, including an incumbent kept beside the new product.
-            let blocked_successor = incumbent.is_some()
-                && root.incoming.as_ref().is_some_and(|incoming| {
-                    incoming.entries().iter().any(|entry| {
-                        matches!(entry, ForestFrontierEntry::Drawable(draw)
+    {
+        let incumbent = root.installed.as_ref().filter(|installed| {
+            installed.authoritative
+                && installed.pending.packet.coverage_frame().is_some()
+                && installed.pending.cut().current(stream)
+        });
+        // A mixed transaction needs the canonical plans for all regional
+        // members, including an incumbent kept beside the new product.
+        let blocked_successor = incumbent.is_some()
+            && root.incoming.as_ref().is_some_and(|incoming| {
+                incoming.entries().iter().any(|entry| {
+                    matches!(entry, ForestFrontierEntry::Drawable(draw)
                             if draw.member.kind == ForestFrontierKind::Regional
                                 && !tiers.plans.contains_key(&draw.member.node))
-                    })
-                });
-            let fallback = incumbent
-                .filter(|_| blocked_successor)
-                .into_iter()
-                .flat_map(|installed| installed.pending.cut().models())
-                .filter(|model| {
-                    model.regional_product().is_some() && model.intersects(&view.frustum)
                 })
-                .map(|model| model.node);
-            let desired = root.color_intent.members().filter_map(move |member| {
+            });
+        let fallback = incumbent
+            .filter(|_| blocked_successor)
+            .into_iter()
+            .flat_map(|installed| installed.pending.cut().models())
+            .filter(|model| model.regional_product().is_some() && model.intersects(&view.frustum))
+            .map(|model| model.node);
+        targets.required.extend(fallback);
+        targets
+            .required
+            .extend(root.color_intent.members().filter_map(|member| {
                 let node = member.node;
                 if blocked_successor
                     || member.kind != ForestFrontierKind::Regional
@@ -1386,13 +1409,17 @@ fn selected_startup_regional_targets(
                         }),
                     })
                     .or_else(|| footprint.bounds(node))?;
-                view.frustum
-                    .intersects_obb_identity(&aabb(bounds))
-                    .then_some(node)
-            });
-            fallback.chain(desired)
-        })
-        .collect()
+                if !view.frustum.intersects_obb_identity(&aabb(bounds)) {
+                    return None;
+                }
+                if let Some(page) = source.startup_outside_page(plan, tiers, stream, packed) {
+                    targets.outside_pages.insert(node, page);
+                    return None;
+                }
+                Some(node)
+            }));
+    }
+    targets
 }
 
 /// Dormant/prefetch products and acknowledged predecessors do not replace a

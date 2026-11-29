@@ -520,17 +520,33 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                     .as_ref()
                     .zip(forest_pages)
                     .map(|((policy, (lower, output)), pages)| {
+                        let canopy = if settings
+                            .exterior_view
+                            .shadows
+                            .and_then(|shadows| shadows.forest_hlod)
+                            .is_some()
+                        {
+                            use mundus_world::hlod::forest_canopy::FOREST_CANOPY_RECIPE_KEY;
+                            match pages.source().0.resource_len(FOREST_CANOPY_RECIPE_KEY) {
+                                Ok(_) => true,
+                                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                                Err(error) => {
+                                    return Err(mundus_world::WorldError::Io {
+                                        key: FOREST_CANOPY_RECIPE_KEY.into(),
+                                        source: error,
+                                    });
+                                }
+                            }
+                        } else {
+                            false
+                        };
                         ForestPreprocess::validate(
                             pages,
                             lower,
                             policy,
                             output,
                             ForestPreprocessOptions {
-                                canopy: settings
-                                    .exterior_view
-                                    .shadows
-                                    .and_then(|shadows| shadows.forest_hlod)
-                                    .is_some(),
+                                canopy,
                                 visual: true,
                                 host_budget_bytes: startup::host_budget(settings.memory),
                                 selected: None,
