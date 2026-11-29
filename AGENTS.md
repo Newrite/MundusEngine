@@ -34,6 +34,16 @@ Use identical effective rendering settings for matched performance comparisons a
 
 Changes to established default quality profiles require explicit justification and user approval.
 
+-Derived world and asset data must support automatic generation and incremental regeneration by the game itself.
+
+Installing, removing, or updating mods must not require ordinary users to run an external cooker, LOD generator, editor, or preprocessing utility.
+
+Game, Editor, and optional offline cooking tools should reuse the same generation algorithms, product formats, dependency validation, and persistent caching infrastructure.
+
+Pre-generated products are optional startup accelerators, not mandatory runtime prerequisites.
+
+Choose between startup generation and background generation based on measured execution cost and practical gameplay requirements.
+
 # Production Integration and Acceptance
 
 - Build general, data-driven mechanisms, not optimizations hardcoded to a test scene, asset list, camera pose, or benchmark route. Fixtures validate architecture; they must not define it.
