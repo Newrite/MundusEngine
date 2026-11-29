@@ -16,45 +16,30 @@ Start with the [repository overview](README.md). Follow the map to the relevant 
 - Treat memory as a performance resource. Separate demand, residency, and validity. Retain valid, reusable resources while memory allows; evict under actual or projected pressure, considering priority, size, reuse, and recreation cost. Respect in-flight work and safe retirement.
 - Base resource limits on device capabilities, available memory, workload, and measured costs. Distinguish hardware/API limits and safety bounds from tunable budgets. Prefer shared pressure management and flexible quotas over isolated hard caps that cause avoidable churn. Do not turn API defaults, test limits, or unused local quotas into engine constraints.
 - Keep correctness and scalability in both the ordinary and fallback paths. Prefer efficient production defaults over narrow optimized exceptions that revert to expensive work. Reuse valid work across views and frames where appropriate.
-- Treat LODs, proxies, and other approximations as intentional quality-performance trade-offs. Evaluate perceptual quality, temporal stability, and performance at the intended distance and use case. Do not require pixel-perfect equivalence unless explicitly specified. Never confuse a permitted approximation with a correctness failure.
+- Treat LODs, proxies, and temporal reuse as intentional quality-performance trade-offs. Evaluate perceptual quality, temporal stability, and net performance at the intended distance and use case. Distinguish correctness invariants from quality heuristics; do not require exact visual equivalence unless specified or confuse a permitted approximation with a correctness failure. Validation and eligibility checks must not negate the optimization they protect.
 - Design for variable hardware capabilities and arbitrary content scale. Fixed allocation granularity must not become fixed system capacity. Adapt resource usage to runtime budgets and workload.
-- Distinguish correctness invariants from quality heuristics.
-  Approximation and temporal reuse must be evaluated by their
-  intended perceptual quality and net performance benefit,
-  not exact equivalence to the original representation.
-  Validation and eligibility checks must not negate the
-  optimization they protect.
--Rendering quality parameters, including LOD distances, HLOD eligibility distances, hysteresis, shadow distances, and other user-adjustable quality thresholds, must remain explicitly configurable.
+- Keep rendering quality parameters, including LOD/HLOD distances, hysteresis, and shadow distances, explicitly configurable. Separate correctness fixes, architectural optimizations, and quality-policy changes. Changes to established default quality profiles require explicit justification and user approval.
+- Use identical effective quality settings for matched performance comparisons and record them in benchmark provenance. Do not change quality settings to hide defects or improve benchmark results.
 
-Do not silently change established benchmark quality settings to resolve rendering defects or improve performance measurements.
+# Startup and Derived Data
 
-Separate correctness fixes, architectural optimizations, and intentional quality-policy changes.
-
-Use identical effective rendering settings for matched performance comparisons and record them in benchmark provenance.
-
-Changes to established default quality profiles require explicit justification and user approval.
-
--Derived world and asset data must support automatic generation and incremental regeneration by the game itself.
-
-Installing, removing, or updating mods must not require ordinary users to run an external cooker, LOD generator, editor, or preprocessing utility.
-
-Game, Editor, and optional offline cooking tools should reuse the same generation algorithms, product formats, dependency validation, and persistent caching infrastructure.
-
-Pre-generated products are optional startup accelerators, not mandatory runtime prerequisites.
-
-Choose between startup generation and background generation based on measured execution cost and practical gameplay requirements.
+- Use explicit sequential startup stages: engine/VFS initialization, effective content and mod resolution, derived-cache validation, derived-resource generation, world initialization, initial world streaming, first fully loaded world frame. Complete each stage before starting dependent stages. Do not overlap startup preprocessing with ordinary world streaming or scene materialization. Measure startup stages separately.
+- Automatically generate missing or stale derived world and asset data before world streaming. Persist optimized products and catalogues; validate them against effective mounted content and recipe versions. Reuse valid products and rebuild only affected dependencies. Installing, removing, or updating mods must not require external preprocessing tools.
+- Stream prepared, runtime-optimized representations. Keep generation, simplification, conversion, and expensive source validation in preprocessing, not ordinary acquisition, binding, or rendering. Remove superseded runtime derivation and redundant preparation paths; retain necessary readiness and resource-lifetime checks. Do not materialize expensive source representations merely to acquire or activate valid derived products.
+- Apply gameplay frame-time budgets only after the first fully loaded world frame has been presented (the required initial working set, not the entire world). During startup preprocessing, cache population, and initial world loading, optimize total time to readiness and throughput. Use available parallelism and device resources within safe memory limits; keep the loading interface responsive. Do not spread startup work over gameplay frames to satisfy gameplay budgets.
+- Share generation algorithms, formats, dependency validation, and persistent caches between Game, Editor, and optional offline tools. Support automatic incremental rebuilding and explicit rebuilds in the Editor. Pre-generated distributed products may accelerate startup but must not be mandatory. If required preprocessing is too expensive, optimize it and report the measured limitation instead of silently moving it into ordinary streaming.
 
 # Production Integration and Acceptance
 
 - Build general, data-driven mechanisms, not optimizations hardcoded to a test scene, asset list, camera pose, or benchmark route. Fixtures validate architecture; they must not define it.
 - Integrate features into the ordinary production path and validate at representative scale. An isolated proof, opt-in pilot, or successful unit test is not full feature completion. Report incomplete integration explicitly.
 - Use matched, representative measurements to establish causality for performance changes. Investigate material regressions and their causes; weigh measured costs and benefits against the goal instead of rejecting every measurable difference. Do not hide correctness failures or regressions.
-- Keep planning, instrumentation, tests, and reviews proportional to risk. Stop repeating experiments once the evidence is sufficient to make the decision. Prioritize resolving the largest proven bottlenecks and completing the current goal over polishing incidental metrics or expanding scope.
+- Keep implementation tasks focused on the current goal and its acceptance criteria. Keep planning, instrumentation, tests, and reviews proportional to risk. Stop repeating experiments once evidence is sufficient. Prioritize proven bottlenecks over incidental metrics; do not expand unrelated scope.
 
 # Reference-Guided Engineering
 
-- Use `materials/README.md` and `docs/references/INDEX.md` as active engineering reference indexes throughout development. Consult the relevant local materials and reference implementations before significant architectural, algorithmic, rendering, streaming, or performance decisions.
-- Inspect relevant primary sources and actual implementation details, not merely their summaries or README files. Understand the algorithms, data structures, ownership, scheduling, resource lifecycles, and performance trade-offs before deciding how they apply to MundusEngine.
+- Use `materials/README.md` and `docs/references/INDEX.md` as active engineering reference indexes. At the start of architectural research, inventory `examples/` and `materials/`, identify relevant implementations and research, and inspect them before choosing a design. Consult these references before significant engineering decisions.
+- Inspect actual source code and relevant Git history, performance reports, issues, and fixes, not merely README files. Understand algorithms, data structures, ownership, scheduling, resource lifecycles, and measured trade-offs. Record the relevant revisions and source locations in research handoffs.
 - Revisit relevant references when entering a new implementation phase, discovering a bottleneck, encountering unexpected results, or when repeated attempts fail to produce meaningful progress.
 - Do not assume the existing MundusEngine architecture is the best available approach. Reconsider underlying mechanisms when established implementations or research suggest a more effective design.
 - Treat external implementations as technical references, not mandatory architectural templates. Their assumptions, limitations, hardware targets, budgets, and experimental conditions are not project requirements.
