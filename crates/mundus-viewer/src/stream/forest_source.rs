@@ -1196,6 +1196,54 @@ struct ForestSourcePage {
     partition: Option<Arc<PagePartition>>,
 }
 
+/// Page and binding identity without owning a source proof, rows, or reservation.
+pub(crate) struct ForestSourceBindings {
+    owner: ForestSourceOwner,
+    identity: NodePacketIdentity,
+    packed: bool,
+    pages: Box<[(PlacementPageId, Option<Entity>, Option<u64>)]>,
+}
+
+impl ForestSourceBindings {
+    pub(crate) fn current(&self, stream: &Stream, request: HlodRequest) -> bool {
+        self.owner.published(stream, request).is_some_and(|room| {
+            self.pages.iter().all(|&(id, root, revision)| {
+                forest_page_binding(room, id, root, self.packed, self.identity).is_some_and(
+                    |draws| {
+                        revision.is_none_or(|revision| {
+                            draws.is_some_and(|draws| draws.mesh_binding_revision == revision)
+                        })
+                    },
+                )
+            })
+        })
+    }
+}
+
+fn forest_page_binding(
+    room: &PageRoom,
+    id: PlacementPageId,
+    root: Option<Entity>,
+    packed: bool,
+    identity: NodePacketIdentity,
+) -> Option<Option<&PlacementDraws>> {
+    match (root, room.current_forest_page(id)) {
+        (None, None) => Some(None),
+        (None, Some(resident)) => (packed
+            && resident.donor.is_none()
+            && resident
+                .omission
+                .as_ref()
+                .is_some_and(|coverage| coverage.visual_identity() == Some(identity)))
+        .then_some(None),
+        (Some(root), Some(resident)) => {
+            let (draws, _) = resident.forest_section()?;
+            (draws.root == root).then_some(Some(draws))
+        }
+        _ => None,
+    }
+}
+
 struct PagePartition {
     replaced: Box<[(usize, usize)]>,
     canonical: Option<Box<[CanonicalDrawRanges]>>,
@@ -1596,29 +1644,51 @@ impl ForestSourcePartition {
             .is_some_and(|room| self.page_bindings_current(room, visit))
     }
 
+    pub(crate) fn binding_witness(
+        &self,
+        stream: &Stream,
+        request: HlodRequest,
+    ) -> Option<ForestSourceBindings> {
+        let room = self.published_source(stream, request)?;
+        let packed = self.is_packed_stock();
+        let pages = self
+            .pages
+            .iter()
+            .map(|page| {
+                let draws = forest_page_binding(room, page.id, page.root, packed, self.identity)?;
+                let revision = draws
+                    .filter(|_| page.partition.is_some())
+                    .map(|draws| draws.mesh_binding_revision);
+                Some((page.id, page.root, revision))
+            })
+            .collect::<Option<Box<[_]>>>()?;
+        Some(ForestSourceBindings {
+            owner: self.owner.clone(),
+            identity: self.identity,
+            packed,
+            pages,
+        })
+    }
+
     fn page_bindings_current(
         &self,
         room: &PageRoom,
         mut visit: impl FnMut(Entity, u64) -> bool,
     ) -> bool {
-        self.pages.iter().all(
-            |page| match (page.root, room.current_forest_page(page.id)) {
-                (None, None) => true,
-                (None, Some(resident)) => {
-                    self.is_packed_stock()
-                        && resident.donor.is_none()
-                        && resident
-                            .omission
-                            .as_ref()
-                            .is_some_and(|coverage| coverage.visual_identity() == Some(self.identity))
-                }
-                (Some(root), Some(resident)) => resident.forest_section().is_some_and(|(draws, _)| {
-                    draws.root == root
-                        && (page.partition.is_none() || visit(root, draws.mesh_binding_revision))
-                }),
-                _ => false,
-            },
-        )
+        self.pages.iter().all(|page| {
+            forest_page_binding(
+                room,
+                page.id,
+                page.root,
+                self.is_packed_stock(),
+                self.identity,
+            )
+            .is_some_and(|draws| {
+                draws.is_none_or(|draws| {
+                    page.partition.is_none() || visit(draws.root, draws.mesh_binding_revision)
+                })
+            })
+        })
     }
 
     /// Resolve current source bindings once at transition time. Dropping this plan

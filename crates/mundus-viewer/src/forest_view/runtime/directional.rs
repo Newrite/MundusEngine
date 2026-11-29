@@ -60,7 +60,7 @@ use super::{
     driver::Driver,
     models::Models,
     same_tiers,
-    source::{SourceProofs, SourceRoster, SourceShape},
+    source::{SourceBindings, SourceProofs, SourceRoster, SourceShape},
 };
 
 #[derive(Default)]
@@ -77,21 +77,46 @@ pub(super) struct Directional {
 // unavailable. An exact loss comparison instead lasts with its stock inputs.
 const REFUSAL_RETRY_FRAMES: u32 = 8;
 
-#[derive(Clone, Copy)]
 enum Refusal {
     Binding(u32),
-    Unprofitable(Comparison),
+    Unprofitable(Declined),
 }
 
-#[derive(Clone, Copy)]
-struct Comparison {
+struct Declined {
     view: DirectionalForestView,
-    stock: settled::StockInputs,
+    scope: ForestFrontierScope,
+    sources: Arc<[(HlodNode, SourceBindings)]>,
+    receipt: Arc<ForestDirectionalReceipt>,
+    cohort: usize,
 }
 
-impl Comparison {
-    fn current(self, view: DirectionalForestView, stock: settled::StockInputs) -> bool {
-        self.stock == stock && settled::same_receiver(self.view, view)
+impl Declined {
+    fn new(
+        cut: &Cut,
+        cohort: usize,
+        view: DirectionalForestView,
+        input: &Inputs<'_>,
+    ) -> Option<Self> {
+        let declined = Self {
+            view: cut.nominated_view,
+            scope: cut.frontier.scope(),
+            sources: cut.sources.clone(),
+            receipt: cut.receipt.clone(),
+            cohort,
+        };
+        declined.current(view, input).then_some(declined)
+    }
+
+    fn current(&self, view: DirectionalForestView, input: &Inputs<'_>) -> bool {
+        settled::same_receiver(self.view, view)
+            && self.receipt.current_loss() == Some((self.cohort, view.clip_from_world))
+            && self.scope.tier == super::tier_scope(input.tiers)
+            && self.sources.iter().all(|(node, source)| {
+                !input
+                    .regional
+                    .is_some_and(|regions| regions.overlaps(view.pass, *node))
+                    && source.current(input.stream, input.tiers)
+            })
     }
 }
 
@@ -102,7 +127,8 @@ struct Cut {
     receipt: Arc<ForestDirectionalReceipt>,
     observed_submission: AtomicBool,
     source_draws: usize,
-    comparison: Comparison,
+    nominated_view: DirectionalForestView,
+    sources: Arc<[(HlodNode, SourceBindings)]>,
 }
 
 enum Member {
@@ -161,12 +187,21 @@ impl Directional {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.forest.directional_selection").entered();
         let views: Vec<_> = views.into_iter().collect();
-        let stock = settled::StockInputs::current(input);
         let previous_refusals = self.refused.len();
-        self.refused.retain(|_, refusal| match refusal {
-            Refusal::Binding(at) => frame.wrapping_sub(*at) < REFUSAL_RETRY_FRAMES,
-            Refusal::Unprofitable(comparison) => {
-                views.iter().any(|&view| comparison.current(view, stock))
+        self.refused.retain(|&(pass, node), refusal| {
+            let Some(&view) = views.iter().find(|view| view.pass == pass) else {
+                return false;
+            };
+            match refusal {
+                Refusal::Binding(at) => frame.wrapping_sub(*at) < REFUSAL_RETRY_FRAMES,
+                Refusal::Unprofitable(declined) => {
+                    let current = declined.current(view, input);
+                    if !current {
+                        debug!(target: "mundus_forest_directional_admission", frame, ?pass, ?node,
+                            receipt = ?Arc::as_ptr(&declined.receipt), "directional forest comparison invalidated");
+                    }
+                    current
+                }
             }
         });
         let refusals_changed = self.refused.len() != previous_refusals;
@@ -188,14 +223,10 @@ impl Directional {
             settled.demand.clone()
         } else {
             self.settled = None;
-            self.select_ordinary(&views, roots, bands, frame, policy, input, stock)
+            self.select_ordinary(&views, roots, bands, frame, policy, input)
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "selection receives the current stock witness"
-    )]
     fn select_ordinary<'a>(
         &mut self,
         views: &[DirectionalForestView],
@@ -204,7 +235,6 @@ impl Directional {
         frame: u32,
         policy: DirectionalForestHlod,
         input: &Inputs<'_>,
-        stock: settled::StockInputs,
     ) -> Demand {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.forest.resolve_directional_frontiers").entered();
@@ -230,19 +260,26 @@ impl Directional {
                 visited += 1;
                 let address = (view.pass, scope.root);
                 let last = self.cuts.remove(&address);
+                if let Some(last) = &last
+                    && last.receipt.frame().is_none()
+                {
+                    debug!(target: "mundus_forest_directional_admission",
+                        frame, ?address, receipt = ?Arc::as_ptr(&last.receipt),
+                        loss = ?last.receipt.unprofitable_cohort(), binding = ?last.receipt.refusal_frame(),
+                        same_receiver = settled::same_receiver(last.nominated_view, view),
+                        "directional forest comparison observed");
+                }
                 if let Some(last) = &last {
                     last.observe_first_submission(view.pass, scope.root, frame);
                 }
                 if let Some(last) = &last {
-                    if let Some(index) = last.receipt.unprofitable_cohort() {
-                        if last.comparison.current(view, stock)
-                            && let Some(group) = last.groups.get(index)
+                    if let Some((index, _)) = last.receipt.current_loss() {
+                        if let Some(group) = last.groups.get(index)
+                            && let Some(declined) = Declined::new(last, index, view, input)
                         {
                             settled = false;
-                            self.refused.insert(
-                                (view.pass, group.node),
-                                Refusal::Unprofitable(last.comparison),
-                            );
+                            self.refused
+                                .insert((view.pass, group.node), Refusal::Unprofitable(declined));
                         }
                     } else if last.receipt.refusal_frame().is_some() {
                         settled = false;
@@ -358,11 +395,20 @@ impl Directional {
                         if last.as_ref().is_some_and(|old| {
                             old.same_groups(&frontier)
                                 && (old.receipt.frame().is_some()
-                                    || old.comparison.current(view, stock))
+                                    || (old.receipt.unprofitable_cohort().is_none()
+                                        && settled::same_receiver(old.nominated_view, view)
+                                        && old.sources.iter().all(|(_, source)| {
+                                            source.current(input.stream, input.tiers)
+                                        })))
                         }) {
                             last
                         } else {
-                            Cut::new(frontier, Comparison { view, stock }).map(Arc::new)
+                            Cut::new(frontier, view, input).map(|cut| {
+                                debug!(target: "mundus_forest_directional_admission", frame,
+                                    ?address, receipt = ?Arc::as_ptr(&cut.receipt),
+                                    "directional forest nomination");
+                                Arc::new(cut)
+                            })
                         }
                     }
                     ForestFrontierDecision::Unavailable => None,
@@ -553,9 +599,24 @@ impl Directional {
 }
 
 impl Cut {
-    fn new(frontier: ForestFrontier<Member>, comparison: Comparison) -> Option<Self> {
+    fn new(
+        frontier: ForestFrontier<Member>,
+        nominated_view: DirectionalForestView,
+        input: &Inputs<'_>,
+    ) -> Option<Self> {
         let groups: Box<[_]> = Self::groups(&frontier).cloned().collect();
         let source_draws = groups.iter().map(|group| group.source.covered.len()).sum();
+        let sources = groups
+            .iter()
+            .map(|group| {
+                Some((
+                    group.node,
+                    group
+                        .source
+                        .binding_witness(input.stream, input.tiers.request)?,
+                ))
+            })
+            .collect::<Option<Arc<[_]>>>()?;
         let cohort_ends = groups
             .iter()
             .scan(0, |end, group| {
@@ -570,7 +631,8 @@ impl Cut {
             source_draws,
             receipt: Arc::default(),
             observed_submission: AtomicBool::default(),
-            comparison,
+            nominated_view,
+            sources,
         })
     }
 
@@ -874,6 +936,12 @@ fn extract(
         }
     }
     cuts.replace(limit, offers);
+    cuts.replace_retained_losses(driver.directional().refused.values().filter_map(|refusal| {
+        match refusal {
+            Refusal::Unprofitable(declined) => Some(declined.receipt.clone()),
+            Refusal::Binding(_) => None,
+        }
+    }));
 }
 
 #[cfg(test)]

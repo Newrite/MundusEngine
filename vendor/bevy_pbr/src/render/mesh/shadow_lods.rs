@@ -365,6 +365,16 @@ pub(crate) struct ShadowLodTargets {
     pub(crate) generated_error: HashMap<AssetId<Mesh>, OpaqueCaster>,
 }
 
+#[derive(PartialEq)]
+pub(crate) struct ShadowLodCostInput {
+    pub(crate) mesh: Option<AssetId<Mesh>>,
+    pub(crate) opaque: Option<AssetId<Mesh>>,
+    opaque_caster: Option<OpaqueCaster>,
+    generated: Option<OpaqueCaster>,
+    pub(crate) family: Option<AuthoredOpaqueShadowFamily>,
+    world_error: Option<f32>,
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct OpaqueCaster {
     target: AssetId<Mesh>,
@@ -380,6 +390,10 @@ pub(crate) struct ShadowGroupLod {
 }
 
 impl ShadowGroupLod {
+    pub(crate) fn target(&self) -> AssetId<Mesh> {
+        self.target
+    }
+
     fn matches(&self, source: AssetId<Mesh>, material: UntypedAssetId) -> bool {
         self.source == source && self.material.untyped() == material
     }
@@ -574,6 +588,23 @@ impl StaticMeshShadowLods {
             &NO_FAMILIES
         };
         (targets, families)
+    }
+
+    pub(crate) fn directional_cost_input(
+        &self,
+        view: Entity,
+        mesh: AssetId<Mesh>,
+    ) -> ShadowLodCostInput {
+        let (targets, families) = self.directional_selection(view);
+        let opaque_caster = targets.opaque_casters.get(&mesh).cloned();
+        ShadowLodCostInput {
+            mesh: targets.meshes.get(&mesh).copied(),
+            opaque: opaque_caster.as_ref().map(|caster| caster.target),
+            opaque_caster,
+            generated: targets.generated_error.get(&mesh).cloned(),
+            family: families.get(&mesh).cloned(),
+            world_error: targets.opaque_world_error,
+        }
     }
 
     pub(crate) fn opaque_family(&self, source: AssetId<Mesh>) -> Option<&AuthoredOpaqueShadowFamily> {

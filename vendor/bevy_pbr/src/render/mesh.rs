@@ -34,7 +34,8 @@ pub use shadow_lods::{AuthoredOpaqueShadowTier, ShadowDrawGeometry, StaticMeshSh
 pub(crate) use compact_shadow::CompactShadowDrawKind;
 pub(crate) use shadow_lods::{
     AuthoredOpaqueShadowFamily, DirectionalDraw, DirectionalGeometry, DirectionalIndexStream,
-    RigidShadowDraw, ShadowLodTargets, compatible_static_layout,
+    RigidShadowDraw, ShadowGroupLod, ShadowLodCostInput, ShadowLodTargets,
+    compatible_static_layout,
 };
 pub(crate) use static_instances::Draw as StaticInstanceDraw;
 pub use static_instances::{

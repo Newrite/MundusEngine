@@ -477,44 +477,14 @@ struct Ownership {
     unprofitable: Vec<(Arc<ForestDirectionalReceipt>, usize)>,
 }
 
-#[derive(Clone, Copy, Default)]
-struct DrawCost {
-    stock_draws: usize,
-    proxy_draws: usize,
-    stock_indices: u64,
-    proxy_indices: u64,
-}
-
-#[derive(Default)]
-struct LosingCohort {
-    draws: Option<usize>,
-    indices: Option<usize>,
-}
-
-impl LosingCohort {
-    fn observe(&mut self, index: usize, before: DrawCost, total: DrawCost) {
-        if total.stock_draws - before.stock_draws <= total.proxy_draws - before.proxy_draws {
-            self.draws.get_or_insert(index);
-        }
-        if total.stock_indices - before.stock_indices <= total.proxy_indices - before.proxy_indices {
-            self.indices.get_or_insert(index);
-        }
-    }
-
-    fn for_total(&self, total: DrawCost) -> Option<usize> {
-        if total.stock_draws <= total.proxy_draws {
-            self.draws
-        } else if total.stock_indices <= total.proxy_indices {
-            self.indices
-        } else {
-            None
-        }
-    }
-}
-
 impl Ownership {
     fn commit(&mut self, frame: u32, available: bool) -> bool {
         self.committed = self.frame == frame && available;
+        for (receipt, cohort) in &self.unprofitable {
+            tracing::debug!(target: "mundus_forest_directional_admission", frame,
+                plan_frame = self.frame, available, committed = self.committed,
+                receipt = ?Arc::as_ptr(receipt), cohort, "directional forest comparison commit");
+        }
         if self.committed {
             for receipt in &self.refused {
                 receipt.refuse(frame);
@@ -677,7 +647,11 @@ impl QueuedDirectionalForest {
                 cuts.regional.is_empty(),
             );
         }
-        if (!cuts.offers.is_empty() || !cuts.canopies.is_empty() || !cuts.regional.is_empty() || !pinned.0.is_empty())
+        if (!cuts.offers.is_empty()
+            || !cuts.canopies.is_empty()
+            || !cuts.regional.is_empty()
+            || !cuts.retained_losses.is_empty()
+            || !pinned.0.is_empty())
             && world
                 .get_resource::<ForestDirectionalOrder>()
                 .is_none_or(|order| *order == ForestDirectionalOrder::Suffix)
@@ -718,6 +692,11 @@ impl QueuedDirectionalForest {
                 if let Some(regional_started) = regional_started {
                     regional_work += regional_started.elapsed();
                 }
+                let late = world.contains_resource::<LateDirectionalShadowRefinement>()
+                    && world
+                        .get_resource::<StaticMeshShadowLods>()
+                        .is_some_and(|lods| lods.primary_current(stamp.view, stamp.frame));
+                cuts.observe_retained_losses(world, &stamp, CostRoute::Queue, !late, None);
                 let legacy_started = started.map(|_| std::time::Instant::now());
                 if let Some(view) = Self::prepare_view(
                     world,
@@ -975,6 +954,7 @@ impl QueuedDirectionalForest {
             },
             |prior| prior.canopy_covered.clone(),
         );
+        let cost_inputs = CostInputs::new(world, stamp, CostRoute::Queue);
         for offer in offers.filter(|_| !fragment_probe) {
             for choice in core::iter::once(&offer.primary).chain(offer.standby.iter()) {
                 let report_rejection = |reason, source: Option<MainEntity>| {
@@ -994,6 +974,15 @@ impl QueuedDirectionalForest {
                     report_rejection("canopy_overlap", None);
                     continue;
                 }
+                let retained = cost_inputs.as_ref().and_then(|inputs| {
+                    choice
+                        .receipt
+                        .retained_cost(inputs, CostRoute::Queue, choice)
+                });
+                if let Some(cohort) = retained.as_ref().and_then(|cached| cached.cohort) {
+                    unprofitable.push((choice.receipt.clone(), cohort));
+                    continue;
+                }
                 let checks = choice.groups.iter().map(|g| g.sources.len()).sum::<usize>();
                 if checks > remaining {
                     report_rejection("source_budget", None);
@@ -1010,6 +999,7 @@ impl QueuedDirectionalForest {
                     let mut cohorts = choice.cohort_ends.iter().copied().enumerate().peekable();
                     let mut cohort_start = DrawCost::default();
                     let mut losing = LosingCohort::default();
+                    let mut probe = retained.is_none().then(CostProbe::default);
                     if choice.cohort_ends.last() != Some(&choice.groups.len()) {
                         return None;
                     }
@@ -1108,44 +1098,55 @@ impl QueuedDirectionalForest {
                             else {
                                 return None;
                             };
-                            let count = match first.alpha {
-                                ForestDirectionalAlpha::Opaque => compact
-                                    .and_then(|owner| {
-                                        owner.ready_generated_indices(
-                                            stamp.view,
-                                            effective,
-                                            mesh,
-                                            member.main,
-                                            &batch,
-                                            models,
-                                            material,
-                                            pipelines,
-                                            lods,
-                                        )
-                                    })
-                                    .map_or(count, |alternate| alternate.min(count)),
-                                ForestDirectionalAlpha::Mask { .. } => {
-                                    if let Some(cards) = paired.filter(|cards| {
-                                        cards.may_own_at_draw(stamp.retained, effective)
-                                    }) {
-                                        cards.category_c2_stock_index_floor(
-                                            stamp.retained,
-                                            effective,
-                                            count,
-                                        )?
-                                    } else {
-                                        ready_opaque_indices(
-                                            member.main,
-                                            member.source,
-                                            &batch,
-                                            material,
-                                        )
-                                        .map_or(count, |indices| indices.min(count))
+                            if retained.as_ref().is_some_and(|cached| {
+                                !cached.matches_stock(member.main, effective, batch.pipeline)
+                            }) {
+                                choice.receipt.clear_comparison();
+                                failed = None;
+                                return None;
+                            }
+                            if let Some(probe) = &mut probe {
+                                probe.stock(member.main, member.source, effective, batch.pipeline);
+                                let count = match first.alpha {
+                                    ForestDirectionalAlpha::Opaque => compact
+                                        .and_then(|owner| {
+                                            owner.ready_generated_indices(
+                                                stamp.view,
+                                                effective,
+                                                mesh,
+                                                member.main,
+                                                &batch,
+                                                models,
+                                                material,
+                                                pipelines,
+                                                lods,
+                                            )
+                                        })
+                                        .map_or(count, |alternate| alternate.min(count)),
+                                    ForestDirectionalAlpha::Mask { .. } => {
+                                        if let Some(cards) = paired.filter(|cards| {
+                                            cards.may_own_at_draw(stamp.retained, effective)
+                                        }) {
+                                            cards.category_c2_stock_index_floor(
+                                                stamp.retained,
+                                                effective,
+                                                count,
+                                            )?
+                                        } else {
+                                            ready_opaque_indices(
+                                                member.main,
+                                                member.source,
+                                                &batch,
+                                                material,
+                                            )
+                                            .map_or(count, |indices| indices.min(count))
+                                        }
                                     }
-                                }
-                            };
-                            stock_indices = stock_indices
-                                .checked_add(u64::from(count) * u64::from(member.source.members))?;
+                                };
+                                stock_indices = stock_indices.checked_add(
+                                    u64::from(count) * u64::from(member.source.members),
+                                )?;
+                            }
                             let desc = pipelines.get_render_pipeline_descriptor(batch.pipeline);
                             let binding = if batch.draw_function == commands.depth_only {
                                 empty
@@ -1238,8 +1239,11 @@ impl QueuedDirectionalForest {
                                             || crate::render::mesh::mask_vertex_offsets(mesh, desc)
                                                 .is_some())
                                 })?;
-                            proxy_indices = proxy_indices
-                                .checked_add(u64::from(count) * instances.len() as u64)?;
+                            if let Some(probe) = &mut probe {
+                                probe.proxy(model.source.mesh);
+                                proxy_indices = proxy_indices
+                                    .checked_add(u64::from(count) * instances.len() as u64)?;
+                            }
                             draws.push(Draw {
                                 pipeline_id,
                                 pipeline: pipeline.clone(),
@@ -1269,21 +1273,32 @@ impl QueuedDirectionalForest {
                         return None;
                     }
                     let (pair, batch, bin) = carrier?;
-                    if sources.len() <= draws.len() || stock_indices <= proxy_indices {
+                    let (cost, cohort) = if let Some(cached) = retained {
+                        (cached.cost, cached.cohort)
+                    } else {
+                        let cost = cohort_start;
+                        let cohort = losing.for_total(cost);
+                        if let (Some(inputs), Some(probe)) = (&cost_inputs, probe) {
+                            choice.receipt.remember_cost(
+                                inputs,
+                                CostRoute::Queue,
+                                choice,
+                                probe,
+                                cost,
+                                cohort,
+                            );
+                        }
+                        comparison::log_cost(stamp, &choice.receipt, cost, cohort);
+                        (cost, cohort)
+                    };
+                    if !cost.profitable() {
                         failed = None;
-                        let cohort = losing.for_total(cohort_start);
                         if let Some(index) = cohort {
                             unprofitable.push((choice.receipt.clone(), index));
                         } else {
                             refused.push(choice.receipt.clone());
                         }
                         report_rejection("profitability", None);
-                        tracing::debug!(target: "mundus_forest_directional_admission",
-                            frame = stamp.frame, view = ?stamp.view,
-                            receipt = ?Arc::as_ptr(&choice.receipt),
-                            ?cohort,
-                            stock_draws = sources.len(), proxy_draws = draws.len(),
-                            stock_indices, proxy_indices, "directional forest profitability comparison");
                         return None;
                     }
                     Some((
@@ -1293,7 +1308,7 @@ impl QueuedDirectionalForest {
                             batch,
                             bin,
                             draws: SelectionDraws::Forest(draws),
-                            stock_indices,
+                            stock_indices: cost.stock_indices,
                             receipt: choice.receipt.clone(),
                             issued: AtomicBool::new(false),
                         },

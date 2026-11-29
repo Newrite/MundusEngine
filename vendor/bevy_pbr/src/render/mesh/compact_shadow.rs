@@ -295,6 +295,26 @@ impl CompactShadowGeometry {
         self.directional_errors.get(&view).copied()
     }
 
+    pub(crate) fn directional_cost_geometry(
+        &self,
+        mesh: AssetId<Mesh>,
+    ) -> (
+        Option<GeneratedCasterTier>,
+        [Option<CompactShadowCertificate>; 2],
+    ) {
+        let backing = [CompactShadowTier::Exact, CompactShadowTier::Generated].map(|tier| {
+            let key = CompactShadowKey {
+                mesh,
+                tier,
+                layout: CompactShadowLayout::Position,
+            };
+            let &certificate = self.aliases.get(&key)?;
+            self.allocations.get(&key.backing(certificate)?)?;
+            Some(certificate)
+        });
+        (self.generated_tier(mesh), backing)
+    }
+
     pub(crate) fn ready_directional_pipelines<'a>(
         &'a self, pipelines: &'a PipelineCache,
     ) -> impl Iterator<Item = (CachedRenderPipelineId, RenderPipelineId)> + 'a {

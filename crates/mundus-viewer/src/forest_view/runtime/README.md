@@ -52,10 +52,9 @@ before it recalls dormant storage. A missing source is a witness for that
 group and cascade, and the full group is tested again when the source returns.
 An applied independent regional canopy leaves ordinary directional offers
 eligible only in non-overlapping branches of the same root.
-The queue distinguishes unresolved bindings from a completed comparison
-that found the current stock cheaper. Completed comparisons stay with the
-same cascade and stock revisions. Movement, source changes and geometry
-backing changes restore eligibility for a fresh comparison.
+The [directional comparison receipt](directional/README.md) retains a completed
+result while its receiver, coverage and draw inputs stay current. Directional
+cuts keep the shared source proofs they already use across preparation steps.
 Main discovery preserves an active wave while its source or model preparation
 advances. A stalled request returns on a relevant input change or recovery of
 the denied reservation. Work displaced by a directional wave can resume when

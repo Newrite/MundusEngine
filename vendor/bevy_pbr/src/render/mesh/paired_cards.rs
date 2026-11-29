@@ -509,6 +509,16 @@ impl PairedShadowCards {
         self.scope(view, effective).is_some()
     }
 
+    pub(crate) fn directional_index_input(
+        &self,
+        view: Entity,
+        mesh: AssetId<Mesh>,
+    ) -> Option<(BufferId, u32, bool)> {
+        let (_, strict) = self.scope(view, mesh)?;
+        let allocation = self.indices.get(&mesh)?;
+        Some((allocation.buffer.id(), allocation.certificate.count, strict))
+    }
+
     pub(super) fn draw<'w>(
         &'w self,
         view: Entity,

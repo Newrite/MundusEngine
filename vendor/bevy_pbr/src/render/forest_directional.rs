@@ -18,9 +18,13 @@ use bevy_render::{
     view::RenderShadowMapVisibleEntities,
 };
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
+
+#[path = "forest_directional_comparison.rs"]
+mod comparison;
+use comparison::{CostInputs, CostProbe, CostRoute, DrawCost, LosingCohort};
 
 #[path = "forest_directional_queue.rs"]
 mod queue;
@@ -128,7 +132,10 @@ impl ForestDirectionalGroup {
 }
 
 #[derive(Default)]
-pub struct ForestDirectionalReceipt(AtomicU64);
+pub struct ForestDirectionalReceipt {
+    submission: AtomicU64,
+    comparison: Mutex<Option<comparison::Compared>>,
+}
 
 impl ForestDirectionalReceipt {
     pub fn frame(&self) -> Option<u32> {
@@ -140,12 +147,12 @@ impl ForestDirectionalReceipt {
     }
 
     pub fn unprofitable_cohort(&self) -> Option<usize> {
-        let stamp = self.0.load(Ordering::Acquire);
+        let stamp = self.submission.load(Ordering::Acquire);
         (stamp & 3 == 3).then(|| (stamp >> 34) as usize)
     }
 
     fn stamped_frame(&self, state: u64) -> Option<u32> {
-        let stamp = self.0.load(Ordering::Acquire);
+        let stamp = self.submission.load(Ordering::Acquire);
         (stamp & 3 == state).then(|| (stamp >> 2) as u32)
     }
 
@@ -161,6 +168,7 @@ impl ForestDirectionalReceipt {
         // Low 2 bits are status, then the 32-bit frame, then the cohort.
         // An unrepresentable witness stays a transient refusal.
         if cohort < (1 << 30) {
+            self.commit_loss(cohort);
             self.set(frame, ((cohort as u64) << 34) | 3);
         } else {
             self.refuse(frame);
@@ -169,7 +177,7 @@ impl ForestDirectionalReceipt {
 
     fn set(&self, frame: u32, state: u64) {
         let _ = self
-            .0
+            .submission
             .try_update(Ordering::Release, Ordering::Relaxed, |previous| {
                 let elapsed = frame.wrapping_sub((previous >> 2) as u32);
                 (previous == 0 || elapsed <= i32::MAX as u32)
@@ -264,9 +272,58 @@ pub struct ForestDirectionalCuts {
     offers: Vec<ForestDirectionalOffer>,
     canopies: Vec<ForestDirectionalCanopyOffer>,
     regional: Vec<RegionalCanopyOffer>,
+    retained_losses: bevy_platform::collections::HashMap<
+        RetainedViewEntity,
+        smallvec::SmallVec<[Arc<ForestDirectionalReceipt>; 4]>,
+    >,
 }
 
 impl ForestDirectionalCuts {
+    /// Observe the stock price of declined offers without preparing their models.
+    pub fn replace_retained_losses(
+        &mut self,
+        receipts: impl IntoIterator<Item = Arc<ForestDirectionalReceipt>>,
+    ) {
+        self.retained_losses.clear();
+        for receipt in receipts {
+            if let Some(view) = receipt.compared_view() {
+                self.retained_losses.entry(view).or_default().push(receipt);
+            }
+        }
+    }
+
+    fn observe_retained_losses(
+        &self,
+        world: &World,
+        view: &ShadowOverlayView,
+        route: CostRoute,
+        eligible: bool,
+        exact: Option<&CoveredShadowCasters>,
+    ) {
+        if let Some(receipts) = self.retained_losses.get(&view.retained)
+            && let Some(inputs) = CostInputs::new(world, view, route)
+        {
+            for receipt in receipts {
+                receipt.forget_changed_cost(&inputs, eligible, exact);
+            }
+        }
+    }
+
+    pub(in crate::render) fn observe_draw_losses(
+        &self,
+        world: &World,
+        view: Entity,
+        retained: RetainedViewEntity,
+        eligible: bool,
+        exact: Option<&CoveredShadowCasters>,
+    ) {
+        if self.retained_losses.contains_key(&retained)
+            && let Some(view) = ShadowOverlayView::current(world, view)
+        {
+            self.observe_retained_losses(world, &view, CostRoute::Draw, eligible, exact);
+        }
+    }
+
     pub fn replace(&mut self, max_source_draws: usize, offers: Vec<ForestDirectionalOffer>) {
         self.max_source_draws = max_source_draws;
         self.offers = offers;
@@ -436,7 +493,7 @@ impl ForestDirectionalCuts {
         };
         let mut prepared = PreparedForestDirectional {
             replay,
-            stamp,
+            stamp: stamp.clone(),
             covered: MainEntityHashMap::default(),
             cohorts: Vec::new(),
             order: world
@@ -452,8 +509,29 @@ impl ForestDirectionalCuts {
             prepare_us: 0,
         };
         let mut candidates = 0;
+        let cost_inputs = CostInputs::new(world, &stamp, CostRoute::Draw);
         for offer in offers {
             let mut qualify = |selection: &'w ForestDirectionalSelection| {
+                let complete = exact.is_none_or(|exact| {
+                    selection.groups.iter().all(|group| {
+                        group
+                            .sources
+                            .iter()
+                            .all(|member| exact.get(&member.main) != Some(&member.render))
+                    })
+                });
+                let retained = cost_inputs
+                    .as_ref()
+                    .filter(|_| complete)
+                    .and_then(|inputs| {
+                        selection
+                            .receipt
+                            .retained_cost(inputs, CostRoute::Draw, selection)
+                    });
+                if let Some(cohort) = retained.as_ref().and_then(|cached| cached.cohort) {
+                    selection.receipt.decline_unprofitable(stamp.frame, cohort);
+                    return None;
+                }
                 let count = selection
                     .groups
                     .iter()
@@ -464,10 +542,16 @@ impl ForestDirectionalCuts {
                 }
                 candidates += 1;
                 prepared.checks += count;
+                let mut comparison_changed = false;
                 let choice = (|| {
                     let mut draw = PreparedSelection::default();
                     let mut seen = MainEntityHashSet::default();
-                    for group in &selection.groups {
+                    let mut probe = CostProbe::default();
+                    let mut losing = LosingCohort::default();
+                    let mut boundaries =
+                        selection.cohort_ends.iter().copied().enumerate().peekable();
+                    let mut before = DrawCost::default();
+                    for (part, group) in selection.groups.iter().enumerate() {
                         if group.sources.iter().any(|member| {
                             !seen.insert(member.main) || prepared.covered.contains_key(&member.main)
                         }) {
@@ -521,20 +605,46 @@ impl ForestDirectionalCuts {
                                     batch_range: 0..1,
                                     extra_index: PhaseItemExtraIndex::None,
                                 };
-                                Original::resolve(
+                                let original = Original::resolve(
                                     world,
                                     &prepared.stamp,
                                     &stock,
                                     item,
                                     member.source,
-                                )
+                                    retained.is_none(),
+                                )?;
+                                if retained.as_ref().is_some_and(|cached| {
+                                    !cached.matches_stock(
+                                        member.main,
+                                        original.effective_mesh,
+                                        original.item.batch_set_key.pipeline,
+                                    )
+                                }) {
+                                    selection.receipt.clear_comparison();
+                                    comparison_changed = true;
+                                    return None;
+                                }
+                                if retained.is_none() {
+                                    probe.stock(
+                                        member.main,
+                                        member.source,
+                                        original.effective_mesh,
+                                        original.item.batch_set_key.pipeline,
+                                    );
+                                }
+                                Some(original)
                             })
                             .collect::<Option<Vec<_>>>()?;
-                        let stock_before = draw.stock_indices;
-                        for original in &originals {
-                            draw.stock_indices =
-                                draw.stock_indices.checked_add(original.index_references)?;
-                        }
+                        let part_indices = if let Some(cached) = &retained {
+                            *cached.part_indices.get(part)?
+                        } else {
+                            let indices = originals.iter().try_fold(0u64, |total, original| {
+                                total.checked_add(original.index_references)
+                            })?;
+                            probe.part_indices.push(indices);
+                            indices
+                        };
+                        draw.stock_indices = draw.stock_indices.checked_add(part_indices)?;
                         let first = prepared.draws.len() + draw.draws.len();
                         for model in &group.models {
                             let proxy = PreparedDraw::new(
@@ -544,17 +654,20 @@ impl ForestDirectionalCuts {
                                 model,
                                 &originals,
                             )?;
-                            draw.proxy_indices = draw.proxy_indices.checked_add(
-                                (proxy.indices.len() as u64)
-                                    .checked_mul(proxy.instances.len() as u64)?,
-                            )?;
+                            if retained.is_none() {
+                                probe.proxy(model.source.mesh);
+                                draw.proxy_indices = draw.proxy_indices.checked_add(
+                                    (proxy.indices.len() as u64)
+                                        .checked_mul(proxy.instances.len() as u64)?,
+                                )?;
+                            }
                             draw.draws.push(proxy);
                         }
                         let cohort = prepared.cohorts.len() + draw.cohorts.len();
                         draw.cohorts.push(PreparedCohort {
                             draws: first..prepared.draws.len() + draw.draws.len(),
                             stock_draws: originals.len(),
-                            stock_indices: draw.stock_indices - stock_before,
+                            stock_indices: part_indices,
                         });
                         draw.covered.extend(
                             group
@@ -566,15 +679,49 @@ impl ForestDirectionalCuts {
                             group.models[0].alpha,
                             ForestDirectionalAlpha::Mask { .. }
                         ));
+                        if let Some((index, _)) = boundaries.next_if(|&(_, end)| end == part + 1) {
+                            let total = draw.cost();
+                            losing.observe(index, before, total);
+                            before = total;
+                        }
                     }
-                    (draw.draws.len() < draw.covered.len()
-                        && draw.proxy_indices < draw.stock_indices)
-                        .then_some(draw)
+                    let (cost, cohort) = if let Some(cached) = retained {
+                        draw.proxy_indices = cached.cost.proxy_indices;
+                        (cached.cost, cached.cohort)
+                    } else {
+                        let cost = draw.cost();
+                        let cohort = (complete && boundaries.next().is_none())
+                            .then(|| losing.for_total(cost))
+                            .flatten();
+                        if complete && let Some(inputs) = &cost_inputs {
+                            selection.receipt.remember_cost(
+                                inputs,
+                                CostRoute::Draw,
+                                selection,
+                                probe,
+                                cost,
+                                cohort,
+                            );
+                        }
+                        comparison::log_cost(&stamp, &selection.receipt, cost, cohort);
+                        (cost, cohort)
+                    };
+                    Some((draw, cost, cohort))
                 })();
-                if choice.is_none() {
-                    selection.receipt.refuse(prepared.stamp.frame);
+                match choice {
+                    Some((draw, cost, _)) if cost.profitable() => {
+                        Some((draw, selection.receipt.clone()))
+                    }
+                    Some((_, _, Some(cohort))) => {
+                        selection.receipt.decline_unprofitable(stamp.frame, cohort);
+                        None
+                    }
+                    None if comparison_changed => None,
+                    _ => {
+                        selection.receipt.refuse(stamp.frame);
+                        None
+                    }
                 }
-                choice.map(|choice| (choice, selection.receipt.clone()))
             };
             let Some((choice, receipt)) =
                 qualify(&offer.primary).or_else(|| offer.standby.as_ref().and_then(qualify))
@@ -613,6 +760,17 @@ struct PreparedSelection<'w> {
     stock_indices: u64,
     proxy_indices: u64,
     masked_groups: usize,
+}
+
+impl PreparedSelection<'_> {
+    fn cost(&self) -> DrawCost {
+        DrawCost {
+            stock_draws: self.covered.len(),
+            proxy_draws: self.draws.len(),
+            stock_indices: self.stock_indices,
+            proxy_indices: self.proxy_indices,
+        }
+    }
 }
 
 pub(in crate::render) struct PreparedForestDirectional<'w> {
@@ -761,6 +919,7 @@ impl Original {
         stock: &ShadowDepthSeedDraws<'_>,
         item: Shadow,
         source: OpaqueShadowSource,
+        measure: bool,
     ) -> Option<Self> {
         let material = stock
             .opaque
@@ -769,12 +928,24 @@ impl Original {
         let (effective_mesh, mut indices, mask) = match material.properties.alpha_mode {
             AlphaMode::Opaque => {
                 let draw = stock.opaque_for_cost(&item, source)?;
-                let generated = (|| stock.opaque.compact?.ready_generated_indices(
-                    view.view, draw.effective_mesh, stock.opaque.meshes?.get(draw.effective_mesh)?,
-                    item.main_entity(), &item.batch_set_key, stock.models, material,
-                    stock.opaque.pipelines?, stock.opaque.lods,
-                ))();
-                let indices = generated.map_or(draw.indices.len(), |count| draw.indices.len().min(count as usize));
+                let generated = measure
+                    .then(|| {
+                        stock.opaque.compact?.ready_generated_indices(
+                            view.view,
+                            draw.effective_mesh,
+                            stock.opaque.meshes?.get(draw.effective_mesh)?,
+                            item.main_entity(),
+                            &item.batch_set_key,
+                            stock.models,
+                            material,
+                            stock.opaque.pipelines?,
+                            stock.opaque.lods,
+                        )
+                    })
+                    .flatten();
+                let indices = generated.map_or(draw.indices.len(), |count| {
+                    draw.indices.len().min(count as usize)
+                });
                 (draw.effective_mesh, indices, None)
             }
             AlphaMode::Mask(_) => {
@@ -794,10 +965,12 @@ impl Original {
             }
             _ => return None,
         };
-        if mask.is_some()
-            && !stock.opaque.cards.is_some_and(|cards| {
-                cards.may_own_at_draw(view.retained, source.mesh)
-            })
+        if measure
+            && mask.is_some()
+            && !stock
+                .opaque
+                .cards
+                .is_some_and(|cards| cards.may_own_at_draw(view.retained, source.mesh))
             && let Some((target, local_error, scale)) = stock.opaque.lods.and_then(|lods| {
                 lods.resolved_opaque_caster(
                     view.view, item.main_entity(), source.mesh, source.material.untyped(), stock.models,

@@ -27,8 +27,8 @@ use crate::{
     stream::{
         Stream,
         forest_source::{
-            ForestSourceCoverage, ForestSourceDraw, ForestSourceDrawAddress, ForestSourceInput,
-            ForestSourcePartition, ForestSourcePartitionBuild, ForestSourceStep,
+            ForestSourceBindings, ForestSourceCoverage, ForestSourceDraw, ForestSourceDrawAddress,
+            ForestSourceInput, ForestSourcePartition, ForestSourcePartitionBuild, ForestSourceStep,
             outside_stock_view,
         },
     },
@@ -347,6 +347,7 @@ impl SourceProofs {
         preferred: &BTreeSet<HlodNode>,
         packed: &BTreeSet<HlodNode>,
         installed: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
+        retained: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
         tiers: &CurrentForestTiers<'_>,
         stream: &Stream,
         phase: StreamingPhase,
@@ -355,7 +356,10 @@ impl SourceProofs {
         let _zone = info_span!("streaming.forest.source_proof_step").entered();
         let now = Instant::now();
         let wanted = |node: &HlodNode| {
-            packed.contains(node) || requested.contains(node) || installed.contains_key(node)
+            packed.contains(node)
+                || requested.contains(node)
+                || installed.contains_key(node)
+                || retained.contains_key(node)
         };
         if let Some(trace) = &mut self.trace {
             trace.get_mut().unwrap().retain(|node, _| wanted(node));
@@ -368,6 +372,7 @@ impl SourceProofs {
                     .slabs
                     .get(node)
                     .or_else(|| installed.get(node))
+                    .or_else(|| retained.get(node))
                     .is_some_and(|current| current.receipt() == old.receipt())
         };
         let loading = phase.is_initial_loading();
@@ -921,12 +926,45 @@ pub(super) struct SourceRoster {
     pub(super) covered_rows: u64,
 }
 
+pub(super) struct SourceBindings(Box<[(HlodNode, NodeTierSlabReceipt, ForestSourceBindings)]>);
+
+impl SourceBindings {
+    pub(super) fn current(&self, stream: &Stream, tiers: &CurrentForestTiers<'_>) -> bool {
+        self.0.iter().all(|(node, receipt, binding)| {
+            tiers
+                .slabs
+                .get(node)
+                .is_none_or(|slab| slab.receipt() == receipt)
+                && binding.current(stream, tiers.request)
+        })
+    }
+}
+
 pub(super) struct RegionalStockDelta {
     pub(super) release: Box<[StaticMeshStockCoverage]>,
     pub(super) absorb: Box<[StaticMeshStockCoverage]>,
 }
 
 impl SourceRoster {
+    pub(super) fn binding_witness(
+        &self,
+        stream: &Stream,
+        request: HlodRequest,
+    ) -> Option<SourceBindings> {
+        self.sections
+            .iter()
+            .map(|section| {
+                let proof = &section.proof;
+                Some((
+                    proof.slab.packet().parent(),
+                    *proof.slab.receipt(),
+                    proof.partition.binding_witness(stream, request)?,
+                ))
+            })
+            .collect::<Option<Box<[_]>>>()
+            .map(SourceBindings)
+    }
+
     pub(super) fn same_canonical_cover(&self, other: &Self) -> bool {
         self.sections.len() == other.sections.len()
             && self
@@ -1123,13 +1161,17 @@ impl SourceRoster {
 
     pub(super) fn retain_packed(&self, demanded: &mut BTreeMap<HlodNode, Arc<NodeTierSlab>>) {
         if self.packed {
-            demanded.extend(self.sections.iter().map(|section| {
-                (
-                    section.proof.slab.packet().parent(),
-                    section.proof.slab.clone(),
-                )
-            }));
+            self.retain_slabs(demanded);
         }
+    }
+
+    pub(super) fn retain_slabs(&self, retained: &mut BTreeMap<HlodNode, Arc<NodeTierSlab>>) {
+        retained.extend(self.sections.iter().map(|section| {
+            (
+                section.proof.slab.packet().parent(),
+                section.proof.slab.clone(),
+            )
+        }));
     }
 
     pub(super) fn canonical_rows(&self) -> &[StaticMeshCanonicalRows] {

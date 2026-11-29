@@ -843,6 +843,7 @@ fn update(
             match owner.prepare_sources(
                 requested,
                 &driver.directional_source_slabs,
+                driver.directional.rosters(&driver.canonical_window.roots),
                 preferred_shadows,
                 &tiers,
                 &input.stream,
@@ -1100,9 +1101,6 @@ fn update(
             directional_requests = shadow_demand.models.len();
             if let Some(progress) = shadow_progress.as_deref_mut() {
                 progress.offered(|node| driver.directional.offered_groups(node));
-            }
-            for roster in driver.directional.rosters(&visible) {
-                owner.source.share(roster);
             }
             directional_leads = shadow_demand.lead_nodes;
             directional_leads.sort_by_key(|node| {

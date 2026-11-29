@@ -4182,7 +4182,10 @@ fn view_shadow_pass<const IS_LATE: bool>(
     let queued_regional = (!IS_LATE).then(|| {
         world.get_resource::<crate::QueuedDirectionalForest>()?.committed_regional(view_light_entity, world.resource::<FrameCount>().0)
     }).flatten();
-    let forest = (queued_forest.is_none() && queued_regional.is_none() && !IS_LATE
+    let exact = static_depth.map(|(seed, _)| &*seed.covered);
+    let draw_forest = queued_forest.is_none()
+        && queued_regional.is_none()
+        && !IS_LATE
         && clear
         && !occlusion_culling
         && !matches!(footprint, Footprint::ClearOnly)
@@ -4190,12 +4193,23 @@ fn view_shadow_pass<const IS_LATE: bool>(
         && retention.is_none()
         && world
             .get_resource::<ShadowDepthSeedOmissions>()
-            .is_none_or(|plan| plan.view.view != view_light_entity))
-        .then(|| {
-            world.get_resource::<ForestDirectionalCuts>()?
-                .prepare(world, view_light_entity, shadow_phase, static_depth.map(|(seed, _)| &*seed.covered))
-        })
-        .flatten();
+            .is_none_or(|plan| plan.view.view != view_light_entity);
+    let forest = world
+        .get_resource::<ForestDirectionalCuts>()
+        .and_then(|cuts| {
+            if !IS_LATE {
+                cuts.observe_draw_losses(
+                    world,
+                    view_light_entity,
+                    extracted_light_view.retained_view_entity,
+                    draw_forest,
+                    exact,
+                );
+            }
+            draw_forest
+                .then(|| cuts.prepare(world, view_light_entity, shadow_phase, exact))
+                .flatten()
+        });
     // Inspect phase membership only for the requested, actually selected physical pass.
     let fragment_sample = world
         .get_resource::<super::ShadowFragmentProbe>()
