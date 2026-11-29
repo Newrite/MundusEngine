@@ -294,7 +294,7 @@ pub struct ForestTierWork<'source> {
     ordered: Vec<HlodNode>,
     lower_count: usize,
     plans: BTreeMap<HlodNode, NodeTierPlan>,
-    warm: usize,
+    missing: Vec<HlodNode>,
     planned_rows: u64,
     cancelled: bool,
 }
@@ -333,7 +333,7 @@ impl<'source> ForestTierWork<'source> {
             ordered,
             lower_count,
             plans: BTreeMap::new(),
-            warm: 0,
+            missing: Vec::new(),
             planned_rows: 0,
             cancelled: false,
         }))
@@ -347,14 +347,15 @@ impl<'source> ForestTierWork<'source> {
 
     /// Accept a complete closure read from shipped immutable resources.
     pub fn finish_mounted(self) -> Option<ForestTierReport> {
-        (!self.cancelled && self.warm == self.ordered.len()).then_some(ForestTierReport {
-            request: self.request,
-            plans: self.plans,
-            geometry: self.geometry,
-            warm: self.warm,
-            planned_rows: self.planned_rows,
-            publication: None,
-        })
+        (!self.cancelled && self.missing.is_empty() && self.plans.len() == self.ordered.len())
+            .then_some(ForestTierReport {
+                request: self.request,
+                plans: self.plans,
+                geometry: self.geometry,
+                warm: self.ordered.len(),
+                planned_rows: self.planned_rows,
+                publication: None,
+            })
     }
 
     /// Compile one authored work window. Previously compiled nodes are retained
@@ -406,7 +407,9 @@ impl<'source> ForestTierWork<'source> {
             }
             remaining -= work_rows;
             self.planned_rows += work_rows;
-            self.warm += usize::from(warm);
+            if !warm {
+                self.missing.push(node);
+            }
             self.plans.insert(node, plan);
         }
         Ok(if self.plans.len() == self.ordered.len() {
@@ -488,12 +491,12 @@ impl<'source> ForestTierWork<'source> {
             ));
         }
         let grant = self.limits.node_grant();
-        let publication = if self.warm == self.plans.len() {
+        let publication = if self.missing.is_empty() {
             None
         } else {
             Some(open_store()?.publish_tiers_if_current(
                 self.source,
-                self.plans.values(),
+                self.missing.iter().map(|node| &self.plans[node]),
                 self.request,
                 grant,
                 &current,
@@ -506,7 +509,16 @@ impl<'source> ForestTierWork<'source> {
             }
             *plan = current_store
                 .reopen_tier(self.source, plan, grant)?
-                .ok_or_else(|| invalid("forest tier is missing from the published snapshot"))?;
+                .ok_or_else(|| {
+                    let node = plan.node();
+                    io(
+                        &format!("forest tier {node:?}"),
+                        std::io::Error::new(
+                            ErrorKind::WouldBlock,
+                            "tier changed before publication readback",
+                        ),
+                    )
+                })?;
         }
         if !current() {
             return Err(invalid("forest tier readback is no longer current"));
@@ -515,7 +527,7 @@ impl<'source> ForestTierWork<'source> {
             request: self.request,
             plans: self.plans,
             geometry: self.geometry,
-            warm: self.warm,
+            warm: self.ordered.len() - self.missing.len(),
             planned_rows: self.planned_rows,
             publication,
         })

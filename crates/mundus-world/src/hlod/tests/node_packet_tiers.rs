@@ -334,8 +334,9 @@ fn forest_tiers_share_exact_rows_and_publish_one_current_cut() {
     for tier in plans() {
         warm.export_tier(tier.node(), &mut export).unwrap();
     }
+    let shipped_mount = pack(directory.path(), "shipped-tiers", &shipped);
     let mounted = NodePacketReader::new(
-        Vfs::new(vec![pack(directory.path(), "shipped-tiers", &shipped)]),
+        Vfs::new(vec![shipped_mount.clone()]),
         target.clone(),
         publication_grant,
     )
@@ -353,6 +354,52 @@ fn forest_tiers_share_exact_rows_and_publish_one_current_cut() {
             .reopen_tier(source, &plan, TIER_GRANT)
             .unwrap()
             .is_some()
+    );
+
+    let mut authored = records(&world, scene(rows.clone()));
+    authored.insert(MODEL.into(), model(0.25));
+    let mounted_assets = Vfs::new(vec![
+        pack(directory.path(), "shipped-source", &authored),
+        shipped_mount.clone(),
+    ]);
+    let mounted_pages = PlacementPages::read(&mounted_assets, world.clone(), SPACE).unwrap();
+    let mounted_resolver = DonorResolver::new(mounted_pages.source().0, &world);
+    let mounted_source = NodePacketSource {
+        pages: &mounted_pages,
+        resolver: &mounted_resolver,
+        recipe,
+    };
+    let empty_store = HlodProductService::open_node_packets(
+        &directory.path().join("empty-derived"),
+        target.clone(),
+        publication_grant,
+    )
+    .unwrap();
+    assert!(!empty_store.has_tier(root));
+    assert!(
+        empty_store
+            .has_current_canopy_tier(mounted_source, &plan, TIER_GRANT)
+            .unwrap()
+    );
+    authored.insert(MODEL.into(), model(0.4));
+    let changed_assets = Vfs::new(vec![
+        pack(directory.path(), "changed-shipped-source", &authored),
+        shipped_mount,
+    ]);
+    let changed_pages = PlacementPages::read(&changed_assets, world.clone(), SPACE).unwrap();
+    let changed_resolver = DonorResolver::new(changed_pages.source().0, &world);
+    assert!(
+        !empty_store
+            .has_current_canopy_tier(
+                NodePacketSource {
+                    pages: &changed_pages,
+                    resolver: &changed_resolver,
+                    recipe,
+                },
+                &plan,
+                TIER_GRANT,
+            )
+            .unwrap()
     );
 
     let replaced_mesh = snapshot(directory.path(), "mesh-edit", rows.clone(), &world, 0.4);

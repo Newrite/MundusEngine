@@ -172,16 +172,38 @@ impl Window<'_> {
         shared: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
         current: impl Fn() -> bool,
     ) -> Result<Option<Prepared>, WorldError> {
+        let (assets, world) = pages.source();
+        if assets.is_packed_snapshot() {
+            match self.read_mounted(pages, assets, request, shared, &current) {
+                Ok(Some(mut prepared)) => {
+                    let resolver = DonorResolver::new(assets, world);
+                    let source = NodePacketSource {
+                        pages,
+                        resolver: &resolver,
+                        recipe: self.lower.node_packet_recipe(),
+                    };
+                    prepared.canopies = self.cached_canopies(source, &prepared.report, &current);
+                    return Ok(current().then_some(prepared));
+                }
+                Ok(None) => {}
+                Err(error) => bevy::log::debug!(%error, roots = ?self.roots,
+                    "mounted forest window unavailable, reconciling private products"),
+            }
+        }
         self.prepare(pages, request, shared, &current, &current, true)
     }
 
     pub(super) fn read_mounted(
-        self,
+        &self,
         pages: &PlacementPages,
         vfs: &Vfs,
         request: HlodRequest,
+        shared: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
         current: impl Fn() -> bool,
     ) -> Result<Option<Prepared>, WorldError> {
+        if !current() {
+            return Ok(None);
+        }
         let reader = NodePacketReader::new(
             vfs.clone(),
             self.lower.target().clone(),
@@ -208,10 +230,24 @@ impl Window<'_> {
         let Some(working_bytes) = read.working_bytes.checked_mul(nodes.len() as u64) else {
             return Err(invalid("forest slab working-set accounting overflow"));
         };
-        let mut by_node = BTreeMap::new();
+        let mut slabs = Slabs {
+            by_node: BTreeMap::new(),
+            working_bytes,
+            cold_count: 0,
+            shared_count: 0,
+            source_placement_bytes: 0,
+            mounted: true,
+        };
         for &node in nodes {
             if !current() {
                 return Ok(None);
+            }
+            if let Some(slab) = shared.get(&node)
+                && reader.retained_tier_slab_is_current(source, slab, request)?
+            {
+                slabs.by_node.insert(node, slab.clone());
+                slabs.shared_count += 1;
+                continue;
             }
             let slab = reader.reopen_tier_slab(source, node, request, read, |_| {
                 Some(source.recipe.donor.tier as usize)
@@ -219,10 +255,10 @@ impl Window<'_> {
             let Some(slab) = slab else {
                 return Ok(None);
             };
-            by_node.insert(node, Arc::new(slab));
+            slabs.by_node.insert(node, Arc::new(slab));
         }
         loop {
-            match work.advance(&reader, &by_node, &current)? {
+            match work.advance(&reader, &slabs.by_node, &current)? {
                 ForestTierProgress::More => {}
                 ForestTierProgress::Ready => break,
                 _ => return Ok(None),
@@ -233,13 +269,7 @@ impl Window<'_> {
         };
         Ok(Some(Prepared {
             report,
-            slabs: Slabs {
-                by_node,
-                working_bytes,
-                cold_count: 0,
-                shared_count: 0,
-                source_placement_bytes: 0,
-            },
+            slabs,
             canopies: BTreeMap::new(),
             admission: TierAdmission {
                 roots: Arc::from(self.roots),
@@ -341,13 +371,40 @@ impl Window<'_> {
         }
         drop(store);
         let report = work.publish(open, verify_source, &current)?;
+        let canopies = self.cached_canopies(source, &report, &current);
+        Ok(current().then_some(Prepared {
+            report,
+            slabs,
+            canopies,
+            admission,
+        }))
+    }
+
+    fn cached_canopies(
+        &self,
+        source: NodePacketSource<'_>,
+        report: &ForestTierReport,
+        current: impl Fn() -> bool,
+    ) -> BTreeMap<HlodNode, Arc<ForestCanopyProxy>> {
         let mut canopies = BTreeMap::new();
-        if assets.resource_len(FOREST_CANOPY_RECIPE_KEY).is_ok() {
-            match open() {
+        if source
+            .pages
+            .source()
+            .0
+            .resource_len(FOREST_CANOPY_RECIPE_KEY)
+            .is_ok()
+        {
+            match HlodProductService::open_node_packets_if_current(
+                self.output,
+                self.lower.target().clone(),
+                self.policy
+                    .publication_grant(self.lower.publication_grant()),
+                &current,
+            ) {
                 Ok(store) => {
                     for (&node, plan) in &report.plans {
                         if !current() {
-                            return Ok(None);
+                            break;
                         }
                         match store.reopen_canopy(
                             source,
@@ -368,12 +425,7 @@ impl Window<'_> {
                 Err(error) => bevy::log::debug!(%error, "canopy store unavailable"),
             }
         }
-        Ok(Some(Prepared {
-            report,
-            slabs,
-            canopies,
-            admission,
-        }))
+        canopies
     }
 }
 
@@ -422,6 +474,7 @@ pub(super) struct Slabs {
     pub(super) cold_count: usize,
     pub(super) shared_count: usize,
     pub(super) source_placement_bytes: u64,
+    pub(super) mounted: bool,
 }
 
 fn open_slabs(
@@ -454,6 +507,7 @@ fn open_slabs(
         cold_count: 0,
         shared_count: 0,
         source_placement_bytes: 0,
+        mounted: false,
     };
     let mut store = open()?;
     for &node in nodes {

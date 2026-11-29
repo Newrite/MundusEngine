@@ -83,6 +83,7 @@ struct ReadyTiers {
     shared_slabs: usize,
     source_placement_bytes: u64,
     written_tier_bytes: u64,
+    mounted: bool,
 }
 
 /// An authenticated local closure pinned to this exact authored mount cut and
@@ -488,6 +489,7 @@ fn finish_tiers(job: &TierJob, prepared: cook::Prepared) -> Result<ReadyTiers, W
             .publication
             .as_ref()
             .map_or(0, |stats| stats.entries.written_bytes),
+        mounted: slabs.mounted,
     })
 }
 

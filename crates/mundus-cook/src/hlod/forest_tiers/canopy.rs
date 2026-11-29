@@ -269,7 +269,7 @@ pub fn cook_node(
             cold: None,
         });
     }
-    if store.reopen_tier(source, plan, grant)?.is_none() {
+    if !store.has_current_canopy_tier(source, plan, grant)? {
         return Err(invalid("canopy tier no longer published"));
     }
     drop(store);

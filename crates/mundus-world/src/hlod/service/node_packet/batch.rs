@@ -127,7 +127,7 @@ impl NodePacketStore {
         let request = plan.request();
         if !current()
             || self.canopy_recipe(source, geometry)? != Some(recipe)
-            || self.reopen_tier(source, plan, grant)?.is_none()
+            || !self.has_current_canopy_tier(source, plan, grant)?
         {
             return Err(invalid(
                 "canopy publication requires its current ordinary tier and recipe",

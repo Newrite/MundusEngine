@@ -8,6 +8,25 @@ use crate::hlod::forest_geometry::ForestGeometry;
 use super::*;
 
 impl NodePacketStore {
+    /// A canopy outcome may depend on a checked tier shipped with the world.
+    /// Its own body and receipt still belong to the private publication store.
+    pub fn has_current_canopy_tier(
+        &self,
+        source: NodePacketSource<'_>,
+        plan: &NodeTierPlan,
+        grant: NodeTierGrant,
+    ) -> Result<bool, WorldError> {
+        if self.reopen_tier(source, plan, grant)?.is_some() {
+            return Ok(true);
+        }
+        let (assets, _) = source.pages.source();
+        if !assets.is_packed_snapshot() {
+            return Ok(false);
+        }
+        let mounted = NodePacketReader::new(assets.clone(), self.target.clone(), self.grant)?;
+        Ok(mounted.reopen_tier(source, plan, grant)?.is_some())
+    }
+
     pub fn reopen_canopy(
         &self,
         source: NodePacketSource<'_>,
@@ -61,7 +80,7 @@ impl NodePacketStore {
                 ));
             }
         }
-        if self.reopen_tier(source, plan, grant)?.is_none() {
+        if !self.has_current_canopy_tier(source, plan, grant)? {
             return Ok(None);
         }
         Ok(Some(outcome))

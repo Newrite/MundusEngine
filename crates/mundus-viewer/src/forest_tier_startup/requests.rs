@@ -1,6 +1,6 @@
 //! Bounded scheduling of current forest tier windows on the startup packet store.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::sync::Weak;
 use std::time::Duration;
@@ -314,9 +314,13 @@ impl ForestTierStartup {
                     output: &job.output,
                     roots: &roots,
                 })
-                .read_mounted(&scope.source, &vfs, scope.request, || {
-                    scope.owner_live.load(Ordering::Acquire) && live.load(Ordering::Acquire)
-                })?;
+                .read_mounted(
+                    &scope.source,
+                    &vfs,
+                    scope.request,
+                    &BTreeMap::new(),
+                    || scope.owner_live.load(Ordering::Acquire) && live.load(Ordering::Acquire),
+                )?;
                 prepared
                     .filter(|prepared| prepared.report.geometry.fingerprint() == geometry)
                     .map(|prepared| finish_tiers(&job, prepared))
@@ -375,6 +379,12 @@ impl ForestTierStartup {
             .published
             .as_ref()
             .map(|window| &window.ready.slabs);
+        let early = requests
+            .early
+            .published
+            .as_ref()
+            .filter(|window| window.scope.same(&desired.scope))
+            .map(|window| &window.ready.slabs);
         let bootstrap = match &self.state {
             TierState::Ready(ready) => Some(&ready.slabs),
             _ => None,
@@ -387,6 +397,7 @@ impl ForestTierStartup {
                 ordinary
                     .filter(|slab| slab.packet().parent() == *node)
                     .or_else(|| previous.and_then(|slabs| slabs.get(node)))
+                    .or_else(|| early.and_then(|slabs| slabs.get(node)))
                     .or_else(|| bootstrap.and_then(|slabs| slabs.get(node)))
                     .map(|slab| (*node, slab.clone()))
             })
@@ -533,6 +544,10 @@ impl Requests {
                     slabs = ready.slabs.len(),
                     slab_working_bytes = ready.slab_working_bytes,
                     shared_slabs = ready.shared_slabs,
+                    mounted = ready.mounted,
+                    cold_slabs = ready.cold_slabs,
+                    source_placement_bytes = ready.source_placement_bytes,
+                    written_tier_bytes = ready.written_tier_bytes,
                     "forest CPU request window ready"
                 );
                 self.published = Some(ForestTierWindow {
