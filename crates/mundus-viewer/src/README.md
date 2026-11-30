@@ -7,8 +7,10 @@ validates JSON and resolves launch settings before the world opens.
 [config profiles](config/README.md)
 
 Packed Game startup uses [startup.rs](startup.rs) to sequence effective content,
-cache validation, CPU generation, catalogue publication, world initialization,
-and initial streaming. The held main eye waits for its selected working set and
+far geometry preparation, placement preparation, cache validation, CPU
+generation, catalogue publication, world initialization, and initial streaming.
+The far geometry and placement stages include any repairs to their stores.
+The held main eye waits for its selected working set and
 an acknowledged primary-window handoff before gameplay starts. Host and GPU
 memory limits still apply while the gameplay publication deadlines are suspended.
 Closing the Windows loading window cancels startup before world initialization,

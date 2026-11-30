@@ -3,9 +3,10 @@ mod catalog;
 mod publish;
 
 pub use publish::{
-    DeltaPublication, DeltaPublishStats, PublishStats, publish, publish_delta,
+    DeltaPublication, DeltaPublishStats, PrivatePackScrub, PublishStats, publish, publish_delta,
     publish_delta_growth_if_current, publish_delta_if_current, repair_private_delta,
-    repair_private_delta_if_current,
+    repair_private_delta_growth_if_current, repair_private_delta_if_current,
+    scrub_private_pack_if_current,
 };
 
 use catalog::{Catalog, Entry};
@@ -86,6 +87,7 @@ enum Backend {
 pub struct Mount {
     root: PathBuf,
     backend: Arc<Backend>,
+    catalog_digest: Option<catalog::Digest>,
 }
 
 impl Mount {
@@ -93,6 +95,7 @@ impl Mount {
         Ok(Self {
             root: root_dir(root)?,
             backend: Arc::new(Backend::Loose),
+            catalog_digest: None,
         })
     }
     pub fn packed(root: &Path) -> io::Result<Self> {
@@ -116,12 +119,18 @@ impl Mount {
         current.lock_shared(&gate)?;
         let index = root.join(catalog::ACTIVE);
         check_node(&fs::symlink_metadata(&index)?)?;
-        let entries = catalog::open(&index)?;
+        let (entries, digest) = catalog::open(&index)?;
         current.check()?;
         Ok(Self {
             root,
             backend: Arc::new(Backend::Packed(entries)),
+            catalog_digest: Some(digest),
         })
+    }
+
+    /// Identity of the checked packed catalogue, including shard locations.
+    pub fn catalog_digest(&self) -> Option<[u8; 32]> {
+        self.catalog_digest
     }
 
     fn resolve(&self, key: &str) -> io::Result<Option<ResourceLocation<'_>>> {

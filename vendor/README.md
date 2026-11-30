@@ -72,6 +72,8 @@ readiness. A missing prepared mesh keeps visible specialization pending.
 
 Light visibility defers exact covered C3 page members. The render extraction handoff pins the matching physical pipeline and backing or restores their stock visibility before extraction. The PBR directional pass draws independently streamed regional geometry and preserves ordinary casters outside the cut. [Regional depth contract](../crates/mundus-viewer/src/forest_tier_startup/README.md)
 
+A regional draw receipt tracks physical submission separately from authority to suppress stock casters. Rejection revokes that authority for its projection and fences delayed completion by frame sequence and live allocation identity.
+
 Directional forest preparation waits for current view bindings and finishes
 before mesh queueing. Placing its exclusive system inside the queue would
 delay stock shadow admission behind other mesh queues even when forest

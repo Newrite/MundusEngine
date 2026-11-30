@@ -66,6 +66,8 @@ $config = 'config/viewer-coastal-continental.json'
 
 Use a separate launch for the `profiling.startup_coverage` control. It holds the initial pose, records prepared geometry coverage and first base-color binding coverage at any resident mip, then confirms requested mesh and texture detail and captures the result. `profiling.gpu_frame_timing` records submission-correlated GPU and CPU sidecars during any flight. Validate those sidecars with `python -B tools/verify_frame_timeline.py <route>`.
 
+Keep `window_focus.csv` with native flight timing captures. Its initial sample and subsequent changes record engine focus and effective Winit pacing alongside the Windows foreground PID. Use the flight clock to align the samples with the measured interval. [Terrain flight traces](../crates/mundus-viewer/src/route/terrain_flight/README.md)
+
 For warm reversal isolation, use repeated snap-turn holds with a fixed sun and
 compare the first update after each turn with settled updates at the same
 destination pose. Join the placement demand, binding work and submission

@@ -398,6 +398,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 editor.enable_hlod_products(recipe, forest, output)?;
                 editor.attach_hlod_base(pack, source, vfs.clone())?;
             }
+            timeline.enter(startup::Stage::FarGeometryPreparation);
+            timeline.enter(startup::Stage::PlacementPreparation);
             timeline.enter(startup::Stage::CacheValidation);
             timeline.enter(startup::Stage::Generation);
             timeline.enter(startup::Stage::Publication);
@@ -480,6 +482,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                         .as_ref()
                         .map(|t| (t.world.as_str(), t.space.as_str())),
                     forest_source,
+                    Some(&timeline),
                 )?;
                 if hlod_cache.is_some() && placements.cut.is_none() {
                     return Err(

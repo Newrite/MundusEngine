@@ -396,6 +396,21 @@ struct RegionalCanopyBacking {
     resident: Weak<Resident>,
     submission: Option<RegionalCanopySubmission>,
     rejected: Option<RegionalCanopyRejection>,
+    // Completion is asynchronous. The latest admission event outlives both
+    // the current scoped denial and the physical proof it can revoke.
+    latest: Option<RegionalCanopyEvent>,
+}
+
+#[derive(Clone, Copy)]
+struct RegionalCanopyEvent {
+    frame: u32,
+    rejected: bool,
+}
+
+impl RegionalCanopyEvent {
+    fn precedes(self, frame: u32) -> bool {
+        (1..=i32::MAX as u32).contains(&frame.wrapping_sub(self.frame))
+    }
 }
 
 struct RegionalCanopyRejection {
@@ -437,9 +452,6 @@ impl RegionalCanopyReceipt {
         let backing = self.backing.lock().unwrap();
         let submission = backing.submission?;
         (backing.resident.strong_count() != 0
-            && backing.rejected.as_ref().is_none_or(|rejection| {
-                !rejection.matches(submission.view, submission.clip)
-            })
             && submission.matches(eye, sun, clip))
         .then_some(submission.frame)
     }
@@ -452,11 +464,21 @@ impl RegionalCanopyReceipt {
     }
 
     pub(super) fn reject(&self, eye: MainEntity, sun: MainEntity, clip: [u32; 16], frame: u32) {
-        self.backing.lock().unwrap().rejected = Some(RegionalCanopyRejection {
-            view: RetainedViewEntity::new(sun, Some(eye), 3),
-            clip,
-            frame,
-        });
+        let mut backing = self.backing.lock().unwrap();
+        let view = RetainedViewEntity::new(sun, Some(eye), 3);
+        let event = RegionalCanopyEvent { frame, rejected: true };
+        if let Some(submission) = &mut backing.submission
+            && submission.view == view
+            && submission.clip == clip
+            && !event.precedes(submission.frame)
+        {
+            // Keep the physical draw proof needed to pin this allocation again.
+            submission.stock_independent = false;
+        }
+        if backing.latest.is_none_or(|latest| latest.frame == frame || latest.precedes(frame)) {
+            backing.latest = Some(event);
+            backing.rejected = Some(RegionalCanopyRejection { view, clip, frame });
+        }
     }
 
     /// Preserve this draw during pressure while the current offer still qualifies.
@@ -469,31 +491,42 @@ impl RegionalCanopyReceipt {
         self.stock_depends_on_coverage.load(Ordering::Acquire)
     }
 
-    pub(super) fn prepare(&self, resident: &Arc<Resident>) {
+    pub(super) fn prepare(&self, resident: &Arc<Resident>, frame: u32) {
         let mut backing = self.backing.lock().unwrap();
         let prepared = Arc::downgrade(resident);
         if !Weak::ptr_eq(&backing.resident, &prepared) {
             backing.resident = prepared;
             backing.submission = None;
+            if backing.latest.is_none_or(|latest| latest.precedes(frame)) {
+                backing.latest = Some(RegionalCanopyEvent { frame, rejected: false });
+            }
         }
     }
 
-    pub(super) fn record(&self, submission: RegionalCanopySubmission, resident: Weak<Resident>) {
+    pub(super) fn record(&self, mut submission: RegionalCanopySubmission, resident: Weak<Resident>) {
         let mut backing = self.backing.lock().unwrap();
-        if Weak::ptr_eq(&backing.resident, &resident)
-            && backing.submission.is_none_or(|previous| {
-                submission.frame.wrapping_sub(previous.frame) <= i32::MAX as u32
+        if resident.strong_count() == 0 || !Weak::ptr_eq(&backing.resident, &resident) {
+            return;
+        }
+        let frame = submission.frame;
+        if let Some(latest) = backing.latest
+            && !latest.precedes(frame)
+        {
+            if latest.frame != frame {
+                return;
+            }
+            submission.stock_independent &= !latest.rejected;
+        } else {
+            backing.latest = Some(RegionalCanopyEvent { frame, rejected: false });
+        }
+        backing.submission = Some(submission);
+        if submission.stock_independent
+            && backing.rejected.as_ref().is_some_and(|rejection| {
+                rejection.matches(submission.view, submission.clip)
+                    && (1..=i32::MAX as u32).contains(&frame.wrapping_sub(rejection.frame))
             })
         {
-            backing.submission = Some(submission);
-            if submission.stock_independent
-                && backing.rejected.as_ref().is_some_and(|rejection| {
-                    rejection.matches(submission.view, submission.clip)
-                        && (1..=i32::MAX as u32).contains(&submission.frame.wrapping_sub(rejection.frame))
-                })
-            {
-                backing.rejected = None;
-            }
+            backing.rejected = None;
         }
     }
 }
@@ -882,24 +915,102 @@ mod tests {
         assert!(!receipt.rejected_for(eye, sun, [0; 16]));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn a_prior_submission_cannot_clear_a_scoped_regional_rejection() {
+    #[ignore = "requires a native wgpu adapter"]
+    fn a_new_projection_rejection_cannot_restore_older_live_coverage() {
+        use bevy_app::App;
+        use bevy_render::{RenderPlugin, dedicated_memory::DedicatedGpuLease};
+        use bevy_tasks::{AsyncComputeTaskPool, IoTaskPool, TaskPoolBuilder};
+
+        struct Lease;
+        impl DedicatedGpuLease for Lease {
+            fn confirm(&mut self) {}
+            fn retire(&mut self) {}
+        }
+
+        let pool = || TaskPoolBuilder::new().num_threads(1).build();
+        IoTaskPool::get_or_init(pool);
+        AsyncComputeTaskPool::get_or_init(pool);
+        let mut app = App::new();
+        app.add_plugins((
+            bevy_asset::AssetPlugin::default(),
+            bevy_image::ImagePlugin::default(),
+            bevy_mesh::MeshPlugin,
+            RenderPlugin::default(),
+        ));
+        app.finish();
+        let device = app.world().resource::<RenderDevice>();
+        let mut geometry = ForestCanopyGeometry::new(DedicatedGpuBudget::new(
+            |_| Some(Box::new(Lease)),
+            || 0,
+        ));
+        let mesh = RegionalCanopyMesh::new([7; 32], Arc::new([0; 48]), 3, 3, 1., [0., 90.], Arc::new(()))
+            .unwrap();
+        let resident = geometry.regional(device, &mesh).unwrap();
+
         let mut world = World::new();
         let eye = world.spawn_empty().id().into();
         let sun = world.spawn_empty().id().into();
-        let clip = [1; 16];
+        let a = [1; 16];
+        let b = [2; 16];
         let submission = RegionalCanopySubmission {
             view: RetainedViewEntity::new(sun, Some(eye), 3),
-            clip,
-            frame: 16,
+            clip: a,
+            frame: 10,
             stock_independent: true,
         };
+        let submit = |receipt: &RegionalCanopyReceipt, resident: &Arc<Resident>, clip, frame| {
+            receipt.record(RegionalCanopySubmission { clip, frame, ..submission }, Arc::downgrade(resident));
+        };
         let receipt = RegionalCanopyReceipt::default();
-        receipt.reject(eye, sun, clip, 17);
-        receipt.record(submission, Weak::new());
-        assert!(receipt.rejected_for(eye, sun, clip));
-        receipt.record(RegionalCanopySubmission { frame: 18, ..submission }, Weak::new());
-        assert!(!receipt.rejected_for(eye, sun, clip));
+        receipt.prepare(&resident, 10);
+        submit(&receipt, &resident, a, 10);
+        assert_eq!(receipt.submitted_to(eye, sun, a), Some(10));
+        receipt.reject(eye, sun, a, 11);
+        assert_eq!(receipt.submitted_to(eye, sun, a), None);
+        receipt.reject(eye, sun, b, 12);
+        assert_eq!(receipt.frame(), Some(10), "the allocation still has drawn");
+        assert_eq!(receipt.submitted_to(eye, sun, a), None);
+        submit(&receipt, &resident, a, 10);
+        submit(&receipt, &resident, b, 12);
+        assert_eq!(receipt.submitted_to(eye, sun, a), None);
+        assert_eq!(receipt.submitted_to(eye, sun, b), None);
+        assert!(receipt.rejected_for(eye, sun, b));
+        submit(&receipt, &resident, b, 13);
+        assert_eq!(receipt.submitted_to(eye, sun, b), Some(13));
+        assert!(!receipt.rejected_for(eye, sun, b));
+        receipt.reject(eye, sun, b, 12);
+        assert_eq!(receipt.submitted_to(eye, sun, b), Some(13));
+
+        geometry.begin(&world, std::iter::empty(), false);
+        let replacement = RegionalCanopyMesh::new([8; 32], Arc::new([0; 48]), 3, 3, 1., [0., 90.], Arc::new(()))
+            .unwrap();
+        let replacement = geometry.regional(device, &replacement).unwrap();
+        receipt.prepare(&replacement, 14);
+        submit(&receipt, &resident, b, 14);
+        submit(&receipt, &replacement, b, 13);
+        assert_eq!(receipt.frame(), None);
+        submit(&receipt, &replacement, b, 14);
+        assert_eq!(receipt.submitted_to(eye, sun, b), Some(14));
+        receipt.prepare(&resident, 15);
+        submit(&receipt, &resident, a, 10);
+        assert_eq!(receipt.frame(), None);
+
+        let wrapped = RegionalCanopyReceipt::default();
+        wrapped.prepare(&resident, u32::MAX - 2);
+        submit(&wrapped, &resident, a, u32::MAX - 2);
+        wrapped.reject(eye, sun, a, u32::MAX - 1);
+        wrapped.reject(eye, sun, b, u32::MAX);
+        submit(&wrapped, &resident, a, u32::MAX - 2);
+        assert_eq!(wrapped.submitted_to(eye, sun, a), None);
+        submit(&wrapped, &resident, b, 0);
+        assert_eq!(wrapped.submitted_to(eye, sun, b), Some(0));
+        wrapped.prepare(&replacement, 1);
+        submit(&wrapped, &resident, b, 1);
+        assert_eq!(wrapped.frame(), None);
+        submit(&wrapped, &replacement, b, 1);
+        assert_eq!(wrapped.submitted_to(eye, sun, b), Some(1));
     }
 
     #[test]

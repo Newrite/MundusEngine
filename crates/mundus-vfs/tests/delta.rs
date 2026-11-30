@@ -347,3 +347,79 @@ fn private_repair_restores_exact_shard_only_after_marker_cas() -> io::Result<()>
     assert_eq!(snapshot(&output)?.read(MARKER)?, b"same marker");
     Ok(())
 }
+
+#[test]
+fn private_scrub_discards_damaged_shards_and_fences_old_writers() -> io::Result<()> {
+    use mundus_vfs::{repair_private_delta_growth_if_current, scrub_private_pack_if_current};
+
+    let temp = tempfile::tempdir()?;
+    let input = temp.path().join("input");
+    let output = temp.path().join("cache");
+    fs::create_dir(&input)?;
+    let body = b"independently generated body";
+    fs::write(input.join(MARKER), b"prior inventory")?;
+    fs::write(input.join("body"), body)?;
+    let staged = Vfs::new(vec![Mount::loose(&input)?]);
+    publish_delta(&staged, &output, patch(None, &[MARKER, "body"], &[], 4096))?;
+    let damaged = fs::read_dir(&output)?
+        .collect::<io::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "raw"))
+        .unwrap();
+
+    let previous = marker(&snapshot(&output)?)?;
+    fs::write(input.join(MARKER), b"live inventory")?;
+    fs::write(input.join("healthy"), b"another shard")?;
+    publish_delta(
+        &staged,
+        &output,
+        patch(previous, &[MARKER, "healthy"], &[], 4096),
+    )?;
+    let prior = Mount::packed(&output)?;
+    let expected_catalog = prior.catalog_digest();
+    let prior = Vfs::new(vec![prior]);
+    let expected_marker = marker(&prior)?;
+    let healthy = prior.resource_fingerprint("healthy", 0)?.fingerprint;
+    let mut bytes = fs::read(&damaged)?;
+    bytes[0] ^= 1;
+    fs::write(&damaged, &bytes)?;
+
+    let scrub = scrub_private_pack_if_current(&staged, &output, || true)?;
+    assert_eq!(
+        (
+            scrub.checked_shards,
+            scrub.damaged_shards,
+            scrub.invalidated_entries
+        ),
+        (2, 1, 1)
+    );
+    let scrubbed = snapshot(&output)?;
+    assert_eq!(
+        scrubbed.resource_fingerprint("healthy", 0)?.fingerprint,
+        healthy
+    );
+    assert_eq!(
+        scrubbed.read("body").unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(marker(&scrubbed)?, expected_marker);
+    fs::write(input.join(MARKER), b"repaired inventory")?;
+    let delta = || patch(expected_marker, &[MARKER, "body"], &[], 4096);
+    assert_eq!(
+        repair_private_delta_growth_if_current(&staged, &output, delta(), expected_catalog, || {
+            true
+        })
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let checked = Mount::packed(&output)?.catalog_digest();
+    repair_private_delta_growth_if_current(&staged, &output, delta(), checked, || true)?;
+    assert_eq!(snapshot(&output)?.read("body")?, body);
+    assert_eq!(
+        scrub_private_pack_if_current(&staged, &output, || true)?.damaged_shards,
+        0
+    );
+    Ok(())
+}

@@ -45,7 +45,7 @@ impl<R: Read> Decoder<R> {
     }
 }
 
-pub(crate) fn open(path: &Path) -> io::Result<Catalog> {
+pub(crate) fn open(path: &Path) -> io::Result<(Catalog, Digest)> {
     let mut d = Decoder {
         reader: BufReader::new(File::open(path)?),
         hash: blake3::Hasher::new(),
@@ -104,7 +104,7 @@ pub(crate) fn open(path: &Path) -> io::Result<Catalog> {
     if footer != *d.hash.finalize().as_bytes() || d.reader.read(&mut [0])? != 0 {
         return Err(invalid("catalog checksum or trailing data"));
     }
-    Ok(catalog)
+    Ok((catalog, footer))
 }
 
 pub(crate) fn write(catalog: &Catalog, file: impl Write) -> io::Result<()> {

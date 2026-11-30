@@ -17,7 +17,9 @@ use crate::hlod::node_packet::tier::{
     NodeTierGrant, NodeTierPlan, NodeTierSlabReceipt, TierRecord,
 };
 
-use super::super::{ProductWriter, ensure_stage, publish_staged_delta, retained_body, stage_file};
+use super::super::{
+    DeltaPredecessor, ProductWriter, ensure_stage, publish_staged_delta, retained_body, stage_file,
+};
 use super::{
     Body, DeltaPublishStats, HlodLevel, HlodNode, HlodProductTarget, HlodRequest, NodeManifest,
     NodePacket, NodePacketIdentity, NodePacketSource, NodePacketStore, Record, ResourceFingerprint,
@@ -59,6 +61,7 @@ pub struct PreparedNodePacketBatch {
     output: PathBuf,
     marker: String,
     predecessor: Option<Body>,
+    catalog_digest: Option<[u8; 32]>,
     stage: Option<TempDir>,
     changed: Vec<String>,
     removed: Vec<String>,
@@ -393,6 +396,7 @@ impl NodePacketStore {
                 output: self.output.clone(),
                 marker,
                 predecessor,
+                catalog_digest: self.catalog_digest,
                 stage: None,
                 changed: Vec::new(),
                 removed: Vec::new(),
@@ -689,7 +693,7 @@ impl PreparedNodePacketBatch {
             Some(&current),
             // The current catalog can contain an entire offline regional cook.
             // Per-window writes pay for new bodies and catalog growth.
-            true,
+            DeltaPredecessor::PrivateCatalog(self.catalog_digest),
         )?;
         Ok(PublishedNodePacketBatch {
             request,

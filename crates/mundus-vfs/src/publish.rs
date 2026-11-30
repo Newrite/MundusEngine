@@ -6,7 +6,7 @@ use crate::{
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions, TryLockError},
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Read, Write},
     path::{Component, Path, PathBuf},
     thread,
     time::Duration,
@@ -31,6 +31,7 @@ pub struct PublishStats {
 enum Publication {
     Strict,
     PrivateRepair,
+    PrivateSnapshot(Option<Digest>),
 }
 
 struct Shard {
@@ -98,7 +99,7 @@ impl Shard {
                 let mut hash = blake3::Hasher::new();
                 io::copy(&mut File::open(&path)?, &mut hash)?;
                 if hash.finalize().as_bytes() != &digest {
-                    if mode != Publication::PrivateRepair {
+                    if mode == Publication::Strict {
                         return Err(invalid("existing content-addressed shard is damaged"));
                     }
                     let mut actual = blake3::Hasher::new();
@@ -225,7 +226,7 @@ fn open_for_publish(
     source: &Vfs,
     output: &Path,
     current: Current<'_>,
-) -> io::Result<(PathBuf, File, Option<Catalog>)> {
+) -> io::Result<(PathBuf, File, Option<(Catalog, Digest)>)> {
     current.check()?;
     let output = destination(output)?;
     if source
@@ -302,7 +303,7 @@ fn append_candidate(
 pub fn publish(source: &Vfs, output: &Path) -> io::Result<PublishStats> {
     let (output, _lock, previous) = open_for_publish(source, output, Current::Unconditional)?;
     let mut changed = previous.is_none();
-    let mut previous = previous.unwrap_or_default();
+    let mut previous = previous.map(|(entries, _)| entries).unwrap_or_default();
     let mut next = Catalog::new();
     let mut pending: Option<Shard> = None;
     let mut stats = PublishStats::default();
@@ -498,6 +499,122 @@ pub fn repair_private_delta_if_current(
     )
 }
 
+/// Publish to a generated store using both its checked catalogue and logical
+/// marker as the predecessor. A scrub can remove the marker with its damaged
+/// shard. Writers planned before that scrub must start again.
+pub fn repair_private_delta_growth_if_current(
+    staged: &Vfs,
+    output: &Path,
+    delta: DeltaPublication<'_>,
+    expected_catalog: Option<[u8; 32]>,
+    current: impl Fn() -> bool,
+) -> io::Result<DeltaPublishStats> {
+    write_delta(
+        staged,
+        output,
+        delta,
+        Publication::PrivateSnapshot(expected_catalog),
+        Current::Request(&current),
+        CatalogCharge::Growth,
+    )
+}
+
+/// Scope and I/O of a private packed-cache integrity pass.
+#[derive(Debug, Default)]
+pub struct PrivatePackScrub {
+    pub checked_shards: usize,
+    pub payload_bytes_read: u64,
+    pub damaged_shards: usize,
+    pub invalidated_entries: usize,
+}
+
+/// Validate each referenced private shard once before trusting retained
+/// products. Atomically forget damaged shards' entries and leave their files
+/// for existing snapshots. The normal producer can rebuild those products.
+pub fn scrub_private_pack_if_current(
+    authored: &Vfs,
+    output: &Path,
+    current: impl Fn() -> bool,
+) -> io::Result<PrivatePackScrub> {
+    let current = Current::Request(&current);
+    current.check()?;
+    let output = destination(output)?;
+    if authored
+        .mounts
+        .iter()
+        .any(|mount| output.starts_with(&mount.root) || mount.root.starts_with(&output))
+    {
+        return Err(argument("private pack repair overlaps a source mount"));
+    }
+    let mut stats = PrivatePackScrub::default();
+    if !output.join(catalog::ACTIVE).try_exists()? {
+        return Ok(stats);
+    }
+    let (output, _lock, previous) = open_for_publish(authored, &output, current)?;
+    let Some((mut entries, _)) = previous else {
+        return Ok(stats);
+    };
+    let mut shards = BTreeMap::<_, u64>::new();
+    for entry in entries.values() {
+        let end = entry.offset + entry.len;
+        let extent = shards.entry(entry.shard).or_default();
+        *extent = (*extent).max(end);
+    }
+    let mut damaged = std::collections::BTreeSet::new();
+    let mut buffer = vec![0; BLOCK];
+    for (digest, extent) in shards {
+        current.check()?;
+        stats.checked_shards += 1;
+        let path = output.join(catalog::shard_name(digest));
+        match checked_shard(&path, digest, extent, &mut buffer, &mut stats, current) {
+            Ok(true) => {}
+            Ok(false) => {
+                damaged.insert(digest);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                damaged.insert(digest);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    stats.damaged_shards = damaged.len();
+    if !damaged.is_empty() {
+        let original = entries.len();
+        entries.retain(|_, entry| !damaged.contains(&entry.shard));
+        stats.invalidated_entries = original - entries.len();
+        let candidate = NamedTempFile::new_in(&output)?;
+        catalog::write(&entries, candidate.as_file())?;
+        replace_catalog(&output, candidate, current)?;
+    }
+    Ok(stats)
+}
+
+fn checked_shard(
+    path: &Path,
+    digest: Digest,
+    extent: u64,
+    buffer: &mut [u8],
+    stats: &mut PrivatePackScrub,
+    current: Current<'_>,
+) -> io::Result<bool> {
+    let metadata = fs::symlink_metadata(path)?;
+    check_node(&metadata)?;
+    if !metadata.is_file() || metadata.len() < extent {
+        return Ok(false);
+    }
+    let mut file = File::open(path)?;
+    let mut hash = blake3::Hasher::new();
+    loop {
+        current.check()?;
+        let count = file.read(buffer)?;
+        if count == 0 {
+            return Ok(hash.finalize().as_bytes() == &digest);
+        }
+        stats.payload_bytes_read = stats.payload_bytes_read.saturating_add(count as u64);
+        hash.update(&buffer[..count]);
+    }
+}
+
 enum CatalogCharge {
     Complete,
     Growth,
@@ -543,13 +660,21 @@ fn write_delta(
     }
     let (output, _lock, previous) = open_for_publish(staged, output, current)?;
     current.check()?;
+    if let Publication::PrivateSnapshot(expected) = mode
+        && previous.as_ref().map(|(_, digest)| *digest) != expected
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "private pack predecessor changed",
+        ));
+    }
     let prior_catalog_bytes =
         if matches!(catalog_charge, CatalogCharge::Growth) && previous.is_some() {
             fs::metadata(output.join(catalog::ACTIVE))?.len()
         } else {
             0
         };
-    let mut next = previous.unwrap_or_default();
+    let mut next = previous.map(|(entries, _)| entries).unwrap_or_default();
     if next.get(delta.marker).map(entry_fingerprint) != delta.expected_marker {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,

@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mundus_vfs::{DeltaPublishStats, ResourceFingerprint, Vfs};
+use mundus_vfs::{DeltaPublishStats, PrivatePackScrub, ResourceFingerprint, Vfs};
 use mundus_world::{
     PlacementPages, WorldError,
     hlod::{
@@ -83,6 +83,7 @@ pub struct ForestPreprocessStats {
     pub peak_fit_bytes: u64,
     pub written_bytes: u64,
     pub reused_completion: bool,
+    pub private_scrub: PrivatePackScrub,
 }
 
 impl ForestPreprocessStats {
@@ -368,6 +369,9 @@ impl<'a> ForestPreprocess<'a> {
             started,
         };
         if options.selected.is_none() && current() {
+            state.stats.private_scrub =
+                mundus_vfs::scrub_private_pack_if_current(assets, output, current)
+                    .map_err(|source| io(&output.display().to_string(), source))?;
             let private = state.open(state.canopy_grant(), current)?;
             let mounted = NodePacketReader::new(
                 assets.clone(),

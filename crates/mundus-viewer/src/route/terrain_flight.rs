@@ -33,6 +33,8 @@ use crate::{
 };
 
 mod sun;
+#[cfg(not(target_arch = "wasm32"))]
+mod focus;
 pub(crate) use sun::drive_sun;
 
 const DEFAULT_LAPS: NonZeroU16 = NonZeroU16::new(2).unwrap();
@@ -568,6 +570,8 @@ pub(crate) struct TerrainFlightRoute {
     camera: FlightCamera,
     directory: PathBuf,
     trace: BufWriter<File>,
+    #[cfg(not(target_arch = "wasm32"))]
+    focus: focus::Trace,
     turn_coverage: Option<BufWriter<File>>,
     events: BufWriter<File>,
     standing_events: Option<BufWriter<File>>,
@@ -759,6 +763,8 @@ impl TerrainFlightRoute {
             coverage_control,
             directory: directory.to_owned(),
             trace,
+            #[cfg(not(target_arch = "wasm32"))]
+            focus: focus::Trace::new(directory)?,
             turn_coverage,
             events,
             standing_events,
@@ -1015,6 +1021,8 @@ impl TerrainFlightRoute {
         textures: &mut crate::texture::TextureStream,
     ) -> io::Result<()> {
         self.trace.flush()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.focus.flush()?;
         if let Some(file) = &mut self.turn_coverage {
             file.flush()?;
         }
@@ -1514,6 +1522,7 @@ pub(crate) fn record(
     mut exit: MessageWriter<AppExit>,
     mut probe: Option<ResMut<crate::startup_coverage::StartupCoverage>>,
     #[cfg(not(target_arch = "wasm32"))] pressure: Option<Res<crate::memory::PressureRoute>>,
+    #[cfg(not(target_arch = "wasm32"))] window: focus::WindowState,
 ) {
     if route.end.is_some() {
         return;
@@ -1557,6 +1566,13 @@ pub(crate) fn record(
     } else {
         Err("terrain flight unexpectedly changed space".into())
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let result = result.and_then(|complete| {
+        let elapsed = route.elapsed_ms();
+        let row = route.recorded_rows;
+        route.focus.record(&window, elapsed, row)?;
+        Ok(complete)
+    });
     if matches!(result, Ok(false)) {
         return;
     }

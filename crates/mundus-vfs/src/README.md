@@ -21,4 +21,6 @@ All integers are unsigned little-endian. Digests are 32 raw BLAKE3 bytes.
 
 A shard concatenates raw resource bodies and is named `<blake3-hex>.raw`. Resource identity is independent of shard layout. Each touched verification block is checked. Publication writes changed bytes to immutable shard names before atomically replacing `active.idx`. Repack rehashes inputs and validates retained bytes before reusing extents. Previously mounted readers retain their old catalog and require its referenced shards. The publisher leaves prior shards available. Ship the empty `catalog.lock` with the active index and its referenced shards.
 
+Private generated stores can validate each referenced shard against its physical digest under the publisher lock. The scrub atomically drops the damaged shards' entries so the producer can regenerate them. It leaves healthy entries and prior shard paths in place. Publications derived from an earlier private catalogue can require its exact digest in addition to the logical marker.
+
 The raw layout supports checked subresource reads and incremental snapshots with stable offsets for retained entries. [Synthetic I/O probes](../examples/README.md)

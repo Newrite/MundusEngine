@@ -25,6 +25,8 @@ use crate::{
 pub(crate) enum Stage {
     EngineVfs,
     EffectiveContent,
+    FarGeometryPreparation,
+    PlacementPreparation,
     CacheValidation,
     Generation,
     Publication,
@@ -39,6 +41,8 @@ impl Stage {
         match self {
             Self::EngineVfs => "engine_vfs",
             Self::EffectiveContent => "effective_content",
+            Self::FarGeometryPreparation => "far_geometry_preparation",
+            Self::PlacementPreparation => "placement_preparation",
             Self::CacheValidation => "cache_validation",
             Self::Generation => "generation",
             Self::Publication => "publication",

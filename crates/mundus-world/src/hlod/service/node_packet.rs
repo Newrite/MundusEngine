@@ -1,6 +1,6 @@
 //! Per-parent derived receipts and atomic packet publication.
 //!
-//! A target's publication marker fences every writer. A bounded batch updates
+//! The private catalogue and a target's publication marker fence every writer. A bounded batch updates
 //! all staged parent receipts and packets in one replacement of the pack catalog.
 
 mod batch;
@@ -66,6 +66,7 @@ struct Shard {
 /// or losing publication's compare-and-swap. Open authored sources separately.
 pub struct NodePacketStore {
     output: PathBuf,
+    catalog_digest: Option<[u8; 32]>,
     reader: NodePacketReader,
 }
 
@@ -120,9 +121,10 @@ impl NodePacketStore {
         grant: HlodPublicationGrant,
         open_mount: impl FnOnce(&Path) -> io::Result<Mount>,
     ) -> Result<Self, WorldError> {
-        let derived = open_derived(output, open_mount)?;
+        let (derived, catalog_digest) = open_derived(output, open_mount)?;
         Ok(Self {
             output: output.into(),
+            catalog_digest,
             reader: NodePacketReader::new(derived, target, grant)?,
         })
     }

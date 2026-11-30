@@ -1,6 +1,7 @@
 //! Placement authority for normal game startup, independent of render settings.
 use crate::{
     SceneIndex,
+    startup::{Stage, Timeline},
     stream::{StartupPlacementCut, StartupPlacementRooms, Stream},
 };
 use bevy::prelude::*;
@@ -100,6 +101,7 @@ impl Startup {
                 tiers: None,
                 mounts: &[],
             }),
+            None,
         )
     }
 
@@ -110,6 +112,7 @@ impl Startup {
         cache_root: Option<&Path>,
         donor_room: Option<(&str, &str)>,
         forest: Option<ForestStartupInputs<'_>>,
+        timeline: Option<&Timeline>,
     ) -> Result<Self, Box<dyn Error>> {
         let required = [
             donor_room.map(|room| ("compact HLOD", room)),
@@ -119,6 +122,10 @@ impl Startup {
         ];
         let policy = read_policy(&vfs)?;
         let Some(policy) = policy else {
+            if let Some(timeline) = timeline {
+                timeline.enter(Stage::FarGeometryPreparation);
+                timeline.enter(Stage::PlacementPreparation);
+            }
             let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?);
             selected_rooms(&world, &vfs, None, &required)?;
             return Ok(Self {
@@ -152,6 +159,9 @@ impl Startup {
             .map(|_| forest_products_in(&namespace, authored))
             .transpose()?;
         let budget = policy.budget;
+        if let Some(timeline) = timeline {
+            timeline.enter(Stage::FarGeometryPreparation);
+        }
         let (vfs, forest_geometry) = if let Some((policy, mounts)) =
             forest.and_then(|forest| forest.tiers.map(|policy| (policy, forest.mounts)))
         {
@@ -175,6 +185,9 @@ impl Startup {
         } else {
             (vfs, None)
         };
+        if let Some(timeline) = timeline {
+            timeline.enter(Stage::PlacementPreparation);
+        }
         let cut = StartupPlacementCut::resolve_scoped(
             vfs.clone(),
             &placement_store,
@@ -507,6 +520,7 @@ mod tests {
                     tiers: Some(&tiers),
                     mounts,
                 }),
+                None,
             )
             .unwrap()
         };
@@ -605,6 +619,7 @@ mod tests {
                 tiers: Some(&denied),
                 mounts: &mounts,
             }),
+            None,
         )
         .unwrap();
         assert!(!blocked.forest_geometry_ready());

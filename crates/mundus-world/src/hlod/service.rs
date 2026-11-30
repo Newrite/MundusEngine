@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use mundus_vfs::{
     DeltaPublication, DeltaPublishStats, Mount, ResourceFingerprint, Vfs, publish_delta,
-    publish_delta_growth_if_current, publish_delta_if_current,
+    publish_delta_if_current, repair_private_delta_growth_if_current,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::{TempDir, tempdir};
@@ -187,7 +187,7 @@ impl HlodProductService {
         let prefix = target.prefix()?;
         let marker = format!("{prefix}/manifest.json");
         let cache_key = format!("{prefix}/placements.bin");
-        let derived = open_derived(output, open_mount)?;
+        let (derived, _) = open_derived(output, open_mount)?;
         let predecessor = fingerprint(&derived, &marker)?;
         let mut cache = None;
         let mut prior = None;
@@ -377,10 +377,13 @@ impl HlodProductService {
 fn open_derived(
     output: &Path,
     open_mount: impl FnOnce(&Path) -> io::Result<Mount>,
-) -> Result<Vfs, WorldError> {
+) -> Result<(Vfs, Option<[u8; 32]>), WorldError> {
     match open_mount(output) {
-        Ok(mount) => Ok(Vfs::new(vec![mount])),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vfs::new(vec![])),
+        Ok(mount) => {
+            let digest = mount.catalog_digest();
+            Ok((Vfs::new(vec![mount]), digest))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((Vfs::new(vec![]), None)),
         Err(error) => Err(resource_io(&output.display().to_string(), error)),
     }
 }
@@ -587,7 +590,13 @@ impl HlodBuild {
             aliases: &[],
             max_written_bytes: service.grant.write_bytes,
         };
-        let stats = publish_staged_delta(stage.as_ref(), &service.output, delta, current, false)?;
+        let stats = publish_staged_delta(
+            stage.as_ref(),
+            &service.output,
+            delta,
+            current,
+            DeltaPredecessor::Marker,
+        )?;
         Ok(HlodPublished {
             index,
             products: manifest.products,
@@ -598,12 +607,17 @@ impl HlodBuild {
     }
 }
 
+enum DeltaPredecessor {
+    Marker,
+    PrivateCatalog(Option<[u8; 32]>),
+}
+
 fn publish_staged_delta(
     stage: Option<&TempDir>,
     output: &Path,
     delta: DeltaPublication<'_>,
     current: Option<&dyn Fn() -> bool>,
-    catalog_growth_budget: bool,
+    predecessor: DeltaPredecessor,
 ) -> Result<DeltaPublishStats, WorldError> {
     let marker = delta.marker;
     let staged = match stage {
@@ -612,11 +626,20 @@ fn publish_staged_delta(
         ]),
         None => Vfs::new(vec![]),
     };
-    match (current, catalog_growth_budget) {
-        (Some(current), true) => publish_delta_growth_if_current(&staged, output, delta, current),
-        (None, true) => publish_delta_growth_if_current(&staged, output, delta, || true),
-        (Some(current), false) => publish_delta_if_current(&staged, output, delta, current),
-        (None, false) => publish_delta(&staged, output, delta),
+    match (current, predecessor) {
+        (current, DeltaPredecessor::PrivateCatalog(digest)) => {
+            repair_private_delta_growth_if_current(
+                &staged,
+                output,
+                delta,
+                digest,
+                current.unwrap_or(&|| true),
+            )
+        }
+        (Some(current), DeltaPredecessor::Marker) => {
+            publish_delta_if_current(&staged, output, delta, current)
+        }
+        (None, DeltaPredecessor::Marker) => publish_delta(&staged, output, delta),
     }
     .map_err(|error| resource_io(marker, error))
 }

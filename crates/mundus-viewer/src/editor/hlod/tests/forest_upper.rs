@@ -19,6 +19,111 @@ const MOVED: &str = "test-tree";
 
 #[test]
 #[ignore = "requires the ordinary packed Coastal forest world as a donor fixture"]
+fn packed_startup_recovers_a_damaged_private_tier_body() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, baseline) = fixture(temp.path());
+    let mounts = [Mount::packed(&baseline).unwrap()];
+    let assets = Arc::new(Vfs::new(mounts.to_vec()));
+    let tiers = ForestTierPolicy::read_optional(&assets).unwrap().unwrap();
+    let lower = ForestPacketPolicy::read_optional(&assets).unwrap().unwrap();
+    let scope = tiers.scope();
+    let game = Startup::prepare_game(
+        assets,
+        &baseline,
+        &[&baseline],
+        Some(&temp.path().join("cache")),
+        None,
+        Some(ForestStartupInputs {
+            scope,
+            tiers: Some(&tiers),
+            mounts: &mounts,
+        }),
+        None,
+    )
+    .unwrap();
+    let (pages, _) = game.cut.as_ref().unwrap().room(scope.1).unwrap();
+    let store = game.forest_products.as_ref().unwrap();
+    let request = HlodRequest {
+        source_generation: 1,
+        sequence: 1,
+    };
+    let root = HlodNode::new(HlodLevel::Cell1024, [0, 0]).unwrap();
+    let prepare = || {
+        ForestPreprocess::validate(
+            pages,
+            &lower,
+            &tiers,
+            store,
+            ForestPreprocessOptions {
+                canopy: false,
+                visual: false,
+                host_budget_bytes: 0,
+                selected: None,
+            },
+            &|| true,
+        )
+        .unwrap()
+        .generate(request, &|| true)
+        .unwrap()
+    };
+    let cold = prepare().prepared.unwrap();
+    assert!(prepare().stats.reused_completion);
+    let load = |prepared: &mundus_cook::hlod::forest_preprocess::PreparedForest| {
+        prepared.load_window(&[root], request, &Default::default(), || true)
+    };
+    assert!(load(&cold).unwrap().unwrap().plans.contains_key(&root));
+
+    let private = Vfs::new(vec![Mount::packed(store).unwrap()]);
+    let key = private
+        .keys()
+        .unwrap()
+        .into_iter()
+        .find(|key| key.ends_with("/node-tiers/1024/0/0/tier.json"))
+        .unwrap();
+    let body = private.read(&key).unwrap();
+    let shard = fs::read_dir(store)
+        .unwrap()
+        .map(Result::unwrap)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "raw"))
+        .find_map(|path| {
+            let bytes = fs::read(&path).unwrap();
+            let offset = bytes
+                .windows(body.len())
+                .position(|window| window == body)?;
+            Some((path, bytes, offset))
+        })
+        .unwrap();
+    let mut damaged = shard.1;
+    damaged[shard.2 + body.len() / 2] ^= 1;
+    fs::write(shard.0, damaged).unwrap();
+    assert_eq!(private.resource_len(&key).unwrap(), body.len() as u64);
+    assert_eq!(
+        private.read(&key).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert!(load(&cold).is_err(), "checked reads must detect the damage");
+
+    let repaired = prepare();
+    assert!(
+        load(&repaired.prepared.unwrap())
+            .unwrap()
+            .unwrap()
+            .plans
+            .contains_key(&root)
+    );
+    assert!(!repaired.stats.reused_completion);
+    assert_eq!(
+        Vfs::new(vec![Mount::packed(store).unwrap()])
+            .read(&key)
+            .unwrap(),
+        body
+    );
+    assert!(prepare().stats.reused_completion);
+}
+
+#[test]
+#[ignore = "requires the ordinary packed Coastal forest world as a donor fixture"]
 fn seedless_editor_moves_and_restores_current_upper_tiers_in_the_game_store() {
     let temp = tempfile::tempdir().unwrap();
     let (raw, baseline) = fixture(temp.path());
@@ -47,6 +152,7 @@ fn seedless_editor_moves_and_restores_current_upper_tiers_in_the_game_store() {
                 tiers: Some(&tiers),
                 mounts: &mounts,
             }),
+            None,
         )
         .unwrap()
     };
@@ -267,7 +373,11 @@ fn fixture(temp: &Path) -> (PathBuf, PathBuf) {
         std::env::var_os("MUNDUS_COASTAL_FOREST_PACK")
             .expect("ordinary cooked Coastal forest pack"),
     );
-    let stock = Arc::new(Vfs::new(vec![Mount::packed(&stock).unwrap()]));
+    let mounts = std::iter::once(stock)
+        .chain(std::env::var_os("MUNDUS_COASTAL_FOREST_GEOMETRY_PACK").map(PathBuf::from))
+        .map(|path| Mount::packed(&path).unwrap())
+        .collect();
+    let stock = Arc::new(Vfs::new(mounts));
     let mut world = WorldIndex::from_bytes(&stock.read(WORLD_INDEX_KEY).unwrap()).unwrap();
     let policy = ForestTierPolicy::read_optional(&stock).unwrap().unwrap();
     let geometry = policy

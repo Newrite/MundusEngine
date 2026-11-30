@@ -370,7 +370,7 @@ impl RegionalView {
                     continue;
                 }
             };
-            offer.receipt.prepare(&resident);
+            offer.receipt.prepare(&resident, stamp.frame);
             // A parent can finish uploading while its ready children own this pass.
             if overlaps {
                 continue;
