@@ -80,3 +80,30 @@ same physical adapter selected on DX12 and Vulkan.
   `packed_directional_identity dx12 direct-sequence`. The DX12 run also
   passes with `--validation-off`. Set `MUNDUS_STATIC_GPU_SCENE=direct` and
   use `ordinary-direct` for the same-scene direct control.
+
+## Local shadow view reentry
+
+- [shadow_view_reentry.rs](shadow_view_reentry.rs) audits stock GPU
+  preprocessing jobs and bind groups every frame while a point or spot light
+  leaves and re-enters a retained local-shadow view, with an unaffected control
+  light. Build it with the other native fixtures, then run
+  `shadow_view_reentry dx12|vulkan baseline|candidate|fixed [point|spot] [indirect-camera|direct-camera]`.
+  `baseline` records orphaned jobs/groups and quarantines them before graph
+  execution; `candidate` injects the reset in the example only; `fixed` requires
+  the production reset. Acceptance requires zero nonempty orphan keys, no
+  metadata index shared by two views, current resumed work from its first
+  frame, and projection-derived depth for both lights. `NoIndirectDrawing`
+  covers the main camera only, so `direct-camera` is not a direct-shadow
+  control. Metal is unavailable on the Windows test host.
+
+## Morph descriptor and history
+
+- [morph_descriptor_identity.rs](morph_descriptor_identity.rs) drives storage
+  morphs with GPU-built instances through real color, depth and motion-vector
+  readbacks: late mesh arrival, an ordinary non-morph control, live animated
+  history, forced previous-offset cases (`u32::MAX`, offset at the end of the
+  previous storage, span one short), hiding and re-entry. It has no mode
+  argument; run `morph_descriptor_identity dx12|vulkan` against both the
+  unfixed and the fixed renderer. The previous pose after a hidden stage has no
+  `HAS_PREVIOUS_MORPH` pipeline key, so its first reveal carries real morph
+  motion rather than the forced-offset zero.
