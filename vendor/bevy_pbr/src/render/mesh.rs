@@ -1707,6 +1707,13 @@ impl RenderMeshInstanceGpuBuilder {
             .map(|lightmap| lightmap.slab_index);
         self.shared.lightmap_slab_index = lightmap_slab_index.into();
 
+        // A morph instance whose descriptor is still pending must not publish a
+        // `MeshInputUniform`: the uniform stores the descriptor index and isn't
+        // rewritten when the descriptor later arrives. Returning `None` routes
+        // the instance through the existing re-extraction retry path.
+        if morph_indices.morph_descriptor_pending(entity) {
+            return None;
+        }
         let morph_descriptor_index = match morph_indices.morph_descriptor_index(entity) {
             Some(morph_descriptor_index) => *morph_descriptor_index,
             None => u32::MAX,

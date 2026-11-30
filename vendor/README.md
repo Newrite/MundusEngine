@@ -68,6 +68,25 @@ can go to the owning lane and deferred materials can skip the stock surface
 queue. The change-list iterator walks sorted visibility additions directly and
 resolves pending retries against the current render entity. [Bevy pending retry fix](https://github.com/bevyengine/bevy/pull/25816)
 
+Stock per-(view, phase) preprocessing state is frame-local.
+`clear_scene_unpacking_buffers` clears every retained view's unpacking jobs, not
+only the views that produce work this frame, and `prepare_preprocess_bind_groups`
+empties both bind-group maps before rebuilding them, including on its early
+return. The shared metadata arrays are rebuilt every frame, so a job or group
+that outlived its view's phase — a retained local-shadow root whose light left
+eligibility, or a camera that dropped a prepass — would otherwise dispatch
+another view's metadata slot. [Stale-view fixture](../crates/mundus-viewer/examples/README.md#local-shadow-view-reentry)
+
+Storage-path morph descriptors are readiness-gated at the producer. Morph
+extraction captures the mesh asset, a missing render mesh or its morph-target
+allocation marks the instance pending, and the GPU instance builder returns its
+ordinary not-ready result so the existing re-extraction retry publishes the
+instance on the first frame its descriptor exists. An ordinary mesh without
+morph targets is never pending. The shader bounds-checks the descriptor before
+reading `weight_count`, and the previous-weight read checks the offset against
+the previous-weight storage before forming an index, falling back to the current
+weight when history is missing or too short. [Morph fixture](../crates/mundus-viewer/examples/README.md#morph-descriptor-and-history)
+
 An authoritative main-eye regional cut can hold a newly published donor out
 of color submission while its ordinary bindings and independent passes warm.
 The extraction guard checks the new physical backing and current footprint

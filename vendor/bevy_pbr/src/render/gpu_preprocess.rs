@@ -465,6 +465,20 @@ pub struct ViewPhaseUniformAllocationBindGroups {
     non_indexed: Vec<ViewPhaseUniformAllocationBindGroup>,
 }
 
+impl ViewPhaseBinUnpackingBindGroups {
+    /// Current group identities indexed by the metadata slot they bind.
+    pub fn iter(&self) -> impl Iterator<Item = &ViewPhaseBinUnpackingBindGroup> {
+        self.indexed.iter().chain(&self.non_indexed)
+    }
+}
+
+impl ViewPhaseUniformAllocationBindGroups {
+    /// Current group identities indexed by the metadata slot they bind.
+    pub fn iter(&self) -> impl Iterator<Item = &ViewPhaseUniformAllocationBindGroup> {
+        self.indexed.iter().chain(&self.non_indexed)
+    }
+}
+
 /// The bind group for the `allocate_uniforms` shader for a single combination
 /// of view, phase, and mesh indexed-ness.
 #[derive(Clone)]
@@ -2199,6 +2213,17 @@ pub fn prepare_preprocess_bind_groups(
     mut bin_unpacking_bind_groups: ResMut<BinUnpackingBindGroups>,
     mut uniform_allocation_bind_groups: ResMut<UniformAllocationBindGroups>,
 ) {
+    // Bind groups are frame-local: each one binds a slot in the shared
+    // `SceneUnpackingBuffers` metadata arrays, which are cleared and rebuilt
+    // every frame by `clear_scene_unpacking_buffers` and
+    // `write_binned_instance_buffers`. A group retained from an earlier frame
+    // can therefore bind this frame's slot for a different view, so the maps
+    // must be emptied before anything is rebuilt, including on the early
+    // return below when the input buffers aren't ready. Clearing validity does
+    // not destroy GPU buffers; reusable capacity lives in `RawBufferVec`s.
+    bin_unpacking_bind_groups.clear();
+    uniform_allocation_bind_groups.clear();
+
     // Grab the `BatchedInstanceBuffers`.
     let BatchedInstanceBuffers {
         current_input_buffer: current_input_buffer_vec,
@@ -3341,6 +3366,17 @@ fn create_bin_unpacking_bind_groups(
             continue;
         };
 
+        // A retained view whose phase produced no jobs this frame (for
+        // example, a shadow view whose light left eligibility) has nothing to
+        // dispatch, so it holds no bind group.
+        if view_phase_bin_unpacking_buffers.indexed_unpacking_jobs.is_empty()
+            && view_phase_bin_unpacking_buffers
+                .non_indexed_unpacking_jobs
+                .is_empty()
+        {
+            continue;
+        }
+
         // Fetch the work item buffers.
         let maybe_indexed_work_item_buffer = match *work_item_buffers {
             PreprocessWorkItemBuffers::Direct(ref raw_buffer_vec) => raw_buffer_vec.buffer(),
@@ -3480,6 +3516,16 @@ fn create_uniform_allocation_bind_groups(
         else {
             continue;
         };
+
+        // A retained view whose phase produced no jobs this frame has nothing
+        // to dispatch, so it holds no bind group.
+        if view_phase_bin_unpacking_buffers.indexed_unpacking_jobs.is_empty()
+            && view_phase_bin_unpacking_buffers
+                .non_indexed_unpacking_jobs
+                .is_empty()
+        {
+            continue;
+        }
 
         // Create the actual bind groups.
         uniform_allocation_bind_groups.insert(

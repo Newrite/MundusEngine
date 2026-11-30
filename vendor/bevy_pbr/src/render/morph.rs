@@ -1,15 +1,17 @@
-use core::{iter, mem};
+use core::{iter, mem, ops::Range};
 
+use bevy_asset::AssetId;
 use bevy_camera::visibility::ViewVisibility;
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::prelude::*;
 use bevy_mesh::morph::{MeshMorphWeights, MorphWeights, MAX_MORPH_WEIGHTS};
+use bevy_mesh::{Mesh, Mesh3d};
 use bevy_platform::collections::hash_map::Entry;
 use bevy_render::mesh::allocator::MeshAllocator;
 use bevy_render::mesh::RenderMesh;
 use bevy_render::render_asset::RenderAssets;
 use bevy_render::render_resource::ShaderType;
-use bevy_render::sync_world::{MainEntity, MainEntityHashMap};
+use bevy_render::sync_world::{MainEntity, MainEntityHashMap, MainEntityHashSet};
 use bevy_render::{
     batching::NoAutomaticBatching,
     render_resource::{BufferUsages, RawBufferVec},
@@ -18,7 +20,7 @@ use bevy_render::{
 };
 use bytemuck::{NoUninit, Pod, Zeroable};
 
-use crate::{skin, RenderMeshInstances};
+use crate::skin;
 
 #[derive(Component)]
 pub struct MorphIndex {
@@ -58,6 +60,11 @@ pub enum MorphIndices {
         gpu_descriptor_indices: MainEntityHashMap<MorphDescriptorIndex>,
         /// Indices in the `morph_descriptors` buffer available for use.
         gpu_descriptor_free_list: Vec<MorphDescriptorIndex>,
+        /// Entities whose [`GpuMorphDescriptor`] can't be built yet because the
+        /// render mesh or its morph-target allocation hasn't arrived.
+        ///
+        /// Rebuilt every frame in [`prepare_morph_descriptors`].
+        pending_descriptors: MainEntityHashSet,
     },
 }
 
@@ -73,6 +80,12 @@ pub struct MorphWeightsInfo {
     pub(crate) prev_weight_offset: Option<u32>,
     /// The total number of morph targets that this mesh instance has.
     weight_count: u32,
+    /// The mesh asset that supplies this instance's morph targets.
+    ///
+    /// The mesh is captured during extraction because
+    /// [`prepare_morph_descriptors`] runs before `RenderMeshInstances` is
+    /// populated when the GPU instance builder is in use.
+    mesh_id: AssetId<Mesh>,
 }
 
 impl FromWorld for MorphIndices {
@@ -89,6 +102,7 @@ impl FromWorld for MorphIndices {
                 morph_weights_info: MainEntityHashMap::default(),
                 gpu_descriptor_indices: MainEntityHashMap::default(),
                 gpu_descriptor_free_list: vec![],
+                pending_descriptors: MainEntityHashSet::default(),
             }
         }
     }
@@ -165,6 +179,25 @@ impl MorphIndices {
                 ref gpu_descriptor_indices,
                 ..
             } => gpu_descriptor_indices.get(&main_entity).copied(),
+        }
+    }
+
+    /// Returns true if the [`GpuMorphDescriptor`] of the given mesh instance
+    /// can't be built yet because its render mesh or morph-target allocation
+    /// is still pending.
+    ///
+    /// A [`MeshInputUniform`] that carries `u32::MAX` instead of a descriptor
+    /// index isn't rewritten when the descriptor later arrives, so the GPU
+    /// instance builder must not publish the instance until this is false.
+    /// Entities whose mesh legitimately has no morph targets are never
+    /// pending.
+    pub fn morph_descriptor_pending(&self, main_entity: MainEntity) -> bool {
+        match *self {
+            MorphIndices::Uniform { .. } => false,
+            MorphIndices::Storage {
+                ref pending_descriptors,
+                ..
+            } => pending_descriptors.contains(&main_entity),
         }
     }
 }
@@ -249,7 +282,7 @@ fn add_to_alignment<T: NoUninit + Default>(buffer: &mut RawBufferVec<T>) {
 pub fn extract_morphs(
     morph_indices: ResMut<MorphIndices>,
     uniform: ResMut<MorphUniforms>,
-    query: Extract<Query<(Entity, &ViewVisibility, &MeshMorphWeights)>>,
+    query: Extract<Query<(Entity, &ViewVisibility, &MeshMorphWeights, Option<&Mesh3d>)>>,
     weights_query: Extract<Query<&MorphWeights>>,
     render_device: Res<RenderDevice>,
 ) {
@@ -278,7 +311,7 @@ pub fn extract_morphs(
     uniform.prepare_for_new_frame();
 
     // Loop over each entity with morph targets.
-    for (entity, view_visibility, mesh_weights) in &query {
+    for (entity, view_visibility, mesh_weights, mesh) in &query {
         if !view_visibility.get() {
             continue;
         }
@@ -328,12 +361,16 @@ pub fn extract_morphs(
                 morph_weights_info: ref mut morph_target_info,
                 ..
             } => {
+                let Some(mesh) = mesh else {
+                    continue;
+                };
                 morph_target_info.insert(
                     entity.into(),
                     MorphWeightsInfo {
                         current_weight_offset: start as u32,
                         prev_weight_offset: maybe_prev_weights_offset,
                         weight_count: weights.len() as u32,
+                        mesh_id: mesh.id(),
                     },
                 );
             }
@@ -341,16 +378,145 @@ pub fn extract_morphs(
     }
 }
 
+/// Whether a storage-path [`GpuMorphDescriptor`] can be built this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MorphDescriptorReadiness {
+    /// The render mesh and its morph-target allocation are both available.
+    Ready,
+    /// The render mesh hasn't arrived yet, or the allocation can't be looked up.
+    Pending,
+    /// The mesh arrived and legitimately has no morph targets, so it needs no
+    /// descriptor and stays eligible for ordinary rendering.
+    NotMorphed,
+}
+
+/// Classifies one extracted morph entity from its two render-side inputs.
+///
+/// Kept separate from the `RenderAssets`/`MeshAllocator` lookups so the
+/// pending policy itself can be checked without a GPU.
+fn descriptor_readiness(
+    mesh_has_morph_targets: Option<bool>,
+    morph_targets_allocated: bool,
+) -> MorphDescriptorReadiness {
+    match mesh_has_morph_targets {
+        None => MorphDescriptorReadiness::Pending,
+        Some(false) => MorphDescriptorReadiness::NotMorphed,
+        Some(true) if !morph_targets_allocated => MorphDescriptorReadiness::Pending,
+        Some(true) => MorphDescriptorReadiness::Ready,
+    }
+}
+
+/// What happened to one morph entity during a single frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MorphDescriptorStep {
+    /// The descriptor was written; the instance may be published.
+    Placed(MorphDescriptorIndex),
+    /// The instance must not be published until its inputs arrive.
+    Pending,
+    /// The mesh has no morph targets, so there is nothing to place.
+    Skipped,
+}
+
+/// Places this frame's descriptor for one morph entity, if its inputs are
+/// ready, and reports how the GPU instance builder should treat the entity.
+///
+/// Descriptor slots are stable per entity while the entity stays extracted:
+/// an entity that already owns a slot keeps it, and a slot is only handed out
+/// when the entity is new. Slots of entities that disappear are recycled by
+/// the caller through the free list.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one entity's frame inputs, kept explicit so the policy is testable"
+)]
+fn update_morph_descriptor(
+    entity: MainEntity,
+    info: &MorphWeightsInfo,
+    mesh_has_morph_targets: Option<bool>,
+    morph_targets_range: Option<Range<u32>>,
+    mesh_vertex_count: u32,
+    indices: &mut MainEntityHashMap<MorphDescriptorIndex>,
+    free_list: &mut Vec<MorphDescriptorIndex>,
+    descriptors: &mut RawBufferVec<GpuMorphDescriptor>,
+) -> MorphDescriptorStep {
+    match descriptor_readiness(mesh_has_morph_targets, morph_targets_range.is_some()) {
+        MorphDescriptorReadiness::Ready => {}
+        MorphDescriptorReadiness::Pending => return MorphDescriptorStep::Pending,
+        MorphDescriptorReadiness::NotMorphed => return MorphDescriptorStep::Skipped,
+    }
+    let Some(morph_targets_range) = morph_targets_range else {
+        return MorphDescriptorStep::Skipped;
+    };
+
+    let descriptor = GpuMorphDescriptor {
+        current_weights_offset: info.current_weight_offset,
+        prev_weights_offset: info.prev_weight_offset.unwrap_or(!0),
+        targets_offset: morph_targets_range.start,
+        vertex_count: mesh_vertex_count,
+        weight_count: info.weight_count,
+    };
+
+    // The `MeshInputUniform` stores this index, and `MeshInputUniform`s aren't
+    // rewritten unless the mesh instance changes, so an entity that already
+    // owns a slot must keep it.
+    let descriptor_index = match indices.entry(entity) {
+        Entry::Occupied(occupied_entry) => {
+            let descriptor_index = *occupied_entry.get();
+            descriptors.set(descriptor_index.0, descriptor);
+            descriptor_index
+        }
+        Entry::Vacant(vacant_entry) => {
+            let descriptor_index = match free_list.pop() {
+                Some(free_descriptor_index) => {
+                    descriptors.set(free_descriptor_index.0, descriptor);
+                    free_descriptor_index
+                }
+                None => MorphDescriptorIndex(descriptors.push(descriptor) as u32),
+            };
+            vacant_entry.insert(descriptor_index);
+            descriptor_index
+        }
+    };
+
+    MorphDescriptorStep::Placed(descriptor_index)
+}
+
+/// Retires descriptor slots of entities that are no longer extracted, returning
+/// their slots to the free list.
+///
+/// Entities that are still extracted keep their slot even while their
+/// descriptor is pending, so a pending instance never loses the identity that
+/// its `MeshInputUniform` would have carried.
+fn expire_absent_descriptors(
+    indices: &mut MainEntityHashMap<MorphDescriptorIndex>,
+    free_list: &mut Vec<MorphDescriptorIndex>,
+    live: &MainEntityHashMap<MorphWeightsInfo>,
+) {
+    indices.retain(|main_entity, descriptor_index| {
+        let is_live = live.contains_key(main_entity);
+        if !is_live {
+            free_list.push(*descriptor_index);
+        }
+        is_live
+    });
+}
+
 /// A system that writes [`GpuMorphDescriptor`] values to the [`MorphUniforms`]
 /// for each mesh instance with morph targets.
 ///
-/// As morph descriptors are only used when the platform supports storage
-/// buffers, if the platform doesn't support storage buffers, this system does
-/// nothing.
+/// Morph descriptors are only used when the platform supports storage buffers.
+/// If it doesn't, this system does nothing.
+///
+/// A mesh instance is published to the GPU instance builder only once its
+/// descriptor exists: the builder stores the descriptor index in a
+/// `MeshInputUniform` that isn't rewritten when the descriptor later arrives.
+/// Instances still waiting on their mesh or on the mesh's morph-target
+/// allocation are recorded in [`MorphIndices::morph_descriptor_pending`],
+/// which makes the builder return its ordinary not-ready result so the
+/// existing `MeshesToReextractNextFrame` retry path picks them up again
+/// without any main-world change.
 pub fn prepare_morph_descriptors(
     mut morph_indices: ResMut<MorphIndices>,
     mut morph_uniforms: ResMut<MorphUniforms>,
-    render_mesh_instances: Res<RenderMeshInstances>,
     meshes: Res<RenderAssets<RenderMesh>>,
     mesh_allocator: Res<MeshAllocator>,
 ) {
@@ -360,6 +526,7 @@ pub fn prepare_morph_descriptors(
             morph_weights_info: ref morph_target_info,
             ref mut gpu_descriptor_indices,
             ref mut gpu_descriptor_free_list,
+            ref mut pending_descriptors,
         },
         &mut Some(ref mut descriptors_buffer),
     ) = (&mut *morph_indices, &mut morph_uniforms.descriptors_buffer)
@@ -367,65 +534,29 @@ pub fn prepare_morph_descriptors(
         return;
     };
 
+    // Pending state describes only this frame's inputs.
+    pending_descriptors.clear();
+
     for (&morph_target_main_entity, morph_target_info) in morph_target_info {
-        let Some(mesh_id) = render_mesh_instances.mesh_asset_id(morph_target_main_entity) else {
-            continue;
-        };
-        let Some(mesh) = meshes.get(mesh_id) else {
-            continue;
-        };
-        let Some(morph_targets_slice) = mesh_allocator.mesh_morph_target_slice(&mesh_id) else {
-            continue;
-        };
-
-        // Create our morph descriptor.
-        let morph_descriptor = GpuMorphDescriptor {
-            current_weights_offset: morph_target_info.current_weight_offset,
-            prev_weights_offset: morph_target_info.prev_weight_offset.unwrap_or(!0),
-            targets_offset: morph_targets_slice.range.start,
-            vertex_count: mesh.vertex_count,
-            weight_count: morph_target_info.weight_count,
-        };
-
-        // Place it in the descriptors buffer. Note that if the morph target
-        // descriptor for an entity was in the buffer last frame, then it must
-        // be at the same index this frame. That's because the
-        // `MeshInputUniform` stores the index of the morph target descriptor,
-        // and `MeshInputUniform`s aren't updated unless the mesh instance
-        // changes.
-        let descriptor_index;
-        match gpu_descriptor_indices.entry(morph_target_main_entity) {
-            Entry::Occupied(occupied_entry) => {
-                descriptor_index = *occupied_entry.get();
-                descriptors_buffer.set(descriptor_index.0, morph_descriptor);
-            }
-            Entry::Vacant(vacant_entry) => {
-                match gpu_descriptor_free_list.pop() {
-                    Some(free_descriptor_index) => {
-                        descriptor_index = free_descriptor_index;
-                        descriptors_buffer.set(descriptor_index.0, morph_descriptor);
-                    }
-                    None => {
-                        descriptor_index =
-                            MorphDescriptorIndex(descriptors_buffer.push(morph_descriptor) as u32);
-                    }
-                }
-                vacant_entry.insert(descriptor_index);
-            }
-        };
-
-        // Note where we wrote it.
-        gpu_descriptor_indices.insert(morph_target_main_entity, descriptor_index);
+        let mesh_id = morph_target_info.mesh_id;
+        let mesh = meshes.get(mesh_id);
+        let morph_targets_slice = mesh_allocator.mesh_morph_target_slice(&mesh_id);
+        let step = update_morph_descriptor(
+            morph_target_main_entity,
+            morph_target_info,
+            mesh.map(RenderMesh::has_morph_targets),
+            morph_targets_slice.map(|slice| slice.range.clone()),
+            mesh.map_or(0, |mesh| mesh.vertex_count),
+            gpu_descriptor_indices,
+            gpu_descriptor_free_list,
+            descriptors_buffer,
+        );
+        if step == MorphDescriptorStep::Pending {
+            pending_descriptors.insert(morph_target_main_entity);
+        }
     }
 
-    // Expire descriptor indices corresponding to entities no longer present.
-    gpu_descriptor_indices.retain(|morph_target_main_entity, descriptor_index| {
-        let live = morph_target_info.contains_key(morph_target_main_entity);
-        if !live {
-            gpu_descriptor_free_list.push(*descriptor_index);
-        }
-        live
-    });
+    expire_absent_descriptors(gpu_descriptor_indices, gpu_descriptor_free_list, morph_target_info);
 }
 
 // NOTE: Because morph targets require per-morph target texture bindings, they cannot
@@ -443,5 +574,194 @@ pub fn no_automatic_morph_batching(
 
     for entity in &query {
         commands.entity(entity).try_insert(NoAutomaticBatching);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_ecs::world::World;
+
+    fn weights_info() -> MorphWeightsInfo {
+        MorphWeightsInfo {
+            current_weight_offset: 4,
+            prev_weight_offset: Some(8),
+            weight_count: 1,
+            mesh_id: AssetId::<Mesh>::default(),
+        }
+    }
+
+    fn main_entity(world: &mut World) -> MainEntity {
+        MainEntity::from(world.spawn_empty().id())
+    }
+
+    fn descriptor_buffer() -> RawBufferVec<GpuMorphDescriptor> {
+        RawBufferVec::new(BufferUsages::STORAGE)
+    }
+
+    #[test]
+    fn readiness_waits_for_the_mesh_and_its_allocation_but_not_for_unmorphed_meshes() {
+        use MorphDescriptorReadiness::{NotMorphed, Pending, Ready};
+
+        // The render mesh hasn't arrived yet.
+        assert_eq!(descriptor_readiness(None, false), Pending);
+        assert_eq!(descriptor_readiness(None, true), Pending);
+        // RenderMesh is ready but the morph-target allocation isn't.
+        assert_eq!(descriptor_readiness(Some(true), false), Pending);
+        assert_eq!(descriptor_readiness(Some(true), true), Ready);
+        // An ordinary mesh without morph targets stays eligible at any point.
+        assert_eq!(descriptor_readiness(Some(false), false), NotMorphed);
+        assert_eq!(descriptor_readiness(Some(false), true), NotMorphed);
+    }
+
+    #[test]
+    fn a_pending_allocation_holds_the_instance_and_recovers_without_a_slot_change() {
+        let mut world = World::new();
+        let subject = main_entity(&mut world);
+        let info = weights_info();
+        let mut indices = MainEntityHashMap::default();
+        let mut free_list = Vec::new();
+        let mut descriptors = descriptor_buffer();
+
+        // The mesh is ready but its morph-target allocation is absent. Nothing
+        // may be published, and no descriptor slot may be handed out yet.
+        assert_eq!(
+            update_morph_descriptor(
+                subject,
+                &info,
+                Some(true),
+                None,
+                4,
+                &mut indices,
+                &mut free_list,
+                &mut descriptors,
+            ),
+            MorphDescriptorStep::Pending
+        );
+        assert!(indices.is_empty());
+        assert_eq!(descriptors.len(), 0);
+
+        // Releasing the allocation creates the descriptor.
+        let placed = update_morph_descriptor(
+            subject,
+            &info,
+            Some(true),
+            Some(16..20),
+            4,
+            &mut indices,
+            &mut free_list,
+            &mut descriptors,
+        );
+        let MorphDescriptorStep::Placed(slot) = placed else {
+            panic!("a released allocation must place a descriptor")
+        };
+        assert_eq!(slot, MorphDescriptorIndex(0));
+        let descriptor = *descriptors.get(slot.0).unwrap();
+        assert_eq!(descriptor.current_weights_offset, 4);
+        assert_eq!(descriptor.prev_weights_offset, 8);
+        assert_eq!(descriptor.targets_offset, 16);
+        assert_eq!(descriptor.vertex_count, 4);
+        assert_eq!(descriptor.weight_count, 1);
+        assert_eq!(indices.get(&subject).copied(), Some(slot));
+
+        // A later input loss and release must not move the published slot.
+        assert_eq!(
+            update_morph_descriptor(
+                subject,
+                &info,
+                Some(true),
+                None,
+                4,
+                &mut indices,
+                &mut free_list,
+                &mut descriptors,
+            ),
+            MorphDescriptorStep::Pending
+        );
+        assert_eq!(
+            update_morph_descriptor(
+                subject,
+                &info,
+                Some(true),
+                Some(24..28),
+                4,
+                &mut indices,
+                &mut free_list,
+                &mut descriptors,
+            ),
+            MorphDescriptorStep::Placed(slot)
+        );
+        assert_eq!(descriptors.get(slot.0).unwrap().targets_offset, 24);
+        assert_eq!(descriptors.len(), 1);
+
+        // An ordinary mesh without morph targets consumes no slot and is not
+        // reported pending.
+        let unmorphed = main_entity(&mut world);
+        assert_eq!(
+            update_morph_descriptor(
+                unmorphed,
+                &info,
+                Some(false),
+                None,
+                4,
+                &mut indices,
+                &mut free_list,
+                &mut descriptors,
+            ),
+            MorphDescriptorStep::Skipped
+        );
+        assert_eq!(indices.len(), 1);
+    }
+
+    #[test]
+    fn vanished_entities_recycle_their_descriptor_slots() {
+        let mut world = World::new();
+        let first = main_entity(&mut world);
+        let second = main_entity(&mut world);
+        let info = weights_info();
+        let mut indices = MainEntityHashMap::default();
+        let mut free_list = Vec::new();
+        let mut descriptors = descriptor_buffer();
+
+        for slot in 0..2 {
+            let placed = update_morph_descriptor(
+                if slot == 0 { first } else { second },
+                &info,
+                Some(true),
+                Some(slot as u32..slot as u32 + 4),
+                4,
+                &mut indices,
+                &mut free_list,
+                &mut descriptors,
+            );
+            assert_eq!(placed, MorphDescriptorStep::Placed(MorphDescriptorIndex(slot)));
+        }
+
+        // `second` leaves the extracted set; only extracted entities are live.
+        let mut live = MainEntityHashMap::default();
+        live.insert(first, info);
+        expire_absent_descriptors(&mut indices, &mut free_list, &live);
+        assert_eq!(indices.len(), 1);
+        assert_eq!(free_list, vec![MorphDescriptorIndex(1)]);
+
+        // The next new instance reuses the freed slot instead of growing the
+        // buffer, so descriptor indices stay bounded by live entities.
+        let third = main_entity(&mut world);
+        assert_eq!(
+            update_morph_descriptor(
+                third,
+                &info,
+                Some(true),
+                Some(32..36),
+                4,
+                &mut indices,
+                &mut free_list,
+                &mut descriptors,
+            ),
+            MorphDescriptorStep::Placed(MorphDescriptorIndex(1))
+        );
+        assert_eq!(descriptors.len(), 2);
+        assert!(free_list.is_empty());
+        assert_eq!(descriptors.get(1).unwrap().targets_offset, 32);
     }
 }

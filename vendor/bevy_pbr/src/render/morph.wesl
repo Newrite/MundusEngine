@@ -33,6 +33,13 @@ fn layer_count(descriptor_index: u32) -> u32 {
 @if(SKINS_USE_UNIFORM_BUFFERS)
     return u32(dimensions.z);
 @if(!SKINS_USE_UNIFORM_BUFFERS)
+    // `u32::MAX` is the missing-descriptor value an instance carries before its
+    // descriptor exists, and a descriptor index can outlive a released slot.
+    // Neither may be dereferenced.
+    if (descriptor_index >= arrayLength(&morph_descriptors)) {
+        return 0u;
+    }
+@if(!SKINS_USE_UNIFORM_BUFFERS)
     return morph_descriptors[descriptor_index].weight_count;
 }
 
@@ -63,6 +70,19 @@ fn prev_weight_at(weight_index: u32, descriptor_index: u32) -> f32 {
     return prev_morph_weights.weights[i / 4u][i % 4u];
 @if(!SKINS_USE_UNIFORM_BUFFERS)
     let weights_offset = morph_descriptors[descriptor_index].prev_weights_offset;
+@if(!SKINS_USE_UNIFORM_BUFFERS)
+    let previous_weight_count = arrayLength(&prev_morph_weights);
+@if(!SKINS_USE_UNIFORM_BUFFERS)
+    // `u32::MAX` marks a missing previous history, and a shortened previous
+    // buffer can leave an otherwise valid offset without room for this weight.
+    // Either way the previous pose is unknown, so fall back to the current
+    // weight: the vertex then reports no morph-induced motion instead of
+    // reading out of bounds. Both comparisons run on the unwrapped values, so
+    // neither `u32::MAX` nor a large index can wrap the addition below.
+    if (weights_offset >= previous_weight_count
+        || weight_index >= previous_weight_count - weights_offset) {
+        return weight_at(weight_index, descriptor_index);
+    }
 @if(!SKINS_USE_UNIFORM_BUFFERS)
     return prev_morph_weights[weights_offset + weight_index];
 }

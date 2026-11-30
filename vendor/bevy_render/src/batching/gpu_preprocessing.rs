@@ -1072,6 +1072,14 @@ pub struct GpuBinUnpackingMetadata {
     pad: [u32; 61],
 }
 
+impl GpuBinUnpackingMetadata {
+    /// Destination work-item interval represented by this frame's metadata.
+    pub fn work_item_range(&self) -> core::ops::Range<u64> {
+        let start = u64::from(self.base_output_work_item_index);
+        start..start + u64::from(self.binned_mesh_instance_count)
+    }
+}
+
 impl Default for GpuBinUnpackingMetadata {
     fn default() -> GpuBinUnpackingMetadata {
         GpuBinUnpackingMetadata {
@@ -2922,13 +2930,9 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
             })
             .or_default();
 
-        // Clear out the list of jobs.
-        view_phase_bin_unpacking_buffers
-            .indexed_unpacking_jobs
-            .clear();
-        view_phase_bin_unpacking_buffers
-            .non_indexed_unpacking_jobs
-            .clear();
+        // The job lists were cleared for every retained view by
+        // `clear_scene_unpacking_buffers` earlier this frame, so only the
+        // current frame's jobs are appended below.
 
         // Our goal is to extract the output work item location and indirect
         // parameters info from the flat `batch_sets` list and to use it to
@@ -3103,9 +3107,23 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
 }
 
 /// Clears out the [`SceneUnpackingBuffers`] in preparation for a new frame.
+///
+/// Both the shared metadata arrays and every retained per-(view, phase) job
+/// list are cleared here, before any current-frame production runs. The
+/// per-view job lists index the shared metadata arrays, and those arrays are
+/// rebuilt from scratch for the current frame's views and phases. A retained
+/// job whose view no longer has a phase (for example, a shadow view whose
+/// light left eligibility) would otherwise keep a metadata index that now
+/// describes another view's work, so clearing must not be limited to views
+/// that produce jobs this frame. [`write_binned_instance_buffers`] repopulates
+/// the lists for every view/phase that does have work.
 pub fn clear_scene_unpacking_buffers(mut scene_unpacking_buffers: ResMut<SceneUnpackingBuffers>) {
     scene_unpacking_buffers.bin_unpacking_metadata.clear();
     scene_unpacking_buffers.uniform_allocation_metadata.clear();
+    for view_phase_buffers in scene_unpacking_buffers.view_phase_buffers.values_mut() {
+        view_phase_buffers.indexed_unpacking_jobs.clear();
+        view_phase_buffers.non_indexed_unpacking_jobs.clear();
+    }
 }
 
 /// CPU-side metadata needed to drive the uniform allocation and bin unpacking
