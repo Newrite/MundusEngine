@@ -62,6 +62,45 @@ impl ForestCanopyRoster {
     }
 }
 
+struct CanopyGeometry {
+    index_offset: u64,
+    index_count: u32,
+    min_texel: f64,
+    light_elevation: [f64; 2],
+}
+
+impl CanopyGeometry {
+    fn new(
+        byte_len: usize,
+        vertex_count: u32,
+        index_count: u32,
+        min_texel: f64,
+        light_elevation: [f64; 2],
+    ) -> Option<Self> {
+        let index_offset = u64::from(vertex_count) * 12;
+        let [min, max] = light_elevation;
+        (vertex_count >= 3
+            && index_count > 0
+            && index_count.is_multiple_of(3)
+            && index_offset + u64::from(index_count) * 4 == byte_len as u64
+            && min_texel.is_finite()
+            && min_texel > 0.
+            && (0. ..=90.).contains(&min)
+            && (min..=90.).contains(&max))
+        .then_some(Self {
+            index_offset,
+            index_count,
+            min_texel,
+            light_elevation,
+        })
+    }
+
+    fn eligible(&self, projection: CanopyProjection) -> bool {
+        projection.texel >= self.min_texel
+            && (self.light_elevation[0]..=self.light_elevation[1]).contains(&projection.elevation)
+    }
+}
+
 /// Certified source coverage is independent of the proxy's single physical row.
 pub struct ForestDirectionalCanopy {
     pub(super) sources: Box<[ForestCanopySource]>,
@@ -69,10 +108,7 @@ pub struct ForestDirectionalCanopy {
     probes: Box<[(MainEntity, Entity)]>,
     fingerprint: [u8; 32],
     bytes: Arc<[u8]>,
-    index_offset: u64,
-    index_count: u32,
-    min_texel: f64,
-    light_elevation: [f64; 2],
+    geometry: CanopyGeometry,
     pub receipt: Arc<ForestDirectionalReceipt>,
 }
 
@@ -94,35 +130,31 @@ impl ForestDirectionalCanopy {
         light_elevation: [f64; 2],
         receipt: Arc<ForestDirectionalReceipt>,
     ) -> Option<Self> {
+        let geometry = CanopyGeometry::new(
+            bytes.len(),
+            vertex_count,
+            index_count,
+            min_texel,
+            light_elevation,
+        )?;
         let mut ids = MainEntityHashSet::default();
-        let index_offset = u64::from(vertex_count) * 12;
-        let [min, max] = light_elevation;
-        if vertex_count < 3
-            || index_count == 0
-            || !index_count.is_multiple_of(3)
-            || index_offset + u64::from(index_count) * 4 != bytes.len() as u64
-            || !min_texel.is_finite()
-            || min_texel <= 0.
-            || !(0. ..=90.).contains(&min)
-            || !(min..=90.).contains(&max)
-            || sources.iter().any(|source| {
-                let Some(first) = source.members.first() else {
-                    return true;
-                };
-                matches!(source.alpha, ForestCanopyAlpha::Mask { cutoff_bits, .. }
+        if sources.iter().any(|source| {
+            let Some(first) = source.members.first() else {
+                return true;
+            };
+            matches!(source.alpha, ForestCanopyAlpha::Mask { cutoff_bits, .. }
                     if !(0. ..=1.).contains(&f32::from_bits(cutoff_bits)))
-                    || source.members.iter().any(|member| {
-                        !ids.insert(member.main)
-                            || member.poses.is_none()
-                            || member.source.material != first.source.material
-                            || !roster.0.binding(
-                                member.main,
-                                member.source.material,
-                                member.source.members,
-                            )
-                    })
-            })
-            || ids.is_empty()
+                || source.members.iter().any(|member| {
+                    !ids.insert(member.main)
+                        || member.poses.is_none()
+                        || member.source.material != first.source.material
+                        || !roster.0.binding(
+                            member.main,
+                            member.source.material,
+                            member.source.members,
+                        )
+                })
+        }) || ids.is_empty()
             || !roster.0.permits(&ids)
         {
             return None;
@@ -143,10 +175,7 @@ impl ForestDirectionalCanopy {
             probes,
             fingerprint,
             bytes,
-            index_offset,
-            index_count,
-            min_texel,
-            light_elevation,
+            geometry,
             receipt,
         })
     }
@@ -157,8 +186,7 @@ impl ForestDirectionalCanopy {
     }
 
     pub(super) fn eligible(&self, projection: CanopyProjection) -> bool {
-        projection.texel >= self.min_texel
-            && (self.light_elevation[0]..=self.light_elevation[1]).contains(&projection.elevation)
+        self.geometry.eligible(projection)
     }
 
     pub(super) fn visible_source_support(
@@ -292,10 +320,7 @@ impl ForestDirectionalCanopyOffer {
 pub struct RegionalCanopyMesh {
     pub(super) fingerprint: [u8; 32],
     upload: Mutex<Option<Arc<RegionalCanopyUpload>>>,
-    index_offset: u64,
-    index_count: u32,
-    min_texel: f64,
-    light_elevation: [f64; 2],
+    geometry: CanopyGeometry,
 }
 
 struct RegionalCanopyUpload {
@@ -313,26 +338,21 @@ impl RegionalCanopyMesh {
         light_elevation: [f64; 2],
         owner: Arc<dyn Send + Sync>,
     ) -> Option<Self> {
-        let index_offset = u64::from(vertex_count) * 12;
-        let [min, max] = light_elevation;
-        (vertex_count >= 3
-            && index_count > 0
-            && index_count.is_multiple_of(3)
-            && index_offset + u64::from(index_count) * 4 == bytes.len() as u64
-            && min_texel.is_finite()
-            && min_texel > 0.
-            && (0. ..=90.).contains(&min)
-            && (min..=90.).contains(&max))
-        .then_some(Self {
-            fingerprint,
-            upload: Mutex::new(Some(Arc::new(RegionalCanopyUpload {
-                bytes,
-                _owner: owner,
-            }))),
-            index_offset,
+        let upload = RegionalCanopyUpload {
+            bytes,
+            _owner: owner,
+        };
+        let geometry = CanopyGeometry::new(
+            upload.bytes.len(),
+            vertex_count,
             index_count,
             min_texel,
             light_elevation,
+        )?;
+        Some(Self {
+            fingerprint,
+            upload: Mutex::new(Some(Arc::new(upload))),
+            geometry,
         })
     }
 
@@ -347,8 +367,7 @@ impl RegionalCanopyMesh {
     }
 
     pub(super) fn eligible(&self, projection: CanopyProjection) -> bool {
-        projection.texel >= self.min_texel
-            && (self.light_elevation[0]..=self.light_elevation[1]).contains(&projection.elevation)
+        self.geometry.eligible(projection)
     }
 }
 
@@ -457,8 +476,7 @@ impl RegionalCanopyOffer {
 
     pub(super) fn overlaps(&self, other: &Self) -> bool {
         (0..2).all(|axis| {
-            self.cell[0][axis] < other.cell[1][axis]
-                && other.cell[0][axis] < self.cell[1][axis]
+            self.cell[0][axis] < other.cell[1][axis] && other.cell[0][axis] < self.cell[1][axis]
         })
     }
 }
@@ -590,7 +608,9 @@ impl ForestCanopyGeometry {
         mesh: &RegionalCanopyMesh,
     ) -> &'static str {
         let upload = mesh.upload.lock().unwrap();
-        let Some(upload) = upload.as_ref() else { return "host_body" };
+        let Some(upload) = upload.as_ref() else {
+            return "host_body";
+        };
         if self.upload_elapsed >= Self::FRAME_UPLOAD_TIME {
             "frame_upload_budget"
         } else if self.budget.pressure() > 0 {
@@ -661,7 +681,13 @@ impl ForestCanopyGeometry {
         device: &RenderDevice,
         canopy: &ForestDirectionalCanopy,
     ) -> Option<Arc<Resident>> {
-        self.upload(device, canopy.fingerprint, &canopy.bytes, canopy.index_offset, canopy.index_count, false)
+        self.upload(
+            device,
+            canopy.fingerprint,
+            &canopy.bytes,
+            &canopy.geometry,
+            false,
+        )
     }
 
     pub(super) fn regional(
@@ -677,8 +703,7 @@ impl ForestCanopyGeometry {
             device,
             mesh.fingerprint,
             &upload.bytes,
-            mesh.index_offset,
-            mesh.index_count,
+            &mesh.geometry,
             true,
         )
     }
@@ -688,8 +713,7 @@ impl ForestCanopyGeometry {
         device: &RenderDevice,
         fingerprint: [u8; 32],
         bytes: &[u8],
-        index_offset: u64,
-        index_count: u32,
+        geometry: &CanopyGeometry,
         regional: bool,
     ) -> Option<Arc<Resident>> {
         if let Some(resident) = self.resident.get(&fingerprint) {
@@ -718,8 +742,8 @@ impl ForestCanopyGeometry {
         reservation.confirm();
         let resident = Arc::new(Resident {
             buffer,
-            index_offset,
-            index_count,
+            index_offset: geometry.index_offset,
+            index_count: geometry.index_count,
             _reservation: reservation,
         });
         self.resident.insert(fingerprint, resident.clone());
@@ -776,25 +800,52 @@ mod tests {
     };
 
     #[test]
+    fn regional_canopy_rejects_invalid_layout_and_projection_limits() {
+        for (byte_len, vertices, indices, texel, elevation) in [
+            (36, 2, 3, 1., [0., 90.]),
+            (36, 3, 0, 1., [0., 90.]),
+            (52, 3, 4, 1., [0., 90.]),
+            (47, 3, 3, 1., [0., 90.]),
+            (49, 3, 3, 1., [0., 90.]),
+            (48, 3, 3, 0., [0., 90.]),
+            (48, 3, 3, f64::INFINITY, [0., 90.]),
+            (48, 3, 3, 1., [-1., 90.]),
+            (48, 3, 3, 1., [30., 20.]),
+            (48, 3, 3, 1., [0., 91.]),
+            (48, 3, 3, 1., [0., f64::NAN]),
+        ] {
+            assert!(
+                RegionalCanopyMesh::new(
+                    [1; 32],
+                    vec![0; byte_len].into(),
+                    vertices,
+                    indices,
+                    texel,
+                    elevation,
+                    Arc::new(()),
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn reclaiming_a_regional_upload_keeps_an_active_reader_charged() {
         let owner = Arc::new(());
         let charge = Arc::downgrade(&owner);
-        let mesh = RegionalCanopyMesh::new(
-            [1; 32],
-            Arc::new([0; 48]),
-            3,
-            3,
-            1.,
-            [0., 90.],
-            owner,
-        )
-        .unwrap();
+        let mesh = RegionalCanopyMesh::new([1; 32], Arc::new([0; 48]), 3, 3, 1., [0., 90.], owner)
+            .unwrap();
         let reader = mesh.upload.lock().unwrap().clone().unwrap();
 
         assert_eq!(mesh.reclaim_upload(), 48);
         assert_eq!(mesh.reclaim_upload(), 0);
         assert!(charge.upgrade().is_some());
-        assert_eq!(mesh.index_count, 3);
+        assert_eq!(mesh.geometry.index_count, 3);
+        assert_eq!(mesh.geometry.index_offset, 36);
+        assert!(mesh.eligible(CanopyProjection {
+            texel: 1.,
+            elevation: 90.,
+        }));
 
         drop(reader);
         assert!(charge.upgrade().is_none());
@@ -857,7 +908,19 @@ mod tests {
                 Arc::default(),
             )
         };
-        assert!(offer(0.5, 8, 3).is_some());
+        let canopy = offer(0.5, 8, 3).unwrap();
+        for (texel, elevation, expected) in [
+            (6., 5., true),
+            (6., 60., true),
+            (5.99, 30., false),
+            (6., 4.99, false),
+            (6., 60.01, false),
+        ] {
+            assert_eq!(
+                canopy.eligible(CanopyProjection { texel, elevation }),
+                expected
+            );
+        }
         assert!(offer(0.5, 7, 3).is_none());
         assert!(offer(0.5, 8, 4).is_none());
         assert!(offer(f32::NAN, 8, 3).is_none());

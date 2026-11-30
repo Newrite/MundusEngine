@@ -318,10 +318,7 @@ fn tier_fingerprint(plan: &NodeTierPlan) -> Result<NodeTierPayload, WorldError> 
         record: CanopyRecord::NAME,
         source,
     })?;
-    Ok(NodeTierPayload {
-        len: bytes.len() as u64,
-        digest: *blake3::hash(&bytes).as_bytes(),
-    })
+    Ok(ResourceFingerprint::from_bytes(&bytes).into())
 }
 
 #[cfg(test)]

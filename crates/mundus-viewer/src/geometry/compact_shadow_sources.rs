@@ -22,10 +22,7 @@ impl StockBytes {
         if vfs.is_packed_snapshot() {
             Self::PinnedCatalog
         } else {
-            Self::Captured(ResourceFingerprint {
-                len: bytes.len() as u64,
-                digest: *blake3::hash(bytes).as_bytes(),
-            })
+            Self::Captured(ResourceFingerprint::from_bytes(bytes))
         }
     }
 }

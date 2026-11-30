@@ -195,10 +195,7 @@ impl WorldEditor {
         let (mut index, mut edits) = read_header(&mut |key| {
             let bytes = read(key)?;
             if key == WORLD_INDEX_KEY {
-                world_source = Some(ResourceFingerprint {
-                    len: bytes.len() as u64,
-                    digest: *blake3::hash(&bytes).as_bytes(),
-                });
+                world_source = Some(ResourceFingerprint::from_bytes(&bytes));
             }
             Ok(bytes)
         })?;

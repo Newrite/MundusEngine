@@ -1,4 +1,4 @@
-use mundus_vfs::{Mount, RangeReadMemoryBound, Vfs, publish};
+use mundus_vfs::{Mount, RangeReadMemoryBound, ResourceFingerprint, Vfs, publish};
 use std::{
     fs, io,
     path::Path,
@@ -130,6 +130,10 @@ fn resource_fingerprint_tracks_the_effective_content_and_measures_loose_reads() 
         expected.fingerprint.digest,
         *blake3::hash(&bytes).as_bytes()
     );
+    assert_eq!(
+        ResourceFingerprint::from_bytes(&bytes),
+        expected.fingerprint
+    );
     assert_eq!(expected.payload_bytes_read, len);
     assert_eq!(
         input.resource_fingerprint(key, len - 1).unwrap_err().kind(),
@@ -157,6 +161,10 @@ fn resource_fingerprint_tracks_the_effective_content_and_measures_loose_reads() 
     assert_eq!(
         winner_changed.fingerprint.digest,
         *blake3::hash(&bytes).as_bytes()
+    );
+    assert_eq!(
+        ResourceFingerprint::from_bytes(&bytes),
+        winner_changed.fingerprint
     );
     assert_eq!(
         loose_winner

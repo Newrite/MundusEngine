@@ -29,15 +29,6 @@ const FOREST_SPATIAL_BANDS_BYTES: u64 = 64 << 10;
 pub const FAR_FOREST_LEVELS: [HlodLevel; 3] =
     [HlodLevel::Cell256, HlodLevel::Cell512, HlodLevel::Cell1024];
 
-pub fn forest_donor_recipe(profile: &str) -> DonorRecipe<'_> {
-    DonorRecipe {
-        name: "forest-far-geometry",
-        version: FOREST_GEOMETRY_VERSION,
-        profile,
-        tier: FOREST_SOURCE_LOD as u32,
-    }
-}
-
 pub fn forest_distance_bands(
     vfs: &Vfs,
 ) -> Result<Option<(ForestGeometryFingerprint, HlodDistanceBands)>, WorldError> {
@@ -187,6 +178,30 @@ impl ForestGeometryRecipe {
             }
         }
         Ok(recipe)
+    }
+
+    /// Resolve the recipe's complete LOD2 surfaces from the effective packed
+    /// snapshot using catalog fingerprints, with no payload reads granted.
+    pub fn resolve_donors<'world>(
+        &self,
+        vfs: &'world Vfs,
+        world: &'world WorldIndex,
+    ) -> Result<DonorCoverage<'world, '_>, WorldError> {
+        DonorResolver::new(vfs, world).resolve(
+            DonorMaterial::FullSurface,
+            DonorRecipe {
+                name: "forest-far-geometry",
+                version: FOREST_GEOMETRY_VERSION,
+                profile: &self.profile,
+                tier: FOREST_SOURCE_LOD as u32,
+            },
+            self.assets.iter().map(|selection| DonorSelection {
+                base: &selection.base,
+                mesh_lod: FOREST_SOURCE_LOD,
+                texture_first_mip: 0,
+            }),
+            &mut HlodReadBudget::new(0),
+        )
     }
 }
 
@@ -411,17 +426,7 @@ impl ForestGeometry {
             .iter()
             .map(|selection| (selection.base.as_str(), selection))
             .collect();
-        let resolver = DonorResolver::new(&vfs, &world);
-        let coverage = resolver.resolve(
-            DonorMaterial::FullSurface,
-            forest_donor_recipe(profile),
-            selections.keys().map(|base| DonorSelection {
-                base,
-                mesh_lod: FOREST_SOURCE_LOD,
-                texture_first_mip: 0,
-            }),
-            &mut HlodReadBudget::new(0),
-        )?;
+        let coverage = recipe.resolve_donors(&vfs, &world)?;
         let DonorCoverage::Resolved(donors) = coverage else {
             return Err(invalid("forest geometry has unsupported effective donors"));
         };

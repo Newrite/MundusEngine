@@ -231,10 +231,7 @@ fn cook(
             crate::staged_file(stage, &key)
                 .and_then(|mut file| file.write_all(&bytes))
                 .map_err(|error| io(&key, error))?;
-            let body = ResourceFingerprint {
-                len: bytes.len() as u64,
-                digest: *blake3::hash(&bytes).as_bytes(),
-            };
+            let body = ResourceFingerprint::from_bytes(&bytes);
             if let Some(entry) = VisualForestRegion::from_input(&pages, plan, &input, body) {
                 regions.insert(node, entry);
                 prepared_regions.push(node);

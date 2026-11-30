@@ -10,18 +10,15 @@ use std::{
 use mundus_vfs::{
     DeltaPublication, DeltaPublishStats, Mount, ResourceFingerprint, Vfs, publish_delta_if_current,
 };
+use mundus_world::hlod::donors::{DonorCoverage, ResolvedDonor};
 use mundus_world::hlod::forest_geometry::{
-    FOREST_GEOMETRY_VERSION, FOREST_RECIPE_BYTES, FOREST_SOURCE_LOD, ForestGeometry,
-    ForestGeometryAsset, ForestGeometryFingerprint, ForestGeometryManifest, ForestGeometryRecipe,
-    ForestGeometrySelection, forest_distance_bands, forest_donor_recipe,
-};
-use mundus_world::hlod::{
-    HlodReadBudget,
-    donors::{DonorCoverage, DonorMaterial, DonorResolver, DonorSelection, ResolvedDonor},
+    FOREST_GEOMETRY_VERSION, FOREST_RECIPE_BYTES, ForestGeometry, ForestGeometryAsset,
+    ForestGeometryFingerprint, ForestGeometryManifest, ForestGeometryRecipe,
+    ForestGeometrySelection, forest_distance_bands,
 };
 use mundus_world::{WORLD_INDEX_KEY, WorldError, WorldIndex, WorldRepresentation};
 
-use super::{RemainingBytes, build_asset, fingerprint, write_staged};
+use super::{RemainingBytes, build_asset, write_staged};
 
 pub struct ForestGeometryRepair {
     /// Exact authored stack with the verified private mount appended if needed.
@@ -144,17 +141,7 @@ pub fn reconcile(
         .iter()
         .map(|selection| (selection.base.as_str(), selection))
         .collect();
-    let resolver = DonorResolver::new(&source, &world);
-    let donors = resolver.resolve(
-        DonorMaterial::FullSurface,
-        forest_donor_recipe(&recipe.profile),
-        selections.keys().map(|&base| DonorSelection {
-            base,
-            mesh_lod: FOREST_SOURCE_LOD,
-            texture_first_mip: 0,
-        }),
-        &mut HlodReadBudget::new(0),
-    )?;
+    let donors = recipe.resolve_donors(&source, &world)?;
     let DonorCoverage::Resolved(donors) = donors else {
         return Err(invalid(
             "forest geometry repair has unsupported effective donors",
@@ -235,7 +222,7 @@ pub fn reconcile(
     check_grant(&marker, bytes.len() as u64, manifest_grant)?;
     charge(&mut remaining.staged, bytes.len() as u64, &marker)?;
     write_staged(stage.path(), &marker, &bytes).map_err(|error| io_error(&marker, error))?;
-    let expected = fingerprint(&bytes).resource();
+    let expected = ResourceFingerprint::from_bytes(&bytes);
     let publication = publish_delta_if_current(
         &Vfs::new(vec![
             Mount::loose(stage.path()).map_err(|error| io_error(&marker, error))?,

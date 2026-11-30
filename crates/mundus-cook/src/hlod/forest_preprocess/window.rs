@@ -482,7 +482,7 @@ impl ForestPreprocess<'_> {
                 )?;
             self.stats.writes += write.elapsed();
             self.note_write(&stats);
-            (Backing::Private, fingerprint(&bytes))
+            (Backing::Private, ResourceFingerprint::from_bytes(&bytes))
         };
         let catalogue = Instant::now();
         let region = VisualForestRegion::from_input(self.pages, plan, &input, body);

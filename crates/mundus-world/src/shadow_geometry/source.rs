@@ -114,10 +114,7 @@ impl ShadowMeshSource {
         };
         let range = self.mesh.range(level)?;
         let slice = &bytes[range.start as usize..range.end as usize];
-        Some(ResourceFingerprint {
-            len: slice.len() as u64,
-            digest: *blake3::hash(slice).as_bytes(),
-        })
+        Some(ResourceFingerprint::from_bytes(slice))
     }
 }
 

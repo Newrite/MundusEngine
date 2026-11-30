@@ -46,7 +46,7 @@ use super::{
 
 mod inventory;
 mod window;
-use inventory::{Address, Backing, Inventory, Located, VisualRecord, fingerprint, visual_key};
+use inventory::{Address, Backing, Inventory, Located, VisualRecord, visual_key};
 
 #[derive(Clone, Copy, Debug)]
 pub struct ForestPreprocessOptions {
@@ -197,7 +197,7 @@ impl PreparedForest {
         let bytes = vfs
             .read_range_exact_measured(&key, 0..item.body.len, max_bytes)
             .map_err(|error| io(&key, error))?;
-        if fingerprint(&bytes.bytes) != item.body {
+        if ResourceFingerprint::from_bytes(&bytes.bytes) != item.body {
             return Err(invalid(
                 "prepared visual forest body differs from its inventory",
             ));

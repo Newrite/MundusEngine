@@ -86,10 +86,7 @@ impl From<Body> for ResourceFingerprint {
 
 impl Body {
     fn of(bytes: &[u8]) -> Self {
-        Self {
-            len: bytes.len() as u64,
-            digest: *blake3::hash(bytes).as_bytes(),
-        }
+        ResourceFingerprint::from_bytes(bytes).into()
     }
 }
 

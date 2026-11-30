@@ -6,6 +6,8 @@
 
 Use half-open, resource-relative byte ranges. `read_range_exact_measured` checks the declared resource length and reads on the same open handle. Measured reads count requested loose bytes or whole verification blocks touched by packed requests. Metadata, read-ahead and physical device traffic fall outside the counter. `range_read_bound` estimates the payload cost without I/O.
 
+Use `ResourceFingerprint::from_bytes` for resource bodies already in memory. Use `Vfs::resource_fingerprint` to resolve the winning mount and obtain a fingerprint within a read grant.
+
 ## Pack layout
 
 All integers are unsigned little-endian. Digests are 32 raw BLAKE3 bytes.

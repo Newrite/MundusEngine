@@ -152,7 +152,7 @@ impl<'a> PlacementPagePublisher<'a> {
                     overrides.revisions(),
                     overrides.winner_stamp(None),
                 );
-                if read.fingerprint != fingerprint(&bytes) {
+                if read.fingerprint != ResourceFingerprint::from_bytes(&bytes) {
                     return Err(invalid("placement page owner source or winners changed"));
                 }
                 Some(read.fingerprint)
@@ -346,10 +346,10 @@ impl Store {
             let bytes = encode(&next)?;
             stage_bytes(stage.path(), &marker, &bytes, &mut stage_remaining)?;
             changed.push(marker.clone());
-            (Some(next), fingerprint(&bytes))
+            (Some(next), ResourceFingerprint::from_bytes(&bytes))
         };
         let bytes = owner_bytes(next_marker)?;
-        let next_owner = fingerprint(&bytes);
+        let next_owner = ResourceFingerprint::from_bytes(&bytes);
         if Some(next_owner) != self.marker {
             stage_bytes(stage.path(), &owner, &bytes, &mut stage_remaining)?;
             changed.push(owner.to_owned());
@@ -429,13 +429,6 @@ fn load_cell(
 
 fn owner_key(pages: &PlacementPages) -> String {
     format!("{}/owner-v1.bin", pages.prefix)
-}
-
-fn fingerprint(bytes: &[u8]) -> ResourceFingerprint {
-    ResourceFingerprint {
-        len: bytes.len() as u64,
-        digest: *blake3::hash(bytes).as_bytes(),
-    }
 }
 
 fn owner_bytes(

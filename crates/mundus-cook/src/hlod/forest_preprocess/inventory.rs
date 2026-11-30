@@ -180,13 +180,6 @@ fn nodes(addresses: impl IntoIterator<Item = Address>) -> Result<BTreeSet<HlodNo
     Ok(nodes)
 }
 
-pub(super) fn fingerprint(bytes: &[u8]) -> ResourceFingerprint {
-    ResourceFingerprint {
-        len: bytes.len() as u64,
-        digest: *blake3::hash(bytes).as_bytes(),
-    }
-}
-
 pub(super) fn visual_key(product: [u8; 32]) -> String {
     format!(
         "forest-visual/v1/{}.mesh",

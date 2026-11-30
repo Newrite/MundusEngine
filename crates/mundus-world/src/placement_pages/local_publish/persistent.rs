@@ -636,14 +636,14 @@ impl Resolution<'_> {
             &geometry,
             &mut |key, bytes| {
                 if key == environment_resource {
-                    environment = Some(fingerprint(bytes));
+                    environment = Some(ResourceFingerprint::from_bytes(bytes));
                     if unmodified {
                         put(key, bytes)?;
                     }
                     return Ok(());
                 }
                 if key == index_resource {
-                    base_index = Some(fingerprint(bytes).into());
+                    base_index = Some(ResourceFingerprint::from_bytes(bytes).into());
                     if unmodified {
                         index = base_index;
                     }
@@ -675,7 +675,7 @@ impl Resolution<'_> {
                 rows,
             })?;
             put(&key, &bytes).map_err(|e| resource_io(&key, e))?;
-            stamps.insert(bucket, fingerprint(&bytes).into());
+            stamps.insert(bucket, ResourceFingerprint::from_bytes(&bytes).into());
         }
         if let Some(effective_scene) = effective_scene {
             write_pages(
@@ -685,7 +685,7 @@ impl Resolution<'_> {
                 &geometry,
                 &mut |key, bytes| {
                     if key == index_resource {
-                        index = Some(fingerprint(bytes).into());
+                        index = Some(ResourceFingerprint::from_bytes(bytes).into());
                     }
                     put(key, bytes)
                 },
@@ -714,7 +714,7 @@ impl Resolution<'_> {
             ));
         }
         put(&key, &bytes).map_err(|e| resource_io(&key, e))?;
-        let expected = fingerprint(&bytes).into();
+        let expected = ResourceFingerprint::from_bytes(&bytes).into();
 
         let staged = Vfs::new(vec![
             Mount::loose(stage.path()).map_err(|e| resource_io(&key, e))?,

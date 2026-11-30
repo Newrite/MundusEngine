@@ -261,6 +261,17 @@ pub struct ResourceFingerprint {
     pub digest: [u8; 32],
 }
 
+impl ResourceFingerprint {
+    /// Compute the content identity of a resource body already in memory.
+    #[inline]
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self {
+            len: bytes.len() as u64,
+            digest: *blake3::hash(bytes).as_bytes(),
+        }
+    }
+}
+
 /// A content fingerprint and the payload I/O needed to obtain it.
 #[derive(Debug)]
 pub struct FingerprintRead {

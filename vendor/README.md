@@ -69,6 +69,9 @@ Directional forest preparation waits for current view bindings and finishes
 before mesh queueing. Placing its exclusive system inside the queue would
 delay stock shadow admission behind other mesh queues even when forest
 coverage is disabled.
+Both canopy upload paths share the packed layout and projection eligibility
+checks. The regional path can reclaim its host upload payload while keeping
+its draw identity and GPU readiness receipt.
 
 The direct main G-buffer borrows the current prepared phase and resolves view
 and pipeline state outside the stock rigid per-item commands. It emits the

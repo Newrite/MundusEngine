@@ -129,7 +129,7 @@ pub fn prepare(
         let bytes = serde_json::to_vec(world)?;
         WorldIndex::from_bytes(&bytes)?;
         staged_file(output, WORLD_INDEX_KEY)?.write_all(&bytes)?;
-        prepared.index = Some(fingerprint(&bytes));
+        prepared.index = Some(ResourceFingerprint::from_bytes(&bytes));
         let categories = LodCategories::with_mesh_variants(world, &category_bytes, &variants)?;
         staged_file(output, &category_key)?.write_all(&categories)?;
         sources::stage(output, &world.id, source_bindings)?;
@@ -375,7 +375,7 @@ fn read_body(vfs: &Vfs, key: &str, expected: ResourceFingerprint) -> io::Result<
     let bytes = vfs
         .read_range_exact_measured(key, 0..expected.len, expected.len)?
         .bytes;
-    if fingerprint(&bytes) != expected {
+    if ResourceFingerprint::from_bytes(&bytes) != expected {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             format!("vegetation source changed while cooking: {key}"),
@@ -416,7 +416,9 @@ fn stage_product(
     }
     let mut stage = |key: &str, bytes: &[u8]| -> io::Result<()> {
         staged_file(output, key)?.write_all(bytes)?;
-        prepared.assets.push((key.to_owned(), fingerprint(bytes)));
+        prepared
+            .assets
+            .push((key.to_owned(), ResourceFingerprint::from_bytes(bytes)));
         Ok(())
     };
     stage(&header.mesh.key, mesh)?;
@@ -424,11 +426,4 @@ fn stage_product(
         stage(&asset.key, texture)?;
     }
     Ok(header)
-}
-
-fn fingerprint(bytes: &[u8]) -> ResourceFingerprint {
-    ResourceFingerprint {
-        len: bytes.len() as u64,
-        digest: *blake3::hash(bytes).as_bytes(),
-    }
 }

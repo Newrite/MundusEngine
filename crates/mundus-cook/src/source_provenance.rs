@@ -59,10 +59,7 @@ impl AuthoringProvenance {
     }
 
     pub fn observe_record(&mut self, key: &str, bytes: &[u8]) {
-        let fingerprint = ResourceFingerprint {
-            len: bytes.len() as u64,
-            digest: *blake3::hash(bytes).as_bytes(),
-        };
+        let fingerprint = ResourceFingerprint::from_bytes(bytes);
         self.records.insert(key.to_owned(), fingerprint.into());
     }
 

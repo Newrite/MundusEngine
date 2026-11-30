@@ -18,6 +18,7 @@ fn spatial_tiers_share_one_unchanged_lod_when_simplification_cannot_save_triangl
     let far_pack = directory.path().join("far-pack");
     let recipe_key = "settings/test-far-lods.json";
     let source_mesh_key = "crown.mesh";
+    let roughness_key = "crown-roughness.rgba8";
     let bounds = Bounds {
         min: [-1.0; 3],
         max: [1.0; 3],
@@ -67,13 +68,22 @@ fn spatial_tiers_share_one_unchanged_lod_when_simplification_cannot_save_triangl
             scene: "scene.json".into(),
         }],
         portals: Vec::new(),
-        textures: vec![TextureAsset {
-            id: "mask".into(),
-            key: "mask.rgba8".into(),
-            width: 1,
-            height: 1,
-            format: TextureFormat::BaseColorSrgb,
-        }],
+        textures: vec![
+            TextureAsset {
+                id: "mask".into(),
+                key: "mask.rgba8".into(),
+                width: 1,
+                height: 1,
+                format: TextureFormat::BaseColorSrgb,
+            },
+            TextureAsset {
+                id: "crown-roughness".into(),
+                key: roughness_key.into(),
+                width: 1,
+                height: 1,
+                format: TextureFormat::MetallicRoughness,
+            },
+        ],
         meshes: vec![mesh],
         base_objects: vec![BaseObject {
             id: "tree".into(),
@@ -92,7 +102,7 @@ fn spatial_tiers_share_one_unchanged_lod_when_simplification_cannot_save_triangl
                     alpha: BaseAlpha::Opaque {},
                     base_color_texture: None,
                     normal_texture: None,
-                    metallic_roughness_texture: None,
+                    metallic_roughness_texture: Some("crown-roughness".into()),
                 },
             )]),
             origin: None,
@@ -105,6 +115,7 @@ fn spatial_tiers_share_one_unchanged_lod_when_simplification_cannot_save_triangl
     )
     .unwrap();
     write_staged(&staged, "mask.rgba8", &[20, 100, 15, 242]).unwrap();
+    write_staged(&staged, roughness_key, &[0, 128, 0, 255]).unwrap();
     write_staged(
         &staged,
         recipe_key,
@@ -147,6 +158,24 @@ fn spatial_tiers_share_one_unchanged_lod_when_simplification_cannot_save_triangl
         assert_eq!(variant.level.coverage.worst_iou_with_source_lod2, 1.0);
         assert_eq!(vfs.read(&variant.asset.mesh.key).unwrap(), expected_bytes);
     }
+
+    let material_override = directory.path().join("material-override");
+    let material_pack = directory.path().join("material-pack");
+    write_staged(&material_override, roughness_key, &[0, 129, 0, 255]).unwrap();
+    mundus_vfs::publish(
+        &Vfs::new(vec![Mount::loose(&material_override).unwrap()]),
+        &material_pack,
+    )
+    .unwrap();
+    let changed_material = Arc::new(Vfs::new(vec![
+        source.clone(),
+        far.clone(),
+        Mount::packed(&material_pack).unwrap(),
+    ]));
+    assert!(matches!(
+        ForestGeometry::open(changed_material, world.clone(), "far", recipe_key, 1 << 20),
+        Err(mundus_world::WorldError::Invalid(reason)) if reason == "stale forest geometry donor tree"
+    ));
 
     let overlay_root = directory.path().join("new-policy");
     let overlay_pack = directory.path().join("new-policy-pack");

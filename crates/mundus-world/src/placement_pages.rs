@@ -213,10 +213,7 @@ impl PlacementPages {
         let bytes = bodies
             .read(&key)
             .map_err(|error| resource_io(&key, error))?;
-        let index_fingerprint = ResourceFingerprint {
-            len: bytes.len() as u64,
-            digest: *blake3::hash(&bytes).as_bytes(),
-        };
+        let index_fingerprint = ResourceFingerprint::from_bytes(&bytes);
         let geometry = world.geometry_lookup();
         let index: PageIndex = decode(&bytes).map_err(|error| resource_validation(&key, error))?;
         index

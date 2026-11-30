@@ -104,10 +104,7 @@ impl ForestCanopyRecipe {
         let record: Recipe = serde_json::from_slice(bytes).map_err(|error| json(NAME, error))?;
         record.validate()?;
         Ok(Self {
-            fingerprint: ResourceFingerprint {
-                len: bytes.len() as u64,
-                digest: *blake3::hash(bytes).as_bytes(),
-            },
+            fingerprint: ResourceFingerprint::from_bytes(bytes),
             record,
         })
     }

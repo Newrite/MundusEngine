@@ -15,17 +15,14 @@ use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use mundus_vfs::{DeltaPublication, Mount, ResourceFingerprint, Vfs};
-use mundus_world::hlod::donors::{
-    DonorCoverage, DonorMaterial, DonorResolver, DonorSelection, ResolvedDonor,
-};
+use mundus_world::hlod::HlodLevel;
+use mundus_world::hlod::donors::{DonorCoverage, ResolvedDonor};
 use mundus_world::hlod::forest_geometry::{
     FOREST_GEOMETRY_VERSION, FOREST_RECIPE_BYTES, FOREST_SOURCE_LOD, ForestGeometryAsset,
-    ForestGeometryCoverage, ForestGeometryFingerprint, ForestGeometryLevel, ForestGeometryManifest,
-    ForestGeometryRecipe, ForestGeometrySelection, ForestGeometryTexture, forest_distance_bands,
-    forest_donor_recipe,
+    ForestGeometryCoverage, ForestGeometryLevel, ForestGeometryManifest, ForestGeometryRecipe,
+    ForestGeometrySelection, ForestGeometryTexture, forest_distance_bands,
 };
 use mundus_world::hlod::selection::HlodDistanceBands;
-use mundus_world::hlod::{HlodLevel, HlodReadBudget};
 use mundus_world::{
     BaseAlpha, MeshAsset, MeshGeometry, MeshVertex, WORLD_INDEX_KEY, WorldIndex,
     WorldRepresentation,
@@ -38,14 +35,6 @@ use silhouette::Alpha;
 struct RemainingBytes {
     source: u64,
     staged: u64,
-}
-
-fn fingerprint(bytes: &[u8]) -> ForestGeometryFingerprint {
-    ResourceFingerprint {
-        len: bytes.len() as u64,
-        digest: *blake3::hash(bytes).as_bytes(),
-    }
-    .into()
 }
 
 pub fn run(args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
@@ -88,17 +77,7 @@ pub fn cook(source: &Vfs, recipe_key: &str, destination: &Path) -> Result<(), Bo
     if world.id != recipe.world || world.representation != WorldRepresentation::Cooked {
         return Err("forest LOD recipe requires the exact cooked world".into());
     }
-    let resolver = DonorResolver::new(source, &world);
-    let donors = resolver.resolve(
-        DonorMaterial::FullSurface,
-        forest_donor_recipe(&recipe.profile),
-        selections.keys().map(|&base| DonorSelection {
-            base,
-            mesh_lod: FOREST_SOURCE_LOD,
-            texture_first_mip: 0,
-        }),
-        &mut HlodReadBudget::new(0),
-    )?;
+    let donors = recipe.resolve_donors(source, &world)?;
     let DonorCoverage::Resolved(donors) = donors else {
         return Err("forest LOD recipe has unsupported effective donors".into());
     };
@@ -144,7 +123,7 @@ pub fn cook(source: &Vfs, recipe_key: &str, destination: &Path) -> Result<(), Bo
         version: FOREST_GEOMETRY_VERSION,
         world: recipe.world.clone(),
         profile: recipe.profile.clone(),
-        recipe: fingerprint(&recipe_bytes),
+        recipe: ResourceFingerprint::from_bytes(&recipe_bytes).into(),
         distance_bands: bands_body,
         assets,
         source_payload_bytes: recipe.limits.source_bytes.get() - remaining.source,
@@ -434,7 +413,7 @@ fn build_asset(
                 body: texture.payload.resource.into(),
             }),
             mesh,
-            mesh_body: fingerprint(&payload),
+            mesh_body: ResourceFingerprint::from_bytes(&payload).into(),
             levels,
         },
         payload,
