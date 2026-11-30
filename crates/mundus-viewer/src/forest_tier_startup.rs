@@ -151,14 +151,6 @@ impl ForestTierStartup {
         self.space == space
     }
 
-    fn selected_source_is_current(&self, stream: &Stream) -> bool {
-        stream
-            .selected_placement_source(&self.space)
-            .is_some_and(|(pages, authority)| {
-                Arc::ptr_eq(pages, &self.pages) && authority == self.authority
-            })
-    }
-
     pub(crate) fn with_current_tiers<T>(
         &self,
         stream: &Stream,
@@ -286,7 +278,7 @@ fn poll(
     lower: Option<Res<ForestStartup>>,
     mut owner: ResMut<ForestTierStartup>,
 ) {
-    if !owner.selected_source_is_current(&stream) {
+    if !stream.is_selected_placement_source(&owner.space, &owner.pages, owner.authority) {
         owner.current.store(false, Ordering::Release);
         if !matches!(owner.state, TierState::Working(_)) {
             owner.state = TierState::Unavailable;

@@ -260,22 +260,8 @@ impl HlodCookRecipe {
     }
 
     pub fn read(vfs: &Vfs, key: &str) -> Result<Self, WorldError> {
-        #[derive(Deserialize)]
-        struct Header {
-            version: u32,
-        }
         let bytes = read_record(vfs, key, RECIPE_RECORD_BYTES)?;
-        let header: Header =
-            serde_json::from_slice(&bytes).map_err(|source| json("HLOD cook recipe", source))?;
-        if header.version != VERSION {
-            return Err(WorldError::Version {
-                record: "HLOD cook recipe",
-                found: header.version,
-                expected: VERSION,
-            });
-        }
-        let recipe: Self =
-            serde_json::from_slice(&bytes).map_err(|source| json("HLOD cook recipe", source))?;
+        let recipe: Self = crate::decode_versioned_json(&bytes, "HLOD cook recipe", VERSION)?;
         recipe.placement_scope()?;
         if recipe.placement_bases.is_some() && recipe.terrain.is_some() {
             return Err(invalid("HLOD placement groups cannot include terrain"));
@@ -459,32 +445,47 @@ pub fn dedicated_output<'a>(
     path: &Path,
     authored_roots: impl IntoIterator<Item = &'a Path>,
 ) -> std::io::Result<PathBuf> {
-    let output = match path.canonicalize() {
-        Ok(path) => path,
+    let output = resolve_output_path(path)?;
+    check_disjoint_authored_roots(&output, authored_roots, "HLOD derived pack")?;
+    Ok(output)
+}
+
+/// Canonicalize a writable output, allowing a missing final component.
+pub fn resolve_output_path(path: &Path) -> std::io::Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let name = path.file_name().ok_or(error)?;
             let parent = path
                 .parent()
                 .filter(|path| !path.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            parent.canonicalize()?.join(name)
+            Ok(parent.canonicalize()?.join(name))
         }
-        Err(error) => return Err(error),
-    };
+        Err(error) => Err(error),
+    }
+}
+
+/// Reject overlap in either direction between a resolved output and an input root.
+pub fn check_disjoint_authored_roots<'a>(
+    output: &Path,
+    authored_roots: impl IntoIterator<Item = &'a Path>,
+    output_kind: &str,
+) -> std::io::Result<()> {
     for input in authored_roots {
         let input = input.canonicalize()?;
-        if input.starts_with(&output) || output.starts_with(&input) {
+        if input.starts_with(output) || output.starts_with(&input) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!(
-                    "HLOD derived pack {} overlaps authored input {}",
+                    "{output_kind} {} overlaps authored input {}",
                     output.display(),
                     input.display()
                 ),
             ));
         }
     }
-    Ok(output)
+    Ok(())
 }
 
 /// Select the packed game's private cache namespace consistently from the
@@ -875,7 +876,33 @@ mod tests {
         std::fs::write(overlay.path().join("recipe.json"), br#"{"version":0}"#).unwrap();
         assert!(matches!(
             HlodCookRecipe::read_overlay(&packed, Some(overlay.path()), "recipe.json"),
-            Err(WorldError::Version { found: 0, .. }),
+            Err(WorldError::Version {
+                record: "HLOD cook recipe",
+                found: 0,
+                expected: VERSION,
+            }),
+        ));
+        for broken in [
+            &br#"{}"#[..],
+            br#"{"version":"1"}"#,
+            br#"{"version":1,"version":0}"#,
+            br#"{"version":0} {}"#,
+            br#"{"version":1}"#,
+        ] {
+            std::fs::write(overlay.path().join("recipe.json"), broken).unwrap();
+            assert!(matches!(
+                HlodCookRecipe::read_overlay(&packed, Some(overlay.path()), "recipe.json"),
+                Err(WorldError::Json {
+                    record: "HLOD cook recipe",
+                    ..
+                }),
+            ));
+        }
+        let mut unknown = record.clone();
+        unknown["untagged_field"] = json!(true);
+        assert!(matches!(
+            read(&unknown),
+            Err(WorldError::Json { source, .. }) if source.to_string().contains("unknown field")
         ));
         assert_eq!(baseline.quality.select("boulder").mesh_lod, 0);
         assert_eq!(baseline.quality.select("spruce").mesh_lod, 2);
@@ -908,6 +935,30 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn dedicated_output_rejects_authored_ancestors_and_descendants() {
+        let root = tempfile::tempdir().unwrap();
+        let authored = root.path().join("source");
+        std::fs::create_dir(&authored).unwrap();
+        let output = root.path().join("derived");
+        assert_eq!(
+            dedicated_output(&output, [authored.as_path()]).unwrap(),
+            root.path().canonicalize().unwrap().join("derived"),
+        );
+        assert!(!output.exists());
+        for overlapping in [root.path().to_owned(), authored.join("derived")] {
+            let error = dedicated_output(&overlapping, [authored.as_path()]).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(error.to_string().starts_with("HLOD derived pack "));
+        }
+        assert_eq!(
+            dedicated_output(&output.join("missing-parent"), [authored.as_path()])
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound,
+        );
     }
 
     #[test]

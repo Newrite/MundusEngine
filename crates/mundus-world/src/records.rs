@@ -554,6 +554,15 @@ impl Bounds {
             .zip(self.max)
             .all(|((value, min), max)| value >= min && value <= max)
     }
+
+    /// Enclose both bounds by taking the minimum and maximum on each axis.
+    #[inline]
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            min: std::array::from_fn(|axis| self.min[axis].min(other.min[axis])),
+            max: std::array::from_fn(|axis| self.max[axis].max(other.max[axis])),
+        }
+    }
 }
 
 impl SpaceScene {

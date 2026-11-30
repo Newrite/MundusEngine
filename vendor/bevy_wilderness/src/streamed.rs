@@ -17,7 +17,7 @@ use bevy::{
         AsBindGroup, Extent3d, RenderPipelineDescriptor, SpecializedMeshPipelineError,
         TextureDimension, TextureFormat,
     },
-    shader::{Shader, ShaderRef, load_shader_library},
+    shader::{Shader, ShaderRef},
 };
 use std::{
     collections::HashMap,
@@ -55,8 +55,7 @@ impl StreamedTerrainPlugin {
 impl Plugin for StreamedTerrainPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "terrain.wesl");
-        load_shader_library!(app, "fog_functions.wesl");
-        load_shader_library!(app, "sun_shadow.wesl");
+        crate::load_terrain_shader_libraries(app);
         app.init_resource::<PatchMeshes>()
             .add_plugins(MaterialPlugin::<SurfaceMaterial>::default());
         #[cfg(feature = "grass")]

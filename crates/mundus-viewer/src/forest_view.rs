@@ -133,21 +133,23 @@ struct Footprint {
 
 impl Footprint {
     fn from_packet(packet: &NodePacket) -> Option<Self> {
-        fn union(bounds: impl Iterator<Item = Bounds>) -> Option<Bounds> {
-            bounds.reduce(|a, b| Bounds {
-                min: std::array::from_fn(|i| a.min[i].min(b.min[i])),
-                max: std::array::from_fn(|i| a.max[i].max(b.max[i])),
-            })
-        }
         Some(Self {
             parent: (
                 packet.parent(),
-                union(packet.buckets().iter().filter_map(|b| b.parent.bounds))?,
+                packet
+                    .buckets()
+                    .iter()
+                    .filter_map(|b| b.parent.bounds)
+                    .reduce(Bounds::union)?,
             ),
             leaves: std::array::from_fn(|i| {
                 (
                     packet.children()[i].node,
-                    union(packet.buckets().iter().filter_map(|b| b.children[i].bounds)),
+                    packet
+                        .buckets()
+                        .iter()
+                        .filter_map(|b| b.children[i].bounds)
+                        .reduce(Bounds::union),
                 )
             }),
         })

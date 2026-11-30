@@ -246,6 +246,23 @@ impl NodeTierPlan {
     pub fn slabs(&self) -> &[NodeTierSlabReceipt] {
         &self.record.slabs
     }
+
+    /// Borrow the exact current slabs in the order used by the draw runs.
+    pub fn resolve_slabs<'a>(
+        &self,
+        slabs: &'a BTreeMap<HlodNode, Arc<NodeTierSlab>>,
+    ) -> Result<Option<Vec<&'a NodeTierSlab>>, WorldError> {
+        self.slabs()
+            .iter()
+            .map(|receipt| {
+                let node = HlodNode::new(HlodLevel::Cell256, receipt.cell)?;
+                Ok(slabs.get(&node).map(Arc::as_ref).filter(|slab| {
+                    slab.receipt() == receipt && slab.packet().matches_request(self.request())
+                }))
+            })
+            .collect()
+    }
+
     pub fn draws(&self) -> &[NodeTierDraw] {
         &self.record.draws
     }

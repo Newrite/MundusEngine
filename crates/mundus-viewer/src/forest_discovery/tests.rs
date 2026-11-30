@@ -71,6 +71,17 @@ fn directional_discovery_visits_an_off_eye_heavy_root_with_no_color_budget() {
         .unwrap();
     assert_eq!(chosen, [(HlodNode::new(Cell1024, [6, 0]).unwrap(), 2000)]);
     assert!(report.truncated);
+    assert!(
+        index
+            .query_directional(
+                &mut cursor,
+                [f32::NAN, 0., 0.],
+                budget,
+                |_| unreachable!(),
+                |_, _| unreachable!(),
+            )
+            .is_err()
+    );
     let report = index
         .query_directional(
             &mut cursor,
@@ -82,6 +93,21 @@ fn directional_discovery_visits_an_off_eye_heavy_root_with_no_color_budget() {
         .unwrap();
     assert_eq!(chosen[1], (HlodNode::new(Cell1024, [1, 0]).unwrap(), 4));
     assert!(!report.truncated);
+    let heavy = chosen[0];
+    chosen.clear();
+    for eye in [[0.; 3], [1., 0., 0.]] {
+        let report = index
+            .query_directional(
+                &mut cursor,
+                eye,
+                budget,
+                |_| true,
+                |candidate, rows| chosen.push((candidate.node, rows)),
+            )
+            .unwrap();
+        assert!(report.truncated);
+    }
+    assert_eq!(chosen, [heavy, heavy]);
 }
 
 #[test]
@@ -134,7 +160,13 @@ fn preserves_canonical_shards_and_negative_root_order() {
             |candidate| {
                 assert_eq!(candidate.node, HlodNode::new(Cell1024, [-1, -1]).unwrap());
                 assert_eq!(candidate.intent, Current);
-                assert_eq!(candidate.bounds, union(first.1, last.1));
+                assert_eq!(
+                    candidate.bounds,
+                    Bounds {
+                        min: [-1030., 0., 0.],
+                        max: [-80., 20., 1.],
+                    }
+                );
                 let source = &index.nodes[&candidate.node];
                 assert_eq!(source.rows_upper_bound, 12);
                 let slabs = slab_nodes(candidate.node).collect::<Vec<_>>();
@@ -160,7 +192,13 @@ fn preserves_canonical_shards_and_negative_root_order() {
                     ],
                 );
                 let first_slab = &index.nodes[&slabs[0]];
-                assert_eq!(first_slab.bounds, union(first.1, second.1));
+                assert_eq!(
+                    first_slab.bounds,
+                    Bounds {
+                        min: [-1030., 0., 0.],
+                        max: [-995., 20., 1.],
+                    }
+                );
                 assert_eq!(index.shards[first_slab.shards.clone()], [first.0, second.0]);
                 assert_eq!(first_slab.rows_upper_bound, 8);
                 let last_slab = &index.nodes[&slabs[15]];

@@ -20,6 +20,37 @@ pub(crate) struct FoliageTexture<'a> {
     pub(crate) rgba: &'a [u8],
 }
 
+pub(crate) struct FoliageMask {
+    width: u32,
+    height: u32,
+    cutoff: f32,
+    bytes: Vec<u8>,
+}
+
+impl FoliageMask {
+    pub(crate) fn new([width, height]: [u32; 2], cutoff: f32, bytes: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            cutoff,
+            bytes,
+        }
+    }
+
+    pub(crate) fn byte_len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    pub(crate) fn contains(&self, uv: DVec2) -> bool {
+        let texture = FoliageTexture {
+            width: self.width,
+            height: self.height,
+            rgba: &self.bytes,
+        };
+        texture.visible(uv, f64::from(self.cutoff))
+    }
+}
+
 pub(super) struct OpaqueCrown {
     pub(super) geometry: MeshGeometry,
     pub(super) color: RgbaImage,

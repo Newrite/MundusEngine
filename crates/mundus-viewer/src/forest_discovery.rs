@@ -65,6 +65,30 @@ pub(crate) struct ForestDiscoveryCursor {
     pending: Vec<Visit>,
 }
 
+impl ForestDiscoveryCursor {
+    fn begin_query(&mut self, index: &ForestDiscovery, eye: [f32; 3]) -> Result<(), WorldError> {
+        if !eye.into_iter().all(f32::is_finite) {
+            return Err(WorldError::Invalid(
+                "forest discovery eye must be finite".into(),
+            ));
+        }
+        if self.eye != eye
+            || self
+                .identity
+                .as_ref()
+                .is_none_or(|id| !Arc::ptr_eq(id, &index.cursor_identity))
+        {
+            self.pending.clear();
+            self.identity = Some(index.cursor_identity.clone());
+            self.eye = eye;
+        }
+        if self.pending.is_empty() && !index.roots.is_empty() {
+            self.pending.push(Visit::Bounds(0));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Visit {
     Bounds(usize),
@@ -81,7 +105,7 @@ struct NodeSource {
 
 impl NodeSource {
     fn add(&mut self, bounds: Bounds, rows: u64) -> Result<(), WorldError> {
-        self.bounds = union(self.bounds, bounds);
+        self.bounds = self.bounds.union(bounds);
         self.rows_upper_bound = self
             .rows_upper_bound
             .checked_add(rows)
@@ -206,24 +230,7 @@ impl ForestDiscovery {
         mut previous: impl FnMut(HlodNode) -> HlodCoverage,
         mut visit: impl FnMut(ForestDiscoveryCandidate) -> bool,
     ) -> Result<ForestDiscoveryQuery, WorldError> {
-        if !eye.into_iter().all(f32::is_finite) {
-            return Err(WorldError::Invalid(
-                "forest discovery eye must be finite".into(),
-            ));
-        }
-        if cursor.eye != eye
-            || cursor
-                .identity
-                .as_ref()
-                .is_none_or(|id| !Arc::ptr_eq(id, &self.cursor_identity))
-        {
-            cursor.pending.clear();
-            cursor.identity = Some(self.cursor_identity.clone());
-            cursor.eye = eye;
-        }
-        if cursor.pending.is_empty() && !self.roots.is_empty() {
-            cursor.pending.push(Visit::Bounds(0));
-        }
+        cursor.begin_query(self, eye)?;
         let mut report = ForestDiscoveryQuery::default();
         while report.visited < budget.max_visits && report.admitted < budget.max_candidates {
             let Some(work) = cursor.pending.pop() else {
@@ -268,24 +275,7 @@ impl ForestDiscovery {
         mut visible: impl FnMut(Bounds) -> bool,
         mut visit: impl FnMut(ForestDiscoveryCandidate, u64),
     ) -> Result<ForestDiscoveryQuery, WorldError> {
-        if !eye.into_iter().all(f32::is_finite) {
-            return Err(WorldError::Invalid(
-                "forest discovery eye must be finite".into(),
-            ));
-        }
-        if cursor.eye != eye
-            || cursor
-                .identity
-                .as_ref()
-                .is_none_or(|id| !Arc::ptr_eq(id, &self.cursor_identity))
-        {
-            cursor.pending.clear();
-            cursor.identity = Some(self.cursor_identity.clone());
-            cursor.eye = eye;
-        }
-        if cursor.pending.is_empty() && !self.roots.is_empty() {
-            cursor.pending.push(Visit::Bounds(0));
-        }
+        cursor.begin_query(self, eye)?;
         let mut report = ForestDiscoveryQuery::default();
         while report.visited < budget.max_visits && report.admitted < budget.max_candidates {
             let Some(Visit::Bounds(index)) = cursor.pending.pop() else {
@@ -558,7 +548,7 @@ fn build_roots(input: &mut [(HlodNode, Bounds, u64)], output: &mut Vec<RootEntry
     let bounds = input
         .iter()
         .map(|&(_, bounds, _)| bounds)
-        .reduce(union)
+        .reduce(Bounds::union)
         .expect("nonempty root branch");
     output.push(RootEntry {
         bounds,
@@ -591,13 +581,6 @@ fn span(bounds: Bounds, axis: usize) -> f64 {
 
 fn center(bounds: Bounds, axis: usize) -> f64 {
     (f64::from(bounds.max[axis]) + f64::from(bounds.min[axis])) * 0.5
-}
-
-fn union(a: Bounds, b: Bounds) -> Bounds {
-    Bounds {
-        min: std::array::from_fn(|axis| a.min[axis].min(b.min[axis])),
-        max: std::array::from_fn(|axis| a.max[axis].max(b.max[axis])),
-    }
 }
 
 fn overflow() -> WorldError {

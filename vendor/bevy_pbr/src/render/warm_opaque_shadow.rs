@@ -2,8 +2,7 @@
 
 use super::*;
 use crate::{
-    RenderMaterialInstances, ShadowBatchSetKey, ShadowBinKey,
-    SpecializedShadowMaterialPipelineCache,
+    ShadowBatchSetKey, ShadowBinKey, SpecializedShadowMaterialPipelineCache,
     render::light::{StockShadowQueue, StockShadowQueueResult},
 };
 use alloc::sync::Arc;
@@ -206,13 +205,7 @@ fn queue_item(
     let specialized = world
         .get_resource::<SpecializedShadowMaterialPipelineCache>()?
         .get(&view.retained)?;
-    let queue = StockShadowQueue {
-        meshes: world.get_resource::<RenderMeshInstances>()?,
-        materials: world.get_resource::<ErasedRenderAssets<PreparedMaterial>>()?,
-        material_instances: world.get_resource::<RenderMaterialInstances>()?,
-        allocator: world.get_resource::<MeshAllocator>()?,
-        preprocessing: world.get_resource()?,
-    };
+    let queue = StockShadowQueue::from_world(world)?;
     match queue.classify(main, specialized, world.get::<RenderLayers>(view.view)?) {
         StockShadowQueueResult::Ready(
             batch,

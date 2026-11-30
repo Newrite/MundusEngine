@@ -7,8 +7,11 @@ use mundus_world::{
     Bounds, Placement, PlacementPages, WorldError,
     hlod::{
         HlodLevel, HlodNode,
-        forest_geometry::FAR_FOREST_LEVELS,
-        forest_visual::geometry::{VISUAL_FOREST_GEOMETRY_VERSION, VisualForestMesh},
+        forest_geometry::far_forest_level,
+        forest_visual::{
+            geometry::{VISUAL_FOREST_GEOMETRY_VERSION, VisualForestMesh},
+            product_key,
+        },
         node_packet::{
             NodeChildMembership,
             codec::{NodePacketIdentity, identity},
@@ -20,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{VisualForestInput, decode_product, invalid, io, require_grant};
 
-pub const KEY: &str = "forest-visual/v1/catalogue.json";
+pub use mundus_world::hlod::forest_visual::CATALOGUE_KEY as KEY;
 const VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
@@ -246,10 +249,7 @@ impl VisualForestRegion {
     }
 
     pub fn read_mesh(&self, vfs: &Vfs, max_bytes: u64) -> Result<VisualForestMesh, WorldError> {
-        let key = format!(
-            "forest-visual/v1/{}.mesh",
-            blake3::Hash::from_bytes(self.product).to_hex()
-        );
+        let key = product_key(self.product);
         let len = self.byte_len();
         require_grant(&key, len, max_bytes)?;
         let winner = vfs
@@ -316,9 +316,7 @@ impl VisualForestRegion {
     }
 
     fn validate(&self, pages: &PlacementPages) -> Result<HlodNode, WorldError> {
-        let level = FAR_FOREST_LEVELS
-            .into_iter()
-            .find(|level| level.width_meters() == self.width)
+        let level = far_forest_level(self.width)
             .ok_or_else(|| invalid("invalid visual forest catalogue region width"))?;
         let node = HlodNode::new(level, self.cell)?;
         let mut previous = None;

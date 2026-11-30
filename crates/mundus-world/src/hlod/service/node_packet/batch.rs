@@ -12,6 +12,7 @@ use crate::hlod::forest_canopy::{
     ForestCanopyRegionBuild,
 };
 use crate::hlod::forest_geometry::ForestGeometry;
+use crate::hlod::forest_visual::{CATALOGUE_KEY, product_key};
 use crate::hlod::node_packet::tier::{
     NodeTierGrant, NodeTierPlan, NodeTierSlabReceipt, TierRecord,
 };
@@ -110,7 +111,7 @@ impl NodePacketStore {
         let key = self.forest_preparation_key()?;
         let mut records = vec![(key, inventory)];
         if let Some(catalogue) = visual_catalogue {
-            records.push(("forest-visual/v1/catalogue.json".into(), catalogue));
+            records.push((CATALOGUE_KEY.into(), catalogue));
         }
         for (key, bytes) in records {
             if retained_body(&self.derived, &key, Body::of(bytes))? {
@@ -134,10 +135,7 @@ impl NodePacketStore {
         bytes: &[u8],
         current: impl Fn() -> bool,
     ) -> Result<DeltaPublishStats, WorldError> {
-        let key = format!(
-            "forest-visual/v1/{}.mesh",
-            blake3::Hash::from_bytes(product).to_hex()
-        );
+        let key = product_key(product);
         if retained_body(&self.derived, &key, Body::of(bytes))? {
             return Ok(DeltaPublishStats::default());
         }

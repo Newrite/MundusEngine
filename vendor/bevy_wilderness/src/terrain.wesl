@@ -6,6 +6,8 @@ import bevy_pbr::render::mesh_functions;
 import bevy_pbr::render::view_transformations::position_world_to_clip;
 import bevy_pbr::render::mesh_view_bindings::view;
 import bevy_wilderness::sun_shadow::{SunShadowParams, ground_sun_visibility_at, MIN_PENUMBRA};
+@if(WILDERNESS_SHADE)
+import bevy_wilderness::terrain_projection::{projection_basis, projection_weights, whiteout};
 @if(WILDERNESS_STREAMED && WILDERNESS_GRASS && !PREPASS_PIPELINE)
 import bevy_grass::shaders::far::{FarGrass, grass_far_color};
 
@@ -783,33 +785,6 @@ fn vt_sample(xz: vec2<f32>, footprint: f32) -> VtSample {
         }
     }
     return VtSample(albedo, normalize(normal), rough, id_level);
-}
-
-// --- Biplanar projection (near overlay) ---
-// The same projection the composite uses (`vt_composite.wesl`): keep the two in
-// step, or the overlay's detail won't line up with the surface beneath it.
-
-const BIPLANAR_SHARPNESS: f32 = 4.0;
-
-fn projection_weights(n: vec3<f32>) -> vec3<f32> {
-    let w = pow(clamp((abs(n) - 0.5) * 2.0, vec3(0.0), vec3(1.0)), vec3(BIPLANAR_SHARPNESS));
-    return w / (w.x + w.y + w.z);
-}
-
-fn projection_basis(k: u32) -> mat3x3<f32> {
-    if k == 0u {
-        return mat3x3<f32>(vec3(0.0, 0.0, 1.0), vec3(0.0, -1.0, 0.0), vec3(1.0, 0.0, 0.0));
-    }
-    if k == 1u {
-        return mat3x3<f32>(vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0, 1.0, 0.0));
-    }
-    return mat3x3<f32>(vec3(1.0, 0.0, 0.0), vec3(0.0, -1.0, 0.0), vec3(0.0, 0.0, 1.0));
-}
-
-fn whiteout(tn: vec3<f32>, n: vec3<f32>, b: mat3x3<f32>) -> vec3<f32> {
-    return b[0] * (tn.x + dot(n, b[0]))
-        + b[1] * (tn.y + dot(n, b[1]))
-        + b[2] * (abs(tn.z) * dot(n, b[2]));
 }
 
 // The heightmap's normal across one heightmap texel, the step the composite's

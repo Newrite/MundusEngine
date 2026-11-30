@@ -1,3 +1,5 @@
+use mundus_world::hlod::forest_geometry::far_forest_level;
+
 use super::*;
 
 const VERSION: u32 = 1;
@@ -12,10 +14,7 @@ pub(super) struct Address {
 
 impl Address {
     pub(super) fn node(self) -> Result<HlodNode, WorldError> {
-        let level = HlodLevel::ALL[1..]
-            .iter()
-            .copied()
-            .find(|level| level.width_meters() == self.width)
+        let level = far_forest_level(self.width)
             .ok_or_else(|| invalid("forest preparation inventory has an invalid tier address"))?;
         HlodNode::new(level, self.xz)
     }
@@ -180,13 +179,6 @@ fn nodes(addresses: impl IntoIterator<Item = Address>) -> Result<BTreeSet<HlodNo
     Ok(nodes)
 }
 
-pub(super) fn visual_key(product: [u8; 32]) -> String {
-    format!(
-        "forest-visual/v1/{}.mesh",
-        blake3::Hash::from_bytes(product).to_hex()
-    )
-}
-
 impl ForestPreprocess<'_> {
     pub(super) fn assemble(
         &self,
@@ -205,13 +197,7 @@ impl ForestPreprocess<'_> {
             recipe: self.lower.node_packet_recipe(),
         };
         let grant = self.canopy_grant();
-        let private = Arc::new(NodePacketReader::new(
-            self.open(grant, current)?
-                .prepared_product_snapshot()
-                .clone(),
-            self.lower.target().clone(),
-            grant,
-        )?);
+        let private = Arc::new(self.open(grant, current)?.into_reader());
         let mounted = Arc::new(NodePacketReader::new(
             assets.clone(),
             self.lower.target().clone(),
@@ -285,7 +271,7 @@ impl ForestPreprocess<'_> {
                 let node = record.address.node()?;
                 let value = record.prepared(sealed_in);
                 let source = reader(value.backing).prepared_product_snapshot();
-                let key = visual_key(value.product);
+                let key = product_key(value.product);
                 if !source
                     .resource_fingerprint(&key, 0)
                     .is_ok_and(|file| file.fingerprint == value.body)

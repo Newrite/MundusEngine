@@ -76,14 +76,6 @@ impl ForestStartup {
         Some(&report.retained.as_ref()?.slab)
     }
 
-    fn selected_source_is_current(&self, stream: &Stream) -> bool {
-        stream
-            .selected_placement_source(&self.space)
-            .is_some_and(|(pages, authority)| {
-                Arc::ptr_eq(pages, &self.pages) && authority == self.authority
-            })
-    }
-
     /// Recheck the live cut for every consumer callback. Consumers which defer
     /// application must still fence that later application against current source.
     pub(crate) fn with_current_main_packet<T>(
@@ -96,7 +88,7 @@ impl ForestStartup {
         let retained = report.retained.as_ref()?;
         if !self.accepted
             || !self.current.load(Ordering::Acquire)
-            || !self.selected_source_is_current(stream)
+            || !stream.is_selected_placement_source(&self.space, &self.pages, self.authority)
             || stream.mounted_placement_authority(&self.space) != Some(self.authority)
             || report.request != self.request
             || !retained.slab.packet().matches_request(self.request)
@@ -213,7 +205,7 @@ pub(crate) fn install(
 }
 
 fn poll(stream: Res<Stream>, mut owner: ResMut<ForestStartup>) {
-    if !owner.selected_source_is_current(&stream) {
+    if !stream.is_selected_placement_source(&owner.space, &owner.pages, owner.authority) {
         owner.current.store(false, Ordering::Release);
         owner.report = None;
         owner.accepted = false;

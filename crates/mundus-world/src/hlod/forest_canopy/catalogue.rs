@@ -8,7 +8,7 @@ use super::{
     Record, ResourceFingerprint, WorldError, invalid, tier_fingerprint, valid_mesh,
 };
 use crate::hlod::donors::{DonorCoverage, DonorMaterial, DonorSelection};
-use crate::hlod::forest_geometry::FAR_FOREST_LEVELS;
+use crate::hlod::forest_geometry::far_forest_level;
 use crate::hlod::node_packet::codec::NodePacketSource;
 use crate::hlod::node_packet::tier::NodeTierSlab;
 use crate::hlod::node_packet::union;
@@ -165,19 +165,8 @@ impl ForestCanopyRegionBuild {
             .bounds()
             .ok_or_else(|| invalid("canopy coverage has no caster bounds"))?;
         let slabs = plan
-            .slabs()
-            .iter()
-            .map(|receipt| {
-                let node = HlodNode::new(HlodLevel::Cell256, receipt.cell)?;
-                slabs
-                    .get(&node)
-                    .filter(|slab| {
-                        slab.receipt() == receipt && slab.packet().matches_request(plan.request())
-                    })
-                    .map(Arc::as_ref)
-                    .ok_or_else(|| invalid("canopy coverage requires its exact source slabs"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .resolve_slabs(slabs)?
+            .ok_or_else(|| invalid("canopy coverage requires its exact source slabs"))?;
         let mut selected = vec![BTreeMap::<u32, u32>::new(); slabs.len()];
         let mut cell_bounds = vec![None; slabs.len()];
         for &ordinal in &proxy.source_draws {
@@ -382,9 +371,7 @@ impl RegionRecord {
     }
 
     fn validate(&self) -> Result<HlodNode, WorldError> {
-        let level = FAR_FOREST_LEVELS
-            .into_iter()
-            .find(|level| level.width_meters() == self.width)
+        let level = far_forest_level(self.width)
             .ok_or_else(|| invalid("invalid forest canopy catalogue region width"))?;
         let node = HlodNode::new(level, self.cell)?;
         let span = i128::from(self.width / HlodLevel::Cell256.width_meters());

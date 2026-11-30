@@ -8,15 +8,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use mundus_vfs::{ResourceFingerprint, Vfs};
+use mundus_world::hlod::HlodNode;
 use mundus_world::hlod::forest_geometry::{ForestGeometry, ForestGeometryAsset};
 use mundus_world::hlod::forest_visual::geometry::{
     VISUAL_FOREST_GEOMETRY_VERSION, VisualForestDonor, VisualForestMesh, build_visual_forest,
     visual_forest_spacing, visual_forest_working_bytes,
 };
-use mundus_world::hlod::node_packet::tier::{
-    NodeTierDraw, NodeTierPayload, NodeTierPlan, NodeTierSlab,
-};
-use mundus_world::hlod::{HlodLevel, HlodNode};
+use mundus_world::hlod::forest_visual::product_key;
+use mundus_world::hlod::node_packet::tier::{NodeTierDraw, NodeTierPlan, NodeTierSlab};
 use mundus_world::{BaseAlpha, MeshGeometry, TextureFormat, WorldError};
 
 use super::{invalid, io};
@@ -54,19 +53,8 @@ impl<'a> VisualForestInput<'a> {
     ) -> Result<Option<Self>, WorldError> {
         let node = plan.node();
         let slabs = plan
-            .slabs()
-            .iter()
-            .map(|receipt| {
-                let address = HlodNode::new(HlodLevel::Cell256, receipt.cell)?;
-                slabs
-                    .get(&address)
-                    .filter(|slab| {
-                        slab.receipt() == receipt && slab.packet().matches_request(plan.request())
-                    })
-                    .map(Arc::as_ref)
-                    .ok_or_else(|| invalid("visual forest requires its exact current tier slabs"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .resolve_slabs(slabs)?
+            .ok_or_else(|| invalid("visual forest requires its exact current tier slabs"))?;
         let mut hash = blake3::Hasher::new_derive_key("mundus-cook:visual-forest-input:v1");
         hash.update(&VISUAL_FOREST_GEOMETRY_VERSION.to_le_bytes());
         hash.update(&node.level().width_meters().to_le_bytes());
@@ -80,14 +68,7 @@ impl<'a> VisualForestInput<'a> {
         let mut indices = 0;
         for (ordinal, draw) in plan.draws().iter().enumerate() {
             let asset = geometry
-                .assets()
-                .iter()
-                .find(|asset| {
-                    asset.mesh.id == draw.binding.mesh
-                        && asset.source_material == draw.binding.material
-                        && NodeTierPayload::from(asset.mesh_body.resource())
-                            == draw.binding.mesh_body
-                })
+                .asset_for_binding(&draw.binding)
                 .ok_or_else(|| invalid("visual forest draw has no current mesh donor"))?;
             if asset.mesh.skin.is_some() || matches!(asset.alpha, BaseAlpha::Blend { .. }) {
                 continue;
@@ -160,7 +141,7 @@ impl<'a> VisualForestInput<'a> {
     }
 
     pub fn key(&self) -> String {
-        format!("forest-visual/v1/{}.mesh", self.cache_name())
+        product_key(self.fingerprint)
     }
 
     fn cache_name(&self) -> String {

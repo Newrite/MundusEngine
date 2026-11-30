@@ -238,10 +238,7 @@ impl Layout {
             if draws.insert(key, draw).is_some() {
                 return None;
             }
-            bounds = Some(bounds.map_or(span_bounds, |prior| Bounds {
-                min: std::array::from_fn(|axis| prior.min[axis].min(span_bounds.min[axis])),
-                max: std::array::from_fn(|axis| prior.max[axis].max(span_bounds.max[axis])),
-            }));
+            bounds = Some(bounds.map_or(span_bounds, |prior| prior.union(span_bounds)));
         }
         Some(Self {
             node,

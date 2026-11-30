@@ -161,13 +161,7 @@ impl ForestShadowPacket {
         let specialized = world
             .get_resource::<SpecializedShadowMaterialPipelineCache>()?
             .get(&view.retained)?;
-        let inputs = StockShadowQueue {
-            meshes: world.get_resource()?,
-            materials: world.get_resource()?,
-            material_instances: world.get_resource()?,
-            allocator: world.get_resource()?,
-            preprocessing: world.get_resource()?,
-        };
+        let inputs = StockShadowQueue::from_world(world)?;
         *gate = ("current stock pipeline and view uniforms", None);
         let stock = ShadowDepthSeedDraws::new(world, &view)?;
         let models = stock.models;

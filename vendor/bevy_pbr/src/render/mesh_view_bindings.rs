@@ -634,6 +634,21 @@ pub fn init_mesh_pipeline_view_layouts(
 }
 
 impl MeshPipelineViewLayouts {
+    #[cfg(test)]
+    pub(crate) fn for_specialization_test() -> Self {
+        let unused = uniform_buffer::<ViewUniform>(false);
+        Self {
+            params: Arc::new(MeshPipelineViewLayoutParams {
+                clustered_forward_buffer_binding_type: BufferBindingType::Uniform,
+                visibility_ranges_buffer_binding_type: BufferBindingType::Uniform,
+                environment_map_entries: [unused; 3],
+                irradiance_volume_entries: [unused; 2],
+                clustered_decal_entries: None,
+                is_oit_supported: false,
+            }),
+        }
+    }
+
     /// Get view bind group layout for the given key.
     pub fn get_view_layout(&self, layout_key: MeshPipelineViewLayoutKey) -> MeshPipelineViewLayout {
         let mut entries = layout_entries(layout_key, &self.params);

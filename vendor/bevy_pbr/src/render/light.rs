@@ -3250,7 +3250,17 @@ pub(super) enum StockShadowQueueResult {
     Ready(ShadowBatchSetKey, ShadowBinKey, InputUniformIndex, BinnedRenderPhaseType),
 }
 
-impl StockShadowQueue<'_> {
+impl<'a> StockShadowQueue<'a> {
+    pub(super) fn from_world(world: &'a World) -> Option<Self> {
+        Some(Self {
+            meshes: world.get_resource()?,
+            materials: world.get_resource()?,
+            material_instances: world.get_resource()?,
+            allocator: world.get_resource()?,
+            preprocessing: world.get_resource()?,
+        })
+    }
+
     #[inline]
     pub(super) fn classify(
         &self,

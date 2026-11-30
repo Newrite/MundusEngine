@@ -12,6 +12,8 @@ use mundus_cook::mesh;
 use mundus_cook::source_provenance::{self, AuthoringProvenance};
 use mundus_cook::staged_file;
 use mundus_vfs::{Mount, ResourceFingerprint, Vfs, publish};
+use mundus_world::hlod::HlodNode;
+use mundus_world::hlod::forest_geometry::far_forest_level;
 use mundus_world::{CookOptions, PackedPlacementStartup, USER_LAYER_KEY};
 
 mod forest_canopy_command;
@@ -351,5 +353,57 @@ fn require_fresh_destination(destination: &Path) -> io::Result<()> {
             io::ErrorKind::AlreadyExists,
             format!("destination already exists: {}", destination.display()),
         )),
+    }
+}
+
+fn parse_forest_node(
+    args: &mut &[PathBuf],
+    usage: &'static str,
+    invalid_width: &'static str,
+) -> Result<Option<HlodNode>, Box<dyn Error>> {
+    match *args {
+        [flag, width, x, z, rest @ ..] if flag == Path::new("--node") => {
+            let width = width.to_str().ok_or(usage)?.parse()?;
+            let level = far_forest_level(width).ok_or(invalid_width)?;
+            let node = HlodNode::new(
+                level,
+                [
+                    x.to_str().ok_or(usage)?.parse()?,
+                    z.to_str().ok_or(usage)?.parse()?,
+                ],
+            )?;
+            *args = rest;
+            Ok(Some(node))
+        }
+        _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forest_node_option_accepts_signed_grid_coordinates_and_leaves_later_arguments() {
+        let args = ["--node", "512", "-3", "7", "--hlod-cache", "output"].map(PathBuf::from);
+        let mut remaining = args.as_slice();
+        let node = parse_forest_node(&mut remaining, "usage", "invalid width")
+            .unwrap()
+            .unwrap();
+        assert_eq!(node.level().width_meters(), 512);
+        assert_eq!(node.xz(), [-3, 7]);
+        assert_eq!(remaining, &args[4..]);
+        let node = parse_forest_node(&mut remaining, "usage", "invalid width").unwrap();
+        assert!(node.is_none());
+        assert_eq!(remaining, &args[4..]);
+    }
+
+    #[test]
+    fn forest_node_option_rejects_leaf_width_with_the_command_diagnostic() {
+        let args = ["--node", "128", "0", "0"].map(PathBuf::from);
+        let mut remaining = args.as_slice();
+        let error = parse_forest_node(&mut remaining, "usage", "invalid width").unwrap_err();
+        assert_eq!(error.to_string(), "invalid width");
+        assert_eq!(remaining, args);
     }
 }

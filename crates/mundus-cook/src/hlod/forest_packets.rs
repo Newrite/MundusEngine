@@ -20,7 +20,7 @@ use mundus_world::hlod::{HlodLevel, HlodNode, HlodReadBudget, HlodRequest};
 use mundus_world::{PlacementPages, WorldError};
 use serde::Deserialize;
 
-use super::{EditorSourceGrant, invalid, io, json, keyed, read_record};
+use super::{EditorSourceGrant, invalid, io, keyed, read_record};
 
 pub const POLICY_KEY: &str = "settings/forest-node-packets.json";
 const VERSION: u32 = 1;
@@ -145,21 +145,7 @@ impl ForestPacketPolicy {
     }
 
     fn from_bytes(bytes: &[u8]) -> Result<Self, WorldError> {
-        #[derive(Deserialize)]
-        struct Header {
-            version: u32,
-        }
-        let Header { version } =
-            serde_json::from_slice(bytes).map_err(|error| json(POLICY_KEY, error))?;
-        if version != VERSION {
-            return Err(WorldError::Version {
-                record: POLICY_KEY,
-                found: version,
-                expected: VERSION,
-            });
-        }
-        let record: Record =
-            serde_json::from_slice(bytes).map_err(|error| json(POLICY_KEY, error))?;
+        let record: Record = crate::decode_versioned_json(bytes, POLICY_KEY, VERSION)?;
         let mut startup_parents = record
             .startup_parents
             .into_iter()

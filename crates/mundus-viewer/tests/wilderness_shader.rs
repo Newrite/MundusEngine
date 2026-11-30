@@ -125,6 +125,56 @@ fn static_gpu_scene_cull_links_with_compact_dispatch_and_optional_statistics() {
     }
 }
 
+fn terrain_material_shader_constants() -> impl Iterator<Item = ShaderDefVal> {
+    [
+        ("MATERIAL_BIND_GROUP", 3),
+        ("PER_OBJECT_BUFFER_BATCH_SIZE", 64),
+        ("MAX_DIRECTIONAL_LIGHTS", 10),
+        ("MAX_RECT_LIGHTS", 10),
+        ("MAX_CASCADES_PER_LIGHT", 4),
+        ("SCREEN_SPACE_SPECULAR_TRANSMISSION_BLUR_TAPS", 4),
+    ]
+    .into_iter()
+    .map(|(key, value)| ShaderDefVal::UInt(key.into(), value))
+}
+
+#[test]
+fn wilderness_clipmap_and_near_overlay_link_the_same_biplanar_math() {
+    let (mut cache, ids) = shaders();
+    let overlay_defs: Vec<_> = [
+        "WILDERNESS_SHADE",
+        "VERTEX_POSITIONS",
+        "VERTEX_OUTPUT_INSTANCE_INDEX",
+        "SHADOW_FILTER_METHOD_HARDWARE_2X2",
+    ]
+    .into_iter()
+    .map(ShaderDefVal::from)
+    .chain(terrain_material_shader_constants())
+    .collect();
+    for (pipeline, (shader, defs)) in [
+        ("vt_composite.wesl", &[] as &[ShaderDefVal]),
+        ("terrain.wesl", overlay_defs.as_slice()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = ids[&format!("embedded://bevy_wilderness/{shader}")];
+        let source = cache
+            .get(pipeline, id, defs)
+            .unwrap_or_else(|error| panic!("{shader}: {error}"));
+        let module = validate(shader, &source);
+        assert_eq!(module.entry_points.len(), 2);
+        for name in ["projection_basis", "projection_weights", "whiteout"] {
+            assert!(module.functions.iter().any(|(_, function)| {
+                function
+                    .name
+                    .as_deref()
+                    .is_some_and(|symbol| symbol.ends_with(name))
+            }));
+        }
+    }
+}
+
 #[test]
 fn wilderness_forward_shadow_and_motion_normals_compile_without_a_device() {
     let (mut cache, ids) = shaders();
@@ -171,21 +221,12 @@ fn wilderness_forward_shadow_and_motion_normals_compile_without_a_device() {
         ),
     ];
     for (pipeline, &(name, features, entries)) in stages.iter().enumerate() {
-        let mut defs: Vec<ShaderDefVal> = base
+        let defs: Vec<ShaderDefVal> = base
             .into_iter()
             .chain(features.iter().copied())
             .map(Into::into)
+            .chain(terrain_material_shader_constants())
             .collect();
-        for (key, value) in [
-            ("MATERIAL_BIND_GROUP", 3),
-            ("PER_OBJECT_BUFFER_BATCH_SIZE", 64),
-            ("MAX_DIRECTIONAL_LIGHTS", 10),
-            ("MAX_RECT_LIGHTS", 10),
-            ("MAX_CASCADES_PER_LIGHT", 4),
-            ("SCREEN_SPACE_SPECULAR_TRANSMISSION_BLUR_TAPS", 4),
-        ] {
-            defs.push(ShaderDefVal::UInt(key.into(), value));
-        }
         let source = cache
             .get(pipeline, terrain, &defs)
             .unwrap_or_else(|e| panic!("{name}: {e}"));

@@ -301,7 +301,7 @@ struct VisibleSlabs {
 
 impl TierFootprint {
     fn build(plan: &NodeTierPlan, canonical: Vec<Arc<NodeTierSlab>>) -> Result<Self, WorldError> {
-        let mut slabs = [None; MAX_SLABS];
+        let mut slabs: [Option<Bounds>; MAX_SLABS] = [None; MAX_SLABS];
         let mut occupied = 0;
         let mut cost = ForestTierDrawCost {
             bindings: plan.draws().len(),
@@ -320,7 +320,7 @@ impl TierFootprint {
                     return Err(invalid("forest tier run falls outside its declared bounds"));
                 }
                 slabs[index] =
-                    Some(slabs[index].map_or(run.bounds, |prior| union(prior, run.bounds)));
+                    Some(slabs[index].map_or(run.bounds, |prior| prior.union(run.bounds)));
                 occupied |= 1 << index;
                 cost.add_run(&draw.binding, run);
             }
@@ -376,13 +376,6 @@ impl TierFootprint {
     }
 }
 
-fn union(a: Bounds, b: Bounds) -> Bounds {
-    Bounds {
-        min: std::array::from_fn(|axis| a.min[axis].min(b.min[axis])),
-        max: std::array::from_fn(|axis| a.max[axis].max(b.max[axis])),
-    }
-}
-
 fn invalid(message: &str) -> WorldError {
     WorldError::Invalid(message.into())
 }
@@ -410,7 +403,7 @@ mod tests {
         use ForestBoundsVisibility::{Inside, Intersecting, Outside};
         let left = bounds([-1000., -980.], 1000.);
         let right = bounds([980., 1000.], 10.);
-        let aggregate = union(left, right);
+        let aggregate = left.union(right);
         let mut slabs = [None; MAX_SLABS];
         slabs[0] = Some(left);
         slabs[15] = Some(right);

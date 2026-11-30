@@ -1,6 +1,6 @@
 # Cooker implementation
 
-- [main.rs](main.rs) owns CLI dispatch, temporary staging, validated payload copies, and loose or packed publication. [lib.rs](lib.rs) exposes reusable native compilers and the staged file helper.
+- [main.rs](main.rs) owns CLI dispatch, temporary staging, validated payload copies, and loose or packed publication. [lib.rs](lib.rs) exposes reusable native compilers and staging, and rejects obsolete recipe versions before decoding the current schema.
 - [cache.rs](cache.rs) stores verified products under source-content keys. The [world cook](../../mundus-world/src/authoring/README.md) owns source validation and the keys for scene and terrain products.
 - [source_provenance.rs](source_provenance.rs) records source identities as the cooker reads them for later editor validation.
 - [texture.rs](texture.rs) cooks base color with linear-light, alpha-weighted filtering, normal XY with vector renormalization, and metallic/roughness as linear channels. The [world layout](../../mundus-world/src/texture.rs) supplies exact byte ranges.

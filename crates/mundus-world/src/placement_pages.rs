@@ -748,10 +748,7 @@ fn summarize<'a>(
             |id| geometry.base(world, id),
             |id| geometry.mesh(world, id),
         )?;
-        for axis in 0..3 {
-            bounds.min[axis] = bounds.min[axis].min(row_bounds.min[axis]);
-            bounds.max[axis] = bounds.max[axis].max(row_bounds.max[axis]);
-        }
+        bounds = bounds.union(row_bounds);
         bases.insert(row.base.as_str());
     }
     Ok((bounds, bases))

@@ -1,4 +1,4 @@
-use super::{PageDescriptor, coverage};
+use super::PageDescriptor;
 use crate::ModelSlots;
 use mundus_world::hlod::{HlodLevel, HlodNode, donors::geometry::GroupPlacementBases};
 use mundus_world::{Bounds, Placement, PlacementPageId, Space, WorldIndex};
@@ -34,7 +34,7 @@ fn placement_id_hash(id: &str) -> u64 {
 fn include_root(roots: &mut BTreeMap<HlodNode, Bounds>, root: HlodNode, bounds: Bounds) {
     roots
         .entry(root)
-        .and_modify(|current| *current = coverage::union(*current, bounds))
+        .and_modify(|current| *current = current.union(bounds))
         .or_insert(bounds);
 }
 
@@ -64,12 +64,11 @@ impl Catalog {
             if let Some((descriptor, ordinals, forest_bounds)) = pages.last_mut()
                 && ordinals.len() < PlacementPageId::MAX_ROWS
             {
-                descriptor.bounds = coverage::union(descriptor.bounds, bounds);
+                descriptor.bounds = descriptor.bounds.union(bounds);
                 descriptor.input_bytes += input_bytes;
                 ordinals.push(ordinal);
                 if forest {
-                    *forest_bounds =
-                        Some(forest_bounds.map_or(bounds, |old| coverage::union(old, bounds)));
+                    *forest_bounds = Some(forest_bounds.map_or(bounds, |old| old.union(bounds)));
                 }
             } else {
                 pages.push((
@@ -155,11 +154,11 @@ impl Catalog {
         for index in changed {
             let page = &mut self.pages[index];
             let mut roots = BTreeMap::new();
-            let mut page_bounds = None;
+            let mut page_bounds: Option<Bounds> = None;
             for &ordinal in page.ordinals.iter() {
                 let placement = &placements[ordinal];
                 let extent = bounds(placement, space, world, slots)?;
-                page_bounds = Some(page_bounds.map_or(extent, |old| coverage::union(old, extent)));
+                page_bounds = Some(page_bounds.map_or(extent, |old| old.union(extent)));
                 if includes_forest(self.forest_bases.as_deref(), placement) {
                     let [x, _, z] = placement.pose.translation;
                     let root = HlodNode::from_world_xz(HlodLevel::Cell1024, [x, z])

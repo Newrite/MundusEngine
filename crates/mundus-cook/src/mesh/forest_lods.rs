@@ -29,8 +29,7 @@ use mundus_world::{
 };
 
 use super::vegetation_geometry::OpaqueFarLods;
-use super::{LodTarget, Simplifier, compact, lod, write_geometry};
-use silhouette::Alpha;
+use super::{FoliageMask, LodTarget, Simplifier, compact, lod, write_geometry};
 
 struct RemainingBytes {
     source: u64,
@@ -251,12 +250,7 @@ fn build_asset(
                 payload.resource.len,
                 &mut remaining.source,
             )?;
-            Some(Alpha {
-                width,
-                height,
-                cutoff,
-                bytes,
-            })
+            Some(FoliageMask::new([width, height], cutoff, bytes))
         }
         (BaseAlpha::Opaque {}, _) => None,
         _ => return Err("forest LOD mesh needs opaque or textured masked material".into()),
@@ -423,7 +417,7 @@ fn build_asset(
 fn simplify_candidate(
     simplifier: &Simplifier,
     detail: &MeshGeometry,
-    alpha: Option<&Alpha>,
+    alpha: Option<&FoliageMask>,
     previous_indices: usize,
     cell: HlodLevel,
     working_bytes: u64,

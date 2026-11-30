@@ -8,32 +8,20 @@ use mundus_cook::hlod::{
     forest_tiers::{self, ForestTierPolicy},
 };
 use mundus_vfs::{Mount, Vfs};
-use mundus_world::hlod::forest_geometry::FAR_FOREST_LEVELS;
-use mundus_world::hlod::{HlodNode, HlodRequest};
+use mundus_world::hlod::HlodRequest;
 use mundus_world::{PackedPlacementSource, PackedPlacementStartup};
+
+use super::parse_forest_node;
 
 const USAGE: &str = "usage: mundus-cook forest-canopy [--node <width> <x> <z>] [--hlod-cache] <output> <source-pack> [overlay-pack ...]";
 
-pub(super) fn run(args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
+pub(super) fn run(mut args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
     let started = Instant::now();
-    let (node, args) = match args {
-        [flag, width, x, z, args @ ..] if flag == Path::new("--node") => {
-            let width = width.to_str().ok_or(USAGE)?.parse::<u32>()?;
-            let level = FAR_FOREST_LEVELS
-                .into_iter()
-                .find(|level| level.width_meters() == width)
-                .ok_or("canopy tier width must be 256, 512, or 1024 metres")?;
-            let node = HlodNode::new(
-                level,
-                [
-                    x.to_str().ok_or(USAGE)?.parse()?,
-                    z.to_str().ok_or(USAGE)?.parse()?,
-                ],
-            )?;
-            (Some(node), args)
-        }
-        _ => (None, args),
-    };
+    let node = parse_forest_node(
+        &mut args,
+        USAGE,
+        "canopy tier width must be 256, 512, or 1024 metres",
+    )?;
     let (game_cache, args) = match args {
         [flag, args @ ..] if flag == Path::new("--hlod-cache") => (true, args),
         _ => (false, args),

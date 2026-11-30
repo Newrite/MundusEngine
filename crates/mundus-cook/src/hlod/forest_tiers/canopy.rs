@@ -13,6 +13,7 @@ use std::sync::Arc;
 use glam::DVec3;
 use mundus_vfs::{ResourceFingerprint, Vfs};
 use mundus_world::WorldError;
+use mundus_world::hlod::HlodNode;
 use mundus_world::hlod::forest_canopy::{
     FOREST_CANOPY_RECIPE_BYTES, FOREST_CANOPY_RECIPE_KEY, ForestCanopyBuild, ForestCanopyOutcome,
     ForestCanopyQuality,
@@ -23,10 +24,9 @@ use mundus_world::hlod::service::{
     HlodPublicationGrant,
     node_packet::{NodePacketStore, PublishedCanopies},
 };
-use mundus_world::hlod::{HlodLevel, HlodNode};
 use serde::Deserialize;
 
-use super::{ForestTierPolicy, ForestTierReport, invalid, io, json};
+use super::{ForestTierPolicy, ForestTierReport, invalid, io};
 pub use occupancy::Representation;
 
 const NAME: &str = "forest canopy recipe";
@@ -40,7 +40,8 @@ pub struct ForestCanopyRecipe {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Recipe {
-    version: u32,
+    #[serde(rename = "version")]
+    _version: u32,
     cell_meters: [f64; 3],
     fine_cell_scale: f64,
     crown_radius_scale: f64,
@@ -88,20 +89,7 @@ impl ForestCanopyRecipe {
         if bytes.len() as u64 > FOREST_CANOPY_RECIPE_BYTES {
             return Err(invalid("forest canopy recipe exceeds its byte grant"));
         }
-        #[derive(Deserialize)]
-        struct Header {
-            version: u32,
-        }
-        let Header { version } =
-            serde_json::from_slice(bytes).map_err(|error| json(NAME, error))?;
-        if version != RECIPE_VERSION {
-            return Err(WorldError::Version {
-                record: NAME,
-                found: version,
-                expected: RECIPE_VERSION,
-            });
-        }
-        let record: Recipe = serde_json::from_slice(bytes).map_err(|error| json(NAME, error))?;
+        let record: Recipe = crate::decode_versioned_json(bytes, NAME, RECIPE_VERSION)?;
         record.validate()?;
         Ok(Self {
             fingerprint: ResourceFingerprint::from_bytes(bytes),
@@ -129,7 +117,9 @@ impl ForestCanopyRecipe {
         plan: &NodeTierPlan,
         slabs: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
     ) -> Option<u64> {
-        let slabs = checked_slabs(plan, slabs).ok()?;
+        let Ok(Some(slabs)) = plan.resolve_slabs(slabs) else {
+            return None;
+        };
         memory::working_bytes(plan, &slabs, &self.record)
     }
 }
@@ -149,8 +139,7 @@ impl Recipe {
             self.min_triangle_reduction,
         ];
         let angles = &self.held_out_angles_degrees;
-        if !(self.version == RECIPE_VERSION
-            && self.cell_meters.into_iter().all(positive)
+        if !(self.cell_meters.into_iter().all(positive)
             && positive(self.fine_cell_scale)
             && self.fine_cell_scale < 1.0
             && positive(self.sample_cell_meters())
@@ -245,7 +234,9 @@ pub(in crate::hlod) fn fit_node(
     if !current() || plan.request() != report.request {
         return Err(invalid("canopy tier request changed"));
     }
-    let canonical = checked_slabs(plan, slabs)?;
+    let canonical = plan
+        .resolve_slabs(slabs)?
+        .ok_or_else(|| invalid("canopy requires each current canonical slab"))?;
     let (vfs, _) = source.pages.source();
     let mut diagnostics = ForestCanopyDiagnostics::default();
     fit(
@@ -381,25 +372,6 @@ mod publication_tests {
         });
         assert!(matches!(result, Err(WorldError::Invalid(_))));
     }
-}
-
-fn checked_slabs<'a>(
-    plan: &NodeTierPlan,
-    slabs: &'a BTreeMap<HlodNode, Arc<NodeTierSlab>>,
-) -> Result<Vec<&'a NodeTierSlab>, WorldError> {
-    plan.slabs()
-        .iter()
-        .map(|receipt| {
-            let node = HlodNode::new(HlodLevel::Cell256, receipt.cell)?;
-            slabs
-                .get(&node)
-                .map(Arc::as_ref)
-                .filter(|slab| {
-                    slab.receipt() == receipt && slab.packet().matches_request(plan.request())
-                })
-                .ok_or_else(|| invalid("canopy requires each current canonical slab"))
-        })
-        .collect()
 }
 
 fn fit(

@@ -785,13 +785,7 @@ impl QueuedDirectionalForest {
         let specialized = world
             .get_resource::<SpecializedShadowMaterialPipelineCache>()?
             .get(&stamp.retained)?;
-        let inputs = StockShadowQueue {
-            meshes: world.get_resource()?,
-            materials: world.get_resource()?,
-            material_instances: world.get_resource()?,
-            allocator: world.get_resource()?,
-            preprocessing: world.get_resource()?,
-        };
+        let inputs = StockShadowQueue::from_world(world)?;
         let commands = StockCommands::get(world)?;
         let command = world
             .get_resource::<DrawFunctions<Shadow>>()?

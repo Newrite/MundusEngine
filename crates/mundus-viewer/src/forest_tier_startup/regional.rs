@@ -34,7 +34,7 @@ use mundus_world::{BaseAlpha, BaseGeometry, Bounds, PlacementPageId, Pose};
 
 use crate::SceneIndex;
 use crate::forest_discovery::dispatch::{
-    Cameras, DirectionalForestPass, DirectionalForestViews, DispatchForestDiscovery, is_in_tier,
+    Cameras, DirectionalForestPass, DirectionalForestViews, DispatchForestDiscovery,
 };
 use crate::memory::{Account, BackingKind, Consumer, Lease, Memory};
 use crate::render::gpu_frame_timing::EarlyC3;
@@ -588,7 +588,7 @@ impl RegionalCanopies {
         self.covers(view, node)
             || self
                 .applied_nodes(view)
-                .any(|regional| is_in_tier(regional, node))
+                .any(|regional| node.contains(regional))
     }
 
     pub(crate) fn applied_nodes(

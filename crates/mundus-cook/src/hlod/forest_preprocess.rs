@@ -16,7 +16,7 @@ use mundus_world::{
         donors::DonorResolver,
         forest_canopy::{ForestCanopyCatalogue, ForestCanopyOutcome, ForestCanopyRegionBuild},
         forest_geometry::ForestGeometry,
-        forest_visual::geometry::VisualForestMesh,
+        forest_visual::{geometry::VisualForestMesh, product_key},
         node_packet::{
             codec::{NodePacketReadGrant, NodePacketSource, PreparedNodeBindings},
             tier::{NodeTierGrant, NodeTierPayload, NodeTierPlan, NodeTierSlab},
@@ -46,7 +46,7 @@ use super::{
 
 mod inventory;
 mod window;
-use inventory::{Address, Backing, Inventory, Located, VisualRecord, visual_key};
+use inventory::{Address, Backing, Inventory, Located, VisualRecord};
 
 #[derive(Clone, Copy, Debug)]
 pub struct ForestPreprocessOptions {
@@ -182,7 +182,7 @@ impl PreparedForest {
         let item = self
             .visual(node)
             .ok_or_else(|| invalid("unprepared visual forest node"))?;
-        let key = visual_key(item.product);
+        let key = product_key(item.product);
         let vfs = match item.backing {
             Backing::Private => self.private.prepared_product_snapshot(),
             Backing::Mounted => &self.assets,

@@ -309,9 +309,7 @@ pub struct ForestDirectionalCanopyOffer {
 
 impl ForestDirectionalCanopyOffer {
     pub(super) fn overlaps(&self, other: &Self) -> bool {
-        (0..2).all(|axis| {
-            self.cell[0][axis] < other.cell[1][axis] && other.cell[0][axis] < self.cell[1][axis]
-        })
+        cells_overlap(&self.cell, &other.cell)
     }
 }
 
@@ -475,10 +473,12 @@ impl RegionalCanopyOffer {
     }
 
     pub(super) fn overlaps(&self, other: &Self) -> bool {
-        (0..2).all(|axis| {
-            self.cell[0][axis] < other.cell[1][axis] && other.cell[0][axis] < self.cell[1][axis]
-        })
+        cells_overlap(&self.cell, &other.cell)
     }
+}
+
+fn cells_overlap(a: &[[i128; 2]; 2], b: &[[i128; 2]; 2]) -> bool {
+    (0..2).all(|axis| a[0][axis] < b[1][axis] && b[0][axis] < a[1][axis])
 }
 
 /// Resident opaque region meshes use the shared shadow memory account.
@@ -760,6 +760,14 @@ impl ForestDirectionalCanopyOffer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn canopy_cells_overlap_only_with_shared_area() {
+        let cell = [[-256, -256], [0, 0]];
+        assert!(cells_overlap(&cell, &[[-128, -128], [128, 128]]));
+        assert!(!cells_overlap(&cell, &[[0, -256], [256, 0]]));
+        assert!(!cells_overlap(&cell, &[[-256, 0], [0, 256]]));
+    }
+
     #[test]
     fn regional_submission_is_specific_to_the_eye_light_and_projection() {
         let mut world = World::new();

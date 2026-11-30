@@ -13,7 +13,7 @@ pub mod shadow;
 mod tangents;
 pub mod vegetation;
 mod vegetation_geometry;
-pub(crate) use vegetation_geometry::FoliageTexture;
+pub(crate) use vegetation_geometry::FoliageMask;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

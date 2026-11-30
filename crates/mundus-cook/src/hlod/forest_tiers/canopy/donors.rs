@@ -6,11 +6,11 @@ use mundus_vfs::Vfs;
 use mundus_world::hlod::forest_geometry::ForestGeometry;
 use mundus_world::hlod::node_packet::{
     NodePacketBucket,
-    tier::{NodeTierPayload, NodeTierPlan, NodeTierSlab},
+    tier::{NodeTierPlan, NodeTierSlab},
 };
 use mundus_world::{BaseAlpha, Pose, TextureFormat, WorldError};
 
-use crate::mesh::FoliageTexture;
+use crate::mesh::FoliageMask;
 
 use super::{ForestCanopyDiagnostics, Recipe, invalid, io};
 
@@ -21,7 +21,7 @@ pub(super) struct Donor {
     pub poses: Vec<Pose>,
     pub vertices: Vec<Vertex>,
     pub triangles: Vec<[usize; 3]>,
-    pub alpha: Option<Alpha>,
+    pub alpha: Option<FoliageMask>,
     pub samples: Vec<DVec3>,
     pub crown: Crown,
 }
@@ -36,24 +36,6 @@ pub(super) struct Vertex {
 pub(super) struct Crown {
     pub center: DVec3,
     pub radii: DVec3,
-}
-
-pub(super) struct Alpha {
-    width: u32,
-    height: u32,
-    cutoff: f64,
-    bytes: Vec<u8>,
-}
-
-impl Alpha {
-    pub(super) fn contains(&self, uv: DVec2) -> bool {
-        FoliageTexture {
-            width: self.width,
-            height: self.height,
-            rgba: &self.bytes,
-        }
-        .visible(uv, self.cutoff)
-    }
 }
 
 pub(super) fn transform(pose: Pose, anchor: DVec3) -> (DQuat, DVec3) {
@@ -88,13 +70,7 @@ pub(super) fn load(
         let tier_triangles = rows * u64::from(draw.binding.indices.get() / 3);
         diagnostics.tier_total_triangles += tier_triangles;
         let asset = geometry
-            .assets()
-            .iter()
-            .find(|asset| {
-                asset.mesh.id == draw.binding.mesh
-                    && asset.source_material == draw.binding.material
-                    && NodeTierPayload::from(asset.mesh_body.resource()) == draw.binding.mesh_body
-            })
+            .asset_for_binding(&draw.binding)
             .ok_or_else(|| invalid("canopy tier draw is missing its current geometry asset"))?;
         if matches!(asset.alpha, BaseAlpha::Blend { .. }) {
             continue;
@@ -200,7 +176,7 @@ pub(super) fn load(
 fn sample_surface(
     vertices: &[Vertex],
     triangles: &[[usize; 3]],
-    alpha: Option<&Alpha>,
+    alpha: Option<&FoliageMask>,
     spacing: f64,
     work: &mut u64,
 ) -> Option<Vec<DVec3>> {
@@ -274,7 +250,7 @@ fn read_alpha(
     bucket: &NodePacketBucket,
     cutoff: f32,
     remaining: &mut u64,
-) -> Result<Option<Alpha>, WorldError> {
+) -> Result<Option<FoliageMask>, WorldError> {
     let Some((texture, receipt)) = &bucket.texture else {
         return Ok(None);
     };
@@ -286,12 +262,7 @@ fn read_alpha(
         .filter(|_| width > 0 && height > 0 && texture.format == TextureFormat::BaseColorSrgb)
         .ok_or_else(|| invalid("canopy source alpha texture has an unsupported layout"))?;
     let bytes = read_range(vfs, &texture.key, 0..len, receipt.len, remaining)?;
-    Ok(Some(Alpha {
-        width,
-        height,
-        cutoff: f64::from(cutoff),
-        bytes,
-    }))
+    Ok(Some(FoliageMask::new([width, height], cutoff, bytes)))
 }
 
 fn read_range(
@@ -327,12 +298,8 @@ mod tests {
             position,
             uv: position.truncate(),
         });
-        let [below, above] = [127, 128].map(|opacity| Alpha {
-            width: 1,
-            height: 1,
-            cutoff: 0.5,
-            bytes: vec![0, 0, 0, opacity],
-        });
+        let [below, above] =
+            [127, 128].map(|opacity| FoliageMask::new([1, 1], 0.5, vec![0, 0, 0, opacity]));
         let triangles = [[0, 1, 2]];
         let sample = |alpha| {
             let mut work = 1024;

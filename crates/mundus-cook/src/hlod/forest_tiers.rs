@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use mundus_vfs::{DeltaPublishStats, Vfs};
 use mundus_world::hlod::donors::geometry::GroupPlacementBases;
-use mundus_world::hlod::forest_geometry::{FAR_FOREST_LEVELS, FOREST_SOURCE_LOD, ForestGeometry};
+use mundus_world::hlod::forest_geometry::{
+    FAR_FOREST_LEVELS, FOREST_SOURCE_LOD, ForestGeometry, far_forest_level,
+};
 use mundus_world::hlod::node_packet::NodePacketRecipe;
 use mundus_world::hlod::node_packet::codec::NodePacketSource;
 use mundus_world::hlod::node_packet::tier::{
@@ -21,7 +23,7 @@ use mundus_world::hlod::{HlodLevel, HlodNode, HlodRequest};
 use mundus_world::{LodCategories, PlacementPages, WorldError};
 use serde::Deserialize;
 
-use super::{invalid, io, json};
+use super::{invalid, io};
 
 const NAME: &str = "forest tier policy";
 const VERSION: u32 = 1;
@@ -31,7 +33,8 @@ pub const POLICY_KEY: &str = "settings/forest-tiers.json";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyRecord {
-    version: u32,
+    #[serde(rename = "version")]
+    _version: u32,
     world: String,
     space: String,
     category: String,
@@ -119,33 +122,15 @@ impl ForestTierPolicy {
                 available_bytes: POLICY_BYTES,
             });
         }
-        #[derive(Deserialize)]
-        struct Header {
-            version: u32,
-        }
-        let Header { version } =
-            serde_json::from_slice(bytes).map_err(|error| json(NAME, error))?;
-        if version != VERSION {
-            return Err(WorldError::Version {
-                record: NAME,
-                found: version,
-                expected: VERSION,
-            });
-        }
-        let record: PolicyRecord =
-            serde_json::from_slice(bytes).map_err(|error| json(NAME, error))?;
-        if record.version != VERSION
-            || record.limits.rows_per_window < record.limits.max_rows_per_node
-        {
+        let record: PolicyRecord = crate::decode_versioned_json(bytes, NAME, VERSION)?;
+        if record.limits.rows_per_window < record.limits.max_rows_per_node {
             return Err(invalid("forest tier window must admit the node row grant"));
         }
         mundus_vfs::validate_key(&record.geometry_recipe)
             .map_err(|error| io(&record.geometry_recipe, error))?;
         let mut startup_nodes = Vec::new();
         for address in record.startup_nodes {
-            let level = FAR_FOREST_LEVELS
-                .into_iter()
-                .find(|level| level.width_meters() == address.width_meters)
+            let level = far_forest_level(address.width_meters)
                 .ok_or_else(|| invalid("forest tier policy requires a 256, 512, or 1024 m node"))?;
             startup_nodes.push(HlodNode::new(level, address.xz)?);
         }

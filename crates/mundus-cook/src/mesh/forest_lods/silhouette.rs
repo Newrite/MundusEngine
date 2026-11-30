@@ -8,31 +8,13 @@ use glam::DVec2;
 use mundus_world::hlod::forest_geometry::ForestGeometryCoverage;
 use mundus_world::{MeshGeometry, MeshVertex};
 
-use crate::mesh::FoliageTexture;
+use crate::mesh::FoliageMask;
 
 const SIDE: usize = 48;
 const WORDS: usize = (SIDE * SIDE).div_ceil(u64::BITS as usize);
 const AZIMUTHS: usize = 8;
 const PITCHES: [f64; 2] = [0.0, 30.0];
 const VIEWS: usize = AZIMUTHS * PITCHES.len();
-
-pub(super) struct Alpha {
-    pub width: u32,
-    pub height: u32,
-    pub cutoff: f32,
-    pub bytes: Vec<u8>,
-}
-
-impl Alpha {
-    fn contains(&self, uv: [f64; 2]) -> bool {
-        FoliageTexture {
-            width: self.width,
-            height: self.height,
-            rgba: &self.bytes,
-        }
-        .visible(DVec2::from_array(uv), f64::from(self.cutoff))
-    }
-}
 
 pub(super) struct Analysis {
     pub order: Vec<usize>,
@@ -53,7 +35,7 @@ impl Analysis {
 pub(super) fn compare(
     source: &MeshGeometry,
     candidate: &[u32],
-    alpha: Option<&Alpha>,
+    alpha: Option<&FoliageMask>,
     max_working_bytes: u64,
 ) -> Result<ForestGeometryCoverage, Box<dyn Error>> {
     check_working_bytes(source.vertices.len(), 0, alpha, max_working_bytes)?;
@@ -121,7 +103,7 @@ fn coverage(source: &[u64], candidate: &[u64]) -> ForestGeometryCoverage {
 pub(super) fn analyze(
     vertices: &[MeshVertex],
     components: &[Vec<u32>],
-    alpha: Option<&Alpha>,
+    alpha: Option<&FoliageMask>,
     first: Option<usize>,
     max_retained_components: usize,
     max_working_bytes: u64,
@@ -155,7 +137,7 @@ pub(super) fn analyze(
 fn check_working_bytes(
     vertices: usize,
     components: usize,
-    alpha: Option<&Alpha>,
+    alpha: Option<&FoliageMask>,
     max_working_bytes: u64,
 ) -> Result<(), Box<dyn Error>> {
     let mask_bytes = (VIEWS * WORDS * size_of::<u64>()) as u64;
@@ -163,7 +145,7 @@ fn check_working_bytes(
         .saturating_mul(mask_bytes + size_of::<Vec<u64>>() as u64)
         .saturating_add(2 * mask_bytes)
         .saturating_add((vertices as u64).saturating_mul(size_of::<[f64; 2]>() as u64))
-        .saturating_add(alpha.map_or(0, |alpha| alpha.bytes.len() as u64));
+        .saturating_add(alpha.map_or(0, FoliageMask::byte_len));
     if working_bytes > max_working_bytes {
         return Err("forest LOD silhouette probes exceed the asset analysis grant".into());
     }
@@ -186,7 +168,7 @@ fn raster_triangles(
     vertices: &[MeshVertex],
     projected: &[[f64; 2]],
     indices: &[u32],
-    alpha: Option<&Alpha>,
+    alpha: Option<&FoliageMask>,
     mask: &mut [u64],
 ) {
     for &[a, b, c] in indices.as_chunks::<3>().0 {
@@ -293,7 +275,12 @@ fn edge(a: [f64; 2], b: [f64; 2], point: [f64; 2]) -> f64 {
     (point[0] - a[0]) * (b[1] - a[1]) - (point[1] - a[1]) * (b[0] - a[0])
 }
 
-fn raster(points: [[f64; 2]; 3], uvs: [[f64; 2]; 3], alpha: Option<&Alpha>, mask: &mut [u64]) {
+fn raster(
+    points: [[f64; 2]; 3],
+    uvs: [[f64; 2]; 3],
+    alpha: Option<&FoliageMask>,
+    mask: &mut [u64],
+) {
     let area = edge(points[0], points[1], points[2]);
     if area.abs() < 1e-10 {
         return;
@@ -318,11 +305,30 @@ fn raster(points: [[f64; 2]; 3], uvs: [[f64; 2]; 3], alpha: Option<&Alpha>, mask
             let uv = std::array::from_fn(|axis| {
                 weight[0] * uvs[0][axis] + weight[1] * uvs[1][axis] + weight[2] * uvs[2][axis]
             });
-            if alpha.is_some_and(|alpha| !alpha.contains(uv)) {
+            if alpha.is_some_and(|alpha| !alpha.contains(DVec2::from_array(uv))) {
                 continue;
             }
             let bit = y * SIDE + x;
             mask[bit / u64::BITS as usize] |= 1 << (bit % u64::BITS as usize);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silhouette_raster_uses_mip_alpha_at_the_material_cutoff() {
+        let points = [[0.0, 0.0], [2.0, 0.0], [0.0, 2.0]];
+        let uvs = [[0.5; 2]; 3];
+        let sample = |opacity| {
+            let alpha = FoliageMask::new([1, 1], 0.5, vec![0, 0, 0, opacity]);
+            let mut mask = [0; WORDS];
+            raster(points, uvs, Some(&alpha), &mut mask);
+            mask[0] & 1 != 0
+        };
+        assert!(!sample(127));
+        assert!(sample(128));
     }
 }

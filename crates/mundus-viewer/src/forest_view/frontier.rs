@@ -280,7 +280,7 @@ impl ForestFrontierFootprints {
                     .buckets()
                     .iter()
                     .filter_map(|bucket| bucket.children[ordinal].bounds)
-                    .reduce(union_bounds);
+                    .reduce(Bounds::union);
                 let footprint = match (receipt.membership, bounds) {
                     (NodeChildMembership::Empty, None) => Footprint::Empty,
                     (NodeChildMembership::Members { .. }, Some(bounds)) => {
@@ -519,24 +519,17 @@ impl ForestFrontierFootprints {
 }
 
 fn roll_up(children: [Footprint; 4]) -> Footprint {
-    let mut bounds = None;
+    let mut bounds: Option<Bounds> = None;
     for child in children {
         match child {
             Footprint::Occupied(child) => {
-                bounds = Some(bounds.map_or(child, |a| union_bounds(a, child)))
+                bounds = Some(bounds.map_or(child, |current| current.union(child)))
             }
             Footprint::Empty => {}
             Footprint::Unknown => return Footprint::Unknown,
         }
     }
     bounds.map_or(Footprint::Empty, Footprint::Occupied)
-}
-
-fn union_bounds(a: Bounds, b: Bounds) -> Bounds {
-    Bounds {
-        min: std::array::from_fn(|axis| a.min[axis].min(b.min[axis])),
-        max: std::array::from_fn(|axis| a.max[axis].max(b.max[axis])),
-    }
 }
 
 fn same_members<T>(a: &[ForestFrontierEntry<T>], b: &[ForestFrontierEntry<T>]) -> bool {
@@ -549,16 +542,6 @@ fn same_members<T>(a: &[ForestFrontierEntry<T>], b: &[ForestFrontierEntry<T>]) -
             (ForestFrontierEntry::Ordinary(a), ForestFrontierEntry::Ordinary(b)) => a == b,
             _ => false,
         })
-}
-
-fn contains(ancestor: HlodNode, mut node: HlodNode) -> bool {
-    while node.level() < ancestor.level() {
-        let Some(parent) = node.parent() else {
-            return false;
-        };
-        node = parent;
-    }
-    ancestor == node
 }
 
 struct Solver<'a, T, F, V> {
@@ -763,7 +746,7 @@ where
     fn previous_proxy_within(&self, node: HlodNode) -> bool {
         self.previous_draws
             .keys()
-            .any(|member| member.kind.is_proxy() && contains(node, member.node))
+            .any(|member| member.kind.is_proxy() && node.contains(member.node))
     }
 
     fn retain_branch(&mut self, node: HlodNode) -> bool {
@@ -777,7 +760,7 @@ where
             previous
                 .entries
                 .iter()
-                .filter(|entry| contains(node, entry.node()))
+                .filter(|entry| node.contains(entry.node()))
                 .map(|entry| match entry {
                     ForestFrontierEntry::Drawable(draw) => {
                         ForestFrontierEntry::Drawable(ForestFrontierReady {
@@ -795,7 +778,7 @@ where
                 .coarse_fallbacks
                 .iter()
                 .copied()
-                .filter(|&old| contains(node, old)),
+                .filter(|&old| node.contains(old)),
         );
         true
     }
@@ -805,7 +788,7 @@ where
             || (self.has_outgoing
                 && self.previous_draws.keys().any(|member| {
                     member.kind.is_proxy()
-                        && (contains(node, member.node) || contains(member.node, node))
+                        && (node.contains(member.node) || member.node.contains(node))
                 }))
         {
             return Coverage::PENDING;
@@ -1443,7 +1426,7 @@ mod tests {
         let mixed = apply(partial);
         let mut expected: Vec<_> = drawn(&finer)
             .into_iter()
-            .filter(|entry| contains(blocked, entry.node))
+            .filter(|entry| blocked.contains(entry.node))
             .collect();
         expected.push(ForestFrontierMember {
             node: ready_branch,

@@ -1,7 +1,9 @@
 use glam::{DVec2, DVec3};
 use mundus_world::Bounds;
 
-use super::donors::{Alpha, Donor, transform};
+use crate::mesh::FoliageMask;
+
+use super::donors::{Donor, transform};
 use super::occupancy::Candidate;
 use super::{ForestCanopyHoldout, Recipe};
 
@@ -190,7 +192,7 @@ impl Lattice {
     fn triangle(
         &self,
         [a, b, c]: [DVec2; 3],
-        mask: Option<([DVec2; 3], &Alpha)>,
+        mask: Option<([DVec2; 3], &FoliageMask)>,
         depth: &mut [bool],
         work: &mut u64,
     ) -> Option<()> {

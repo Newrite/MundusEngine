@@ -1255,6 +1255,20 @@ struct Work {
 }
 
 impl Work {
+    fn reserve_host(&self, bytes: u64) -> Result<Lease, RetryCause> {
+        let lease = self
+            .account
+            .reserve_staged(0, bytes, 0)
+            .ok_or(RetryCause::Capacity(WorkCharge {
+                gpu_bytes: 0,
+                host_peak: bytes,
+            }))?;
+        if let Some(receipt) = &self.receipt {
+            receipt.stage(bytes, 0);
+        }
+        Ok(lease)
+    }
+
     fn prepare(self) -> Result<Preparation, WorldError> {
         let current = || self.authority.current();
         if !current() {
@@ -1316,15 +1330,10 @@ impl Work {
             // The serialized body, decoded geometry, render attributes and
             // optional range verification can overlap in the worker.
             let bytes = cache_bytes.saturating_mul(4);
-            let Some(lease) = self.account.reserve_staged(0, bytes, 0) else {
-                return Ok(Preparation::Deferred(RetryCause::Capacity(WorkCharge {
-                    gpu_bytes: 0,
-                    host_peak: bytes,
-                })));
+            let lease = match self.reserve_host(bytes) {
+                Ok(lease) => lease,
+                Err(reason) => return Ok(Preparation::Deferred(reason)),
             };
-            if let Some(receipt) = &self.receipt {
-                receipt.stage(bytes, 0);
-            }
             let packed = input.read(&self.vfs, cache_bytes);
             let product = match packed {
                 Ok(Some(mesh)) => {
@@ -1356,15 +1365,10 @@ impl Work {
             Some(cached) => cached,
             None => {
                 let bytes = input.working_bytes()?.max(self.scratch_min);
-                let Some(lease) = self.account.reserve_staged(0, bytes, 0) else {
-                    return Ok(Preparation::Deferred(RetryCause::Capacity(WorkCharge {
-                        gpu_bytes: 0,
-                        host_peak: bytes,
-                    })));
+                let lease = match self.reserve_host(bytes) {
+                    Ok(lease) => lease,
+                    Err(reason) => return Ok(Preparation::Deferred(reason)),
                 };
-                if let Some(receipt) = &self.receipt {
-                    receipt.stage(bytes, 0);
-                }
                 let product = match input.build(&self.vfs, bytes, current) {
                     Ok(Some(product)) => {
                         if let Some(receipt) = &self.receipt {

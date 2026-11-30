@@ -482,13 +482,7 @@ impl ForestDirectionalCuts {
             .get(&stamp.retained)?;
         let stock = ShadowDepthSeedDraws::new(world, &stamp)?;
         let replay = RigidShadowReplay::new(world, view)?;
-        let queue = StockShadowQueue {
-            meshes: world.get_resource()?,
-            materials: world.get_resource()?,
-            material_instances: world.get_resource()?,
-            allocator: world.get_resource()?,
-            preprocessing: world.get_resource()?,
-        };
+        let queue = StockShadowQueue::from_world(world)?;
         let mut prepared = PreparedForestDirectional {
             replay,
             stamp: stamp.clone(),

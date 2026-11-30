@@ -3,6 +3,7 @@ use std::sync::Arc;
 use mundus_world::hlod::forest_geometry::{
     FAR_FOREST_LEVELS, FOREST_SPATIAL_BANDS_KEY, ForestGeometry,
 };
+use mundus_world::hlod::node_packet::tier::NodeTierBinding;
 use mundus_world::{
     BaseGeometry, BaseObject, Bounds, LodMaterial, Pose, Space, SpawnPoint, TextureAsset,
     TextureFormat, WORLD_FORMAT_VERSION,
@@ -144,6 +145,25 @@ fn spatial_tiers_share_one_unchanged_lod_when_simplification_cannot_save_triangl
     let forest = ForestGeometry::open(vfs.clone(), world.clone(), "far", recipe_key, 1 << 20)
         .unwrap()
         .unwrap();
+
+    let asset = forest.variant("tree", HlodLevel::Cell256).unwrap().asset;
+    let binding = NodeTierBinding {
+        mesh: asset.mesh.id.clone(),
+        variant_lod: 0,
+        mesh_body: asset.mesh_body.resource().into(),
+        material: asset.source_material,
+        indices: std::num::NonZeroU32::new(3).unwrap(),
+    };
+    assert!(std::ptr::eq(
+        forest.asset_for_binding(&binding).unwrap(),
+        asset
+    ));
+    let mut stale = binding.clone();
+    stale.material[0] ^= 1;
+    assert!(forest.asset_for_binding(&stale).is_none());
+    let mut stale = binding;
+    stale.mesh_body.digest[0] ^= 1;
+    assert!(forest.asset_for_binding(&stale).is_none());
 
     let mut expected_bytes = Vec::new();
     write_geometry(&mut expected_bytes, &geometry).unwrap();

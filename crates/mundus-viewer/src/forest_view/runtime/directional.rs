@@ -38,7 +38,7 @@ use mundus_world::{
 use crate::{
     config::DirectionalForestHlod,
     forest_discovery::dispatch::{
-        DirectionalForestPass, DirectionalForestView, DirectionalForestViews, is_in_tier,
+        DirectionalForestPass, DirectionalForestView, DirectionalForestViews,
     },
     forest_tier_startup::{
         CurrentForestTiers, ForestTierStartup, ForestTierWindow, regional::RegionalCanopies,
@@ -593,7 +593,7 @@ impl Directional {
         self.cuts
             .values()
             .flat_map(|cut| &cut.groups)
-            .filter(|group| is_in_tier(group.node, tier))
+            .filter(|group| tier.contains(group.node))
             .count()
     }
 

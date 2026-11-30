@@ -357,7 +357,7 @@ impl MainWave {
         self.candidates.retain(|candidate| {
             let supplied = requests
                 .iter()
-                .any(|request| is_in_tier(candidate.node, request.node));
+                .any(|request| request.node.contains(candidate.node));
             if !supplied {
                 displaced(*candidate);
             }
@@ -1107,10 +1107,7 @@ fn dispatch(
         && let Some(early) = products.early_canonical_request(&scope, now, |node, bounds| {
             views.main.visible(bounds)
                 && !state.declined_tiers.contains(&node)
-                && !state
-                    .main_covered
-                    .iter()
-                    .any(|&root| is_in_tier(node, root))
+                && !state.main_covered.iter().any(|&root| root.contains(node))
         })
     {
         if let Some(manifest) = geometry.forest_geometry_manifest() {
@@ -1120,7 +1117,7 @@ fn dispatch(
             && !state
                 .submitted
                 .iter()
-                .any(|request| is_in_tier(early.node, request.node))
+                .any(|request| request.node.contains(early.node))
             && let Some(requests) = append_early_color(&state.submitted, early, grant, |node| {
                 owner.request_dependencies(node)
             })
@@ -2182,7 +2179,7 @@ fn directional_window(
                 let node = candidate.request.node;
                 !selected.iter().any(|other| {
                     let other = other.request.node;
-                    is_in_tier(node, other) || is_in_tier(other, node)
+                    other.contains(node) || node.contains(other)
                 }) && window.offer(candidate.request, limit, &mut dependencies)
             });
             if let Some(next) = next {
@@ -2205,10 +2202,6 @@ fn directional_window(
         window.offer(candidate.request, grant, &mut dependencies)
     });
     Some((window.offers, selected))
-}
-
-pub(crate) fn is_in_tier(node: HlodNode, tier: HlodNode) -> bool {
-    std::iter::successors(Some(node), |node| node.parent()).any(|node| node == tier)
 }
 
 #[derive(Default)]

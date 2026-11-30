@@ -1,9 +1,9 @@
 use crate::{
+    MeshPipeline, MeshPipelineKey, MeshPipelineSystems, MeshViewBindGroup, ScreenSpaceTimingProbe,
+    ViewKeyCache,
     irradiance_volume::IRRADIANCE_VOLUMES_ARE_USABLE,
-    render::{InactiveContactOffsets, ShadingOffViewBinding},
-    screen_space_timing as replay, MeshPipeline, MeshPipelineKey, MeshPipelineSystems,
-    MeshViewBindGroup, ScreenSpaceTimingProbe, ViewKeyCache, TONEMAPPING_LUT_SAMPLER_BINDING_INDEX,
-    TONEMAPPING_LUT_TEXTURE_BINDING_INDEX,
+    render::{InactiveContactOffsets, ShadingOffViewBinding, append_lighting_texture_shader_defs},
+    screen_space_timing as replay,
 };
 use bevy_app::prelude::*;
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer, Handle};
@@ -29,7 +29,7 @@ use bevy_render::{
     Render, RenderApp, RenderSystems,
 };
 use bevy_render::{GpuResourceAppExt, RenderStartup};
-use bevy_shader::{Shader, ShaderDefVal};
+use bevy_shader::Shader;
 use bevy_utils::default;
 
 pub struct DeferredPbrLightingPlugin;
@@ -341,44 +341,7 @@ impl SpecializedRenderPipeline for DeferredLightingLayout {
         #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
         shader_defs.push("WEBGL2".into());
 
-        if key.contains(MeshPipelineKey::TONEMAP_IN_SHADER) {
-            shader_defs.push("TONEMAP_IN_SHADER".into());
-            shader_defs.push(ShaderDefVal::UInt(
-                "TONEMAPPING_LUT_TEXTURE_BINDING_INDEX".into(),
-                TONEMAPPING_LUT_TEXTURE_BINDING_INDEX,
-            ));
-            shader_defs.push(ShaderDefVal::UInt(
-                "TONEMAPPING_LUT_SAMPLER_BINDING_INDEX".into(),
-                TONEMAPPING_LUT_SAMPLER_BINDING_INDEX,
-            ));
-
-            let method = key.intersection(MeshPipelineKey::TONEMAP_METHOD_RESERVED_BITS);
-
-            if method == MeshPipelineKey::TONEMAP_METHOD_LINEAR {
-                shader_defs.push("TONEMAP_METHOD_LINEAR".into());
-            } else if method == MeshPipelineKey::TONEMAP_METHOD_REINHARD {
-                shader_defs.push("TONEMAP_METHOD_REINHARD".into());
-            } else if method == MeshPipelineKey::TONEMAP_METHOD_REINHARD_LUMINANCE {
-                shader_defs.push("TONEMAP_METHOD_REINHARD_LUMINANCE".into());
-            } else if method == MeshPipelineKey::TONEMAP_METHOD_ACES_FITTED {
-                shader_defs.push("TONEMAP_METHOD_ACES_FITTED".into());
-            } else if method == MeshPipelineKey::TONEMAP_METHOD_AGX {
-                shader_defs.push("TONEMAP_METHOD_AGX".into());
-            } else if method == MeshPipelineKey::TONEMAP_METHOD_SOMEWHAT_BORING_DISPLAY_TRANSFORM {
-                shader_defs.push("TONEMAP_METHOD_SOMEWHAT_BORING_DISPLAY_TRANSFORM".into());
-            } else if method == MeshPipelineKey::TONEMAP_METHOD_BLENDER_FILMIC {
-                shader_defs.push("TONEMAP_METHOD_BLENDER_FILMIC".into());
-            } else if method == MeshPipelineKey::TONEMAP_METHOD_TONY_MC_MAPFACE {
-                shader_defs.push("TONEMAP_METHOD_TONY_MC_MAPFACE".into());
-            } else if method == MeshPipelineKey::TONEMAP_METHOD_PBR_NEUTRAL {
-                shader_defs.push("TONEMAP_METHOD_PBR_NEUTRAL".into());
-            }
-
-            // Debanding is tied to tonemapping in the shader, cannot run without it.
-            if key.contains(MeshPipelineKey::DEBAND_DITHER) {
-                shader_defs.push("DEBAND_DITHER".into());
-            }
-        }
+        key.append_tonemapping_shader_defs(&mut shader_defs);
 
         if key.contains(MeshPipelineKey::SCREEN_SPACE_AMBIENT_OCCLUSION) {
             shader_defs.push("SCREEN_SPACE_AMBIENT_OCCLUSION".into());
@@ -437,30 +400,9 @@ impl SpecializedRenderPipeline for DeferredLightingLayout {
         // Always true, since we're in the deferred lighting pipeline
         shader_defs.push("DEFERRED_PREPASS".into());
 
-        let shadow_filter_method =
-            key.intersection(MeshPipelineKey::SHADOW_FILTER_METHOD_RESERVED_BITS);
-        if shadow_filter_method == MeshPipelineKey::SHADOW_FILTER_METHOD_HARDWARE_2X2 {
-            shader_defs.push("SHADOW_FILTER_METHOD_HARDWARE_2X2".into());
-        } else if shadow_filter_method == MeshPipelineKey::SHADOW_FILTER_METHOD_GAUSSIAN {
-            shader_defs.push("SHADOW_FILTER_METHOD_GAUSSIAN".into());
-        } else if shadow_filter_method == MeshPipelineKey::SHADOW_FILTER_METHOD_TEMPORAL {
-            shader_defs.push("SHADOW_FILTER_METHOD_TEMPORAL".into());
-        }
-        if self.mesh_pipeline.binding_arrays_are_usable {
-            shader_defs.push("MULTIPLE_LIGHT_PROBES_IN_ARRAY".into());
-            shader_defs.push("MULTIPLE_LIGHTMAPS_IN_ARRAY".into());
-        }
-
-        if IRRADIANCE_VOLUMES_ARE_USABLE {
-            shader_defs.push("IRRADIANCE_VOLUMES_ARE_USABLE".into());
-        }
-
-        if self.mesh_pipeline.clustered_decals_are_usable {
-            shader_defs.push("CLUSTERED_DECALS_ARE_USABLE".into());
-            if cfg!(feature = "pbr_light_textures") {
-                shader_defs.push("LIGHT_TEXTURES".into());
-            }
-        }
+        key.append_shadow_filter_shader_defs(&mut shader_defs);
+        self.mesh_pipeline
+            .append_lighting_resource_shader_defs(&mut shader_defs);
 
         #[cfg(feature = "experimental_pbr_pcss")]
         shader_defs.push("PCSS_SAMPLERS_AVAILABLE".into());
@@ -468,15 +410,7 @@ impl SpecializedRenderPipeline for DeferredLightingLayout {
         #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
         shader_defs.push("SIXTEEN_BYTE_ALIGNMENT".into());
 
-        if cfg!(feature = "bluenoise_texture") {
-            shader_defs.push("BLUE_NOISE_TEXTURE".into());
-        }
-        if cfg!(feature = "dfg_lut") {
-            shader_defs.push("DFG_LUT".into());
-        }
-        if cfg!(feature = "area_light_luts") {
-            shader_defs.push("AREA_LIGHT_LUTS".into());
-        }
+        append_lighting_texture_shader_defs(&mut shader_defs);
 
         let layout = self.mesh_pipeline.get_view_layout(key.into());
         RenderPipelineDescriptor {
@@ -518,6 +452,179 @@ impl SpecializedRenderPipeline for DeferredLightingLayout {
                 },
             }),
             ..default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_asset::RenderAssetUsages;
+    use bevy_mesh::{Mesh, MeshVertexBufferLayouts};
+    use bevy_shader::ShaderDefVal;
+
+    #[test]
+    fn forward_and_deferred_shader_variants_preserve_key_definitions() {
+        let empty_layout = BindGroupLayoutDescriptor::new("unused test layout", &[]);
+        let mesh_pipeline = MeshPipeline {
+            spot_shadow_fades: false,
+            view_layouts: crate::MeshPipelineViewLayouts::for_specialization_test(),
+            clustered_forward_buffer_binding_type: BufferBindingType::Uniform,
+            mesh_layouts: crate::MeshLayouts {
+                model_only: empty_layout.clone(),
+                lightmapped: empty_layout.clone(),
+                skinned: empty_layout.clone(),
+                skinned_motion: empty_layout.clone(),
+                morphed: empty_layout.clone(),
+                morphed_motion: empty_layout.clone(),
+                morphed_skinned: empty_layout.clone(),
+                morphed_skinned_motion: empty_layout.clone(),
+            },
+            shader: Handle::default(),
+            per_object_buffer_batch_size: None,
+            binding_arrays_are_usable: true,
+            clustered_decals_are_usable: true,
+            skins_use_uniform_buffers: false,
+            metadata_use_uniform_buffers: false,
+        };
+        let deferred = DeferredLightingLayout {
+            mesh_pipeline: mesh_pipeline.clone(),
+            bind_group_layout_2: empty_layout,
+            deferred_lighting_shader: Handle::default(),
+        };
+        let mut layouts = MeshVertexBufferLayouts::default();
+        let mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0; 3]; 3]);
+        let vertex_layout = mesh.get_mesh_vertex_buffer_layout(&mut layouts);
+        use MeshPipelineKey as Key;
+        let tonemaps = [
+            (Key::empty(), None),
+            (
+                Key::TONEMAP_IN_SHADER | Key::TONEMAP_METHOD_RESERVED_BITS,
+                None,
+            ),
+            (
+                Key::TONEMAP_IN_SHADER | Key::TONEMAP_METHOD_LINEAR,
+                Some("TONEMAP_METHOD_LINEAR"),
+            ),
+            (
+                Key::TONEMAP_IN_SHADER | Key::TONEMAP_METHOD_REINHARD,
+                Some("TONEMAP_METHOD_REINHARD"),
+            ),
+            (
+                Key::TONEMAP_IN_SHADER | Key::TONEMAP_METHOD_REINHARD_LUMINANCE,
+                Some("TONEMAP_METHOD_REINHARD_LUMINANCE"),
+            ),
+            (
+                Key::TONEMAP_IN_SHADER | Key::TONEMAP_METHOD_ACES_FITTED,
+                Some("TONEMAP_METHOD_ACES_FITTED"),
+            ),
+            (
+                Key::TONEMAP_IN_SHADER | Key::TONEMAP_METHOD_AGX,
+                Some("TONEMAP_METHOD_AGX"),
+            ),
+            (
+                Key::TONEMAP_IN_SHADER | Key::TONEMAP_METHOD_SOMEWHAT_BORING_DISPLAY_TRANSFORM,
+                Some("TONEMAP_METHOD_SOMEWHAT_BORING_DISPLAY_TRANSFORM"),
+            ),
+            (
+                Key::TONEMAP_IN_SHADER | Key::TONEMAP_METHOD_BLENDER_FILMIC,
+                Some("TONEMAP_METHOD_BLENDER_FILMIC"),
+            ),
+            (
+                Key::TONEMAP_IN_SHADER | Key::TONEMAP_METHOD_TONY_MC_MAPFACE,
+                Some("TONEMAP_METHOD_TONY_MC_MAPFACE"),
+            ),
+            (
+                Key::TONEMAP_IN_SHADER | Key::TONEMAP_METHOD_PBR_NEUTRAL,
+                Some("TONEMAP_METHOD_PBR_NEUTRAL"),
+            ),
+        ];
+        let filters = [
+            (
+                Key::SHADOW_FILTER_METHOD_HARDWARE_2X2,
+                Some("SHADOW_FILTER_METHOD_HARDWARE_2X2"),
+            ),
+            (
+                Key::SHADOW_FILTER_METHOD_GAUSSIAN,
+                Some("SHADOW_FILTER_METHOD_GAUSSIAN"),
+            ),
+            (
+                Key::SHADOW_FILTER_METHOD_TEMPORAL,
+                Some("SHADOW_FILTER_METHOD_TEMPORAL"),
+            ),
+            (Key::SHADOW_FILTER_METHOD_RESERVED_BITS, None),
+        ];
+        for (tonemap, method) in tonemaps {
+            for (filter, filter_def) in filters {
+                let key = Key::from_target_format(TextureFormat::Rgba8UnormSrgb)
+                    | tonemap
+                    | filter
+                    | Key::DEBAND_DITHER
+                    | Key::SCREEN_SPACE_AMBIENT_OCCLUSION
+                    | Key::BLEND_ALPHA;
+                let mut expected: Vec<ShaderDefVal> = Vec::new();
+                if !tonemap.is_empty() {
+                    expected.extend([
+                        "TONEMAP_IN_SHADER".into(),
+                        ShaderDefVal::UInt("TONEMAPPING_LUT_TEXTURE_BINDING_INDEX".into(), 18),
+                        ShaderDefVal::UInt("TONEMAPPING_LUT_SAMPLER_BINDING_INDEX".into(), 19),
+                    ]);
+                    expected.extend(method.map(ShaderDefVal::from));
+                    expected.push("DEBAND_DITHER".into());
+                }
+                expected.extend(filter_def.map(ShaderDefVal::from));
+
+                let forward = mesh_pipeline.specialize(key, &vertex_layout).unwrap();
+                let deferred = deferred.specialize(key);
+                assert!(forward.vertex.shader_defs.contains(&"MESH_PIPELINE".into()));
+                assert!(
+                    deferred
+                        .vertex
+                        .shader_defs
+                        .contains(&"DEFERRED_LIGHTING_PIPELINE".into())
+                );
+                let ssao = "SCREEN_SPACE_AMBIENT_OCCLUSION".into();
+                assert!(!forward.vertex.shader_defs.contains(&ssao));
+                assert!(deferred.vertex.shader_defs.contains(&ssao));
+                for descriptor in [forward, deferred] {
+                    let fragment = descriptor.fragment.unwrap();
+                    assert_eq!(descriptor.vertex.shader_defs, fragment.shader_defs);
+                    for (name, enabled) in [
+                        ("BLUE_NOISE_TEXTURE", cfg!(feature = "bluenoise_texture")),
+                        ("DFG_LUT", cfg!(feature = "dfg_lut")),
+                        ("AREA_LIGHT_LUTS", cfg!(feature = "area_light_luts")),
+                        (
+                            "PCSS_SAMPLERS_AVAILABLE",
+                            cfg!(feature = "experimental_pbr_pcss"),
+                        ),
+                        ("MULTIPLE_LIGHT_PROBES_IN_ARRAY", true),
+                        ("MULTIPLE_LIGHTMAPS_IN_ARRAY", true),
+                        ("CLUSTERED_DECALS_ARE_USABLE", true),
+                        ("LIGHT_TEXTURES", cfg!(feature = "pbr_light_textures")),
+                    ] {
+                        assert_eq!(fragment.shader_defs.contains(&name.into()), enabled);
+                    }
+                    let mapped: Vec<_> = fragment
+                        .shader_defs
+                        .into_iter()
+                        .filter(|definition| {
+                            let name = match definition {
+                                ShaderDefVal::Bool(name, _)
+                                | ShaderDefVal::Int(name, _)
+                                | ShaderDefVal::UInt(name, _) => name,
+                            };
+                            name.starts_with("TONEMAP")
+                                || name.starts_with("SHADOW_FILTER_METHOD_")
+                                || name == "DEBAND_DITHER"
+                        })
+                        .collect();
+                    assert_eq!(mapped, expected, "{key:?}");
+                }
+            }
         }
     }
 }

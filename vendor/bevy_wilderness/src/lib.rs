@@ -40,13 +40,16 @@ use rvt::{BakeMaterial, drive_rvt_bake, init_rvt, warn_late_quality, warn_unbake
 
 pub struct ClipmapPlugin;
 
+fn load_terrain_shader_libraries(app: &mut App) {
+    load_shader_library!(app, "fog_functions.wesl");
+    // Other materials can sample the baked terrain shadow field as well.
+    load_shader_library!(app, "sun_shadow.wesl");
+    load_shader_library!(app, "terrain_projection.wesl");
+}
+
 impl Plugin for ClipmapPlugin {
     fn build(&self, app: &mut App) {
-        // Imported by terrain.wesl and by any material of yours.
-        load_shader_library!(app, "fog_functions.wesl");
-        // Sampling for the baked sun shadow-ceiling field, imported by game
-        // materials that want terrain shadow on their own meshes.
-        load_shader_library!(app, "sun_shadow.wesl");
+        load_terrain_shader_libraries(app);
         embedded_asset!(app, "terrain.wesl");
         embedded_asset!(app, "bake.wesl");
         embedded_asset!(app, "vt_composite.wesl");

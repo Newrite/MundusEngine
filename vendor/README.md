@@ -11,6 +11,13 @@ stock and selected color draw ranges against the counted indirect run key.
 It reports observed selection events and known model rows without changing
 asset admission or submission.
 
+The mesh and deferred lighting specializers share the mapping from view key
+bits to tone mapping, debanding, and shadow-filter shader definitions. Each
+pass assembles its own descriptor and retains its attachment and feature gates.
+Wilderness shares biplanar weights, projection axes, and normal blending
+between the clipmap composite and near overlay. Each shader owns its sampling
+and derivatives.
+
 | Crate | Local contract | Verification when changing the fork |
 | --- | --- | --- |
 | [Camera](bevy_camera) | Per-view candidates feed visibility for managed placements. An opted-in view keeps tagged resident batches in its roster across frustum changes while respecting layers, inherited visibility and coverage scopes. Standby candidates can return through stock culling. | Exercise main, portal and planar views with changing placement, coverage and camera visibility. |

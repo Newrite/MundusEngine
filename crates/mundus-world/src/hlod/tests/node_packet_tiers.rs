@@ -145,6 +145,7 @@ fn forest_tiers_share_exact_rows_and_publish_one_current_cut() {
                 .unwrap()
                 .unwrap()
         })
+        .map(Arc::new)
         .collect::<Vec<_>>();
     let source_binding = slabs
         .iter()
@@ -196,6 +197,7 @@ fn forest_tiers_share_exact_rows_and_publish_one_current_cut() {
         let local = slabs
             .iter()
             .filter(|slab| slab.packet().parent().parent() == Some(node))
+            .map(Arc::as_ref)
             .collect::<Vec<_>>();
         NodeTierPlan::build(
             node,
@@ -209,7 +211,7 @@ fn forest_tiers_share_exact_rows_and_publish_one_current_cut() {
         )
         .unwrap()
     });
-    let all = slabs.iter().collect::<Vec<_>>();
+    let all = slabs.iter().map(Arc::as_ref).collect::<Vec<_>>();
     let build_root = |slabs, generation, grant| {
         NodeTierPlan::build(
             root,
@@ -224,6 +226,26 @@ fn forest_tiers_share_exact_rows_and_publish_one_current_cut() {
     };
     let plan = build_root(all.as_slice(), current, TIER_GRANT).unwrap();
     assert_eq!(plan.slabs().len(), 16);
+    let mut slabs_by_node: BTreeMap<_, _> = slabs
+        .iter()
+        .map(|slab| (slab.packet().parent(), Arc::clone(slab)))
+        .collect();
+    let ordered = plan.resolve_slabs(&slabs_by_node).unwrap().unwrap();
+    assert!(ordered.iter().map(|slab| slab.receipt()).eq(plan.slabs()));
+
+    let first_node = slabs[0].packet().parent();
+    slabs_by_node.remove(&first_node);
+    assert!(plan.resolve_slabs(&slabs_by_node).unwrap().is_none());
+    slabs_by_node.insert(first_node, Arc::clone(&slabs[1]));
+    assert!(plan.resolve_slabs(&slabs_by_node).unwrap().is_none());
+    let stale = store
+        .reopen_tier_slab(source, first_node, request(3), ROW_GRANT, lod)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stale.receipt(), slabs[0].receipt());
+    slabs_by_node.insert(first_node, Arc::new(stale));
+    assert!(plan.resolve_slabs(&slabs_by_node).unwrap().is_none());
+
     assert_eq!(rows_in(&plan), 3);
     assert_eq!(plan.draws().len(), 1);
     assert_eq!(plan.draws()[0].binding.variant_lod, 2);

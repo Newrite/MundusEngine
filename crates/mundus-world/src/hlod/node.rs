@@ -70,6 +70,18 @@ impl HlodNode {
         })
     }
 
+    /// Whether the other address is this node or one of its descendants.
+    #[inline]
+    pub fn contains(self, mut other: Self) -> bool {
+        while other.level < self.level {
+            let Some(parent) = other.parent() else {
+                return false;
+            };
+            other = parent;
+        }
+        other == self
+    }
+
     /// Four child addresses in X-major, Z-minor order. Leaves have no children.
     pub fn children(self) -> Option<[Self; 4]> {
         let level = HlodLevel::ALL[self.level.index().checked_sub(1)?];
@@ -81,6 +93,22 @@ impl HlodNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn containment_is_inclusive_and_respects_negative_grid_boundaries() {
+        let root = HlodNode::new(HlodLevel::Cell1024, [-1, -1]).unwrap();
+        let inside = HlodNode::new(HlodLevel::Cell128, [-8, -1]).unwrap();
+        let outside_west = HlodNode::new(HlodLevel::Cell128, [-9, -1]).unwrap();
+        let outside_north = HlodNode::new(HlodLevel::Cell128, [-8, 0]).unwrap();
+        let neighbor = HlodNode::new(HlodLevel::Cell1024, [-2, -1]).unwrap();
+
+        assert!(root.contains(root));
+        assert!(root.contains(inside));
+        assert!(!inside.contains(root));
+        assert!(!root.contains(outside_west));
+        assert!(!root.contains(outside_north));
+        assert!(!root.contains(neighbor));
+    }
 
     #[test]
     fn all_four_levels_partition_positive_and_negative_coordinates() {

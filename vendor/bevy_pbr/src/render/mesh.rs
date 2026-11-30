@@ -3097,6 +3097,36 @@ impl MeshPipeline {
     pub fn get_view_layout(&self, layout_key: MeshPipelineViewLayoutKey) -> MeshPipelineViewLayout {
         self.view_layouts.get_view_layout(layout_key)
     }
+
+    pub(crate) fn append_lighting_resource_shader_defs(&self, shader_defs: &mut Vec<ShaderDefVal>) {
+        if self.binding_arrays_are_usable {
+            shader_defs.push("MULTIPLE_LIGHT_PROBES_IN_ARRAY".into());
+            shader_defs.push("MULTIPLE_LIGHTMAPS_IN_ARRAY".into());
+        }
+
+        if IRRADIANCE_VOLUMES_ARE_USABLE {
+            shader_defs.push("IRRADIANCE_VOLUMES_ARE_USABLE".into());
+        }
+
+        if self.clustered_decals_are_usable {
+            shader_defs.push("CLUSTERED_DECALS_ARE_USABLE".into());
+            if cfg!(feature = "pbr_light_textures") {
+                shader_defs.push("LIGHT_TEXTURES".into());
+            }
+        }
+    }
+}
+
+pub(crate) fn append_lighting_texture_shader_defs(shader_defs: &mut Vec<ShaderDefVal>) {
+    if cfg!(feature = "bluenoise_texture") {
+        shader_defs.push("BLUE_NOISE_TEXTURE".into());
+    }
+    if cfg!(feature = "dfg_lut") {
+        shader_defs.push("DFG_LUT".into());
+    }
+    if cfg!(feature = "area_light_luts") {
+        shader_defs.push("AREA_LIGHT_LUTS".into());
+    }
 }
 
 /// A 1x1x1 'all 1.0' texture to use as a dummy texture in place of optional [`crate::pbr_material::StandardMaterial`] textures
@@ -3485,6 +3515,56 @@ impl MeshPipelineKey {
         .count_ones() as u64
         + Self::SCREEN_SPACE_SPECULAR_TRANSMISSION_SHIFT_BITS;
 
+    pub(crate) fn append_tonemapping_shader_defs(self, shader_defs: &mut Vec<ShaderDefVal>) {
+        if !self.contains(Self::TONEMAP_IN_SHADER) {
+            return;
+        }
+
+        shader_defs.push("TONEMAP_IN_SHADER".into());
+        shader_defs.push(ShaderDefVal::UInt(
+            "TONEMAPPING_LUT_TEXTURE_BINDING_INDEX".into(),
+            TONEMAPPING_LUT_TEXTURE_BINDING_INDEX,
+        ));
+        shader_defs.push(ShaderDefVal::UInt(
+            "TONEMAPPING_LUT_SAMPLER_BINDING_INDEX".into(),
+            TONEMAPPING_LUT_SAMPLER_BINDING_INDEX,
+        ));
+        let method = match self.intersection(Self::TONEMAP_METHOD_RESERVED_BITS) {
+            Self::TONEMAP_METHOD_LINEAR => Some("TONEMAP_METHOD_LINEAR"),
+            Self::TONEMAP_METHOD_REINHARD => Some("TONEMAP_METHOD_REINHARD"),
+            Self::TONEMAP_METHOD_REINHARD_LUMINANCE => Some("TONEMAP_METHOD_REINHARD_LUMINANCE"),
+            Self::TONEMAP_METHOD_ACES_FITTED => Some("TONEMAP_METHOD_ACES_FITTED"),
+            Self::TONEMAP_METHOD_AGX => Some("TONEMAP_METHOD_AGX"),
+            Self::TONEMAP_METHOD_SOMEWHAT_BORING_DISPLAY_TRANSFORM => {
+                Some("TONEMAP_METHOD_SOMEWHAT_BORING_DISPLAY_TRANSFORM")
+            }
+            Self::TONEMAP_METHOD_BLENDER_FILMIC => Some("TONEMAP_METHOD_BLENDER_FILMIC"),
+            Self::TONEMAP_METHOD_TONY_MC_MAPFACE => Some("TONEMAP_METHOD_TONY_MC_MAPFACE"),
+            Self::TONEMAP_METHOD_PBR_NEUTRAL => Some("TONEMAP_METHOD_PBR_NEUTRAL"),
+            _ => None,
+        };
+        if let Some(method) = method {
+            shader_defs.push(method.into());
+        }
+
+        // Debanding is tied to tonemapping in the shader, cannot run without it.
+        if self.contains(Self::DEBAND_DITHER) {
+            shader_defs.push("DEBAND_DITHER".into());
+        }
+    }
+
+    pub(crate) fn append_shadow_filter_shader_defs(self, shader_defs: &mut Vec<ShaderDefVal>) {
+        let filter = match self.intersection(Self::SHADOW_FILTER_METHOD_RESERVED_BITS) {
+            Self::SHADOW_FILTER_METHOD_HARDWARE_2X2 => Some("SHADOW_FILTER_METHOD_HARDWARE_2X2"),
+            Self::SHADOW_FILTER_METHOD_GAUSSIAN => Some("SHADOW_FILTER_METHOD_GAUSSIAN"),
+            Self::SHADOW_FILTER_METHOD_TEMPORAL => Some("SHADOW_FILTER_METHOD_TEMPORAL"),
+            _ => None,
+        };
+        if let Some(filter) = filter {
+            shader_defs.push(filter.into());
+        }
+    }
+
     pub fn from_msaa_samples(msaa_samples: u32) -> Self {
         let msaa_bits =
             (msaa_samples.trailing_zeros() as u64 & Self::MSAA_MASK_BITS) << Self::MSAA_SHIFT_BITS;
@@ -3762,15 +3842,7 @@ impl SpecializedMeshPipeline for MeshPipeline {
         if cfg!(feature = "pbr_specular_textures") {
             shader_defs.push("PBR_SPECULAR_TEXTURES_SUPPORTED".into());
         }
-        if cfg!(feature = "bluenoise_texture") {
-            shader_defs.push("BLUE_NOISE_TEXTURE".into());
-        }
-        if cfg!(feature = "dfg_lut") {
-            shader_defs.push("DFG_LUT".into());
-        }
-        if cfg!(feature = "area_light_luts") {
-            shader_defs.push("AREA_LIGHT_LUTS".into());
-        }
+        append_lighting_texture_shader_defs(&mut shader_defs);
 
         let bind_group_layout = self.get_view_layout(key.into());
         let mut bind_group_layout = vec![
@@ -3916,44 +3988,7 @@ impl SpecializedMeshPipeline for MeshPipeline {
         #[cfg(feature = "experimental_pbr_pcss")]
         shader_defs.push("PCSS_SAMPLERS_AVAILABLE".into());
 
-        if key.contains(MeshPipelineKey::TONEMAP_IN_SHADER) {
-            shader_defs.push("TONEMAP_IN_SHADER".into());
-            shader_defs.push(ShaderDefVal::UInt(
-                "TONEMAPPING_LUT_TEXTURE_BINDING_INDEX".into(),
-                TONEMAPPING_LUT_TEXTURE_BINDING_INDEX,
-            ));
-            shader_defs.push(ShaderDefVal::UInt(
-                "TONEMAPPING_LUT_SAMPLER_BINDING_INDEX".into(),
-                TONEMAPPING_LUT_SAMPLER_BINDING_INDEX,
-            ));
-
-            let method = key.intersection(MeshPipelineKey::TONEMAP_METHOD_RESERVED_BITS);
-
-            if method == MeshPipelineKey::TONEMAP_METHOD_LINEAR {
-                shader_defs.push("TONEMAP_METHOD_LINEAR".into());
-            } else if method == MeshPipelineKey::TONEMAP_METHOD_REINHARD {
-                shader_defs.push("TONEMAP_METHOD_REINHARD".into());
-            } else if method == MeshPipelineKey::TONEMAP_METHOD_REINHARD_LUMINANCE {
-                shader_defs.push("TONEMAP_METHOD_REINHARD_LUMINANCE".into());
-            } else if method == MeshPipelineKey::TONEMAP_METHOD_ACES_FITTED {
-                shader_defs.push("TONEMAP_METHOD_ACES_FITTED".into());
-            } else if method == MeshPipelineKey::TONEMAP_METHOD_AGX {
-                shader_defs.push("TONEMAP_METHOD_AGX".into());
-            } else if method == MeshPipelineKey::TONEMAP_METHOD_SOMEWHAT_BORING_DISPLAY_TRANSFORM {
-                shader_defs.push("TONEMAP_METHOD_SOMEWHAT_BORING_DISPLAY_TRANSFORM".into());
-            } else if method == MeshPipelineKey::TONEMAP_METHOD_BLENDER_FILMIC {
-                shader_defs.push("TONEMAP_METHOD_BLENDER_FILMIC".into());
-            } else if method == MeshPipelineKey::TONEMAP_METHOD_TONY_MC_MAPFACE {
-                shader_defs.push("TONEMAP_METHOD_TONY_MC_MAPFACE".into());
-            } else if method == MeshPipelineKey::TONEMAP_METHOD_PBR_NEUTRAL {
-                shader_defs.push("TONEMAP_METHOD_PBR_NEUTRAL".into());
-            }
-
-            // Debanding is tied to tonemapping in the shader, cannot run without it.
-            if key.contains(MeshPipelineKey::DEBAND_DITHER) {
-                shader_defs.push("DEBAND_DITHER".into());
-            }
-        }
+        key.append_tonemapping_shader_defs(&mut shader_defs);
 
         if key.contains(MeshPipelineKey::MAY_DISCARD) {
             shader_defs.push("MAY_DISCARD".into());
@@ -3978,15 +4013,7 @@ impl SpecializedMeshPipeline for MeshPipeline {
             shader_defs.push("TEMPORAL_JITTER".into());
         }
 
-        let shadow_filter_method =
-            key.intersection(MeshPipelineKey::SHADOW_FILTER_METHOD_RESERVED_BITS);
-        if shadow_filter_method == MeshPipelineKey::SHADOW_FILTER_METHOD_HARDWARE_2X2 {
-            shader_defs.push("SHADOW_FILTER_METHOD_HARDWARE_2X2".into());
-        } else if shadow_filter_method == MeshPipelineKey::SHADOW_FILTER_METHOD_GAUSSIAN {
-            shader_defs.push("SHADOW_FILTER_METHOD_GAUSSIAN".into());
-        } else if shadow_filter_method == MeshPipelineKey::SHADOW_FILTER_METHOD_TEMPORAL {
-            shader_defs.push("SHADOW_FILTER_METHOD_TEMPORAL".into());
-        }
+        key.append_shadow_filter_shader_defs(&mut shader_defs);
 
         if key.contains(MeshPipelineKey::VIEW_TRANSMISSION_TEXTURE) {
             shader_defs.push("VIEW_TRANSMISSION_TEXTURE".into());
@@ -4027,21 +4054,7 @@ impl SpecializedMeshPipeline for MeshPipeline {
             shader_defs.push("ATMOSPHERE".into());
         }
 
-        if self.binding_arrays_are_usable {
-            shader_defs.push("MULTIPLE_LIGHT_PROBES_IN_ARRAY".into());
-            shader_defs.push("MULTIPLE_LIGHTMAPS_IN_ARRAY".into());
-        }
-
-        if IRRADIANCE_VOLUMES_ARE_USABLE {
-            shader_defs.push("IRRADIANCE_VOLUMES_ARE_USABLE".into());
-        }
-
-        if self.clustered_decals_are_usable {
-            shader_defs.push("CLUSTERED_DECALS_ARE_USABLE".into());
-            if cfg!(feature = "pbr_light_textures") {
-                shader_defs.push("LIGHT_TEXTURES".into());
-            }
-        }
+        self.append_lighting_resource_shader_defs(&mut shader_defs);
 
         let format = key.target_format();
 

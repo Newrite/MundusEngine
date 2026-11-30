@@ -434,40 +434,14 @@ fn winner_mount(vfs: &Vfs, key: &str) -> io::Result<Option<usize>> {
 }
 
 fn cache_directory(path: &Path, authored: &[&Path]) -> io::Result<PathBuf> {
-    let output = match path.canonicalize() {
-        Ok(output) => output,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let name = path.file_name().ok_or(error)?;
-            let parent = path
-                .parent()
-                .filter(|path| !path.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            parent.canonicalize()?.join(name)
-        }
-        Err(error) => return Err(error),
-    };
-    check_cache_owner(&output, authored)?;
+    use mundus_cook::hlod::{check_disjoint_authored_roots, resolve_output_path};
+
+    let output = resolve_output_path(path)?;
+    check_disjoint_authored_roots(&output, authored.iter().copied(), "placement cache")?;
     fs::create_dir_all(&output)?;
     let output = output.canonicalize()?;
-    check_cache_owner(&output, authored)?;
+    check_disjoint_authored_roots(&output, authored.iter().copied(), "placement cache")?;
     Ok(output)
-}
-
-fn check_cache_owner(output: &Path, authored: &[&Path]) -> io::Result<()> {
-    for input in authored {
-        let input = input.canonicalize()?;
-        if input.starts_with(output) || output.starts_with(&input) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "placement cache {} overlaps authored input {}",
-                    output.display(),
-                    input.display()
-                ),
-            ));
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn native_cache_root(authored: &[&Path]) -> io::Result<PathBuf> {

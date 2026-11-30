@@ -123,25 +123,8 @@ impl AuthoringProvenance {
         let read = pack
             .read_range_exact_measured(KEY, 0..len, len)
             .map_err(error)?;
-        #[derive(Deserialize)]
-        struct Header {
-            version: u32,
-        }
-        let parse = |source| WorldError::Json {
-            record: "authoring cook provenance",
-            source,
-        };
-        let found = serde_json::from_slice::<Header>(&read.bytes)
-            .map_err(parse)?
-            .version;
-        if found != VERSION {
-            return Err(WorldError::Version {
-                record: "authoring cook provenance",
-                found,
-                expected: VERSION,
-            });
-        }
-        let record: Self = serde_json::from_slice(&read.bytes).map_err(parse)?;
+        let record: Self =
+            crate::decode_versioned_json(&read.bytes, "authoring cook provenance", VERSION)?;
         for key in record
             .records
             .keys()

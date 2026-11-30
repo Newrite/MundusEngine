@@ -280,11 +280,11 @@ impl Index {
                 self.build(bounds_at, range.start..mid),
                 self.build(bounds_at, mid..range.end),
             ];
-            bounds = union(self.0[children[0]].bounds, self.0[children[1]].bounds);
+            bounds = self.0[children[0]].bounds.union(self.0[children[1]].bounds);
             Some(children)
         } else {
             for index in range.start + 1..range.end {
-                bounds = union(bounds, bounds_at(index));
+                bounds = bounds.union(bounds_at(index));
             }
             None
         };
@@ -311,13 +311,13 @@ impl Index {
                     right
                 };
                 update(nodes, target, index, bounds_at);
-                union(nodes[left].bounds, nodes[right].bounds)
+                nodes[left].bounds.union(nodes[right].bounds)
             } else {
                 nodes[slot]
                     .range
                     .clone()
                     .map(bounds_at)
-                    .reduce(union)
+                    .reduce(Bounds::union)
                     .expect("coverage leaf")
             };
             nodes[slot].bounds = bounds;
@@ -394,13 +394,6 @@ impl Index {
             }
         }
         self.0.is_empty() || walk(self, 0, lanes, &intersect, &bounds_at, &mut visit)
-    }
-}
-
-pub(super) fn union(a: Bounds, b: Bounds) -> Bounds {
-    Bounds {
-        min: std::array::from_fn(|i| a.min[i].min(b.min[i])),
-        max: std::array::from_fn(|i| a.max[i].max(b.max[i])),
     }
 }
 

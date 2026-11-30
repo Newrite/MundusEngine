@@ -1521,6 +1521,16 @@ impl Stream {
             .map(EffectivePlacementSource::source)
     }
 
+    pub(crate) fn is_selected_placement_source(
+        &self,
+        space: &str,
+        pages: &Arc<PlacementPages>,
+        authority: [u8; 32],
+    ) -> bool {
+        self.selected_placement_source(space)
+            .is_some_and(|(selected, current)| Arc::ptr_eq(selected, pages) && current == authority)
+    }
+
     /// A selected room may use legacy products only for its exact sealed
     /// source with an equivalent index. Unselected rooms use ordinary VFS checks.
     pub(crate) fn accepts_legacy_placement_index(

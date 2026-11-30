@@ -12,6 +12,7 @@ use super::donors::{
     DonorCoverage, DonorMaterial, DonorRecipe, DonorResolver, DonorSelection, ResolvedDonor,
 };
 use super::node_packet::NodePacketBucket;
+use super::node_packet::tier::{NodeTierBinding, NodeTierPayload};
 use super::selection::HlodDistanceBands;
 use super::{HlodLevel, HlodReadBudget};
 use crate::{
@@ -28,6 +29,12 @@ pub const FOREST_SPATIAL_BANDS_KEY: &str = "settings/forest-spatial-bands.json";
 const FOREST_SPATIAL_BANDS_BYTES: u64 = 64 << 10;
 pub const FAR_FOREST_LEVELS: [HlodLevel; 3] =
     [HlodLevel::Cell256, HlodLevel::Cell512, HlodLevel::Cell1024];
+
+pub fn far_forest_level(width_meters: u32) -> Option<HlodLevel> {
+    FAR_FOREST_LEVELS
+        .into_iter()
+        .find(|level| level.width_meters() == width_meters)
+}
 
 pub fn forest_distance_bands(
     vfs: &Vfs,
@@ -467,6 +474,15 @@ impl ForestGeometry {
 
     pub fn assets(&self) -> &[ForestGeometryAsset] {
         &self.assets
+    }
+
+    /// Find the asset named by the mesh, material, and body identity of a tier draw.
+    pub fn asset_for_binding(&self, binding: &NodeTierBinding) -> Option<&ForestGeometryAsset> {
+        self.assets.iter().find(|asset| {
+            asset.mesh.id == binding.mesh
+                && asset.source_material == binding.material
+                && NodeTierPayload::from(asset.mesh_body.resource()) == binding.mesh_body
+        })
     }
 
     pub fn fingerprint(&self) -> ResourceFingerprint {
