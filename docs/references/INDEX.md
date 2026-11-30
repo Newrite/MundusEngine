@@ -13,6 +13,8 @@ These optional checkouts are under `examples/` in the primary checkout. The entr
 | Directory | Use | Origin | Root notices |
 | --- | --- | --- | --- |
 | `AnvilLOD` | Exterior LOD generation and asset-tool integration. | [Source](https://github.com/CageTV/AnvilLOD) | `LICENSE.txt` |
+| `benilla` | WoW client renderer, native Vulkan surface recovery, static world and palette ownership, and the move to Bevy 0.20. | [Source](https://github.com/samwhosung/benilla) | `LICENSE-MIT`, `LICENSE-APACHE` |
+| `benilla-wotlk` | Bevy Render and ECS patch set, Metal staging reuse, pipeline warmup and Windows archive I/O. | [Source](https://github.com/Onixaz/benilla-wotlk) | `LICENSE-MIT`, `LICENSE-APACHE` |
 | `bevy_awesome_prod` | Locate Bevy projects with relevant production workloads. | [Source](https://github.com/ThierryBerger/bevy_awesome_prod) | `LICENSE` |
 | `bevy-upstream` | Compare the vendored renderer with the Bevy source revision in `vendor/README.md`. `examples/large_scenes/bevy_city` and `examples/stress_tests/many_cubes.rs` exercise stock scene submission. | [Source](https://github.com/bevyengine/bevy) | `LICENSE-APACHE`, `LICENSE-MIT` |
 | `bevytiles` | Tile addressing and visibility at chunk boundaries. | [Source](https://github.com/ziv/bevytiles) | `LICENSE-APACHE`, `LICENSE-MIT` |
@@ -22,7 +24,8 @@ These optional checkouts are under `examples/` in the primary checkout. The entr
 | `ByroRedux` | Bethesda archive readers and BSA/BA2 distinctions, content integration, and groundcover techniques. See the [groundcover design notes](../../examples/ByroRedux/docs/engine/exal-groundcover.md) for procedural vegetation and grass rendering references. | [Source](https://github.com/matiaszanolli/ByroRedux) | `LICENSE` |
 | `flaxengine` | Asset and mip streaming, mesh LOD residency, terrain LOD, render lists and skinned draw grouping, shadow atlases and cascade update scheduling, reflections, Global SDF and DDGI. | [Source](https://github.com/flaxengine/flaxengine) | `LICENSE.md` |
 | `godot` | Asset import and automatic mesh LOD generation, compact shadow meshes, BVH and visibility ranges, caster culling, rendering backends and shader pipelines, reflection probes, editor architecture, and Jolt temporary allocation scoped to a physics update. | [Source](https://github.com/godotengine/godot) | `COPYRIGHT.txt`, `LICENSE.txt` |
-| `mudcrab` | Bethesda content import and runtime decisions. | [Source](https://github.com/Mudcrab-Team/mudcrab) | `LICENSE` |
+| `manila` | WoW client planar reflection, room-light ownership and browser render preparation. | [Source](https://github.com/Yuukiring/manila) | `LICENSE-MIT`, `LICENSE-APACHE` |
+| `mudcrab` | Bethesda content import, Bevy correctness patches, and retail lighting and compositing. | [Source](https://github.com/Mudcrab-Team/mudcrab) | `LICENSE` |
 | `Mutagen` | Plugin schema, FormKey identity and effective overrides. | [Source](https://github.com/Mutagen-Modding/Mutagen) | `LICENSE.txt` |
 | `nifly` | NIF meshes, weights and source flags. | [Source](https://github.com/ousnius/nifly) | `LICENSE` |
 | `nifskope` | NIF shader and skin partition interpretation. | [Source](https://github.com/fo76utils/nifskope) | `LICENSE.md` |
@@ -37,6 +40,7 @@ These optional checkouts are under `examples/` in the primary checkout. The entr
 | `TES5Edit` | Independent record and override validation. | [Source](https://github.com/TES5Edit/TES5Edit) | `LICENSE.txt` |
 | `TreeLODGen` | Far vegetation generation. | [Source](https://github.com/Cl3mus33/TreeLODGen) | `LICENSE` |
 | `veloren` | Chunk streaming and voxel rendering in a large Rust game. | [Source](https://gitlab.com/veloren/veloren) | `LICENSE` |
+| `wenilla` | WoW client browser loading and readiness, plus a native Vulkan HAL patch. | [Source](https://github.com/Arnesen/wenilla) | `LICENSE-MIT`, `LICENSE-APACHE` |
 
 ## Engine source entry points
 
@@ -50,4 +54,5 @@ Use these starting points to locate the relevant implementation, then follow its
 ## Focused notes
 
 - [Source-reading notes](RESEARCH.md) point to concrete terrain, streaming, and import behavior in external source.
+- [Client engine forks and renderer patches](../../materials/geometry-and-terrain/client-forks/README.md) traces the local WoW clients and Mudcrab to their published dependency bases, active paths and Mundus comparisons.
 - [Skill sources](SKILL-SOURCES.md) records skill provenance and licenses.
