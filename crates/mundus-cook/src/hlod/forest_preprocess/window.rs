@@ -63,7 +63,11 @@ impl ForestPreprocess<'_> {
                 mounted_slabs.insert(node);
             }
         }
-        if slabs.len() == work.required_slabs().len()
+        // A scoped canopy repair must restore its ordinary closure in the same
+        // store. The active private tiers can still describe the edited source.
+        let repair_canopy = self.options.selected.is_some() && self.recipe.is_some();
+        if !repair_canopy
+            && slabs.len() == work.required_slabs().len()
             && closure.iter().all(|&node| mounted.has_tier(node))
         {
             if !fits(self.tiers, &slabs) {

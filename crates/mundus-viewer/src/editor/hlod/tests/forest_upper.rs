@@ -530,11 +530,245 @@ fn upper_publication(editor: &Editor) -> Option<&ForestTierReport> {
     editor.hlod.as_ref()?.forest.as_ref()?.published_upper()
 }
 
+#[test]
+#[ignore = "requires the ordinary packed Coastal forest world as a donor fixture"]
+fn editor_undo_restores_baked_canopy_and_private_ordinary_tier() {
+    use mundus_cook::hlod::forest_tiers::canopy::ForestCanopyRecipe;
+    use mundus_vfs::PublicationGuard;
+    use mundus_world::hlod::donors::DonorResolver;
+    use mundus_world::hlod::forest_canopy::{
+        ForestCanopyBuild, ForestCanopyMeshData, ForestCanopyOutcome, ForestCanopyQuality,
+    };
+    use mundus_world::hlod::node_packet::codec::NodePacketSource;
+    use mundus_world::hlod::service::HlodProductService;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (raw, base) = fixture_with_options(temp.path(), false, true);
+    let base = Mount::packed(&base).unwrap();
+    let assets = Vfs::new(vec![base.clone()]);
+    let tiers = ForestTierPolicy::read_optional(&assets).unwrap().unwrap();
+    let lower = ForestPacketPolicy::read_optional(&assets).unwrap().unwrap();
+    let canopy = ForestCanopyRecipe::read_optional(&assets).unwrap().unwrap();
+    let scope = tiers.scope();
+    let root = HlodNode::new(HlodLevel::Cell1024, [0, 0]).unwrap();
+    let request = HlodRequest {
+        source_generation: 1,
+        sequence: 1,
+    };
+    let world = Arc::new(WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let pages = PlacementPages::read(&assets, world, scope.1).unwrap();
+    let bake = temp.path().join("bake");
+    let prepare = |pages, output, with_canopy, request| {
+        ForestPreprocess::validate(
+            pages,
+            &lower,
+            &tiers,
+            output,
+            ForestPreprocessOptions {
+                canopy: with_canopy,
+                visual: false,
+                host_budget_bytes: 0,
+                selected: Some(root),
+            },
+            &|| true,
+        )
+        .unwrap()
+        .generate(request, &|| true)
+        .unwrap()
+    };
+    let open = |output: &Path| {
+        HlodProductService::open_node_packets(
+            output,
+            lower.target().clone(),
+            canopy.publication_grant(tiers.publication_grant(lower.publication_grant())),
+        )
+        .unwrap()
+    };
+    let ordinary = prepare(&pages, &bake, false, request).window.unwrap().1;
+    let (assets, world) = pages.source();
+    let resolver = DonorResolver::new(assets, world);
+    let baked_source = NodePacketSource {
+        pages: &pages,
+        resolver: &resolver,
+        recipe: lower.node_packet_recipe(),
+    };
+    // The small fixture tests publication using a qualified-format mesh bound to
+    // the real tier. The renderer's fit quality is covered by the native fixture.
+    let mesh = ForestCanopyBuild {
+        mesh: ForestCanopyMeshData {
+            positions: vec![[510., 0., 20.], [511., 1., 20.], [510., 0., 21.]],
+            indices: vec![0, 1, 2],
+        },
+        origin: [0.; 3],
+        quality: ForestCanopyQuality {
+            sample_spacing_meters: 3.,
+            directions: 4,
+            worst_missing_coverage: 0.,
+            worst_added_coverage: 0.,
+            min_world_units_per_texel: 6.,
+            light_elevation_degrees: [0., 90.],
+        },
+        source_draws: vec![0],
+    };
+    let tier_grant = tiers.node_tier_grant();
+    open(&bake)
+        .publish_canopies(
+            baked_source,
+            request,
+            &ordinary.geometry,
+            &ordinary.reader,
+            canopy.fingerprint(),
+            [(&ordinary.plans[&root], Some(&mesh))],
+            tier_grant,
+            PublicationGuard::request_only(&|| true),
+        )
+        .unwrap();
+    let baked = prepare(&pages, &bake, true, request);
+    assert_eq!(baked.stats.ready_canopies, 1);
+    let baked_store = open(&bake);
+    let baked_catalogue = baked_store
+        .canopy_catalogue(baked_source, 1 << 20)
+        .unwrap()
+        .unwrap();
+    let [baked_region] = baked_catalogue.regions() else {
+        panic!("expected one baked region")
+    };
+    let baseline = temp.path().join("baked-baseline");
+    mundus_vfs::publish(
+        &Vfs::new(vec![base, Mount::packed(&bake).unwrap()]),
+        &baseline,
+    )
+    .unwrap();
+
+    let cache = temp.path().join("cache");
+    let output = forest_product_store(&cache, &baseline, &[&baseline, &raw]).unwrap();
+    let loose = Arc::new(Vfs::new(vec![Mount::loose(&raw).unwrap()]));
+    let world = WorldEditor::open_index(|key| loose.read(key)).unwrap();
+    let mut editor = Editor::new(world, temp.path().join("edits"));
+    let editor_policy = ForestPacketPolicy::read_editor_optional(&loose, None)
+        .unwrap()
+        .unwrap();
+    editor
+        .enable_hlod_products(None, Some((editor_policy, output.clone())), cache)
+        .unwrap();
+    editor
+        .attach_hlod_base(&baseline, &raw, loose.clone())
+        .unwrap();
+    let scene = editor
+        .world
+        .begin_scene_load(scope.1)
+        .unwrap()
+        .load(|key| loose.read(key))
+        .unwrap();
+    assert!(editor.world.install_scene(scene));
+    AsyncComputeTaskPool::get_or_init(TaskPool::default);
+    IoTaskPool::get_or_init(TaskPool::default);
+    let mut app = App::new();
+    app.insert_resource(editor)
+        .add_systems(Update, editor::poll_hlod);
+    wait_until(&mut app, |editor| editor.current_canopy().is_some());
+    let initial = app
+        .world()
+        .resource::<Editor>()
+        .current_canopy()
+        .unwrap()
+        .request;
+    let mut moved = Pose::IDENTITY;
+    moved.translation = [514., 0., 20.];
+    assert!(
+        app.world_mut()
+            .resource_mut::<Editor>()
+            .world
+            .set_placement_pose(scope.1, MOVED, moved)
+            .unwrap()
+    );
+    let settled = |editor: &Editor, after: HlodRequest| {
+        editor.current_canopy().is_some_and(|source| {
+            source.request.sequence > after.sequence
+                && !source.catalogue_rebuilding
+                && upper_publication(editor).is_some_and(|report| report.request == source.request)
+        })
+    };
+    wait_until(&mut app, |editor| settled(editor, initial));
+    let moved = upper_publication(app.world().resource::<Editor>()).unwrap();
+    assert!(moved.reader.catalog_digest().is_some());
+    let moved_request = moved.request;
+    let moved_layout = moved.plans[&root].slabs().to_vec();
+    let moved_catalogue = fs::read(output.join("active.idx")).unwrap();
+    assert!(app.world_mut().resource_mut::<Editor>().world.undo());
+    wait_until(&mut app, |editor| settled(editor, moved_request));
+    let editor = app.world().resource::<Editor>();
+    let current = editor.current_canopy().unwrap();
+    let (assets, world) = current.pages.source();
+    let resolver = DonorResolver::new(assets, world);
+    let restored_source = NodePacketSource {
+        pages: current.pages,
+        resolver: &resolver,
+        recipe: lower.node_packet_recipe(),
+    };
+    let plan = &upper_publication(editor).unwrap().plans[&root];
+    assert_ne!(plan.slabs(), moved_layout);
+    assert_eq!(plan.slabs(), ordinary.plans[&root].slabs());
+    let store = open(&output);
+    assert!(matches!(
+        store
+            .reopen_canopy_outcome(
+                restored_source,
+                plan,
+                &upper_publication(editor).unwrap().geometry,
+                tier_grant
+            )
+            .unwrap(),
+        Some(ForestCanopyOutcome::Ready(_))
+    ));
+    let catalogue = store
+        .canopy_catalogue(restored_source, 1 << 20)
+        .unwrap()
+        .unwrap();
+    let [region] = catalogue.regions() else {
+        panic!("expected the restored canopy")
+    };
+    assert_eq!(region.fingerprint(), baked_region.fingerprint());
+    assert!(
+        store
+            .reopen_tier(restored_source, plan, tier_grant)
+            .unwrap()
+            .is_some(),
+        "Undo left the moved ordinary tier active in the private store"
+    );
+    let restored_request = current.request;
+    let warm = prepare(current.pages, &output, true, restored_request);
+    assert_eq!(warm.stats.reused_canopies, 1);
+    assert_eq!(
+        warm.stats.fitted_canopies + warm.stats.publication_retries,
+        0
+    );
+    assert_eq!(
+        warm.stats.regenerated_slabs + warm.stats.regenerated_tiers,
+        0
+    );
+    assert_eq!(warm.stats.written_bytes, 0);
+    let catalogue = fs::read(output.join("active.idx")).unwrap();
+    assert_ne!(catalogue, moved_catalogue);
+    for _ in 0..8 {
+        app.update();
+        let editor = app.world().resource::<Editor>();
+        let current = editor.current_canopy().unwrap();
+        assert_eq!(current.request, restored_request);
+        assert!(!current.catalogue_rebuilding);
+    }
+    assert_eq!(fs::read(output.join("active.idx")).unwrap(), catalogue);
+}
+
 fn fixture(temp: &Path) -> (PathBuf, PathBuf) {
     fixture_with_control_root(temp, false)
 }
 
 fn fixture_with_control_root(temp: &Path, control_root: bool) -> (PathBuf, PathBuf) {
+    fixture_with_options(temp, control_root, false)
+}
+
+fn fixture_with_options(temp: &Path, control_root: bool, canopy: bool) -> (PathBuf, PathBuf) {
     let stock = PathBuf::from(
         std::env::var_os("MUNDUS_COASTAL_FOREST_PACK")
             .expect("ordinary cooked Coastal forest pack"),
@@ -638,6 +872,12 @@ fn fixture_with_control_root(temp: &Path, control_root: bool) -> (PathBuf, PathB
         if key != PackedPlacementStartup::KEY {
             write(&stage, key, &bytes);
         }
+    }
+    if canopy {
+        let key = mundus_world::hlod::forest_canopy::FOREST_CANOPY_RECIPE_KEY;
+        let bytes = fs::read(data.join("coastal-forest-canopy").join(key)).unwrap();
+        record(key, &bytes);
+        write(&stage, key, &bytes);
     }
     let loose = Vfs::new(vec![Mount::loose(&raw).unwrap()]);
     let provenance = RefCell::new(AuthoringProvenance::new());

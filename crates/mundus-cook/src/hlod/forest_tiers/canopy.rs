@@ -403,6 +403,111 @@ mod publication_tests {
         canopy_publication_race(0);
     }
 
+    #[test]
+    fn authored_tier_cannot_witness_canopy_supersession() {
+        foreign_tier_cannot_witness_canopy_supersession(true);
+    }
+
+    #[test]
+    fn other_private_store_cannot_witness_canopy_supersession() {
+        foreign_tier_cannot_witness_canopy_supersession(false);
+    }
+
+    fn foreign_tier_cannot_witness_canopy_supersession(authored_witness: bool) {
+        use mundus_vfs::Mount;
+        use mundus_world::hlod::donors::DonorResolver;
+        use mundus_world::hlod::service::{HlodProductService, node_packet::NodePacketReader};
+        use mundus_world::hlod::{HlodLevel, HlodRequest};
+
+        use crate::hlod::forest_preprocess::{ForestPreprocess, ForestPreprocessOptions};
+
+        let directory = tempfile::tempdir().unwrap();
+        let (original, moved, lower, tiers) =
+            super::super::tests::packed_portal_forest_sources(directory.path());
+        let node = HlodNode::new(HlodLevel::Cell256, [-1, 0]).unwrap();
+        let request = HlodRequest {
+            source_generation: 1,
+            sequence: 1,
+        };
+        let original_store = directory.path().join("original-store");
+        let destination = directory.path().join("destination");
+        let prepare = |pages, output| {
+            ForestPreprocess::validate(
+                pages,
+                &lower,
+                &tiers,
+                output,
+                ForestPreprocessOptions {
+                    canopy: false,
+                    visual: false,
+                    host_budget_bytes: 0,
+                    selected: Some(node),
+                },
+                &|| true,
+            )
+            .unwrap()
+            .generate(request, &|| true)
+            .unwrap()
+            .window
+            .unwrap()
+            .1
+        };
+        let prior = prepare(&original, &original_store);
+        let replacement = prepare(&moved, &destination);
+        let (assets, world) = original.source();
+        let resolver = DonorResolver::new(assets, world);
+        let source = NodePacketSource {
+            pages: &original,
+            resolver: &resolver,
+            recipe: lower.node_packet_recipe(),
+        };
+        let recipe = ForestCanopyRecipe::read_optional(assets).unwrap().unwrap();
+        let publication_grant =
+            recipe.publication_grant(tiers.publication_grant(lower.publication_grant()));
+        let authored = NodePacketReader::new(
+            Vfs::new(vec![Mount::packed(&original_store).unwrap()]),
+            lower.target().clone(),
+            publication_grant,
+        )
+        .unwrap();
+        let store = HlodProductService::open_node_packets(
+            &destination,
+            lower.target().clone(),
+            publication_grant,
+        )
+        .unwrap();
+        let grant = tiers.node_tier_grant();
+        let plan = &prior.plans[&node];
+        assert_ne!(plan.slabs(), replacement.plans[&node].slabs());
+        assert_eq!(authored.catalog_digest(), None);
+        assert!(!store.has_current_canopy_tier(source, plan, grant).unwrap());
+        let catalogue = std::fs::read(destination.join("active.idx")).unwrap();
+        let witness = if authored_witness {
+            &authored
+        } else {
+            &prior.reader
+        };
+        assert_ne!(store.catalog_digest(), witness.catalog_digest());
+        assert!(witness.reopen_tier(source, plan, grant).unwrap().is_some());
+        let Err(error) = store.publish_canopies(
+            source,
+            request,
+            &prior.geometry,
+            witness,
+            recipe.fingerprint,
+            [(plan, None)],
+            grant,
+            PublicationGuard::request_only(&|| true),
+        ) else {
+            panic!("accepted foreign tier as a current dependency");
+        };
+        assert!(matches!(error, WorldError::Invalid(_)), "{error:?}");
+        assert_eq!(
+            std::fs::read(destination.join("active.idx")).unwrap(),
+            catalogue
+        );
+    }
+
     fn canopy_publication_race(interpose_at: usize) {
         use mundus_world::hlod::donors::DonorResolver;
         use mundus_world::hlod::service::HlodProductService;

@@ -231,7 +231,12 @@ impl NodePacketStore {
                 ));
             }
             if !self.has_current_canopy_tier(source, plan, grant)? {
-                if self.catalog_digest() != tier_snapshot.catalog_digest()
+                if self.target == tier_snapshot.target
+                    && matches!(
+                        (self.reader.private_catalog, tier_snapshot.private_catalog),
+                        (Some(current), Some(prior))
+                            if current.root == prior.root && current.digest != prior.digest
+                    )
                     && tier_snapshot.reopen_tier(source, plan, grant)?.is_some()
                 {
                     return Err(resource_io(
