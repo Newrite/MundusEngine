@@ -483,6 +483,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                         .map(|t| (t.world.as_str(), t.space.as_str())),
                     forest_source,
                     Some(&timeline),
+                    &current,
                 )?;
                 if hlod_cache.is_some() && placements.cut.is_none() {
                     return Err(
@@ -568,6 +569,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                             .as_deref()
                             .ok_or("missing packed donor store")?,
                         policy,
+                        &current,
                     )?)
                 } else {
                     None

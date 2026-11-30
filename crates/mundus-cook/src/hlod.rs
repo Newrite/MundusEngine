@@ -10,7 +10,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mundus_vfs::{Mount, Vfs};
+use mundus_vfs::{Mount, PublicationGuard, Vfs};
 use mundus_world::hlod::donors::geometry::codec::{self, ReferencePlan};
 use mundus_world::hlod::donors::geometry::{
     GeometryProduct, GeometryReads, GroupPlacementBases, TerrainAppearance, TerrainDetail,
@@ -548,9 +548,20 @@ impl PreparedHlodCook {
         predecessor: Option<&HlodPlacementIndex>,
         current: impl Fn() -> bool,
     ) -> Result<HlodCookReceipt, WorldError> {
-        self.publish_with(|publication| {
-            publication.publish_if_current(request, predecessor, current)
-        })
+        self.publish_guarded(
+            request,
+            predecessor,
+            PublicationGuard::request_only(&current),
+        )
+    }
+
+    pub fn publish_guarded(
+        self,
+        request: HlodRequest,
+        predecessor: Option<&HlodPlacementIndex>,
+        guard: PublicationGuard<'_>,
+    ) -> Result<HlodCookReceipt, WorldError> {
+        self.publish_with(|publication| publication.publish_guarded(request, predecessor, guard))
     }
 
     fn publish_with(

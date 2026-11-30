@@ -3,8 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use mundus_vfs::{
-    DeltaPublication, DeltaPublishStats, Mount, publish_delta, publish_delta_if_current,
-    repair_private_delta, repair_private_delta_if_current,
+    DeltaPublication, DeltaPublishStats, Mount, PublicationGuard, publish_delta,
+    publish_delta_guarded, publish_delta_if_current, repair_private_delta,
+    repair_private_delta_guarded, repair_private_delta_if_current,
 };
 
 use super::*;
@@ -21,12 +22,14 @@ pub(super) mod persistent;
 enum SourceRequest<'a> {
     Fenced(&'a dyn Fn() -> bool),
     Withdrawable(&'a dyn Fn() -> bool),
+    Guarded(PublicationGuard<'a>),
 }
 
 impl SourceRequest<'_> {
     fn is_current(self) -> bool {
         match self {
             Self::Fenced(current) | Self::Withdrawable(current) => current(),
+            Self::Guarded(guard) => guard.is_current(),
         }
     }
 
@@ -34,6 +37,7 @@ impl SourceRequest<'_> {
         match self {
             Self::Fenced(_) => Mount::packed(directory),
             Self::Withdrawable(current) => Mount::packed_if_current(directory, current),
+            Self::Guarded(guard) => Mount::packed_if_current(directory, || guard.is_current()),
         }
     }
 
@@ -52,6 +56,7 @@ impl SourceRequest<'_> {
             Self::Withdrawable(current) => {
                 publish_delta_if_current(staged, directory, delta, current)
             }
+            Self::Guarded(guard) => publish_delta_guarded(staged, directory, delta, guard),
         }
     }
 
@@ -66,6 +71,7 @@ impl SourceRequest<'_> {
             Self::Withdrawable(current) => {
                 repair_private_delta_if_current(staged, directory, delta, current)
             }
+            Self::Guarded(guard) => repair_private_delta_guarded(staged, directory, delta, guard),
         }
     }
 }

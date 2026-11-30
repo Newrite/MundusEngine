@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mundus_vfs::{DeltaPublishStats, PrivatePackScrub, ResourceFingerprint, Vfs};
+use mundus_vfs::{DeltaPublishStats, PrivatePackScrub, PublicationGuard, ResourceFingerprint, Vfs};
 use mundus_world::{
     PlacementPages, WorldError,
     hlod::{
@@ -551,16 +551,17 @@ impl<'a> ForestPreprocess<'a> {
         before_publication();
         require_current(current)?;
         require_current(verify_source)?;
+        let publication = PublicationGuard::new(current, verify_source);
         if self.recipe.is_some() {
             let publish = self
                 .open(self.canopy_grant(), current)?
-                .publish_canopy_catalogue_if_current(
+                .publish_canopy_catalogue(
                     source,
                     request,
                     canopies,
                     self.options.selected,
                     self.canopy_grant().write_bytes,
-                    current,
+                    publication,
                 )?;
             self.stats.catalogue += publish.construction;
             self.stats.serialization += publish.serialization;
@@ -578,15 +579,13 @@ impl<'a> ForestPreprocess<'a> {
                 .write_bytes
                 .max(publication_bytes.saturating_add(grant.metadata_bytes));
             let before = Instant::now();
-            let stats = self
-                .open(grant, current)?
-                .publish_forest_preparation_if_current(
-                    source,
-                    request,
-                    &bytes,
-                    visual_catalogue,
-                    current,
-                )?;
+            let stats = self.open(grant, current)?.publish_forest_preparation(
+                source,
+                request,
+                &bytes,
+                visual_catalogue,
+                publication,
+            )?;
             self.stats.writes += before.elapsed();
             self.note_write(&stats);
             let snapshot = self

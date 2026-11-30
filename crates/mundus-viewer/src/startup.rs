@@ -140,11 +140,7 @@ pub(crate) fn prepare<T: Send>(
                     && !shell.update(timeline.stage())
                 {
                     alive.store(false, Ordering::Release);
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "startup canceled",
-                    )
-                    .into());
+                    return Err(canceled().into());
                 }
                 match result {
                     Ok(result) => return result.map_err(Into::into),
@@ -156,6 +152,32 @@ pub(crate) fn prepare<T: Send>(
             }
         })
     }
+}
+
+fn canceled() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Interrupted, "startup canceled")
+}
+
+pub(crate) fn require_current(current: impl Fn() -> bool) -> std::io::Result<()> {
+    if current() {
+        Ok(())
+    } else {
+        Err(canceled())
+    }
+}
+
+/// A cache writer can lose its predecessor while preparing immutable inputs.
+/// Reopen the current store and revalidate it before admitting it to startup.
+pub(crate) fn retry_cache_publication<T>(
+    mut prepare: impl FnMut() -> Result<T, mundus_world::WorldError>,
+) -> Result<T, mundus_world::WorldError> {
+    for _ in 0..3 {
+        let result = prepare();
+        if !result.as_ref().is_err_and(|error| error.is_publication_conflict()) {
+            return result;
+        }
+    }
+    prepare()
 }
 
 pub(crate) fn host_budget(settings: crate::memory::Settings) -> u64 {

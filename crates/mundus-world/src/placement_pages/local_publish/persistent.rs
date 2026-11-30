@@ -247,12 +247,53 @@ impl PackedPlacementSource {
         budget: PlacementResolveBudget,
         current: impl Fn() -> bool,
     ) -> Result<ResolvedPlacements, WorldError> {
+        self.resolve_with_cooked_candidates_if_current(
+            space,
+            mounts,
+            cache_root,
+            budget,
+            &BTreeSet::new(),
+            current,
+        )
+    }
+
+    /// Resolve private pages for an editor that revalidates its authoring
+    /// proof at the catalogue commit boundary.
+    pub fn resolve_guarded(
+        &self,
+        space: &str,
+        mounts: &Vfs,
+        cache_root: &Path,
+        budget: PlacementResolveBudget,
+        guard: PublicationGuard<'_>,
+    ) -> Result<ResolvedPlacements, WorldError> {
         self.resolve_current(
             space,
             mounts,
             cache_root,
             budget,
             &BTreeSet::new(),
+            SourceRequest::Guarded(guard),
+        )
+    }
+
+    /// Verify explicit cooked candidates on a worker that can be withdrawn
+    /// while it waits to open or publish the private catalogue.
+    pub fn resolve_with_cooked_candidates_if_current(
+        &self,
+        space: &str,
+        mounts: &Vfs,
+        cache_root: &Path,
+        budget: PlacementResolveBudget,
+        cooked: &BTreeSet<String>,
+        current: impl Fn() -> bool,
+    ) -> Result<ResolvedPlacements, WorldError> {
+        self.resolve_current(
+            space,
+            mounts,
+            cache_root,
+            budget,
+            cooked,
             SourceRequest::Withdrawable(&current),
         )
     }
@@ -766,7 +807,10 @@ impl Resolution<'_> {
         .map_err(|e| resource_io(&key, e))?;
         let packed = current.packed(&self.directory)?;
         if stamp(&packed, &key)? != expected {
-            return Err(invalid("placement seed superseded before handoff"));
+            return Err(resource_io(
+                &key,
+                io::Error::new(io::ErrorKind::WouldBlock, "placement seed superseded before handoff"),
+            ));
         }
         let pages = self.pages(&packed, state.index).map_err(|e| e.error)?;
         self.reads.repaired = repair.is_some();
@@ -848,9 +892,10 @@ impl Resolution<'_> {
             .collect();
         if ids.is_empty() {
             if stamp(&current.packed(&self.directory)?, &key)? != saved {
-                return Err(
-                    invalid("placement state was superseded during warm validation").into(),
-                );
+                return Err(resource_io(
+                    &key,
+                    io::Error::new(io::ErrorKind::WouldBlock, "placement state superseded during validation"),
+                ).into());
             }
             return Ok(self.finish(pages, saved, None));
         }

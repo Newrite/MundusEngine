@@ -14,7 +14,9 @@ The held main eye waits for its selected working set and
 an acknowledged primary-window handoff before gameplay starts. Host and GPU
 memory limits still apply while the gameplay publication deadlines are suspended.
 Closing the Windows loading window cancels startup before world initialization,
-including when CPU preparation finishes at the same time.
+including while preparation waits for a private catalogue lock. A contended
+private placement or far-geometry publication reopens and validates the winning
+catalogue against the same authored snapshot before startup proceeds.
 
 ## World and residency
 

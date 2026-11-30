@@ -779,12 +779,19 @@ impl StartupPlacementCut {
         max_world_bytes: u64,
         budget: mundus_world::PlacementResolveBudget,
     ) -> Result<Self, String> {
-        Self::resolve_scoped(vfs, cache_root, max_world_bytes, budget, |_, _| {
-            Ok(scope
-                .iter()
-                .map(|id| (id.clone(), BTreeSet::new()))
-                .collect())
-        })
+        Self::resolve_scoped(
+            vfs,
+            cache_root,
+            max_world_bytes,
+            budget,
+            |_, _| {
+                Ok(scope
+                    .iter()
+                    .map(|id| (id.clone(), BTreeSet::new()))
+                    .collect())
+            },
+            || true,
+        )
     }
 
     /// Select affected rooms using the exact authenticated world before resolving them.
@@ -797,6 +804,7 @@ impl StartupPlacementCut {
             &mundus_world::WorldIndex,
             &Vfs,
         ) -> Result<StartupPlacementRooms, String>,
+        current: impl Fn() -> bool,
     ) -> Result<Self, String> {
         let source = mundus_world::PackedPlacementSource::load(&vfs, max_world_bytes)
             .map_err(|e| e.to_string())?;
@@ -804,9 +812,12 @@ impl StartupPlacementCut {
         let mut rooms = BTreeMap::new();
         let mut receipts = BTreeMap::new();
         for (id, cooked) in scope {
-            let resolved = source
-                .resolve_with_cooked_candidates(&id, &vfs, cache_root, budget, &cooked, || true)
-                .map_err(|e| e.to_string())?;
+            let resolved = crate::startup::retry_cache_publication(|| {
+                source.resolve_with_cooked_candidates_if_current(
+                    &id, &vfs, cache_root, budget, &cooked, &current,
+                )
+            })
+            .map_err(|e| e.to_string())?;
             let key = PlacementPages::index_key(&source.world().id, &id);
             let legacy_index_matches = match vfs.resource_fingerprint(&key, 0) {
                 Ok(original) => original.fingerprint == resolved.pages.index_fingerprint(),

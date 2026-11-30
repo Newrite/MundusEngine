@@ -17,7 +17,7 @@ use std::io;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-use mundus_vfs::{DeltaPublishStats, Mount, ResourceFingerprint, Vfs};
+use mundus_vfs::{DeltaPublishStats, Mount, PublicationGuard, ResourceFingerprint, Vfs};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -111,6 +111,11 @@ impl HlodProductService {
 }
 
 impl NodePacketStore {
+    /// Identifies the exact checked catalogue retained by this reader.
+    pub fn catalog_digest(&self) -> Option<[u8; 32]> {
+        self.catalog_digest
+    }
+
     pub fn into_reader(self) -> NodePacketReader {
         self.reader
     }
@@ -139,9 +144,26 @@ impl NodePacketStore {
         select_lod: impl FnMut(&str) -> Option<usize>,
         current: impl Fn() -> bool,
     ) -> Result<PublishedNodePacket, WorldError> {
+        self.publish_guarded(
+            source,
+            packet,
+            request,
+            select_lod,
+            PublicationGuard::request_only(&current),
+        )
+    }
+
+    pub fn publish_guarded(
+        &self,
+        source: NodePacketSource<'_>,
+        packet: &NodePacket,
+        request: HlodRequest,
+        select_lod: impl FnMut(&str) -> Option<usize>,
+        guard: PublicationGuard<'_>,
+    ) -> Result<PublishedNodePacket, WorldError> {
         let mut batch = self.prepare_batch(source, request, [packet.parent()])?;
-        batch.stage_next(packet, select_lod, &current)?;
-        let mut published = batch.finish()?.publish_if_current(request, current)?;
+        batch.stage_next(packet, select_lod, &|| guard.is_current())?;
+        let mut published = batch.finish()?.publish_guarded(request, guard)?;
         let entry = published
             .entries
             .pop()

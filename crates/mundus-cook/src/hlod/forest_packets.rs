@@ -5,7 +5,7 @@ use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::Path;
 use std::sync::Arc;
 
-use mundus_vfs::{DeltaPublishStats, Mount, Vfs};
+use mundus_vfs::{DeltaPublishStats, Mount, PublicationGuard, Vfs};
 use mundus_world::hlod::donors::geometry::GroupPlacementBases;
 use mundus_world::hlod::donors::{DonorRecipe, DonorResolver};
 use mundus_world::hlod::node_packet::codec::{
@@ -324,7 +324,7 @@ pub fn reconcile(
     output: &Path,
     request: HlodRequest,
     current: impl Fn() -> bool,
-    before_publish: impl FnOnce() -> bool,
+    verify_source: impl Fn() -> bool,
 ) -> Result<ForestPacketReport, WorldError> {
     reconcile_with_retention(
         pages,
@@ -334,7 +334,7 @@ pub fn reconcile(
         request,
         None,
         current,
-        before_publish,
+        verify_source,
     )
 }
 
@@ -348,7 +348,7 @@ pub fn reconcile_with_retention(
     request: HlodRequest,
     retain: Option<HlodNode>,
     current: impl Fn() -> bool,
-    before_publish: impl FnOnce() -> bool,
+    verify_source: impl Fn() -> bool,
 ) -> Result<ForestPacketReport, WorldError> {
     reconcile_in_store(
         pages,
@@ -357,7 +357,7 @@ pub fn reconcile_with_retention(
         request,
         retain,
         &current,
-        before_publish,
+        verify_source,
         || {
             HlodProductService::open_node_packets_if_current(
                 output,
@@ -378,7 +378,7 @@ pub fn reconcile_in_store(
     request: HlodRequest,
     retain: Option<HlodNode>,
     current: impl Fn() -> bool,
-    before_publish: impl FnOnce() -> bool,
+    verify_source: impl Fn() -> bool,
     open: impl Fn() -> Result<NodePacketStore, WorldError>,
 ) -> Result<ForestPacketReport, WorldError> {
     if !parents.windows(2).all(|pair| pair[0] < pair[1]) {
@@ -436,58 +436,80 @@ pub fn reconcile_in_store(
         }
         Ok(result)
     };
-    let store = open()?;
-    let mut verified = reopen(&store)?;
-    let hits = verified.nodes.len();
-    let mut payloads = HlodReadBudget::new(policy.limits.source_payload_bytes.get());
-    let publication = if verified.missed.is_empty() {
-        None
-    } else {
-        let missed = std::mem::take(&mut verified.missed);
-        verified.retained = None;
-        let mut batch = store.prepare_batch(source, request, missed)?;
-        while batch.pending() != 0 {
-            batch.advance(
-                policy.limits.jobs_per_window.get(),
-                select,
-                &current,
-                |parent| {
-                    NodePacket::build(
-                        pages,
-                        &resolver,
-                        parent,
-                        request,
-                        source.recipe,
-                        select,
-                        NodePacketGrant {
-                            shard_reads: &mut payloads,
-                            max_rows: read.max_rows,
-                        },
-                    )
-                },
-            )?;
-        }
-        let prepared = batch.finish()?;
+    let attempt = || {
+        let store = open()?;
+        let mut verified = reopen(&store)?;
+        let hits = verified.nodes.len();
+        let mut payloads = HlodReadBudget::new(policy.limits.source_payload_bytes.get());
+        let publication = if verified.missed.is_empty() {
+            None
+        } else {
+            let missed = std::mem::take(&mut verified.missed);
+            verified.retained = None;
+            let mut batch = store.prepare_batch(source, request, missed)?;
+            while batch.pending() != 0 {
+                batch.advance(
+                    policy.limits.jobs_per_window.get(),
+                    select,
+                    &current,
+                    |parent| {
+                        NodePacket::build(
+                            pages,
+                            &resolver,
+                            parent,
+                            request,
+                            source.recipe,
+                            select,
+                            NodePacketGrant {
+                                shard_reads: &mut payloads,
+                                max_rows: read.max_rows,
+                            },
+                        )
+                    },
+                )?;
+            }
+            let prepared = batch.finish()?;
+            require_current(&current)?;
+            let committed = prepared
+                .publish_guarded(request, PublicationGuard::new(&current, &verify_source))?;
+            let readback = open()?;
+            verified = reopen(&readback)?;
+            if !verified.missed.is_empty() {
+                if readback.catalog_digest() != committed.stats.catalog_digest() {
+                    return Err(io(
+                        "forest packet readback",
+                        std::io::Error::new(
+                            ErrorKind::WouldBlock,
+                            "publication was superseded before packet readback",
+                        ),
+                    ));
+                }
+                return Err(invalid("current forest packet missing after publication"));
+            }
+            Some(committed.stats)
+        };
         require_current(&current)?;
-        if !before_publish() {
-            return Err(invalid("forest packet source changed before publication"));
-        }
-        let committed = prepared.publish_if_current(request, &current)?;
-        verified = reopen(&open()?)?;
-        if !verified.missed.is_empty() {
-            return Err(invalid("current forest packet missing after publication"));
-        }
-        Some(committed.stats)
+        Ok(ForestPacketReport {
+            request,
+            nodes: verified.nodes,
+            hits,
+            placement_payload_bytes: payloads.used_bytes(),
+            publication,
+            retained: verified.retained,
+        })
     };
-    require_current(&current)?;
-    Ok(ForestPacketReport {
-        request,
-        nodes: verified.nodes,
-        hits,
-        placement_payload_bytes: payloads.used_bytes(),
-        publication,
-        retained: verified.retained,
-    })
+    // Concurrent Game, Editor, and offline cooks may share a store. Reopen
+    // and recheck dependencies after a changed predecessor or readback.
+    let mut retries = 3;
+    loop {
+        match attempt() {
+            Err(error) if retries > 0 && error.is_publication_conflict() => {
+                require_current(&current)?;
+                retries -= 1;
+            }
+            result => return result,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -599,18 +621,16 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn forest_reconcile_retains_only_the_authored_verified_packet() {
+    fn packed_forest_fixture(root: &Path) -> (Vfs, PlacementPages, ForestPacketPolicy) {
         const SPACE: &str = "courtyard";
         const BANDS: &str = "settings/forest-distance-bands.json";
-        let root = tempfile::tempdir().unwrap();
         let mut record = policy_record();
         record["world"] = "portal-lab".into();
         record["space"] = SPACE.into();
         record["bases"] = serde_json::json!(["sculpture"]);
         record["startup_parents"] = serde_json::json!([[-1, 0], [0, 0]]);
         record["main_view"] = serde_json::json!({ "parent": [-1, 0], "distance_bands": BANDS });
-        let stage = root.path().join("loose");
+        let stage = root.join("loose");
         let file = |key: &str| {
             let path = stage.join(key);
             fs::create_dir_all(path.parent().unwrap())?;
@@ -662,12 +682,19 @@ mod tests {
         }"#,
             )
             .unwrap();
-        let packed = root.path().join("packed");
+        let packed = root.join("packed");
         mundus_vfs::publish(&Vfs::new(vec![Mount::loose(&stage).unwrap()]), &packed).unwrap();
         let vfs = Vfs::new(vec![Mount::packed(&packed).unwrap()]);
         let world = WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap();
         let pages = PlacementPages::read(&vfs, Arc::new(world), SPACE).unwrap();
         let policy = ForestPacketPolicy::read_optional(&vfs).unwrap().unwrap();
+        (vfs, pages, policy)
+    }
+
+    #[test]
+    fn forest_reconcile_retains_only_the_authored_verified_packet() {
+        let root = tempfile::tempdir().unwrap();
+        let (vfs, pages, policy) = packed_forest_fixture(root.path());
         let main = policy.read_main_view(&vfs).unwrap().unwrap();
         assert_eq!(main.parent.xz(), [-1, 0]);
         assert_eq!(
@@ -753,5 +780,82 @@ mod tests {
         .unwrap();
         assert_eq!(stats.nodes, warm.nodes);
         assert!(stats.retained.is_none());
+    }
+
+    #[test]
+    fn forest_reconcile_recovers_when_a_competing_source_wins_readback() {
+        let root = tempfile::tempdir().unwrap();
+        let (vfs, pages, policy) = packed_forest_fixture(root.path());
+        let mut competing_recipe: serde_json::Value =
+            serde_json::from_slice(&vfs.read(POLICY_KEY).unwrap()).unwrap();
+        competing_recipe["mesh_lod"] = serde_json::json!(0);
+        let competing =
+            ForestPacketPolicy::from_bytes(&competing_recipe.to_string().into_bytes()).unwrap();
+        assert_eq!(
+            [
+                &policy.target.world,
+                &policy.target.space,
+                &policy.target.profile
+            ],
+            [
+                &competing.target.world,
+                &competing.target.space,
+                &competing.target.profile
+            ]
+        );
+        assert_ne!(policy.target.recipe, competing.target.recipe);
+        let output = root.path().join("derived");
+        let request = |sequence| HlodRequest {
+            source_generation: 1,
+            sequence,
+        };
+        let opens = std::cell::Cell::new(0);
+        let open = || {
+            if opens.replace(opens.get() + 1) == 1 {
+                // Run a full independent publication after our successful CAS
+                // and before selecting the active catalogue for readback.
+                let winner = reconcile(
+                    &pages,
+                    &competing,
+                    competing.startup_parents(),
+                    &output,
+                    request(2),
+                    || true,
+                    || true,
+                )?;
+                assert!(winner.publication.is_some());
+            }
+            HlodProductService::open_node_packets(
+                &output,
+                policy.target().clone(),
+                policy.publication_grant(),
+            )
+        };
+        let parent = policy.startup_parents()[0];
+        let receipt = reconcile_in_store(
+            &pages,
+            &policy,
+            &[parent],
+            request(1),
+            Some(parent),
+            || true,
+            || true,
+            open,
+        )
+        .expect("the original source can recover after its readback was superseded");
+        assert_eq!(receipt.request, request(1));
+        assert_eq!(receipt.retained.unwrap().slab.packet().parent(), parent);
+        let control = reconcile(
+            &pages,
+            &competing,
+            &competing.startup_parents()[1..],
+            &output,
+            request(3),
+            || true,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(control.hits, 1);
+        assert!(control.publication.is_none());
     }
 }

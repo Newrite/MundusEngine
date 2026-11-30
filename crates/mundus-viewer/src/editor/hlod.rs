@@ -8,12 +8,12 @@ use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, IoTaskPool, Task, block_on, poll_once};
 use mundus_cook::hlod::forest_packets::ForestPacketPolicy;
 use mundus_cook::hlod::{self, HlodCookReceipt, HlodCookRecipe, PreparedHlodCook};
-use mundus_vfs::Vfs;
+use mundus_vfs::{PublicationGuard, Vfs};
 use mundus_world::hlod::HlodRequest;
 #[cfg(test)]
 use mundus_world::hlod::service::HlodPublished;
 use mundus_world::hlod::service::{HlodProductTarget, HlodPublicationGrant};
-use mundus_world::{PlacementPages, ResolvedPlacements, WorldEditor};
+use mundus_world::{PlacementPages, ResolvedPlacements, WorldEditor, WorldError};
 
 mod forest;
 mod source;
@@ -21,9 +21,36 @@ mod source;
 mod tests;
 
 enum Worker {
-    Source(Task<Result<AcceptedSource, String>>),
-    Cook(Task<Result<PreparedHlodCook, String>>),
-    Publish(Task<Result<HlodCookReceipt, String>>),
+    Source(Task<Result<AcceptedSource, RebuildError>>),
+    Cook(Task<Result<PreparedHlodCook, RebuildError>>),
+    Publish(Task<Result<HlodCookReceipt, RebuildError>>),
+}
+
+enum RebuildError {
+    Conflict,
+    Unavailable(String),
+}
+
+impl From<WorldError> for RebuildError {
+    fn from(error: WorldError) -> Self {
+        if error.is_publication_conflict() {
+            Self::Conflict
+        } else {
+            Self::Unavailable(error.to_string())
+        }
+    }
+}
+
+impl From<String> for RebuildError {
+    fn from(error: String) -> Self {
+        Self::Unavailable(error)
+    }
+}
+
+impl From<&str> for RebuildError {
+    fn from(error: &str) -> Self {
+        Self::Unavailable(error.into())
+    }
 }
 
 enum Completed {
@@ -39,7 +66,7 @@ struct AcceptedSource {
 }
 
 impl Worker {
-    fn poll(&mut self) -> Option<Result<Completed, String>> {
+    fn poll(&mut self) -> Option<Result<Completed, RebuildError>> {
         match self {
             Self::Source(task) => {
                 block_on(poll_once(task)).map(|result| result.map(Completed::Source))
@@ -388,7 +415,12 @@ impl Rebuild {
                         self.accept_publication(issued, receipt);
                     }
                     Ok(Completed::Cook(_) | Completed::Publish(_)) => {}
-                    Err(error) => {
+                    Err(RebuildError::Conflict) => {
+                        self.issued = false;
+                        self.source_issued = false;
+                        self.status = "HLOD store changed during publication. Reopening".into();
+                    }
+                    Err(RebuildError::Unavailable(error)) => {
                         self.status = format!("HLOD cache update unavailable: {error}");
                     }
                 }
@@ -415,16 +447,13 @@ impl Rebuild {
         self.worker = Some((
             request,
             Worker::Cook(AsyncComputeTaskPool::get().spawn(async move {
-                let store = recipe
-                    .open_store_if_current(&output, || {
-                        sequence.load(Ordering::Acquire) == request.sequence
-                    })
-                    .map_err(|error| error.to_string())?;
+                let store = recipe.open_store_if_current(&output, || {
+                    sequence.load(Ordering::Acquire) == request.sequence
+                })?;
                 if sequence.load(Ordering::Acquire) != request.sequence {
                     return Err("editor HLOD source request was withdrawn".into());
                 }
-                hlod::prepare_pages(&pages, &recipe, &store, request, None)
-                    .map_err(|error| error.to_string())
+                hlod::prepare_pages(&pages, &recipe, &store, request, None).map_err(Into::into)
             })),
         ));
     }
@@ -479,13 +508,17 @@ impl Rebuild {
         self.worker = Some((
             request,
             Worker::Publish(IoTaskPool::get().spawn(async move {
-                if proof.as_ref().is_some_and(|proof| !proof.current()) {
+                let current = || sequence.load(Ordering::Acquire) == request.sequence;
+                let verify_source = || proof.as_ref().is_none_or(|proof| proof.current());
+                if !verify_source() {
                     return Err("editor input changed before HLOD publication".into());
                 }
-                work.publish_if_current(request, None, || {
-                    sequence.load(Ordering::Acquire) == request.sequence
-                })
-                .map_err(|error| error.to_string())
+                work.publish_guarded(
+                    request,
+                    None,
+                    PublicationGuard::new(&current, &verify_source),
+                )
+                .map_err(Into::into)
             })),
         ));
     }

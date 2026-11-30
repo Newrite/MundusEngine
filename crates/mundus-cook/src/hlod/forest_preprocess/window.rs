@@ -98,12 +98,12 @@ impl ForestPreprocess<'_> {
                 // Publish the authenticated pose packet without reading its
                 // canonical placement payload or resolving donors a second time.
                 require_current(verify_source)?;
-                let write = store.publish_if_current(
+                let write = store.publish_guarded(
                     source,
                     slabs[&node].packet(),
                     request,
                     lod,
-                    current,
+                    PublicationGuard::new(current, verify_source),
                 )?;
                 writes.push(write.stats);
                 let slab = open_lower()?
@@ -471,15 +471,13 @@ impl ForestPreprocess<'_> {
                 .max((bytes.len() as u64).saturating_add(grant.metadata_bytes));
             let write = Instant::now();
             require_current(verify_source)?;
-            let stats = self
-                .open(grant, current)?
-                .publish_prepared_visual_if_current(
-                    source,
-                    request,
-                    input.fingerprint(),
-                    &bytes,
-                    current,
-                )?;
+            let stats = self.open(grant, current)?.publish_prepared_visual(
+                source,
+                request,
+                input.fingerprint(),
+                &bytes,
+                PublicationGuard::new(current, verify_source),
+            )?;
             self.stats.writes += write.elapsed();
             self.note_write(&stats);
             (Backing::Private, ResourceFingerprint::from_bytes(&bytes))

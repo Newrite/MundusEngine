@@ -3,6 +3,8 @@
 [hlod.rs](../hlod.rs) stages derived products and accepts completed work only
 for the current effective placement source. It shares product identities,
 storage, and runtime admission with the packed world path.
+Workers recheck the authored file proof at the private catalogue commit.
+A competing publication makes the live request reopen the store and retry.
 
 - [source.rs](source.rs) verifies the cooked baseline and tracks the editor's
   current net pose overrides.

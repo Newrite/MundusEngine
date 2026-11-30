@@ -97,6 +97,17 @@ pub enum WorldError {
     Invalid(String),
 }
 
+impl WorldError {
+    /// The writer must reopen the store and derive from its current predecessor.
+    pub fn is_publication_conflict(&self) -> bool {
+        match self {
+            Self::Io { source, .. } => source.kind() == io::ErrorKind::WouldBlock,
+            Self::Resource { source, .. } => source.is_publication_conflict(),
+            _ => false,
+        }
+    }
+}
+
 fn invalid(message: impl Into<String>) -> WorldError {
     WorldError::Invalid(message.into())
 }

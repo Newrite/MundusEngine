@@ -694,19 +694,31 @@ impl MeshStream {
             return cancellations;
         };
         let lead_job = &self.jobs[&lead];
-        let Stage::Uploading {
-            mesh,
-            state: UploadState::Waiting,
-            ..
-        } = &lead_job.stage
-        else {
-            return cancellations;
+        let deferred = |job: &Job| {
+            let Stage::Uploading {
+                mesh,
+                state: UploadState::Waiting,
+                ..
+            } = &job.stage
+            else {
+                return false;
+            };
+            let status = status_of(mesh.id());
+            matches!(status, Some(ManagedMeshUploadStatus::Deferred { .. }))
+                && !self.should_cancel_managed_upload(job, status)
         };
-        let id = mesh.id();
-        let status = status_of(id);
-        if !matches!(status, Some(ManagedMeshUploadStatus::Deferred { .. }))
-            || self.should_cancel_managed_upload(lead_job, status)
-        {
+        let blocked = match &lead_job.stage {
+            Stage::Uploading { .. } => deferred(lead_job),
+            // Younger completions can fill the window while the lead is still
+            // reading. A decoded lead then needs space before it can reach
+            // the allocator and receive its own admission result.
+            Stage::Decoded(Ok(_), _) => {
+                !self.can_stage_mesh(lead_job.admission_priority)
+                    && self.jobs.values().any(deferred)
+            }
+            _ => false,
+        };
+        if !blocked {
             return cancellations;
         }
         // The order is small and owned so we can tag or cancel individual jobs
@@ -1146,5 +1158,112 @@ mod tests {
         stream.poll(&mut meshes, &mut skins).unwrap();
         assert!(stream.active(lead.slot).is_some());
         assert!(stream.backing_recovery.is_none());
+    }
+
+    #[test]
+    fn uma_deferral_recovers_the_oldest_decoded_mesh_when_uploads_are_full() {
+        let mut stream = super::super::tests::stream();
+        let mut meshes = Assets::default();
+        let mut skins = Assets::default();
+        let (_, account) =
+            crate::memory::install(&mut App::new(), crate::memory::Settings::default());
+        let host_before = account.host_headroom(0, false);
+        stream.memory = Some(account.clone());
+        let lead = Tier { slot: 0, level: 2 };
+        let template = stream.index.meshes[0].clone();
+        let demand = stream.demand[&0];
+        let mut uploads = Vec::new();
+        for slot in 0..=MAX_STAGE_JOBS {
+            let tier = Tier { slot, ..lead };
+            let stage = if tier == lead {
+                Stage::Decoded(
+                    Ok(DecodedMesh {
+                        mesh: Mesh::from(Cuboid::default()),
+                        skin: None,
+                        paired_indices: None,
+                        compact_source: None,
+                    }),
+                    0,
+                )
+            } else {
+                Arc::make_mut(&mut stream.index)
+                    .meshes
+                    .push(template.clone());
+                stream.demand.insert(slot, demand);
+                let mesh = meshes.add(Mesh::from(Cuboid::default()));
+                uploads.push((tier, mesh.id()));
+                Stage::Uploading {
+                    mesh,
+                    skin: None,
+                    state: UploadState::Waiting,
+                }
+            };
+            let bytes = stream.mesh_range(tier).bytes;
+            let generation = slot as u64 + 1;
+            stream.jobs.insert(
+                tier,
+                Job {
+                    allocation: Reservation {
+                        tier,
+                        generation,
+                        origin: shadow::Owner::Visible,
+                        owner: shadow::Owner::Visible,
+                        bytes,
+                        authored_bytes_current: true,
+                    },
+                    admission_priority: ManagedMeshPriority::Coverage,
+                    wanted: tier.level,
+                    stale: false,
+                    discard_for_backing: false,
+                    host_retained_bytes: 0,
+                    stage,
+                },
+            );
+            stream
+                .memory_leases
+                .insert(generation, account.reserve_staged(bytes, 16, 0).unwrap());
+        }
+        let (allocated, allocated_id) = uploads.pop().unwrap();
+        let deferred = ManagedMeshUploadStatus::Deferred {
+            additional_buffer_bytes: 4096,
+        };
+        let status_of = |id| {
+            if id == allocated_id {
+                Some(ManagedMeshUploadStatus::Allocated)
+            } else if uploads.iter().any(|&(_, pending)| id == pending) {
+                Some(deferred)
+            } else {
+                None
+            }
+        };
+
+        stream.poll(&mut meshes, &mut skins).unwrap();
+        assert!(matches!(stream.jobs[&lead].stage, Stage::Decoded(Ok(_), _)));
+        assert!(!stream.can_stage_mesh(ManagedMeshPriority::Coverage));
+        assert_eq!(
+            stream.recover_shared_backing(status_of),
+            uploads.iter().map(|&(_, id)| id).collect::<Vec<_>>(),
+            "deferred younger uploads must release the slots and staging charge",
+        );
+        assert_eq!(stream.backing_recovery, Some(lead));
+        assert!(!stream.jobs[&allocated].discard_for_backing);
+        assert_eq!(
+            account.host_headroom(0, false),
+            host_before - 16 * (MAX_STAGE_JOBS as u64 + 1)
+        );
+
+        for (tier, _) in uploads {
+            stream.set_upload_state(tier, UploadState::Unallocated(UploadDiscard::Canceled));
+        }
+        stream.poll(&mut meshes, &mut skins).unwrap();
+        assert_eq!(account.host_headroom(0, false), host_before - 32);
+        assert!(stream.jobs.contains_key(&allocated));
+        stream.poll(&mut meshes, &mut skins).unwrap();
+        assert!(matches!(stream.jobs[&lead].stage, Stage::Uploading { .. }));
+        stream.set_upload_state(lead, UploadState::Ready);
+        stream.poll(&mut meshes, &mut skins).unwrap();
+        assert!(stream.active(lead.slot).is_some());
+        assert!(stream.backing_recovery.is_none());
+        assert!(stream.can_start_mesh(ManagedMeshPriority::Coverage));
     }
 }

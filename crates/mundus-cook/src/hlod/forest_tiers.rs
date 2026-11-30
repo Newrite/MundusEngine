@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
-use mundus_vfs::{DeltaPublishStats, Vfs};
+use mundus_vfs::{DeltaPublishStats, PublicationGuard, Vfs};
 use mundus_world::hlod::donors::geometry::GroupPlacementBases;
 use mundus_world::hlod::forest_geometry::{
     FAR_FOREST_LEVELS, FOREST_SOURCE_LOD, ForestGeometry, far_forest_level,
@@ -473,7 +473,7 @@ impl<'source> ForestTierWork<'source> {
     pub fn publish(
         mut self,
         open_store: impl Fn() -> Result<NodePacketStore, WorldError>,
-        verify_source: impl FnOnce() -> bool,
+        verify_source: impl Fn() -> bool,
         current: impl Fn() -> bool,
     ) -> Result<ForestTierReport, WorldError> {
         if self.cancelled
@@ -489,12 +489,12 @@ impl<'source> ForestTierWork<'source> {
         let publication = if self.missing.is_empty() {
             None
         } else {
-            Some(open_store()?.publish_tiers_if_current(
+            Some(open_store()?.publish_tiers(
                 self.source,
                 self.missing.iter().map(|node| &self.plans[node]),
                 self.request,
                 grant,
-                &current,
+                PublicationGuard::new(&current, &verify_source),
             )?)
         };
         let current_store = open_store()?;

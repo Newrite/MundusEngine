@@ -11,7 +11,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use glam::DVec3;
-use mundus_vfs::{ResourceFingerprint, Vfs};
+use mundus_vfs::{PublicationGuard, ResourceFingerprint, Vfs};
 use mundus_world::WorldError;
 use mundus_world::hlod::HlodNode;
 use mundus_world::hlod::forest_canopy::{
@@ -272,7 +272,7 @@ pub(in crate::hlod) fn publish_fits<'a>(
             if !verify_source() {
                 return Err(invalid("canopy source changed before publication"));
             }
-            store.publish_canopies_if_current(
+            store.publish_canopies(
                 source,
                 report.request,
                 geometry,
@@ -281,7 +281,7 @@ pub(in crate::hlod) fn publish_fits<'a>(
                     .iter()
                     .map(|(plan, fit)| (*plan, fit.as_ref())),
                 grant,
-                current,
+                PublicationGuard::new(current, verify_source),
             )
         })?;
         offset += write.processed;

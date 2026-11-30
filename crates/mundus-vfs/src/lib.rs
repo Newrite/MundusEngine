@@ -3,10 +3,11 @@ mod catalog;
 mod publish;
 
 pub use publish::{
-    DeltaPublication, DeltaPublishStats, PrivatePackScrub, PublishStats, publish, publish_delta,
-    publish_delta_growth_if_current, publish_delta_if_current, repair_private_delta,
-    repair_private_delta_growth_if_current, repair_private_delta_if_current,
-    scrub_private_pack_if_current,
+    DeltaPublication, DeltaPublishStats, PrivatePackScrub, PublicationGuard, PublishStats, publish,
+    publish_delta, publish_delta_growth_if_current, publish_delta_guarded,
+    publish_delta_if_current, repair_private_delta, repair_private_delta_growth_guarded,
+    repair_private_delta_growth_if_current, repair_private_delta_guarded,
+    repair_private_delta_if_current, scrub_private_pack_if_current,
 };
 
 use catalog::{Catalog, Entry};

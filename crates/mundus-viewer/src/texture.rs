@@ -702,6 +702,7 @@ pub struct TextureStream {
     uploads: BTreeMap<usize, Job<Upload>>,
     white_placeholder_tainted: bool,
     pressure_scan: PressureScan,
+    minimum_coverage_claim: Option<usize>,
     read_ahead: bool,
     budgets: Budgets,
     memory: Option<crate::memory::Account>,
@@ -768,6 +769,7 @@ impl TextureStream {
             uploads: default(),
             white_placeholder_tainted: false,
             pressure_scan: default(),
+            minimum_coverage_claim: None,
             read_ahead,
             budgets,
             memory: None,
@@ -1371,6 +1373,12 @@ impl TextureStream {
     }
 
     fn record_demand_changes(&mut self, changes: Vec<(usize, Option<u32>)>) {
+        // Reclamation in this update must use the current main-view demand.
+        if let Some(slot) = self.minimum_coverage_claim
+            && self.demands.get(&slot).is_none_or(|d| d.main.is_none())
+        {
+            self.clear_minimum_coverage_claim();
+        }
         if !changes.is_empty() {
             self.pressure_scan.rescan();
         }
@@ -1505,6 +1513,9 @@ impl TextureStream {
             self.park_or_retire(old, Retire::Superseded, true);
         } else {
             self.lod_texture_revision += u64::from(self.lod_texture_sources.contains_key(&slot));
+        }
+        if self.minimum_coverage_claim == Some(slot) {
+            self.clear_minimum_coverage_claim();
         }
         self.bindings.dirty.insert(slot);
         self.pressure_scan.rescan();
@@ -2046,9 +2057,7 @@ impl TextureStream {
     fn schedule_in(&mut self, phase: StreamingPhase) {
         #[cfg(feature = "tracy")]
         let _zone = info_span!("streaming.update.texture.schedule").entered();
-        if let Some(account) = &self.memory {
-            account.set_staged_coverage_need(None);
-        }
+        self.clear_minimum_coverage_claim();
         let mut speculative = !self.reads.is_empty() || !self.uploads.is_empty();
         let read_window = self.read_window();
         if self.reads.len() >= read_window
@@ -2365,8 +2374,11 @@ impl TextureStream {
         let Some(lease) =
             account.reserve_coverage_staged(minimum.payload, staged.host_peak, staged.upload)
         else {
+            self.minimum_coverage_claim = Some(slot);
             return false;
         };
+        // A successful coverage grant consumes this account's broker claim.
+        self.minimum_coverage_claim = None;
         self.start_read(
             slot,
             demand.requested().expect("active primary demand"),
@@ -2375,6 +2387,15 @@ impl TextureStream {
             None,
         );
         true
+    }
+
+    fn clear_minimum_coverage_claim(&mut self) {
+        if self.minimum_coverage_claim.take().is_some() {
+            self.memory
+                .as_ref()
+                .expect("managed coverage")
+                .set_staged_coverage_need(None);
+        }
     }
 
     fn start_read(

@@ -102,6 +102,7 @@ impl Startup {
                 mounts: &[],
             }),
             None,
+            || true,
         )
     }
 
@@ -113,7 +114,9 @@ impl Startup {
         donor_room: Option<(&str, &str)>,
         forest: Option<ForestStartupInputs<'_>>,
         timeline: Option<&Timeline>,
+        current: impl Fn() -> bool,
     ) -> Result<Self, Box<dyn Error>> {
+        crate::startup::require_current(&current)?;
         let required = [
             donor_room.map(|room| ("compact HLOD", room)),
             forest
@@ -172,6 +175,7 @@ impl Startup {
                 &namespace,
                 authored,
                 budget.world_bytes.get(),
+                &current,
             )
             .unwrap_or_else(|error| (vfs, ForestGeometryState::Unavailable(error.to_string())));
             let (world, space) = policy.scope();
@@ -185,6 +189,7 @@ impl Startup {
         } else {
             (vfs, None)
         };
+        crate::startup::require_current(&current)?;
         if let Some(timeline) = timeline {
             timeline.enter(Stage::PlacementPreparation);
         }
@@ -196,7 +201,9 @@ impl Startup {
             |world, vfs| {
                 selected_rooms(world, vfs, Some(budget), &required).map_err(|e| e.to_string())
             },
+            &current,
         )?;
+        crate::startup::require_current(&current)?;
         Ok(Self {
             vfs,
             world: cut.world().clone(),
@@ -242,6 +249,7 @@ fn prepare_forest_geometry(
     namespace: &Path,
     authored: &[&Path],
     world_bytes: u64,
+    current: impl Fn() -> bool,
 ) -> Result<(Arc<Vfs>, ForestGeometryState), Box<dyn Error>> {
     if !source.matches_authored_mounts(mounts) {
         return Err("forest geometry repair requires the exact authored startup mounts".into());
@@ -291,13 +299,9 @@ fn prepare_forest_geometry(
     let output =
         mundus_cook::hlod::dedicated_output(&world_cache.join(profile), authored.iter().copied())?;
     let started = Instant::now();
-    let repair = mundus_cook::mesh::forest_lods::reconcile(
-        mounts,
-        recipe_key,
-        &output,
-        record_bytes,
-        || true,
-    )?;
+    let repair = crate::startup::retry_cache_publication(|| {
+        mundus_cook::mesh::forest_lods::reconcile(mounts, recipe_key, &output, record_bytes, &current)
+    })?;
     if policy
         .open_geometry(repair.vfs.clone(), world)?
         .is_none_or(|geometry| geometry.fingerprint() != repair.manifest)
@@ -521,6 +525,7 @@ mod tests {
                     mounts,
                 }),
                 None,
+                || true,
             )
             .unwrap()
         };
@@ -620,6 +625,7 @@ mod tests {
                 mounts: &mounts,
             }),
             None,
+            || true,
         )
         .unwrap();
         assert!(!blocked.forest_geometry_ready());

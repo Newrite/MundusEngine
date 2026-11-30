@@ -259,6 +259,17 @@ pub fn reconcile(
     let mount =
         Mount::packed_if_current(output, &current).map_err(|error| io_error(&marker, error))?;
     let private = Vfs::new(vec![mount.clone()]);
+    if private
+        .resource_fingerprint(&marker, 0)
+        .map_err(|error| io_error(&marker, error))?
+        .fingerprint
+        != expected
+    {
+        return Err(io_error(
+            &marker,
+            io::Error::new(io::ErrorKind::WouldBlock, "forest geometry repair superseded before verification"),
+        ));
+    }
     private_mesh_keys(&private, &manifest.assets, &namespace, &marker)?;
     let vfs = with_private(&source, mount, &manifest.world, &manifest.profile, &marker)?;
     let geometry = open(&vfs)?

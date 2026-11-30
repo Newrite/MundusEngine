@@ -47,15 +47,18 @@ impl Startup {
         recipe: HlodCookRecipe,
         output: &Path,
         policy: CompactDonorCache,
+        current: impl Fn() -> bool,
     ) -> Result<Self, Box<dyn Error>> {
         let start = Instant::now();
         let target = recipe.target()?;
-        let (_, authority) = cut
+        let (pages, authority) = cut
             .room(&target.space)
             .ok_or("missing sealed compact HLOD room")?;
+        let donor = CachedDonor::start(pages, recipe, output, policy, &current)
+            .map_err(|error| error.to_string());
+        crate::startup::require_current(&current)?;
         Ok(Self {
-            donor: CachedDonor::start(cut, recipe, output, policy)
-                .map_err(|error| error.to_string()),
+            donor,
             target,
             source_epoch: blake3::Hash::from_bytes(authority),
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
@@ -164,6 +167,7 @@ mod tests {
                 recipe,
                 placements.products.as_deref().unwrap(),
                 policy,
+                || true,
             )
             .unwrap();
             (cut, donor)
@@ -204,22 +208,21 @@ impl CachedDonor {
     /// Reconcile once before the game starts streaming. The startup generation
     /// owns immutable authoring mounts and a private writable derived pack.
     fn start(
-        cut: &StartupPlacementCut,
+        pages: &Arc<PlacementPages>,
         recipe: HlodCookRecipe,
         output: &Path,
         policy: CompactDonorCache,
+        current: impl Fn() -> bool,
     ) -> Result<(Self, DonorStartupReceipt), Box<dyn Error>> {
-        let store = recipe.open_store(output)?;
-        let target = store.target();
-        let (pages, _) = cut
-            .room(&target.space)
-            .ok_or("missing selected HLOD room")?;
         let request = HlodRequest {
             source_generation: 1,
             sequence: 1,
         };
-        let prepared = hlod::prepare_pages(pages, &recipe, &store, request, None)?;
-        let receipt = prepared.publish(request, None)?;
+        let (store, receipt) = crate::startup::retry_cache_publication(|| {
+            let store = recipe.open_store_if_current(output, &current)?;
+            let prepared = hlod::prepare_pages(pages, &recipe, &store, request, None)?;
+            Ok((store, prepared.publish_if_current(request, None, &current)?))
+        })?;
         let published = receipt.publication;
         let startup = DonorStartupReceipt {
             built: published.built,
@@ -236,7 +239,7 @@ impl CachedDonor {
             .find(|product| product.cell == policy.group)
             .ok_or("compact HLOD policy group has no reconciled product")?;
         let key = store.product_key(product.cell);
-        let derived = Vfs::new(vec![Mount::packed(output)?]);
+        let derived = Vfs::new(vec![Mount::packed_if_current(output, current)?]);
         if derived.resource_fingerprint(&key, 0)?.fingerprint != product.fingerprint() {
             return Err("compact HLOD product changed before mounting the committed pack".into());
         }

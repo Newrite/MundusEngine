@@ -9,6 +9,9 @@ Visible coarse coverage gets first use of mesh intake. The CPU and renderer
 queues overlap under shared memory leases, with time allowances for read
 submission and ready handoffs. A worker can prepare multiple small meshes
 between updates.
+When unified memory defers allocation and younger uploads fill the renderer
+window, the owner can drain their unallocated staging so the oldest decoded
+mesh can reach the allocator. Already allocated uploads retain their leases.
 
 Spatial draws can keep an already bound, confirmed tier while their color
 footprints are hidden. Stock casters can step down when their radial footprint

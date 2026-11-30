@@ -175,17 +175,47 @@ fn destination(path: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
+/// Separate worker cancellation from the source proof at physical publication.
+#[derive(Clone, Copy)]
+pub struct PublicationGuard<'a> {
+    current: &'a dyn Fn() -> bool,
+    verify_source: &'a dyn Fn() -> bool,
+}
+
+impl<'a> PublicationGuard<'a> {
+    /// `current` is a cheap, sticky cancellation check. `verify_source` is
+    /// evaluated only at the catalogue commit boundary, under both locks.
+    pub fn new(current: &'a dyn Fn() -> bool, verify_source: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            current,
+            verify_source,
+        }
+    }
+
+    pub fn request_only(current: &'a dyn Fn() -> bool) -> Self {
+        Self::new(current, &|| true)
+    }
+
+    pub fn is_current(self) -> bool {
+        (self.current)()
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Current<'a> {
     Unconditional,
     Request(&'a dyn Fn() -> bool),
+    Guarded(PublicationGuard<'a>),
 }
 
 impl Current<'_> {
     pub(super) fn check(self) -> io::Result<()> {
-        if let Self::Request(current) = self
-            && !current()
-        {
+        let current = match self {
+            Self::Unconditional => true,
+            Self::Request(current) => current(),
+            Self::Guarded(guard) => guard.is_current(),
+        };
+        if !current {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "pack source request was withdrawn",
@@ -194,17 +224,30 @@ impl Current<'_> {
         Ok(())
     }
 
+    fn check_commit(self) -> io::Result<()> {
+        self.check()?;
+        if let Self::Guarded(guard) = self
+            && !(guard.verify_source)()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "pack source proof expired before publication",
+            ));
+        }
+        self.check()
+    }
+
     fn lock(self, file: &File) -> io::Result<()> {
         match self {
             Self::Unconditional => file.lock(),
-            Self::Request(_) => self.wait_for_lock(|| file.try_lock()),
+            _ => self.wait_for_lock(|| file.try_lock()),
         }
     }
 
     pub(super) fn lock_shared(self, file: &File) -> io::Result<()> {
         match self {
             Self::Unconditional => file.lock_shared(),
-            Self::Request(_) => self.wait_for_lock(|| file.try_lock_shared()),
+            _ => self.wait_for_lock(|| file.try_lock_shared()),
         }
     }
 
@@ -257,7 +300,7 @@ fn replace_catalog(output: &Path, temp: NamedTempFile, current: Current<'_>) -> 
     current.lock(&gate)?;
     sync_dir(output)?;
     let active = output.join(catalog::ACTIVE);
-    current.check()?;
+    current.check_commit()?;
     temp.persist(&active).map_err(|e| {
         io::Error::new(
             e.error.kind(),
@@ -365,6 +408,14 @@ pub struct DeltaPublishStats {
     pub entries: PublishStats,
     pub removed_entries: usize,
     pub catalog_bytes: u64,
+    catalog_digest: Option<Digest>,
+}
+
+impl DeltaPublishStats {
+    /// Exact catalogue committed by this transaction, or observed by a no-op.
+    pub fn catalog_digest(&self) -> Option<[u8; 32]> {
+        self.catalog_digest
+    }
 }
 
 fn entry_fingerprint(entry: &Entry) -> ResourceFingerprint {
@@ -434,12 +485,26 @@ pub fn publish_delta_if_current(
     delta: DeltaPublication<'_>,
     current: impl Fn() -> bool,
 ) -> io::Result<DeltaPublishStats> {
+    publish_delta_guarded(
+        staged,
+        output,
+        delta,
+        PublicationGuard::request_only(&current),
+    )
+}
+
+pub fn publish_delta_guarded(
+    staged: &Vfs,
+    output: &Path,
+    delta: DeltaPublication<'_>,
+    guard: PublicationGuard<'_>,
+) -> io::Result<DeltaPublishStats> {
     write_delta(
         staged,
         output,
         delta,
         Publication::Strict,
-        Current::Request(&current),
+        Current::Guarded(guard),
         CatalogCharge::Complete,
     )
 }
@@ -489,12 +554,26 @@ pub fn repair_private_delta_if_current(
     delta: DeltaPublication<'_>,
     current: impl Fn() -> bool,
 ) -> io::Result<DeltaPublishStats> {
+    repair_private_delta_guarded(
+        staged,
+        output,
+        delta,
+        PublicationGuard::request_only(&current),
+    )
+}
+
+pub fn repair_private_delta_guarded(
+    staged: &Vfs,
+    output: &Path,
+    delta: DeltaPublication<'_>,
+    guard: PublicationGuard<'_>,
+) -> io::Result<DeltaPublishStats> {
     write_delta(
         staged,
         output,
         delta,
         Publication::PrivateRepair,
-        Current::Request(&current),
+        Current::Guarded(guard),
         CatalogCharge::Complete,
     )
 }
@@ -509,12 +588,28 @@ pub fn repair_private_delta_growth_if_current(
     expected_catalog: Option<[u8; 32]>,
     current: impl Fn() -> bool,
 ) -> io::Result<DeltaPublishStats> {
+    repair_private_delta_growth_guarded(
+        staged,
+        output,
+        delta,
+        expected_catalog,
+        PublicationGuard::request_only(&current),
+    )
+}
+
+pub fn repair_private_delta_growth_guarded(
+    staged: &Vfs,
+    output: &Path,
+    delta: DeltaPublication<'_>,
+    expected_catalog: Option<[u8; 32]>,
+    guard: PublicationGuard<'_>,
+) -> io::Result<DeltaPublishStats> {
     write_delta(
         staged,
         output,
         delta,
         Publication::PrivateSnapshot(expected_catalog),
-        Current::Request(&current),
+        Current::Guarded(guard),
         CatalogCharge::Growth,
     )
 }
@@ -660,8 +755,9 @@ fn write_delta(
     }
     let (output, _lock, previous) = open_for_publish(staged, output, current)?;
     current.check()?;
+    let previous_digest = previous.as_ref().map(|(_, digest)| *digest);
     if let Publication::PrivateSnapshot(expected) = mode
-        && previous.as_ref().map(|(_, digest)| *digest) != expected
+        && previous_digest != expected
     {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -685,6 +781,7 @@ fn write_delta(
     if keys.is_empty() {
         current.check()?;
         stats.entries.reused_entries = next.len();
+        stats.catalog_digest = previous_digest;
         return Ok(stats);
     }
     for &key in delta.removed {
@@ -753,10 +850,11 @@ fn write_delta(
         file: temp.as_file(),
         remaining: budget,
     };
-    catalog::write(&next, &mut writer)?;
+    let digest = catalog::write(&next, &mut writer)?;
     stats.catalog_bytes = budget - writer.remaining;
     current.check()?;
     replace_catalog(&output, temp, current)?;
+    stats.catalog_digest = Some(digest);
     Ok(stats)
 }
 

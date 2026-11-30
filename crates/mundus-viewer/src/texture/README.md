@@ -16,6 +16,9 @@ and fences the upload staging charge. Main-view materials
 without base color get first use of available slots, followed by missing
 material channels and mip refinements. Completed first tails can still bind
 after a requested mip change while the slot remains demanded.
+A denied first tail keeps a shared coverage claim while its slot still needs
+main-view coverage. The texture owner withdraws that claim before reclaiming
+retained tails when the slot loses its main-view role.
 
 Initial coverage and portals use exact projection. After startup, placement
 samples request a coarser mip around the eye where it avoids a packed read

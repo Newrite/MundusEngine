@@ -3,7 +3,7 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use mundus_vfs::DeltaPublication;
+use mundus_vfs::{DeltaPublication, PublicationGuard};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
@@ -18,7 +18,7 @@ use crate::hlod::node_packet::tier::{
 };
 
 use super::super::{
-    DeltaPredecessor, ProductWriter, ensure_stage, publish_staged_delta, retained_body, stage_file,
+    DeltaGuard, ProductWriter, ensure_stage, publish_staged_delta, retained_body, stage_file,
 };
 use super::{
     Body, DeltaPublishStats, HlodLevel, HlodNode, HlodProductTarget, HlodRequest, NodeManifest,
@@ -102,13 +102,13 @@ impl NodePacketStore {
     /// Publish the prepared dependency inventory after each referenced product
     /// has been completed. The optional visual catalogue travels in the same
     /// immutable index as its inventory.
-    pub fn publish_forest_preparation_if_current(
+    pub fn publish_forest_preparation(
         &self,
         source: NodePacketSource<'_>,
         request: HlodRequest,
         inventory: &[u8],
         visual_catalogue: Option<&[u8]>,
-        current: impl Fn() -> bool,
+        guard: PublicationGuard<'_>,
     ) -> Result<DeltaPublishStats, WorldError> {
         let mut batch = self.prepare_batch(source, request, [])?;
         let key = self.forest_preparation_key()?;
@@ -125,18 +125,18 @@ impl NodePacketStore {
                 .map_err(|error| resource_io(&key, error))?;
             batch.prepared.changed.push(key);
         }
-        Ok(batch.finish()?.publish_if_current(request, current)?.stats)
+        Ok(batch.finish()?.publish_guarded(request, guard)?.stats)
     }
 
     /// Publish content-addressed visual bodies prepared for the current
     /// forest store. The sealed inventory is written separately and last.
-    pub fn publish_prepared_visual_if_current(
+    pub fn publish_prepared_visual(
         &self,
         source: NodePacketSource<'_>,
         request: HlodRequest,
         product: [u8; 32],
         bytes: &[u8],
-        current: impl Fn() -> bool,
+        guard: PublicationGuard<'_>,
     ) -> Result<DeltaPublishStats, WorldError> {
         let key = product_key(product);
         if retained_body(&self.derived, &key, Body::of(bytes))? {
@@ -147,19 +147,19 @@ impl NodePacketStore {
         file.write_all(bytes)
             .map_err(|error| resource_io(&key, error))?;
         batch.prepared.changed.push(key);
-        Ok(batch.finish()?.publish_if_current(request, current)?.stats)
+        Ok(batch.finish()?.publish_guarded(request, guard)?.stats)
     }
 
     /// Publish standalone coverage after the cooker finishes the region or
     /// world. The v2 fit receipts and position bodies remain immutable inputs.
-    pub fn publish_canopy_catalogue_if_current(
+    pub fn publish_canopy_catalogue(
         &self,
         source: NodePacketSource<'_>,
         request: HlodRequest,
         regions: Vec<ForestCanopyRegionBuild>,
         replace: Option<HlodNode>,
         max_bytes: u64,
-        current: impl Fn() -> bool,
+        guard: PublicationGuard<'_>,
     ) -> Result<PublishedCanopyCatalogue, WorldError> {
         let before = Instant::now();
         let recipe = self
@@ -200,7 +200,7 @@ impl NodePacketStore {
         file.write_all(&bytes)
             .map_err(|error| resource_io(&key, error))?;
         batch.prepared.changed.push(key);
-        let stats = batch.finish()?.publish_if_current(request, current)?.stats;
+        let stats = batch.finish()?.publish_guarded(request, guard)?.stats;
         Ok(PublishedCanopyCatalogue {
             construction,
             serialization,
@@ -211,7 +211,7 @@ impl NodePacketStore {
 
     /// Commit the largest grant-admitted prefix against current ordinary tiers.
     /// Every existing body outside this prefix keeps its immutable shard address.
-    pub fn publish_canopies_if_current<'p>(
+    pub fn publish_canopies<'p>(
         &self,
         source: NodePacketSource<'_>,
         request: HlodRequest,
@@ -219,9 +219,9 @@ impl NodePacketStore {
         recipe: ResourceFingerprint,
         outcomes: impl IntoIterator<Item = (&'p NodeTierPlan, Option<&'p ForestCanopyBuild>)>,
         grant: NodeTierGrant,
-        current: impl Fn() -> bool,
+        publication: PublicationGuard<'_>,
     ) -> Result<PublishedCanopies, WorldError> {
-        if !current() || self.canopy_recipe(source, geometry)? != Some(recipe) {
+        if !publication.is_current() || self.canopy_recipe(source, geometry)? != Some(recipe) {
             return Err(invalid("canopy publication requires its current recipe"));
         }
         let mut batch = self.prepare_batch(source, request, [])?;
@@ -236,7 +236,7 @@ impl NodePacketStore {
             })?
             .len() as u64;
         for (plan, canopy) in outcomes {
-            if !current()
+            if !publication.is_current()
                 || plan.request() != request
                 || !staged.insert(plan.node())
                 || !self.has_current_canopy_tier(source, plan, grant)?
@@ -324,7 +324,7 @@ impl NodePacketStore {
             processed += 1;
         }
         let before = Instant::now();
-        let stats = batch.finish()?.publish_if_current(request, current)?.stats;
+        let stats = batch.finish()?.publish_guarded(request, publication)?.stats;
         writing += before.elapsed();
         Ok(PublishedCanopies {
             processed,
@@ -344,6 +344,23 @@ impl NodePacketStore {
         grant: NodeTierGrant,
         current: impl Fn() -> bool,
     ) -> Result<DeltaPublishStats, WorldError> {
+        self.publish_tiers(
+            source,
+            plans,
+            request,
+            grant,
+            PublicationGuard::request_only(&current),
+        )
+    }
+
+    pub fn publish_tiers<'p>(
+        &self,
+        source: NodePacketSource<'_>,
+        plans: impl IntoIterator<Item = &'p NodeTierPlan>,
+        request: HlodRequest,
+        grant: NodeTierGrant,
+        publication: PublicationGuard<'_>,
+    ) -> Result<DeltaPublishStats, WorldError> {
         let mut batch = self.prepare_batch(source, request, [])?;
         let mut staged = BTreeSet::new();
         let mut slabs = BTreeMap::new();
@@ -351,9 +368,9 @@ impl NodePacketStore {
             if !staged.insert(plan.node()) {
                 return Err(invalid("duplicate node in HLOD tier publication"));
             }
-            batch.stage_tier(plan, grant, &mut slabs, &current)?;
+            batch.stage_tier(plan, grant, &mut slabs, &|| publication.is_current())?;
         }
-        Ok(batch.finish()?.publish_if_current(request, current)?.stats)
+        Ok(batch.finish()?.publish_guarded(request, publication)?.stats)
     }
 
     pub fn prepare_batch<'a>(
@@ -674,7 +691,15 @@ impl PreparedNodePacketBatch {
         request: HlodRequest,
         current: impl Fn() -> bool,
     ) -> Result<PublishedNodePacketBatch, WorldError> {
-        if request != self.request || !current() {
+        self.publish_guarded(request, PublicationGuard::request_only(&current))
+    }
+
+    pub fn publish_guarded(
+        self,
+        request: HlodRequest,
+        guard: PublicationGuard<'_>,
+    ) -> Result<PublishedNodePacketBatch, WorldError> {
+        if request != self.request || !guard.is_current() {
             return Err(invalid("HLOD node publication request changed"));
         }
         let changed: Vec<_> = self.changed.iter().map(String::as_str).collect();
@@ -690,10 +715,9 @@ impl PreparedNodePacketBatch {
                 aliases: &[],
                 max_written_bytes: self.write_bytes,
             },
-            Some(&current),
             // The current catalog can contain an entire offline regional cook.
             // Per-window writes pay for new bodies and catalog growth.
-            DeltaPredecessor::PrivateCatalog(self.catalog_digest),
+            DeltaGuard::PrivateCatalog(self.catalog_digest, guard),
         )?;
         Ok(PublishedNodePacketBatch {
             request,

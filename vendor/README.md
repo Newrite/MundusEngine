@@ -74,6 +74,8 @@ Light visibility defers exact covered C3 page members. The render extraction han
 
 A regional draw receipt tracks physical submission separately from authority to suppress stock casters. Rejection revokes that authority for its projection and fences delayed completion by frame sequence and live allocation identity.
 
+Sparse shadow fragment samples preserve active regional coverage and classify its position-only pipeline as fragment-free. The same regional draw can keep its stock deferral through the sampled frame.
+
 Directional forest preparation waits for current view bindings and finishes
 before mesh queueing. Placing its exclusive system inside the queue would
 delay stock shadow admission behind other mesh queues even when forest

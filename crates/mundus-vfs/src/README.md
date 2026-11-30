@@ -23,4 +23,6 @@ A shard concatenates raw resource bodies and is named `<blake3-hex>.raw`. Resour
 
 Private generated stores can validate each referenced shard against its physical digest under the publisher lock. The scrub atomically drops the damaged shards' entries so the producer can regenerate them. It leaves healthy entries and prior shard paths in place. Publications derived from an earlier private catalogue can require its exact digest in addition to the logical marker.
 
+Guarded delta publication checks a cheap request predicate during lock waits and validates the source proof under both locks immediately before replacing the catalogue. The delta receipt carries the committed catalogue digest for readback checks.
+
 The raw layout supports checked subresource reads and incremental snapshots with stable offsets for retained entries. [Synthetic I/O probes](../examples/README.md)

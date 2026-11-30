@@ -4254,10 +4254,13 @@ fn view_shadow_pass<const IS_LATE: bool>(
             } else {
                 None
             };
-            let classes = invalid
+            let mut classes = invalid
                 .is_none()
                 .then(|| super::shadow_fragments::classes(world, shadow_phase))
                 .flatten();
+            if let (Some(regional), Some(classes)) = (queued_regional, classes.as_mut()) {
+                regional.certify_fragment_class(classes);
+            }
             let query = (probe.begin)(
                 world,
                 &view,

@@ -79,6 +79,76 @@ mod tests {
         coverage.record(child, StartupCanopy::Submitted);
         assert_eq!(coverage.counts(), (1, 0));
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_inactive_view_reclaims_a_completed_canopy_upload_body() {
+        use std::num::NonZeroU64;
+
+        let mut app = App::new();
+        let (texture, _) = crate::memory::install(
+            &mut app,
+            crate::memory::Settings {
+                host_limit_bytes: NonZeroU64::new(144),
+                ..Default::default()
+            },
+        );
+        let account = app
+            .world()
+            .resource::<Memory>()
+            .account(Consumer::Shadow, BackingKind::Dedicated);
+        let pool = bevy::tasks::TaskPoolBuilder::new().num_threads(1).build();
+        let read_account = account.clone();
+        let read = pool.spawn(async move {
+            let mut lease = read_account.reserve_staged(0, 144, 0).unwrap();
+            let (_, upload) = lease.confirm_upload_with_optional_host(48, 0, 48);
+            Ok(Arc::new(
+                RegionalCanopyMesh::new(
+                    [1; 32],
+                    Arc::new([0; 48]),
+                    3,
+                    3,
+                    1.,
+                    [0., 90.],
+                    Arc::new(upload.unwrap()),
+                )
+                .unwrap(),
+            ))
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !read.is_finished() {
+            assert!(Instant::now() < deadline, "canopy read did not finish");
+            std::thread::yield_now();
+        }
+        let now = Instant::now();
+        let mut state = RegionalCanopies::new(account.clone(), now);
+        state.entries.insert(
+            0,
+            Entry {
+                body: Body::Reading(read),
+                used: 0,
+                receipt: Arc::default(),
+                lead: CanopyLead::new(now),
+                stock: StockRoster::default(),
+            },
+        );
+        state.reads.push(0);
+
+        texture.set_staged_coverage_need(Some((5, 120)));
+        assert_eq!(account.host_reclaim_pressure(), 24);
+        assert!(texture.reserve_coverage_staged(5, 120, 0).is_none());
+        state.reclaim_idle_bodies(now);
+        assert!(texture.reserve_coverage_staged(5, 120, 0).is_some());
+        assert_eq!(account.host_reclaim_pressure(), 0);
+        assert!(state.reads.is_empty());
+        assert!(matches!(
+            state.entries[&0].body,
+            Body::Ready {
+                upload_reclaimed: true,
+                ..
+            }
+        ));
+    }
 }
 
 #[derive(Resource)]
@@ -109,6 +179,50 @@ pub(crate) struct RegionalCanopies {
     planned_products: Vec<usize>,
     clock: u64,
     last_trace: Instant,
+}
+
+impl RegionalCanopies {
+    fn new(account: Account, now: Instant) -> Self {
+        Self {
+            account,
+            catalogue_task: None,
+            catalogue_started: None,
+            catalogue: None,
+            requested_source: None,
+            requested_catalogue_revision: None,
+            catalogue_after: now,
+            room: None,
+            source_revision: None,
+            tainted: BTreeSet::new(),
+            entries: HashMap::new(),
+            candidates: Candidates::default(),
+            reads: Vec::new(),
+            read_candidates: Vec::new(),
+            offers: Vec::new(),
+            applied_view: None,
+            startup_required: false,
+            startup_ready: None,
+            startup_progress: None,
+            startup_stock: BTreeSet::new(),
+            applied: BTreeSet::new(),
+            stock_coverage: StockCoverage::default(),
+            planned_view: None,
+            planned_products: Vec::new(),
+            clock: 0,
+            last_trace: now,
+        }
+    }
+
+    fn reclaim_idle_bodies(&mut self, now: Instant) {
+        // A completed read owns its optional upload body until the result is
+        // polled. The host broker can request those bytes even without a view.
+        poll_body_reads(&mut self.reads, &mut self.entries, now);
+        reclaim_upload_bodies(
+            &self.account,
+            &mut self.entries,
+            self.clock.wrapping_add(1),
+        );
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -566,34 +680,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         .world()
         .resource::<Memory>()
         .account(Consumer::Shadow, BackingKind::Dedicated);
-    app.insert_resource(RegionalCanopies {
-        account: account.clone(),
-        catalogue_task: None,
-        catalogue_started: None,
-        catalogue: None,
-        requested_source: None,
-        requested_catalogue_revision: None,
-        catalogue_after: now,
-        room: None,
-        source_revision: None,
-        tainted: BTreeSet::new(),
-        entries: HashMap::new(),
-        candidates: Candidates::default(),
-        reads: Vec::new(),
-        read_candidates: Vec::new(),
-        offers: Vec::new(),
-        applied_view: None,
-        startup_required: false,
-        startup_ready: None,
-        startup_progress: None,
-        startup_stock: BTreeSet::new(),
-        applied: BTreeSet::new(),
-        stock_coverage: StockCoverage::default(),
-        planned_view: None,
-        planned_products: Vec::new(),
-        clock: 0,
-        last_trace: now,
-    });
+    app.insert_resource(RegionalCanopies::new(account.clone(), now));
     crate::geometry::install_authored_mesh_tracking(app);
     app.init_resource::<DirectionalRegionalCasters>();
     install_regional_canopy_handoff(app);
@@ -851,21 +938,20 @@ fn select(
         });
     let Some((room, stock, view, input)) = selection else {
         state.room = None;
-        reclaim_upload_bodies(
-            &state.account,
-            &mut state.entries,
-            state.clock.wrapping_add(1),
-        );
+        state.reclaim_idle_bodies(now);
         return;
     };
     let Ok(room_pose) = transforms.get(room) else {
+        state.reclaim_idle_bodies(now);
         return;
     };
     if room_pose.affine() != bevy::math::Affine3A::IDENTITY {
         state.startup_ready = Some((room, view.pass.eye));
+        state.reclaim_idle_bodies(now);
         return;
     }
     let Ok(fits) = cascades.get(view.pass.sun) else {
+        state.reclaim_idle_bodies(now);
         return;
     };
     if fits.is_shared(view.pass.eye, 3)
@@ -875,9 +961,11 @@ fn select(
         })
     {
         state.startup_ready = Some((room, view.pass.eye));
+        state.reclaim_idle_bodies(now);
         return;
     }
     let Ok(sun) = transforms.get(view.pass.sun) else {
+        state.reclaim_idle_bodies(now);
         return;
     };
     let elevation = f64::from(sun.back().dot(Vec3::Y).clamp(-1., 1.))
@@ -888,6 +976,7 @@ fn select(
         .map(|axis| 2. / (axis.truncate().length() * atlas.size as f32));
     let texel = f64::from(texel[0].min(texel[1]));
     if !texel.is_finite() || !elevation.is_finite() {
+        state.reclaim_idle_bodies(now);
         return;
     }
     let region = recv
@@ -923,10 +1012,12 @@ fn select(
             // still requires its current stock caster pages before presentation.
             state.startup_ready = Some((room, view.pass.eye));
         }
+        state.reclaim_idle_bodies(now);
         return;
     }
     state.update_taints(&sources);
     let Some(catalogue) = &state.catalogue else {
+        state.reclaim_idle_bodies(now);
         return;
     };
     if state.room != Some(room) {
@@ -953,31 +1044,7 @@ fn select(
         },
     );
 
-    state.reads.retain(|index| {
-        let Some(entry) = state.entries.get_mut(index) else {
-            return false;
-        };
-        let Body::Reading(task) = &mut entry.body else {
-            return false;
-        };
-        let Some(result) = block_on(poll_once(task)) else {
-            return true;
-        };
-        entry.body = match result {
-            Ok(mesh) => {
-                entry.lead.advance(CanopyStage::Prepared, now);
-                Body::Ready {
-                    mesh,
-                    upload_reclaimed: false,
-                }
-            }
-            Err(error) => {
-                warn!(%error, "independent forest canopy mesh rejected");
-                Body::Failed
-            }
-        };
-        false
-    });
+    poll_body_reads(&mut state.reads, &mut state.entries, now);
 
     let mut readers = state.reads.len();
     let workers = IoTaskPool::get().thread_num();
@@ -1286,6 +1353,34 @@ fn canopy_read_priority(
                 .then_some((lateral.to_bits(), distance.to_bits()))
         })
         .min()
+}
+
+fn poll_body_reads(reads: &mut Vec<usize>, entries: &mut HashMap<usize, Entry>, now: Instant) {
+    reads.retain(|index| {
+        let Some(entry) = entries.get_mut(index) else {
+            return false;
+        };
+        let Body::Reading(task) = &mut entry.body else {
+            return false;
+        };
+        let Some(result) = block_on(poll_once(task)) else {
+            return true;
+        };
+        entry.body = match result {
+            Ok(mesh) => {
+                entry.lead.advance(CanopyStage::Prepared, now);
+                Body::Ready {
+                    mesh,
+                    upload_reclaimed: false,
+                }
+            }
+            Err(error) => {
+                warn!(%error, "independent forest canopy mesh rejected");
+                Body::Failed
+            }
+        };
+        false
+    });
 }
 
 fn reclaim_upload_bodies(account: &Account, entries: &mut HashMap<usize, Entry>, clock: u64) {

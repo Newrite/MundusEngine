@@ -39,6 +39,7 @@ fn packed_startup_recovers_a_damaged_private_tier_body() {
             mounts: &mounts,
         }),
         None,
+        || true,
     )
     .unwrap();
     let (pages, _) = game.cut.as_ref().unwrap().room(scope.1).unwrap();
@@ -153,6 +154,7 @@ fn seedless_editor_moves_and_restores_current_upper_tiers_in_the_game_store() {
                 mounts: &mounts,
             }),
             None,
+            || true,
         )
         .unwrap()
     };

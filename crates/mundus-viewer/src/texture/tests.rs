@@ -857,6 +857,59 @@ fn managed_standby_rebinds_sufficient_typed_tails_without_new_io_or_memory() {
 }
 
 #[test]
+fn withdrawing_denied_main_coverage_preserves_a_valid_texture_tail() {
+    let (_dir, textures) = scheduler(false, 100, &[0, 0]);
+    let (texture, mesh) = crate::memory::install(
+        &mut App::new(),
+        crate::memory::Settings {
+            fallback_streaming_bytes: NonZeroU64::new(100).unwrap(),
+            ..Default::default()
+        },
+    );
+    let mut textures = textures.with_memory(texture.clone());
+    let mut images = Assets::default();
+    let mut projected = PlacementDemand::default();
+    projected.textures.entry(0).or_default().main = Some(4);
+    textures.apply_placement_demand(&projected, None);
+    confirm_next_texture(&mut textures, &mut images);
+    let initial = textures.confirmed_tail(0).unwrap();
+    assert_eq!(initial.2, 0);
+    let _shared_use = mesh.reserve(16).unwrap();
+
+    projected.textures.entry(1).or_default().main = Some(4);
+    projected.aggregate_revision += 1;
+    textures.apply_placement_demand(&projected, None);
+    textures.schedule();
+    assert!(textures.reads.is_empty() && textures.uploads.is_empty());
+    assert!(texture.pressure() > 0, "the first main tail needs a broker claim");
+
+    projected.textures.remove(&0);
+    projected.textures.insert(
+        1,
+        crate::stream::ViewPixels::test_channels(None, Some(4), None),
+    );
+    projected.aggregate_revision += 1;
+    // This is the normal texture update order, before schedule clears its old claim.
+    textures.apply_placement_demand(&projected, None);
+    assert!(textures.demands[&1].main.is_none());
+    assert!(textures.demands[&1].portal.is_some());
+    textures.evict_unrequested(None, None, None);
+    textures.poll_jobs(&mut images, None).unwrap();
+    textures.promote_reusable();
+    textures.reclaim_memory();
+    assert!(textures.retired.is_empty(), "the denied main tail no longer needs space");
+    assert!(textures.standby.contains(0, 0));
+
+    projected.textures.clear();
+    projected.textures.entry(0).or_default().main = Some(4);
+    projected.aggregate_revision += 1;
+    textures.apply_placement_demand(&projected, None);
+    textures.promote_reusable();
+    assert_eq!(textures.confirmed_tail(0), Some(initial));
+    assert!(textures.reads.is_empty() && textures.uploads.is_empty());
+}
+
+#[test]
 fn standby_reclaim_preserves_the_lease_until_queue_completion() {
     let (_dir, textures) = scheduler(false, 300, &[0, 1]);
     let (texture, mesh) = crate::memory::install(

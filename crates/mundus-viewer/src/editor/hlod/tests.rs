@@ -110,6 +110,138 @@ fn held_pack_lock_keeps_editor_updates_live_and_withdrawn_publish_cancels() {
 }
 
 #[test]
+fn compact_editor_reopens_after_concurrent_manifest_publication() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("derived");
+    let SculptureFixture {
+        raw, pages, recipe, ..
+    } = sculpture_fixture(directory.path());
+    let raw = Vfs::new(vec![Mount::loose(&raw).unwrap()]);
+    let world = WorldEditor::open_index(|key| raw.read(key)).unwrap();
+    let mut editor = Editor::new(world, directory.path().join("edits"));
+    load_courtyard(&mut editor, &raw);
+    let before = recipe.open_store(&output).unwrap();
+    editor.enable_hlod(recipe, output.clone()).unwrap();
+    let request = offer(&mut editor, pages.clone());
+    let rebuild = editor.hlod.as_mut().unwrap();
+    let recipe = rebuild.recipe.as_ref().unwrap();
+    let editor_work = hlod::prepare_pages(&pages, recipe, &before, request, None).unwrap();
+    let competing_work = hlod::prepare_pages(&pages, recipe, &before, request, None).unwrap();
+    let published = competing_work.publish(request, None).unwrap().publication;
+    assert_eq!(published.built, 1);
+    let competing_catalogue = fs::read(output.join("active.idx")).unwrap();
+
+    AsyncComputeTaskPool::get_or_init(TaskPool::default);
+    IoTaskPool::get_or_init(TaskPool::default);
+    // Deliver the editor's fully staged cook after the other writer has won.
+    rebuild.issued = true;
+    rebuild.start_publish(request, editor_work);
+    let mut app = App::new();
+    app.insert_resource(editor)
+        .add_systems(Update, editor::poll_hlod);
+    wait_until(&mut app, |editor| editor.published_hlod().is_some());
+
+    let editor = app.world().resource::<Editor>();
+    let recovered = editor.published_hlod().unwrap();
+    assert_eq!(recovered.index.request(), request);
+    assert_eq!(recovered.reused, 1);
+    assert_eq!(
+        fs::read(output.join("active.idx")).unwrap(),
+        competing_catalogue
+    );
+}
+
+#[test]
+fn compact_editor_refuses_publication_when_source_changes_behind_catalogue_gate() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("derived");
+    let SculptureFixture {
+        raw,
+        cooked,
+        recipe,
+        ..
+    } = sculpture_fixture(directory.path());
+    let loose = Arc::new(Vfs::new(vec![Mount::loose(&raw).unwrap()]));
+    let configure_editor = |recipe| {
+        let world = WorldEditor::open_index(|key| loose.read(key)).unwrap();
+        let mut editor = Editor::new(world, directory.path().join("edits"));
+        editor.enable_hlod(recipe, output.clone()).unwrap();
+        editor
+            .attach_hlod_base(&cooked, &raw, loose.clone())
+            .unwrap();
+        load_courtyard(&mut editor, &loose);
+        editor
+    };
+    fs::create_dir(&output).unwrap();
+    let catalogue_gate = open_lock(&output.join("catalog.lock"));
+    catalogue_gate.lock_shared().unwrap();
+    let publisher_gate = open_lock(&output.join("publish.lock"));
+
+    AsyncComputeTaskPool::get_or_init(TaskPool::default);
+    IoTaskPool::get_or_init(TaskPool::default);
+    let mut app = App::new();
+    app.insert_resource(configure_editor(recipe))
+        .add_systems(Update, editor::poll_hlod);
+    wait_until(&mut app, |editor| {
+        if !matches!(
+            editor.hlod.as_ref().unwrap().worker,
+            Some((_, Worker::Publish(_)))
+        ) {
+            return false;
+        }
+        match publisher_gate.try_lock_shared() {
+            Err(TryLockError::WouldBlock) => true,
+            Ok(()) => {
+                publisher_gate.unlock().unwrap();
+                false
+            }
+            Err(error) => panic!("could not inspect HLOD publisher lock: {error}"),
+        }
+    });
+    let active = output.join("active.idx");
+    assert!(!active.exists());
+    let world_file = raw.join(WORLD_INDEX_KEY);
+    let original = fs::read(&world_file).unwrap();
+    let mut replacement = original.clone();
+    replacement.push(b'\n');
+    fs::write(&world_file, replacement).unwrap();
+    catalogue_gate.unlock().unwrap();
+
+    // Observe the worker directly. Main-thread proof polling cannot rescue a
+    // disk commit when the external write lands between frames.
+    let Some((_, Worker::Publish(task))) = app
+        .world_mut()
+        .resource_mut::<Editor>()
+        .hlod
+        .as_mut()
+        .unwrap()
+        .worker
+        .take()
+    else {
+        panic!("current compact HLOD publication worker disappeared");
+    };
+    let completion = block_on(task);
+    assert!(
+        !active.exists(),
+        "publisher committed after losing its source proof"
+    );
+    assert!(completion.is_err());
+    wait_until(&mut app, |editor| {
+        editor.hlod.as_ref().unwrap().source_invalidated
+    });
+
+    fs::write(&world_file, original).unwrap();
+    let recipes = Vfs::new(vec![
+        Mount::loose(&directory.path().join("recipes")).unwrap(),
+    ]);
+    app.insert_resource(configure_editor(
+        HlodCookRecipe::read(&recipes, "recipe.json").unwrap(),
+    ));
+    wait_until(&mut app, |editor| editor.published_hlod().is_some());
+    assert!(active.is_file());
+}
+
+#[test]
 fn undo_supersedes_source_backed_move_while_placement_catalog_is_locked() {
     const SPACE: &str = "courtyard";
     const ID: &str = "sculpture-west";
@@ -163,13 +295,16 @@ fn undo_supersedes_source_backed_move_while_placement_catalog_is_locked() {
     held.lock_shared().unwrap();
     let publisher_gate = open_lock(&cache.join("publish.lock"));
 
-    assert!(
-        app.world_mut()
-            .resource_mut::<Editor>()
-            .world
-            .set_placement_pose(SPACE, ID, moved)
-            .unwrap()
-    );
+    let set_move = |app: &mut App| {
+        assert!(
+            app.world_mut()
+                .resource_mut::<Editor>()
+                .world
+                .set_placement_pose(SPACE, ID, moved)
+                .unwrap()
+        );
+    };
+    set_move(&mut app);
     let before = app.world().resource::<Updates>().0;
     // The shared catalog gate permits the warm read and prevents atomic
     // replacement. Observing the Move holding the separate publisher lock
@@ -221,6 +356,27 @@ fn undo_supersedes_source_backed_move_while_placement_catalog_is_locked() {
         original
     );
     assert_eq!(editor.published_hlod().unwrap().reused, 1);
+
+    set_move(&mut app);
+    wait_until(&mut app, |editor| {
+        matches!(
+            &editor.hlod.as_ref().unwrap().worker,
+            Some((request, Worker::Source(_))) if request.sequence > moved_request.sequence
+        ) && publisher_locked(&publisher_gate)
+    });
+    let world_file = raw.join(WORLD_INDEX_KEY);
+    let mut replacement = fs::read(&world_file).unwrap();
+    replacement.push(b'\n');
+    fs::write(world_file, replacement).unwrap();
+    held.unlock().unwrap();
+    wait_for_publisher_idle(&publisher_gate);
+    assert!(
+        fs::read(&active).unwrap() == original_catalog,
+        "placement source publisher committed after losing its source proof"
+    );
+    wait_until(&mut app, |editor| {
+        editor.hlod.as_ref().unwrap().source_invalidated
+    });
 }
 
 #[test]
@@ -355,24 +511,27 @@ fn forest_editor_reconcile_round_trip(startup_seeds: bool) {
     let game_catalog = fs::read(&active).unwrap();
 
     let loose = Arc::new(Vfs::new(vec![Mount::loose(&raw).unwrap()]));
-    let world = WorldEditor::open_index(|key| loose.read(key)).unwrap();
-    let mut editor = Editor::new(world, directory.path().join("edits"));
-    assert!(editor.hlod.is_none());
     assert!(
         ForestPacketPolicy::read_editor_optional(&loose, None)
             .unwrap()
             .is_none()
     );
-    let forest = ForestPacketPolicy::read_editor_optional(&loose, Some(&policy_dir))
-        .unwrap()
-        .unwrap();
-    editor
-        .enable_hlod_products(None, Some((forest, derived.clone())), output.clone())
-        .unwrap();
-    editor
-        .attach_hlod_base(&cooked, &raw, loose.clone())
-        .unwrap();
-    load_courtyard(&mut editor, &loose);
+    let configure_editor = || {
+        let world = WorldEditor::open_index(|key| loose.read(key)).unwrap();
+        let mut editor = Editor::new(world, directory.path().join("edits"));
+        let forest = ForestPacketPolicy::read_editor_optional(&loose, Some(&policy_dir))
+            .unwrap()
+            .unwrap();
+        editor
+            .enable_hlod_products(None, Some((forest, derived.clone())), output.clone())
+            .unwrap();
+        editor
+            .attach_hlod_base(&cooked, &raw, loose.clone())
+            .unwrap();
+        load_courtyard(&mut editor, &loose);
+        editor
+    };
+    let editor = configure_editor();
     let mut moved = editor.world.scene(SPACE).unwrap().placements[0].pose;
     moved.translation[0] = 0.25;
     let set_move = |app: &mut App| {
@@ -468,18 +627,21 @@ fn forest_editor_reconcile_round_trip(startup_seeds: bool) {
     let catalog_gate = open_lock(&derived.join("catalog.lock"));
     catalog_gate.lock_shared().unwrap();
     let publisher = open_lock(&derived.join("publish.lock"));
-    set_move(&mut app);
-    wait_until(&mut app, |editor| {
-        assert!(forest_publication(editor).is_none());
-        match publisher.try_lock_shared() {
-            Err(TryLockError::WouldBlock) => true,
-            Ok(()) => {
-                publisher.unlock().unwrap();
-                false
+    let wait_for_publish = |app: &mut App| {
+        wait_until(app, |editor| {
+            assert!(forest_publication(editor).is_none());
+            match publisher.try_lock_shared() {
+                Err(TryLockError::WouldBlock) => true,
+                Ok(()) => {
+                    publisher.unlock().unwrap();
+                    false
+                }
+                Err(error) => panic!("could not inspect forest publisher lock: {error}"),
             }
-            Err(error) => panic!("could not inspect forest publisher lock: {error}"),
-        }
-    });
+        });
+    };
+    set_move(&mut app);
+    wait_for_publish(&mut app);
     let withdrawn = app
         .world()
         .resource::<Editor>()
@@ -499,16 +661,37 @@ fn forest_editor_reconcile_round_trip(startup_seeds: bool) {
     assert_eq!(fs::read(&active).unwrap(), stable_catalog);
     catalog_gate.unlock().unwrap();
 
-    // The same file proof which admits the forest source also withdraws it.
+    // The watched source can change after the forest worker enters disk
+    // publication, even while the main thread is between updates.
+    catalog_gate.lock_shared().unwrap();
+    set_move(&mut app);
+    wait_for_publish(&mut app);
     let scene = raw.join("world/portal-lab/spaces/courtyard.json");
-    let mut contents = fs::read(&scene).unwrap();
-    contents.push(b'\n');
-    fs::write(scene, contents).unwrap();
+    let original_scene = fs::read(&scene).unwrap();
+    let mut replacement = original_scene.clone();
+    replacement.push(b'\n');
+    fs::write(&scene, replacement).unwrap();
+    catalog_gate.unlock().unwrap();
+    wait_for_publisher_idle(&publisher);
+    assert!(
+        fs::read(&active).unwrap() == stable_catalog,
+        "forest publisher committed after losing its source proof"
+    );
     wait_until(&mut app, |editor| {
         editor.hlod.as_ref().unwrap().source_invalidated
     });
     assert!(forest_publication(app.world().resource::<Editor>()).is_none());
-    assert_eq!(fs::read(&active).unwrap(), stable_catalog);
+
+    fs::write(&scene, original_scene).unwrap();
+    app.insert_resource(configure_editor());
+    wait_until(&mut app, |editor| {
+        editor.hlod.as_ref().unwrap().pages.is_some()
+    });
+    set_move(&mut app);
+    wait_until(&mut app, |editor| {
+        forest_publication(editor).is_some_and(|report| report_rows(report) == expected_rows(0, 1))
+    });
+    assert_eq!(control_fingerprints(), original_control);
 }
 
 fn forest_publication(
@@ -559,6 +742,25 @@ fn open_lock(path: &Path) -> File {
         .truncate(false)
         .open(path)
         .unwrap()
+}
+
+fn publisher_locked(gate: &File) -> bool {
+    match gate.try_lock_shared() {
+        Err(TryLockError::WouldBlock) => true,
+        Ok(()) => {
+            gate.unlock().unwrap();
+            false
+        }
+        Err(error) => panic!("could not inspect publisher lock: {error}"),
+    }
+}
+
+fn wait_for_publisher_idle(gate: &File) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while publisher_locked(gate) {
+        assert!(Instant::now() < until, "worker still holds publisher lock");
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 // Use one supported mesh from the real Portal Lab authoring source. The

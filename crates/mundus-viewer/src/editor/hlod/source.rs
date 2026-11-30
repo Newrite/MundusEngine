@@ -10,12 +10,14 @@ use bevy::log::info;
 use mundus_cook::hlod::forest_tiers::ForestTierPolicy;
 use mundus_cook::hlod::{self, EditorSourceGrant};
 use mundus_cook::source_provenance::AuthoringProvenance;
-use mundus_vfs::{Mount, ResourceFingerprint, Vfs};
+use mundus_vfs::{Mount, PublicationGuard, ResourceFingerprint, Vfs};
 use mundus_world::hlod::service::HlodProductTarget;
 use mundus_world::placement_overrides::{self, PlacementOverride};
 use mundus_world::{
     EditorPlacementSource, PackedPlacementSource, ResolvedPlacements, WORLD_INDEX_KEY,
 };
+
+use super::RebuildError;
 
 #[derive(Clone)]
 pub(super) struct Source {
@@ -235,7 +237,7 @@ impl Source {
         output: &Path,
         snapshot: EditorPlacementSource,
         current: impl Fn() -> bool,
-    ) -> Result<(ResolvedPlacements, Arc<Verified>), String> {
+    ) -> Result<(ResolvedPlacements, Arc<Verified>), RebuildError> {
         let verified = match known {
             Some(verified) => verified,
             None => Arc::new(self.verify(target, &snapshot, &current)?),
@@ -259,16 +261,14 @@ impl Source {
             ]),
             None => verified.unmodified.clone(),
         };
-        let pages = verified
-            .baseline
-            .resolve_if_current(
-                &target.space,
-                &overrides,
-                &output.join("editor-placement-source"),
-                self.grant.placement(),
-                &current,
-            )
-            .map_err(|error| error.to_string())?;
+        let verify_source = || verified.current();
+        let pages = verified.baseline.resolve_guarded(
+            &target.space,
+            &overrides,
+            &output.join("editor-placement-source"),
+            self.grant.placement(),
+            PublicationGuard::new(&current, &verify_source),
+        )?;
         if !verified.current() {
             return Err("editor raw source changed during placement resolution".into());
         }

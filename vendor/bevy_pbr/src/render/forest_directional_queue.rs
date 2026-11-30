@@ -82,7 +82,6 @@ fn pin_regional_canopies(main: &mut World, render: &mut World, ready: bool) {
         && !render.contains_resource::<ForestShadowPacket>()
         && !render.contains_resource::<LateDirectionalShadowRefinement>()
         && !render.contains_resource::<crate::ShadowLayerDrawProbe>()
-        && !render.contains_resource::<crate::ShadowFragmentProbe>()
         && render.get_resource::<crate::ShadowMaskBypass>().is_none_or(|b| b.view.is_none())
         && render.get_resource::<ForestDirectionalOrder>()
             .is_none_or(|order| *order == ForestDirectionalOrder::Suffix);
@@ -300,8 +299,6 @@ impl RegionalView {
             || light.cascades.values().any(|maps| maps.get(3)
                 .is_some_and(|map| map.shared_with == Some(eye)))
             || world.contains_resource::<crate::DirectionalDepthHistory>()
-            || world.get_resource::<crate::ShadowFragmentProbe>()
-                .is_some_and(|probe| probe.matches(stamp))
             || world.contains_resource::<LateDirectionalShadowRefinement>()
         {
             unavailable(if prepass.no_motion_frame != Some(stamp.frame) {
@@ -430,6 +427,15 @@ impl RegionalView {
                 pass.draw_indexed(0..resident.index_count, 0, 0..1);
             }
         });
+    }
+
+    pub(crate) fn certify_fragment_class(
+        &self,
+        classes: &mut bevy_render::render_phase::FragmentClasses,
+    ) {
+        // The regional pipeline is position-only and has no fragment stage.
+        // It lives outside the stock phase bins the observer otherwise inspects.
+        classes.certify(self.pipeline.id(), false);
     }
 
     pub(crate) fn completion(&self, view: Entity) -> impl FnOnce() + Send + 'static {

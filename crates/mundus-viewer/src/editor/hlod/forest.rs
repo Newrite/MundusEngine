@@ -19,7 +19,7 @@ use mundus_world::hlod::service::HlodPublicationGrant;
 use mundus_world::hlod::{HlodLevel, HlodNode, HlodRequest};
 use mundus_world::{EditorPlacementSource, PlacementPage, PlacementPageId, PlacementPages};
 
-use super::source::Verified;
+use super::{RebuildError, source::Verified};
 use crate::forest_tier_startup::{CurrentForestTiers, cook::EditorWindows};
 
 #[derive(Clone)]
@@ -33,7 +33,7 @@ struct Cut {
 struct Worker {
     request: HlodRequest,
     cut: Cut,
-    task: Task<Result<Publication, String>>,
+    task: Task<Result<Publication, RebuildError>>,
     upper_root: Option<HlodNode>,
 }
 
@@ -241,7 +241,12 @@ impl Rebuild {
                 }
                 match result {
                     Ok(publication) => self.accept_window(publication, worker.cut.authority),
-                    Err(error) => {
+                    Err(RebuildError::Conflict) => {
+                        self.issued = false;
+                        self.status = "Forest store changed during publication. Reopening".into();
+                        return true;
+                    }
+                    Err(RebuildError::Unavailable(error)) => {
                         self.status = format!("Forest packet update unavailable: {error}");
                         if let Some(root) = worker.upper_root {
                             self.failed_upper.insert(root);
@@ -310,7 +315,7 @@ impl Rebuild {
                         match pages.source().0.resource_len(FOREST_CANOPY_RECIPE_KEY) {
                             Ok(_) => true,
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                            Err(error) => return Err(error.to_string()),
+                            Err(error) => return Err(error.to_string().into()),
                         }
                     } else {
                         false
@@ -328,8 +333,7 @@ impl Rebuild {
                         },
                         &current,
                     )
-                    .and_then(|prepare| prepare.generate_for_editor(request, &current, &verify))
-                    .map_err(|error| error.to_string())?;
+                    .and_then(|prepare| prepare.generate_for_editor(request, &current, &verify))?;
                     let (prepared, report) = result
                         .window
                         .ok_or_else(|| "current forest tier window is unavailable".to_owned())?;
@@ -344,7 +348,7 @@ impl Rebuild {
                         &pages, &policy, &parents, &output, request, current, verify,
                     )
                     .map(Publication::Lower)
-                    .map_err(|error| error.to_string())
+                    .map_err(Into::into)
                 }
             }),
         });

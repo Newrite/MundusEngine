@@ -8,6 +8,9 @@ use crate::editor::RegionalCanopySource;
 
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
 pub(super) enum CatalogueInput<'a> {
     Game(&'a ForestTierStartup, &'a Arc<PlacementPages>),
     Editor(RegionalCanopySource<'a>),
@@ -115,8 +118,10 @@ impl RegionalCanopies {
 
     fn publish_catalogue(&mut self, catalogue: Catalogue) {
         self.stock_coverage.reset_source();
-        // Editor snapshots can differ in just one cell. Retain only bodies
-        // with the same authenticated product identity in the new catalogue.
+        // Editor snapshots can differ in just one cell. A prepared body with
+        // the same authenticated product identity can keep its live allocation.
+        // Pending and failed reads still refer to the prior store's physical
+        // locations, so the replacement must be allowed to read them afresh.
         if let Some(previous) = &self.catalogue {
             let by_product: HashMap<_, _> = catalogue
                 .products
@@ -129,17 +134,14 @@ impl RegionalCanopies {
                 .entries
                 .drain()
                 .filter_map(|(index, entry)| {
+                    if !matches!(entry.body, Body::Ready { .. }) {
+                        return None;
+                    }
                     let identity = previous.products.regions()[index].fingerprint().digest;
                     by_product.get(&identity).map(|&index| (index, entry))
                 })
                 .collect();
-            self.reads = self
-                .entries
-                .iter()
-                .filter_map(|(&index, entry)| {
-                    matches!(entry.body, Body::Reading(_)).then_some(index)
-                })
-                .collect();
+            self.reads.clear();
         }
         info!(
             regions = catalogue.products.regions().len(),

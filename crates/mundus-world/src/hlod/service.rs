@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mundus_vfs::{
-    DeltaPublication, DeltaPublishStats, Mount, ResourceFingerprint, Vfs, publish_delta,
-    publish_delta_if_current, repair_private_delta_growth_if_current,
+    DeltaPublication, DeltaPublishStats, Mount, PublicationGuard, ResourceFingerprint, Vfs,
+    publish_delta, publish_delta_guarded, repair_private_delta_growth_guarded,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::{TempDir, tempdir};
@@ -493,16 +493,29 @@ impl HlodBuild {
         predecessor: Option<&HlodPlacementIndex>,
         current: impl Fn() -> bool,
     ) -> Result<HlodPublished, WorldError> {
-        self.publish_inner(request, predecessor, Some(&current))
+        self.publish_guarded(
+            request,
+            predecessor,
+            PublicationGuard::request_only(&current),
+        )
+    }
+
+    pub fn publish_guarded(
+        self,
+        request: HlodRequest,
+        predecessor: Option<&HlodPlacementIndex>,
+        guard: PublicationGuard<'_>,
+    ) -> Result<HlodPublished, WorldError> {
+        self.publish_inner(request, predecessor, Some(guard))
     }
 
     fn publish_inner(
         self,
         live_request: HlodRequest,
         live_index: Option<&HlodPlacementIndex>,
-        current: Option<&dyn Fn() -> bool>,
+        guard: Option<PublicationGuard<'_>>,
     ) -> Result<HlodPublished, WorldError> {
-        if current.is_some_and(|current| !current()) {
+        if guard.is_some_and(|guard| !guard.is_current()) {
             return Err(invalid("HLOD publication request was withdrawn"));
         }
         if !self.jobs.is_empty() {
@@ -594,8 +607,7 @@ impl HlodBuild {
             stage.as_ref(),
             &service.output,
             delta,
-            current,
-            DeltaPredecessor::Marker,
+            DeltaGuard::Marker(guard),
         )?;
         Ok(HlodPublished {
             index,
@@ -607,17 +619,16 @@ impl HlodBuild {
     }
 }
 
-enum DeltaPredecessor {
-    Marker,
-    PrivateCatalog(Option<[u8; 32]>),
+enum DeltaGuard<'a> {
+    Marker(Option<PublicationGuard<'a>>),
+    PrivateCatalog(Option<[u8; 32]>, PublicationGuard<'a>),
 }
 
 fn publish_staged_delta(
     stage: Option<&TempDir>,
     output: &Path,
     delta: DeltaPublication<'_>,
-    current: Option<&dyn Fn() -> bool>,
-    predecessor: DeltaPredecessor,
+    guard: DeltaGuard<'_>,
 ) -> Result<DeltaPublishStats, WorldError> {
     let marker = delta.marker;
     let staged = match stage {
@@ -626,20 +637,12 @@ fn publish_staged_delta(
         ]),
         None => Vfs::new(vec![]),
     };
-    match (current, predecessor) {
-        (current, DeltaPredecessor::PrivateCatalog(digest)) => {
-            repair_private_delta_growth_if_current(
-                &staged,
-                output,
-                delta,
-                digest,
-                current.unwrap_or(&|| true),
-            )
+    match guard {
+        DeltaGuard::PrivateCatalog(digest, guard) => {
+            repair_private_delta_growth_guarded(&staged, output, delta, digest, guard)
         }
-        (Some(current), DeltaPredecessor::Marker) => {
-            publish_delta_if_current(&staged, output, delta, current)
-        }
-        (None, DeltaPredecessor::Marker) => publish_delta(&staged, output, delta),
+        DeltaGuard::Marker(Some(guard)) => publish_delta_guarded(&staged, output, delta, guard),
+        DeltaGuard::Marker(None) => publish_delta(&staged, output, delta),
     }
     .map_err(|error| resource_io(marker, error))
 }
