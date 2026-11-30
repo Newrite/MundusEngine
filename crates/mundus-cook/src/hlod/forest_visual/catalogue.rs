@@ -38,7 +38,7 @@ pub struct VisualForestCatalogue {
     regions: Vec<VisualForestRegion>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VisualForestRegion {
     width: u32,

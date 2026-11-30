@@ -140,6 +140,79 @@ impl Inventory {
         self.no_visual.sort_unstable();
     }
 
+    pub(super) fn append(&mut self, mut other: Self) {
+        self.slabs.append(&mut other.slabs);
+        self.tiers.append(&mut other.tiers);
+        self.split.append(&mut other.split);
+        self.visual.append(&mut other.visual);
+        self.no_visual.append(&mut other.no_visual);
+        self.canopies.append(&mut other.canopies);
+    }
+
+    pub(super) fn retain_nodes(&mut self, retain: impl Fn(HlodNode) -> bool) {
+        let keep = |address: Address| retain(address.node().expect("locally generated address"));
+        self.slabs.retain(|entry| keep(entry.address));
+        self.tiers.retain(|entry| keep(entry.address));
+        self.split.retain(|&address| keep(address));
+        self.visual.retain(|entry| keep(entry.address));
+        self.no_visual.retain(|&address| keep(address));
+        self.canopies.retain(|&(address, _)| keep(address));
+    }
+
+    /// Compare the receipts from authenticated windows with exactly the
+    /// catalogue that will serve as the predecessor of the seal.
+    pub(super) fn superseded_windows(
+        &self,
+        private: &NodePacketReader,
+        canopies: &BTreeMap<HlodNode, ForestCanopyRegionBuild>,
+        current: &impl Fn() -> bool,
+    ) -> Result<BTreeSet<HlodNode>, WorldError> {
+        let mut windows = BTreeSet::new();
+        let mut changed = |mut node: HlodNode| {
+            while let Some(parent) = node.parent() {
+                if self.split.binary_search(&Address::from(parent)).is_ok() {
+                    break;
+                }
+                node = parent;
+            }
+            windows.insert(node);
+        };
+        for entry in &self.slabs {
+            require_current(current)?;
+            let node = entry.address.node()?;
+            if entry.backing == Backing::Private
+                && !private.checked_prepared_slab_is_present(node, &entry.receipt)?
+            {
+                changed(node);
+            }
+        }
+        for entry in &self.tiers {
+            require_current(current)?;
+            let node = entry.address.node()?;
+            if entry.backing == Backing::Private
+                && !private.checked_prepared_tier_is_present(node, &entry.receipt)?
+            {
+                changed(node);
+            }
+        }
+        let vfs = private.prepared_product_snapshot();
+        for record in &self.visual {
+            require_current(current)?;
+            if record.backing == Backing::Private
+                && !current_body(vfs, &product_key(record.product), record.body)?
+            {
+                changed(record.address.node()?);
+            }
+        }
+        for (&node, canopy) in canopies {
+            require_current(current)?;
+            if !current_body(vfs, &canopy.mesh().key, canopy.mesh().body)? {
+                changed(node);
+            }
+        }
+        Ok(windows)
+    }
+
     fn covers(&self, roots: &BTreeSet<HlodNode>) -> Result<bool, WorldError> {
         let split = nodes(self.split.iter().copied())?;
         let tiers = nodes(self.tiers.iter().map(|value| value.address))?;
@@ -169,6 +242,22 @@ impl Inventory {
     }
 }
 
+fn current_body(vfs: &Vfs, key: &str, expected: NodeTierPayload) -> Result<bool, WorldError> {
+    let actual = match vfs.resource_fingerprint(key, 0) {
+        Ok(read) => read.fingerprint,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(io(key, error)),
+    };
+    if actual != ResourceFingerprint::from(expected) {
+        return Ok(false);
+    }
+    let len = vfs.resource_len(key).map_err(|error| io(key, error))?;
+    if len != expected.len {
+        return Err(invalid(format!("prepared forest body {key} is truncated")));
+    }
+    Ok(true)
+}
+
 fn nodes(addresses: impl IntoIterator<Item = Address>) -> Result<BTreeSet<HlodNode>, WorldError> {
     let mut nodes = BTreeSet::new();
     for address in addresses {
@@ -184,6 +273,7 @@ impl ForestPreprocess<'_> {
         &self,
         inventory: Inventory,
         sealed_in: Backing,
+        private: Arc<NodePacketReader>,
         current: &impl Fn() -> bool,
     ) -> Result<Option<PreparedForest>, WorldError> {
         if !inventory.covers(&self.roots)? {
@@ -197,7 +287,6 @@ impl ForestPreprocess<'_> {
             recipe: self.lower.node_packet_recipe(),
         };
         let grant = self.canopy_grant();
-        let private = Arc::new(self.open(grant, current)?.into_reader());
         let mounted = Arc::new(NodePacketReader::new(
             assets.clone(),
             self.lower.target().clone(),

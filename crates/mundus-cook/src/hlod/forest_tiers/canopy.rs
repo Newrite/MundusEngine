@@ -263,12 +263,17 @@ pub(in crate::hlod) fn publish_fits<'a>(
     let grant = policy.node_tier_grant();
     let geometry = &report.geometry;
     let mut writes = Vec::new();
+    let mut outcomes = Vec::with_capacity(fits.len());
+    let mut readback = None;
     let mut offset = 0;
     while offset < fits.len() {
         // A canonical writer may publish while these bytes are staged. Keep
         // each fit and reauthenticate it against the new predecessor on retry.
         let write = retry_publication(current, || {
-            let store = open_store()?;
+            let store = match readback.take() {
+                Some(store) => store,
+                None => open_store()?,
+            };
             if !verify_source() {
                 return Err(invalid("canopy source changed before publication"));
             }
@@ -276,6 +281,7 @@ pub(in crate::hlod) fn publish_fits<'a>(
                 source,
                 report.request,
                 geometry,
+                &report.reader,
                 recipe.fingerprint,
                 fits[offset..]
                     .iter()
@@ -284,21 +290,35 @@ pub(in crate::hlod) fn publish_fits<'a>(
                 PublicationGuard::new(current, verify_source),
             )
         })?;
-        offset += write.processed;
-        writes.push(write);
-    }
-    let store = open_store()?;
-    let outcomes = fits
-        .iter()
-        .map(|(plan, _)| {
+        let end = offset + write.processed;
+        let store = open_store()?;
+        for (plan, _) in &fits[offset..end] {
             if !current() {
                 return Err(invalid("canopy request changed during readback"));
             }
-            store
-                .prepared_canopy_outcome(source, plan, geometry, grant)?
-                .ok_or_else(|| invalid("canopy outcome missing from its published snapshot"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+            let outcome = store.prepared_canopy_outcome(source, plan, geometry, grant)?;
+            let Some(outcome) = outcome else {
+                if store.catalog_digest() != write.stats.catalog_digest() {
+                    return Err(io(
+                        &format!("forest canopy {:?}", plan.node()),
+                        std::io::Error::new(
+                            ErrorKind::WouldBlock,
+                            "canopy outcome superseded before publication readback",
+                        ),
+                    ));
+                }
+                return Err(invalid(
+                    "canopy outcome missing from its published snapshot",
+                ));
+            };
+            outcomes.push(outcome);
+        }
+        // A later prefix can change the catalogue digest. Check each committed
+        // prefix against its own generation and reuse that store for staging.
+        readback = Some(store);
+        offset = end;
+        writes.push(write);
+    }
     Ok((outcomes, writes))
 }
 
@@ -371,6 +391,147 @@ mod publication_tests {
             Err(predecessor_changed())
         });
         assert!(matches!(result, Err(WorldError::Invalid(_))));
+    }
+
+    #[test]
+    fn a_competing_source_superseding_canopy_readback_is_retryable() {
+        canopy_publication_race(1);
+    }
+
+    #[test]
+    fn a_competing_source_superseding_the_canopy_prerequisite_is_retryable() {
+        canopy_publication_race(0);
+    }
+
+    fn canopy_publication_race(interpose_at: usize) {
+        use mundus_world::hlod::donors::DonorResolver;
+        use mundus_world::hlod::service::HlodProductService;
+        use mundus_world::hlod::{HlodLevel, HlodRequest};
+
+        use crate::hlod::forest_preprocess::{ForestPreprocess, ForestPreprocessOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second, lower, tiers) =
+            super::super::tests::packed_portal_forest_sources(dir.path());
+        let output = dir.path().join("shared");
+        let node = HlodNode::new(HlodLevel::Cell256, [-1, 0]).unwrap();
+        let request = |source_generation| HlodRequest {
+            source_generation,
+            sequence: 1,
+        };
+        let prep = |pages, request| {
+            ForestPreprocess::validate(
+                pages,
+                &lower,
+                &tiers,
+                &output,
+                ForestPreprocessOptions {
+                    canopy: false,
+                    visual: false,
+                    host_budget_bytes: 0,
+                    selected: Some(node),
+                },
+                &|| true,
+            )?
+            .generate(request, &|| true)
+        };
+        let recipe = ForestCanopyRecipe::read_optional(first.source().0)
+            .unwrap()
+            .unwrap();
+        let resolver_a = DonorResolver::new(first.source().0, first.source().1);
+        let resolver_b = DonorResolver::new(second.source().0, second.source().1);
+        let source_a = NodePacketSource {
+            pages: &first,
+            resolver: &resolver_a,
+            recipe: lower.node_packet_recipe(),
+        };
+        let source_b = NodePacketSource {
+            pages: &second,
+            resolver: &resolver_b,
+            recipe: lower.node_packet_recipe(),
+        };
+        let grant = tiers.node_tier_grant();
+        let open = || {
+            HlodProductService::open_node_packets(
+                &output,
+                lower.target().clone(),
+                recipe.publication_grant(tiers.publication_grant(lower.publication_grant())),
+            )
+        };
+        let (_, a) = prep(&first, request(1)).unwrap().window.unwrap();
+        let opens = Cell::new(0);
+        let race = || {
+            if opens.replace(opens.get() + 1) == interpose_at {
+                let captured = open()?;
+                let outcome = captured.prepared_canopy_outcome(
+                    source_a,
+                    &a.plans[&node],
+                    &a.geometry,
+                    grant,
+                )?;
+                if interpose_at == 1 {
+                    assert!(matches!(outcome, Some(ForestCanopyOutcome::Declined)));
+                } else {
+                    assert!(outcome.is_none());
+                    assert!(captured.has_current_canopy_tier(source_a, &a.plans[&node], grant)?);
+                }
+                let (_, b) = prep(&second, request(2))?.window.unwrap();
+                assert_ne!(a.plans[&node].slabs(), b.plans[&node].slabs());
+                let written = open()?.publish_canopies(
+                    source_b,
+                    b.request,
+                    &b.geometry,
+                    &b.reader,
+                    recipe.fingerprint,
+                    [(&b.plans[&node], None)],
+                    grant,
+                    PublicationGuard::new(&|| true, &|| true),
+                )?;
+                assert_ne!(written.stats.catalog_digest(), captured.catalog_digest());
+                let current = open()?;
+                assert!(
+                    current
+                        .prepared_canopy_outcome(source_a, &a.plans[&node], &a.geometry, grant)?
+                        .is_none()
+                );
+                assert!(matches!(
+                    current.prepared_canopy_outcome(
+                        source_b,
+                        &b.plans[&node],
+                        &b.geometry,
+                        grant
+                    )?,
+                    Some(ForestCanopyOutcome::Declined)
+                ));
+            }
+            open()
+        };
+        let result = publish_fits(
+            &tiers,
+            source_a,
+            &a,
+            &recipe,
+            &[(&a.plans[&node], None)],
+            race,
+            &|| true,
+            &|| true,
+        );
+        assert!(
+            matches!(result, Err(WorldError::Io { source, .. }) if source.kind() == ErrorKind::WouldBlock)
+        );
+        let (_, recovered) = prep(&first, request(3)).unwrap().window.unwrap();
+        let (outcomes, _) = publish_fits(
+            &tiers,
+            source_a,
+            &recovered,
+            &recipe,
+            &[(&recovered.plans[&node], None)],
+            open,
+            &|| true,
+            &|| true,
+        )
+        .unwrap();
+        assert!(matches!(&outcomes[..], [ForestCanopyOutcome::Declined]));
     }
 }
 

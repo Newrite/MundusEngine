@@ -83,6 +83,8 @@ pub struct ForestPreprocessStats {
     pub peak_fit_bytes: u64,
     pub written_bytes: u64,
     pub reused_completion: bool,
+    pub publication_retries: usize,
+    pub repaired_windows: usize,
     pub private_scrub: PrivatePackScrub,
 }
 
@@ -118,6 +120,48 @@ pub struct ForestPreprocess<'a> {
     validated: Option<PreparedForest>,
     stats: ForestPreprocessStats,
     started: Instant,
+}
+
+struct Draft {
+    inventory: Inventory,
+    canopies: BTreeMap<HlodNode, ForestCanopyRegionBuild>,
+    visuals: BTreeMap<HlodNode, VisualForestRegion>,
+}
+
+impl Draft {
+    fn new(stamp: [u8; 32]) -> Self {
+        Self {
+            inventory: Inventory::new(stamp),
+            canopies: BTreeMap::new(),
+            visuals: BTreeMap::new(),
+        }
+    }
+
+    fn append(&mut self, mut window: Self) {
+        self.inventory.append(window.inventory);
+        self.canopies.append(&mut window.canopies);
+        self.visuals.append(&mut window.visuals);
+    }
+
+    fn discard(&mut self, windows: &BTreeSet<HlodNode>) {
+        let retain = |mut node: HlodNode| loop {
+            if windows.contains(&node) {
+                return false;
+            }
+            let Some(parent) = node.parent() else {
+                return true;
+            };
+            node = parent;
+        };
+        self.inventory.retain_nodes(&retain);
+        self.canopies.retain(|&node, _| retain(node));
+        self.visuals.retain(|&node, _| retain(node));
+    }
+}
+
+enum Completion {
+    Repair(BTreeSet<HlodNode>),
+    Ready(Option<Arc<PreparedForest>>),
 }
 
 pub struct PreparedForest {
@@ -372,7 +416,7 @@ impl<'a> ForestPreprocess<'a> {
             state.stats.private_scrub =
                 mundus_vfs::scrub_private_pack_if_current(assets, output, current)
                     .map_err(|source| io(&output.display().to_string(), source))?;
-            let private = state.open(state.canopy_grant(), current)?;
+            let private = Arc::new(state.open(state.canopy_grant(), current)?.into_reader());
             let mounted = NodePacketReader::new(
                 assets.clone(),
                 lower.target().clone(),
@@ -392,7 +436,8 @@ impl<'a> ForestPreprocess<'a> {
                             state.previous = Some(inventory.clone());
                         }
                         if inventory.stamp == stamp {
-                            let candidate = state.assemble(inventory, backing, current);
+                            let candidate =
+                                state.assemble(inventory, backing, private.clone(), current);
                             if let Ok(Some(ready)) = candidate {
                                 state.validated = Some(ready);
                                 break;
@@ -482,9 +527,7 @@ impl<'a> ForestPreprocess<'a> {
             resolver: &resolver,
             recipe: self.lower.node_packet_recipe(),
         };
-        let mut inventory = Inventory::new(self.stamp);
-        let mut canopies = Vec::new();
-        let mut visual_regions = BTreeMap::new();
+        let mut draft = Draft::new(self.stamp);
         let mut selected_window = None;
         let mut pending: Vec<_> = self.roots.iter().rev().copied().collect();
         let mounted = NodePacketReader::new(
@@ -492,108 +535,104 @@ impl<'a> ForestPreprocess<'a> {
             self.lower.target().clone(),
             self.canopy_grant(),
         )?;
-        while let Some(window) = pending.pop() {
-            require_current(current)?;
-            let before = Instant::now();
-            let result =
-                self.prepare_window(window, source, &mounted, request, current, verify_source)?;
-            self.stats.dependencies += before.elapsed();
-            let Some(window_data) = result else {
-                if self.options.selected.is_some() {
-                    return Err(invalid(format!(
-                        "selected forest tier {window:?} exceeds its authored grant"
-                    )));
+        let mut before_publication = Some(before_publication);
+        let mut repairs = 0;
+        let mut reconciliation = None;
+        let prepared = loop {
+            while let Some(window) = pending.pop() {
+                let mut retries = 0;
+                let result = retry_publication(current, &mut retries, || {
+                    let before = Instant::now();
+                    let data = self.prepare_window(
+                        window,
+                        source,
+                        &mounted,
+                        request,
+                        current,
+                        verify_source,
+                    )?;
+                    self.stats.dependencies += before.elapsed();
+                    let Some(data) = data else {
+                        return Ok(None);
+                    };
+                    let mut staged = Draft::new(self.stamp);
+                    self.record_window(
+                        source,
+                        &data,
+                        &mounted,
+                        request,
+                        current,
+                        verify_source,
+                        &mut staged,
+                    )?;
+                    Ok(Some((data, staged)))
+                });
+                self.stats.publication_retries += retries;
+                if let Some((data, staged)) = result? {
+                    draft.append(staged);
+                    if self.options.selected.is_some() {
+                        selected_window =
+                            Some(data.into_prepared(window, self.lower.node_packet_read_grant()));
+                    }
+                } else {
+                    if self.options.selected.is_some() {
+                        return Err(invalid(format!(
+                            "selected forest tier {window:?} exceeds its authored grant"
+                        )));
+                    }
+                    let children = window
+                        .children()
+                        .filter(|nodes| nodes[0].level() >= HlodLevel::Cell256)
+                        .ok_or_else(|| {
+                            invalid(format!(
+                                "canonical forest slab {window:?} exceeds its authored grant"
+                            ))
+                        })?;
+                    draft.inventory.split.push(Address::from(window));
+                    self.stats.grant_splits += 1;
+                    pending.extend(children.into_iter().rev());
                 }
-                let children = window
-                    .children()
-                    .filter(|nodes| nodes[0].level() >= HlodLevel::Cell256)
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "canonical forest slab {window:?} exceeds its authored grant"
-                        ))
-                    })?;
-                inventory.split.push(Address::from(window));
-                self.stats.grant_splits += 1;
-                pending.extend(children.into_iter().rev());
-                continue;
-            };
-            self.record_window(
-                source,
-                &window_data,
-                &mounted,
-                request,
-                current,
-                verify_source,
-                &mut inventory,
-                &mut canopies,
-                &mut visual_regions,
-            )?;
-            if self.options.selected.is_some() {
-                selected_window =
-                    Some(window_data.into_prepared(window, self.lower.node_packet_read_grant()));
             }
-        }
-        let before = Instant::now();
-        let visual_catalogue = self
-            .options
-            .visual
-            .then(|| {
-                VisualForestCatalogue::encode(
-                    self.pages,
-                    self.geometry.fingerprint(),
-                    visual_regions,
-                )
-            })
-            .transpose()?;
-        self.stats.serialization += before.elapsed();
-        let visual_catalogue = visual_catalogue.as_deref();
-        inventory.ordered();
-        before_publication();
-        require_current(current)?;
-        require_current(verify_source)?;
-        let publication = PublicationGuard::new(current, verify_source);
-        if self.recipe.is_some() {
-            let publish = self
-                .open(self.canopy_grant(), current)?
-                .publish_canopy_catalogue(
-                    source,
-                    request,
-                    canopies,
-                    self.options.selected,
-                    self.canopy_grant().write_bytes,
-                    publication,
-                )?;
-            self.stats.catalogue += publish.construction;
-            self.stats.serialization += publish.serialization;
-            self.stats.writes += publish.writing;
-            self.note_write(&publish.stats);
-        }
-        let prepared = if self.options.selected.is_none() {
-            let before = Instant::now();
-            let bytes = inventory.encode()?;
-            self.stats.serialization += before.elapsed();
-            let mut grant = self.canopy_grant();
-            let publication_bytes = (bytes.len() as u64)
-                .saturating_add(visual_catalogue.map_or(0, |data| data.len() as u64));
-            grant.write_bytes = grant
-                .write_bytes
-                .max(publication_bytes.saturating_add(grant.metadata_bytes));
-            let before = Instant::now();
-            let stats = self.open(grant, current)?.publish_forest_preparation(
-                source,
-                request,
-                &bytes,
-                visual_catalogue,
-                publication,
-            )?;
-            self.stats.writes += before.elapsed();
-            self.note_write(&stats);
-            let snapshot = self
-                .assemble(inventory, Backing::Private, current)?
-                .ok_or_else(|| invalid("complete prepared forest failed immutable readback"))?;
-            Some(Arc::new(snapshot))
-        } else {
-            None
+            if let Some(before) = before_publication.take() {
+                before();
+            }
+            require_current(current)?;
+            require_current(verify_source)?;
+            let completion = if let Some(node) = self.options.selected {
+                self.seal_scoped(node, &draft, source, request, current, verify_source)
+            } else {
+                draft.inventory.ordered();
+                self.seal(&draft, source, &mounted, request, current, verify_source)
+            };
+            if reconciliation.is_none()
+                && match &completion {
+                    Ok(Completion::Repair(_)) => true,
+                    Err(error) => error.is_publication_conflict(),
+                    Ok(Completion::Ready(_)) => false,
+                }
+            {
+                // Another finisher may already be repairing this window. Recheck
+                // the catalogue after waiting before discarding any prepared work.
+                reconciliation = Some(
+                    mundus_vfs::lock_private_pack_reconciliation_if_current(self.output, current)
+                        .map_err(|error| io("prepared forest reconciliation", error))?,
+                );
+                continue;
+            }
+            match completion? {
+                Completion::Ready(snapshot) => break snapshot,
+                Completion::Repair(windows) if repairs < 3 => {
+                    repairs += 1;
+                    self.stats.repaired_windows += windows.len();
+                    draft.discard(&windows);
+                    pending.extend(windows.into_iter().rev());
+                }
+                Completion::Repair(_) => {
+                    return Err(publication_conflict(
+                        "forest dependencies kept changing before inventory publication",
+                    ));
+                }
+            }
         };
         self.stats.elapsed = self.started.elapsed();
         Ok(ForestPreprocessReport {
@@ -601,6 +640,128 @@ impl<'a> ForestPreprocess<'a> {
             window: selected_window,
             stats: self.stats,
         })
+    }
+
+    fn seal_scoped(
+        &mut self,
+        node: HlodNode,
+        draft: &Draft,
+        source: NodePacketSource<'_>,
+        request: HlodRequest,
+        current: &impl Fn() -> bool,
+        verify_source: &impl Fn() -> bool,
+    ) -> Result<Completion, WorldError> {
+        if self.recipe.is_none() {
+            return Ok(Completion::Ready(None));
+        }
+        let grant = self.canopy_grant();
+        let mut retries = 0;
+        let result = retry_publication(current, &mut retries, || {
+            require_current(verify_source)?;
+            let store = self.open(grant, current)?;
+            if !draft
+                .inventory
+                .superseded_windows(&store, &draft.canopies, current)?
+                .is_empty()
+            {
+                return Ok(Completion::Repair(BTreeSet::from([node])));
+            }
+            let publication = store.publish_canopy_catalogue(
+                source,
+                request,
+                draft.canopies.values().cloned().collect(),
+                Some(node),
+                grant.write_bytes,
+                PublicationGuard::new(current, verify_source),
+            )?;
+            self.stats.catalogue += publication.construction;
+            self.stats.serialization += publication.serialization;
+            self.stats.writes += publication.writing;
+            self.note_write(&publication.stats);
+            self.open_committed(grant, &publication.stats, current)?;
+            Ok(Completion::Ready(None))
+        });
+        self.stats.publication_retries += retries;
+        result
+    }
+
+    fn seal(
+        &mut self,
+        draft: &Draft,
+        source: NodePacketSource<'_>,
+        mounted: &NodePacketReader,
+        request: HlodRequest,
+        current: &impl Fn() -> bool,
+        verify_source: &impl Fn() -> bool,
+    ) -> Result<Completion, WorldError> {
+        let before = Instant::now();
+        let visual = self
+            .options
+            .visual
+            .then(|| {
+                VisualForestCatalogue::encode(
+                    self.pages,
+                    self.geometry.fingerprint(),
+                    draft.visuals.clone(),
+                )
+            })
+            .transpose()?;
+        let mut grant = self.canopy_grant();
+        let (canopy, catalogue_construction) = self
+            .recipe
+            .as_ref()
+            .map(|_| {
+                mounted.encode_full_canopy_catalogue(
+                    source,
+                    draft.canopies.values().cloned(),
+                    grant.write_bytes,
+                )
+            })
+            .transpose()?
+            .map_or((None, Duration::ZERO), |(bytes, time)| (Some(bytes), time));
+        let bytes = draft.inventory.encode()?;
+        self.stats.catalogue += catalogue_construction;
+        self.stats.serialization += before.elapsed().saturating_sub(catalogue_construction);
+        let payload_bytes = (bytes.len() as u64)
+            .saturating_add(visual.as_ref().map_or(0, |bytes| bytes.len() as u64))
+            .saturating_add(canopy.as_ref().map_or(0, |bytes| bytes.len() as u64));
+        grant.write_bytes = grant
+            .write_bytes
+            .max(payload_bytes.saturating_add(grant.metadata_bytes));
+        let mut retries = 0;
+        let result = retry_publication(current, &mut retries, || {
+            require_current(verify_source)?;
+            let store = self.open(grant, current)?;
+            let stale = draft
+                .inventory
+                .superseded_windows(&store, &draft.canopies, current)?;
+            if !stale.is_empty() {
+                return Ok(Completion::Repair(stale));
+            }
+            let before = Instant::now();
+            let committed = store.publish_forest_preparation(
+                source,
+                request,
+                &bytes,
+                visual.as_deref(),
+                canopy.as_deref(),
+                PublicationGuard::new(current, verify_source),
+            )?;
+            self.stats.writes += before.elapsed();
+            self.note_write(&committed);
+            let readback = self.open_committed(grant, &committed, current)?;
+            let ready = self
+                .assemble(
+                    draft.inventory.clone(),
+                    Backing::Private,
+                    Arc::new(readback.into_reader()),
+                    current,
+                )?
+                .ok_or_else(|| invalid("complete prepared forest failed immutable readback"))?;
+            Ok(Completion::Ready(Some(Arc::new(ready))))
+        });
+        self.stats.publication_retries += retries;
+        result
     }
 
     fn inventory_grant(&self) -> u64 {
@@ -634,6 +795,21 @@ impl<'a> ForestPreprocess<'a> {
         )
     }
 
+    fn open_committed(
+        &self,
+        grant: HlodPublicationGrant,
+        stats: &DeltaPublishStats,
+        current: &impl Fn() -> bool,
+    ) -> Result<NodePacketStore, WorldError> {
+        let readback = self.open(grant, current)?;
+        if readback.catalog_digest() != stats.catalog_digest() {
+            return Err(publication_conflict(
+                "forest catalogue publication was superseded before readback",
+            ));
+        }
+        Ok(readback)
+    }
+
     fn note_write(&mut self, stats: &DeltaPublishStats) {
         self.stats.note_write(Some(stats));
     }
@@ -654,5 +830,26 @@ fn require_current(current: &impl Fn() -> bool) -> Result<(), WorldError> {
             "prepared forest",
             std::io::Error::new(ErrorKind::Interrupted, "forest source changed"),
         ))
+    }
+}
+
+fn publication_conflict(message: &'static str) -> WorldError {
+    io(
+        "prepared forest",
+        std::io::Error::new(ErrorKind::WouldBlock, message),
+    )
+}
+
+fn retry_publication<T>(
+    current: &impl Fn() -> bool,
+    retries: &mut usize,
+    mut attempt: impl FnMut() -> Result<T, WorldError>,
+) -> Result<T, WorldError> {
+    loop {
+        require_current(current)?;
+        match attempt() {
+            Err(error) if *retries < 3 && error.is_publication_conflict() => *retries += 1,
+            result => return result,
+        }
     }
 }

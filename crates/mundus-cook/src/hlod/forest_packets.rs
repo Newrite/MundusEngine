@@ -536,7 +536,7 @@ fn require_current(current: &impl Fn() -> bool) -> Result<(), WorldError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use mundus_world::{CookOptions, WORLD_INDEX_KEY, WorldIndex};
     use std::fs;
@@ -622,6 +622,14 @@ mod tests {
     }
 
     fn packed_forest_fixture(root: &Path) -> (Vfs, PlacementPages, ForestPacketPolicy) {
+        packed_forest_fixture_at_height(root, 0.9, false)
+    }
+
+    pub(in crate::hlod) fn packed_forest_fixture_at_height(
+        root: &Path,
+        height: f32,
+        include_east: bool,
+    ) -> (Vfs, PlacementPages, ForestPacketPolicy) {
         const SPACE: &str = "courtyard";
         const BANDS: &str = "settings/forest-distance-bands.json";
         let mut record = policy_record();
@@ -649,8 +657,15 @@ mod tests {
                 }
                 let mut scene: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                 let rows = scene["placements"].as_array_mut().unwrap();
-                rows.retain(|row| row["id"] == "sculpture-west");
-                rows[0].as_object_mut().unwrap().remove("marker");
+                rows.retain(|row| {
+                    row["id"] == "sculpture-west" || include_east && row["id"] == "sculpture-east"
+                });
+                let west = rows
+                    .iter_mut()
+                    .find(|row| row["id"] == "sculpture-west")
+                    .unwrap();
+                west.as_object_mut().unwrap().remove("marker");
+                west["pose"]["translation"][1] = serde_json::json!(height);
                 scene.as_object_mut().unwrap().remove("terrain");
                 scene["grass_patches"] = serde_json::json!([]);
                 Ok(serde_json::to_vec(&scene).unwrap())

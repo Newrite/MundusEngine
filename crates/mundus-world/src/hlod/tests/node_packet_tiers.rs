@@ -487,10 +487,10 @@ fn forest_tiers_share_exact_rows_and_publish_one_current_cut() {
             .unwrap()
             .is_none()
     );
-    assert!(
-        warm.publish_tiers_if_current(edited_source, [&plan], current, TIER_GRANT, || true)
-            .is_err()
-    );
+    let invalid_donor = warm
+        .publish_tiers_if_current(edited_source, [&plan], current, TIER_GRANT, || true)
+        .unwrap_err();
+    assert!(!invalid_donor.is_publication_conflict());
 
     let mut moved = rows;
     moved[0].pose.translation[0] = -600.0;
@@ -507,12 +507,112 @@ fn forest_tiers_share_exact_rows_and_publish_one_current_cut() {
             .unwrap()
             .is_none()
     );
-    assert!(
-        warm.publish_tiers_if_current(changed_source, [&plan], current, TIER_GRANT, || true)
-            .is_err()
-    );
+    let invalid_source = warm
+        .publish_tiers_if_current(changed_source, [&plan], current, TIER_GRANT, || true)
+        .unwrap_err();
+    assert!(!invalid_source.is_publication_conflict());
     assert!(
         open()
+            .reopen_tier(source, &plan, TIER_GRANT)
+            .unwrap()
+            .is_some()
+    );
+
+    let affected = slabs
+        .iter()
+        .find(|slab| {
+            slab.packet()
+                .members()
+                .iter()
+                .any(|member| member.id == "west-tree")
+        })
+        .unwrap();
+    let node = affected.packet().parent();
+    let original_catalogue = open();
+    assert!(
+        original_catalogue
+            .retained_tier_slab_is_current(source, affected, current,)
+            .unwrap()
+    );
+    let replacement = NodePacket::build(
+        &changed,
+        &changed_resolver,
+        node,
+        current,
+        recipe,
+        lod,
+        NodePacketGrant {
+            shard_reads: &mut HlodReadBudget::new(16 << 10),
+            max_rows: 8,
+        },
+    )
+    .unwrap();
+    let competing = original_catalogue
+        .publish_if_current(changed_source, &replacement, current, lod, || true)
+        .unwrap();
+    let superseded = open();
+    assert_eq!(
+        superseded.catalog_digest(),
+        competing.stats.catalog_digest()
+    );
+    assert_ne!(
+        superseded.catalog_digest(),
+        original_catalogue.catalog_digest()
+    );
+    assert!(
+        superseded
+            .reopen_tier_slab(changed_source, node, current, ROW_GRANT, lod)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        !superseded
+            .retained_tier_slab_is_current(source, affected, current)
+            .unwrap()
+    );
+
+    let unprimed = HlodProductService::open_node_packets(
+        &directory.path().join("unprimed-derived"),
+        target.clone(),
+        publication_grant,
+    )
+    .unwrap();
+    let missing = unprimed
+        .publish_tiers_if_current(source, [&plan], current, TIER_GRANT, || true)
+        .unwrap_err();
+    assert!(!missing.is_publication_conflict());
+    let authored = mounted
+        .reopen_tier_slab(source, node, current, ROW_GRANT, lod)
+        .unwrap()
+        .unwrap();
+    let authored_plan = NodeTierPlan::build(
+        node,
+        current,
+        NodeTierInputs::Slab(&authored),
+        TIER_GRANT,
+        binding,
+    )
+    .unwrap();
+    let missing = superseded
+        .publish_tiers_if_current(source, [&authored_plan], current, TIER_GRANT, || true)
+        .unwrap_err();
+    assert!(!missing.is_publication_conflict());
+
+    let conflict = superseded
+        .publish_tiers_if_current(source, [&plan], current, TIER_GRANT, || true)
+        .unwrap_err();
+    assert!(conflict.is_publication_conflict(), "{conflict:?}");
+    assert_eq!(open().catalog_digest(), competing.stats.catalog_digest());
+
+    open()
+        .publish_if_current(source, affected.packet(), current, lod, || true)
+        .unwrap();
+    let recovered = open();
+    recovered
+        .publish_tiers_if_current(source, [&plan], current, TIER_GRANT, || true)
+        .unwrap();
+    assert!(
+        recovered
             .reopen_tier(source, &plan, TIER_GRANT)
             .unwrap()
             .is_some()

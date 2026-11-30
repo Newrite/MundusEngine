@@ -107,10 +107,28 @@ impl NodePacketReader {
         node: HlodNode,
         receipt: &PreparedSlabReceipt,
     ) -> Result<bool, WorldError> {
+        self.prepared_slab_presence(node, receipt, retained_body)
+    }
+
+    /// During publication, distinguish a superseded receipt from damaged backing.
+    pub fn checked_prepared_slab_is_present(
+        &self,
+        node: HlodNode,
+        receipt: &PreparedSlabReceipt,
+    ) -> Result<bool, WorldError> {
+        self.prepared_slab_presence(node, receipt, checked_prepared_body)
+    }
+
+    fn prepared_slab_presence(
+        &self,
+        node: HlodNode,
+        receipt: &PreparedSlabReceipt,
+        check: impl Fn(&Vfs, &str, Body) -> Result<bool, WorldError>,
+    ) -> Result<bool, WorldError> {
         let (marker, body) = self.keys(node)?;
         Ok(receipt.slab.cell == node.xz()
-            && retained_body(&self.derived, &marker, prepared_body(receipt.marker))?
-            && retained_body(&self.derived, &body, prepared_body(receipt.slab.layout))?)
+            && check(&self.derived, &marker, prepared_body(receipt.marker))?
+            && check(&self.derived, &body, prepared_body(receipt.slab.layout))?)
     }
 
     pub fn prepared_tier_is_present(
@@ -119,6 +137,18 @@ impl NodePacketReader {
         receipt: &PreparedTierReceipt,
     ) -> Result<bool, WorldError> {
         retained_body(
+            &self.derived,
+            &self.tier_key(node)?,
+            prepared_body(receipt.body),
+        )
+    }
+
+    pub fn checked_prepared_tier_is_present(
+        &self,
+        node: HlodNode,
+        receipt: &PreparedTierReceipt,
+    ) -> Result<bool, WorldError> {
+        checked_prepared_body(
             &self.derived,
             &self.tier_key(node)?,
             prepared_body(receipt.body),
@@ -222,6 +252,22 @@ impl NodePacketReader {
             grant,
         )
     }
+}
+
+fn checked_prepared_body(derived: &Vfs, key: &str, expected: Body) -> Result<bool, WorldError> {
+    if fingerprint(derived, key)? != Some(expected) {
+        return Ok(false);
+    }
+    let length = derived
+        .resource_len(key)
+        .map_err(|error| resource_io(key, error))?;
+    if length != expected.len {
+        return Err(resource_io(
+            key,
+            io::Error::new(io::ErrorKind::InvalidData, "prepared body length changed"),
+        ));
+    }
+    Ok(true)
 }
 
 fn prepared_body(body: NodeTierPayload) -> Body {

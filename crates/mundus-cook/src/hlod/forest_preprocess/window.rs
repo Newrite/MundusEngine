@@ -105,10 +105,19 @@ impl ForestPreprocess<'_> {
                     lod,
                     PublicationGuard::new(current, verify_source),
                 )?;
-                writes.push(write.stats);
-                let slab = open_lower()?
+                let readback = open_lower()?;
+                let slab = readback
                     .reopen_tier_slab(source, node, request, read_grant, lod)?
-                    .ok_or_else(|| invalid("imported forest slab missing from private readback"))?;
+                    .ok_or_else(|| {
+                        if readback.catalog_digest() != write.stats.catalog_digest() {
+                            publication_conflict(
+                                "imported forest slab was superseded before readback",
+                            )
+                        } else {
+                            invalid("imported forest slab missing from private readback")
+                        }
+                    })?;
+                writes.push(write.stats);
                 slabs.insert(node, Arc::new(slab));
                 mounted_imports += 1;
             } else {
@@ -174,16 +183,11 @@ impl ForestPreprocess<'_> {
         request: HlodRequest,
         current: &(impl Fn() -> bool + Sync),
         verify_source: &impl Fn() -> bool,
-        inventory: &mut Inventory,
-        canopies: &mut Vec<ForestCanopyRegionBuild>,
-        visual_regions: &mut BTreeMap<HlodNode, VisualForestRegion>,
+        draft: &mut Draft,
     ) -> Result<(), WorldError> {
+        let inventory = &mut draft.inventory;
         let grant = self.tiers.node_tier_grant();
-        let private = self.open(self.upper_grant(), current)?;
-        let reader = match backing {
-            Backing::Mounted => mounted,
-            Backing::Private => &private,
-        };
+        let reader = &report.reader;
         for (&node, slab) in slabs {
             inventory.slabs.push(Located {
                 address: Address::from(node),
@@ -216,7 +220,7 @@ impl ForestPreprocess<'_> {
                 current,
                 verify_source,
                 inventory,
-                canopies,
+                &mut draft.canopies,
             )?;
         }
         for (&node, plan) in plans {
@@ -235,7 +239,7 @@ impl ForestPreprocess<'_> {
                     Some((record, region)) => {
                         inventory.visual.push(record);
                         if let Some(region) = region {
-                            visual_regions.insert(node, region);
+                            draft.visuals.insert(node, region);
                         }
                     }
                     None => inventory.no_visual.push(Address::from(node)),
@@ -257,7 +261,7 @@ impl ForestPreprocess<'_> {
         current: &(impl Fn() -> bool + Sync),
         verify_source: &impl Fn() -> bool,
         inventory: &mut Inventory,
-        canopies: &mut Vec<ForestCanopyRegionBuild>,
+        canopies: &mut BTreeMap<HlodNode, ForestCanopyRegionBuild>,
     ) -> Result<(), WorldError> {
         let recipe = self.recipe.as_ref().expect("checked canopy recipe");
         let canopy_grant = self.canopy_grant();
@@ -471,13 +475,17 @@ impl ForestPreprocess<'_> {
                 .max((bytes.len() as u64).saturating_add(grant.metadata_bytes));
             let write = Instant::now();
             require_current(verify_source)?;
-            let stats = self.open(grant, current)?.publish_prepared_visual(
-                source,
-                request,
-                input.fingerprint(),
-                &bytes,
-                PublicationGuard::new(current, verify_source),
-            )?;
+            let mut retries = 0;
+            let stats = retry_publication(current, &mut retries, || {
+                self.open(grant, current)?.publish_prepared_visual(
+                    source,
+                    request,
+                    input.fingerprint(),
+                    &bytes,
+                    PublicationGuard::new(current, verify_source),
+                )
+            })?;
+            self.stats.publication_retries += retries;
             self.stats.writes += write.elapsed();
             self.note_write(&stats);
             (Backing::Private, ResourceFingerprint::from_bytes(&bytes))
@@ -516,14 +524,17 @@ fn record_canopy(
     slabs: &BTreeMap<HlodNode, Arc<NodeTierSlab>>,
     outcome: ForestCanopyOutcome,
     inventory: &mut Inventory,
-    canopies: &mut Vec<ForestCanopyRegionBuild>,
+    canopies: &mut BTreeMap<HlodNode, ForestCanopyRegionBuild>,
     stats: &mut ForestPreprocessStats,
 ) -> Result<(), WorldError> {
     let state = match outcome {
         ForestCanopyOutcome::Declined => CanopyState::Declined,
         ForestCanopyOutcome::Ready(proxy) => {
             let before = Instant::now();
-            canopies.push(ForestCanopyRegionBuild::from_cooked(&proxy, plan, slabs)?);
+            canopies.insert(
+                plan.node(),
+                ForestCanopyRegionBuild::from_cooked(&proxy, plan, slabs)?,
+            );
             stats.catalogue += before.elapsed();
             stats.ready_canopies += 1;
             CanopyState::Ready

@@ -8,3 +8,5 @@
 The compilation and publication boundary is in [canopy.rs](../canopy.rs).
 
 The full offline command assembles one standalone canopy catalogue over the qualified fits. A region records the exact placement pages in each source cell and counts for complete base cohorts. Current donor and page fingerprints allow the viewer to withdraw affected regions before any mesh-body read. Re-running the command against the same prepared store reuses the fit receipts and position payloads. A single-node cook updates that catalogue entry using the same publication marker.
+
+Each fit batch reopens the outcomes it just committed. A newer catalogue that supersedes a verified tier prerequisite or a committed outcome signals a retry from current tier inputs. An outcome missing from its own committed catalogue is a validation error.

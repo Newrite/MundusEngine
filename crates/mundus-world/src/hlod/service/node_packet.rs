@@ -21,7 +21,8 @@ use mundus_vfs::{DeltaPublishStats, Mount, PublicationGuard, ResourceFingerprint
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Body, HlodProductService, HlodProductTarget, HlodPublicationGrant, fingerprint, open_derived,
+    Body, DerivedCatalog, HlodProductService, HlodProductTarget, HlodPublicationGrant, fingerprint,
+    open_derived,
 };
 use crate::hlod::node_packet::NodePacket;
 use crate::hlod::node_packet::codec::{
@@ -66,7 +67,6 @@ struct Shard {
 /// or losing publication's compare-and-swap. Open authored sources separately.
 pub struct NodePacketStore {
     output: PathBuf,
-    catalog_digest: Option<[u8; 32]>,
     reader: NodePacketReader,
 }
 
@@ -74,6 +74,7 @@ pub struct NodePacketStore {
 #[derive(Clone)]
 pub struct NodePacketReader {
     derived: Vfs,
+    private_catalog: Option<DerivedCatalog>,
     target: HlodProductTarget,
     prefix: String,
     grant: HlodPublicationGrant,
@@ -111,9 +112,9 @@ impl HlodProductService {
 }
 
 impl NodePacketStore {
-    /// Identifies the exact checked catalogue retained by this reader.
+    /// Identifies the exact checked catalogue retained by this store.
     pub fn catalog_digest(&self) -> Option<[u8; 32]> {
-        self.catalog_digest
+        self.reader.catalog_digest()
     }
 
     pub fn into_reader(self) -> NodePacketReader {
@@ -126,11 +127,12 @@ impl NodePacketStore {
         grant: HlodPublicationGrant,
         open_mount: impl FnOnce(&Path) -> io::Result<Mount>,
     ) -> Result<Self, WorldError> {
-        let (derived, catalog_digest) = open_derived(output, open_mount)?;
+        let (derived, private_catalog) = open_derived(output, open_mount)?;
+        let mut reader = NodePacketReader::new(derived, target, grant)?;
+        reader.private_catalog = private_catalog;
         Ok(Self {
             output: output.into(),
-            catalog_digest,
-            reader: NodePacketReader::new(derived, target, grant)?,
+            reader,
         })
     }
 
@@ -195,10 +197,17 @@ impl NodePacketReader {
         let prefix = format!("{}/node-packets/256", target.prefix()?);
         Ok(Self {
             derived,
+            private_catalog: None,
             target,
             prefix,
             grant,
         })
+    }
+
+    /// Exact catalogue digest for a reader opened through the private store.
+    /// Authored readers may span several catalogues and have no single digest.
+    pub fn catalog_digest(&self) -> Option<[u8; 32]> {
+        self.private_catalog.map(|catalogue| catalogue.digest)
     }
 
     /// Read one parent receipt and, if its shard proof is current, one bounded product.
@@ -213,7 +222,7 @@ impl NodePacketReader {
     ) -> Result<Option<NodePacket>, WorldError> {
         Ok(self
             .reopen_with_layout(source, parent, request, grant, select_lod)?
-            .map(|(packet, _)| packet))
+            .map(|(packet, _, _, _)| packet))
     }
 
     /// A lower slab carries the authenticated body layout identity in addition to
@@ -228,7 +237,18 @@ impl NodePacketReader {
     ) -> Result<Option<NodeTierSlab>, WorldError> {
         Ok(self
             .reopen_with_layout(source, parent, request, grant, select_lod)?
-            .map(|(packet, layout)| NodeTierSlab::reopened(packet, layout)))
+            .map(|(packet, layout, manifest, selection)| {
+                let slab = NodeTierSlab::reopened(packet, layout);
+                match self.private_catalog {
+                    Some(catalogue) => slab.with_publication_witness(
+                        catalogue.root,
+                        source.pages.index_fingerprint(),
+                        selection,
+                        manifest,
+                    ),
+                    None => slab,
+                }
+            }))
     }
 
     /// Check the current store's exact layout receipt for a previously verified
@@ -254,10 +274,20 @@ impl NodePacketReader {
         request: HlodRequest,
         mut grant: NodePacketReadGrant,
         select_lod: impl FnMut(&str) -> Option<usize>,
-    ) -> Result<Option<(NodePacket, ResourceFingerprint)>, WorldError> {
+    ) -> Result<
+        Option<(
+            NodePacket,
+            ResourceFingerprint,
+            ResourceFingerprint,
+            [u8; 32],
+        )>,
+        WorldError,
+    > {
         self.require_source(source)?;
         let (marker, product) = self.keys(parent)?;
-        let Some((_, manifest)) = self.manifest(&marker, parent, self.grant.metadata_bytes)? else {
+        let Some((manifest_body, manifest)) =
+            self.manifest(&marker, parent, self.grant.metadata_bytes)?
+        else {
             return Ok(None);
         };
         if manifest.target != self.target {
@@ -298,7 +328,14 @@ impl NodePacketReader {
             request,
             select_lod,
         )?;
-        Ok(packet.map(|packet| (packet, manifest.body.into())))
+        Ok(packet.map(|packet| {
+            (
+                packet,
+                manifest.body.into(),
+                manifest_body.into(),
+                manifest.selection,
+            )
+        }))
     }
 
     /// Confirm one bounded tier record against a plan derived from the current

@@ -374,14 +374,23 @@ impl HlodProductService {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DerivedCatalog {
+    root: [u8; 32],
+    digest: [u8; 32],
+}
+
 fn open_derived(
     output: &Path,
     open_mount: impl FnOnce(&Path) -> io::Result<Mount>,
-) -> Result<(Vfs, Option<[u8; 32]>), WorldError> {
+) -> Result<(Vfs, Option<DerivedCatalog>), WorldError> {
     match open_mount(output) {
         Ok(mount) => {
-            let digest = mount.catalog_digest();
-            Ok((Vfs::new(vec![mount]), digest))
+            let catalogue = mount.catalog_digest().map(|digest| DerivedCatalog {
+                root: mount.root_identity(),
+                digest,
+            });
+            Ok((Vfs::new(vec![mount]), catalogue))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((Vfs::new(vec![]), None)),
         Err(error) => Err(resource_io(&output.display().to_string(), error)),

@@ -85,6 +85,7 @@ pub struct NodeTierDraw {
 pub struct NodeTierSlab {
     packet: Arc<NodePacket>,
     receipt: NodeTierSlabReceipt,
+    publication: Option<SlabPublicationWitness>,
 }
 
 impl NodeTierSlab {
@@ -98,7 +99,25 @@ impl NodeTierSlab {
         Self {
             packet: Arc::new(packet),
             receipt,
+            publication: None,
         }
+    }
+
+    pub(crate) fn with_publication_witness(
+        mut self,
+        private_root: [u8; 32],
+        placement_index: ResourceFingerprint,
+        selection: [u8; 32],
+        manifest: ResourceFingerprint,
+    ) -> Self {
+        self.publication = Some(SlabPublicationWitness {
+            cell: self.receipt.cell,
+            private_root,
+            placement_index,
+            selection,
+            manifest,
+        });
+        self
     }
 
     pub fn packet(&self) -> &NodePacket {
@@ -140,6 +159,16 @@ pub struct NodeTierPlan {
     request: HlodRequest,
     record: Arc<TierRecord>,
     donors: Arc<[SlabDonor]>,
+    publications: Arc<[SlabPublicationWitness]>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SlabPublicationWitness {
+    cell: [i128; 2],
+    pub(crate) private_root: [u8; 32],
+    pub(crate) placement_index: ResourceFingerprint,
+    pub(crate) selection: [u8; 32],
+    pub(crate) manifest: ResourceFingerprint,
 }
 
 struct SlabDonor {
@@ -200,6 +229,7 @@ impl NodeTierPlan {
         }
         let membership = roll_up(node, children, rows)?;
         let donors = slab_donors(&slabs)?;
+        let publications = slabs.iter().filter_map(|slab| slab.publication).collect();
         let draws = build_draws(node.level(), &slabs, grant, binding_for_base)?;
         let bounds = draws
             .iter()
@@ -221,6 +251,7 @@ impl NodeTierPlan {
             request,
             record: Arc::new(record),
             donors,
+            publications,
         })
     }
 
@@ -287,6 +318,13 @@ impl NodeTierPlan {
 
     pub(crate) fn record(&self) -> &TierRecord {
         &self.record
+    }
+
+    pub(crate) fn publication_witness(&self, cell: [i128; 2]) -> Option<SlabPublicationWitness> {
+        self.publications
+            .iter()
+            .copied()
+            .find(|proof| proof.cell == cell)
     }
 
     pub(crate) fn lower_donors_are_current(
@@ -371,6 +409,7 @@ impl NodeTierPlan {
             request,
             record: Arc::new(record),
             donors: slab_donors(&slabs)?,
+            publications: slabs.iter().filter_map(|slab| slab.publication).collect(),
         };
         plan.admit(grant)?;
         validate_prepared_runs(&plan, &slabs)?;

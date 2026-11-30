@@ -294,6 +294,25 @@ fn open_for_publish(
     Ok((output, lock, previous))
 }
 
+/// Keeps competing reconciliation attempts from repeatedly replacing each
+/// other's dependencies. Individual catalogue commits still take their own locks.
+pub struct PrivatePackReconciliation {
+    _lock: File,
+}
+
+pub fn lock_private_pack_reconciliation_if_current(
+    output: &Path,
+    current: impl Fn() -> bool,
+) -> io::Result<PrivatePackReconciliation> {
+    let current = Current::Request(&current);
+    current.check()?;
+    let output = destination(output)?;
+    fs::create_dir_all(&output)?;
+    let lock = lock_file(&output.join("reconcile.lock"))?;
+    current.lock(&lock)?;
+    Ok(PrivatePackReconciliation { _lock: lock })
+}
+
 fn replace_catalog(output: &Path, temp: NamedTempFile, current: Current<'_>) -> io::Result<()> {
     temp.as_file().sync_all()?;
     let gate = lock_file(&output.join(catalog::LOCK))?;
@@ -868,6 +887,22 @@ mod tests {
 
     use super::*;
     use crate::Mount;
+
+    #[test]
+    fn private_pack_reconciliation_wait_is_cancellable() {
+        let output = tempfile::tempdir().unwrap();
+        let first = lock_private_pack_reconciliation_if_current(output.path(), || true).unwrap();
+        let checks = std::cell::Cell::new(0);
+        let result = lock_private_pack_reconciliation_if_current(output.path(), || {
+            checks.set(checks.get() + 1);
+            checks.get() < 5
+        });
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+        assert_eq!(checks.get(), 5);
+        assert!(!output.path().join(catalog::ACTIVE).exists());
+        drop(first);
+        lock_private_pack_reconciliation_if_current(output.path(), || true).unwrap();
+    }
 
     #[test]
     fn withdrawn_delta_waiting_for_catalog_gate_preserves_active_marker() {

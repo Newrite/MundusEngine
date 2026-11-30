@@ -19,6 +19,166 @@ const MOVED: &str = "test-tree";
 
 #[test]
 #[ignore = "requires the ordinary packed Coastal forest world as a donor fixture"]
+fn full_forest_reseals_after_dependencies_change_before_publication() {
+    full_forest_reseals_after_competing_source(false);
+}
+
+#[test]
+#[ignore = "requires the ordinary packed Coastal forest world as a donor fixture"]
+fn full_forest_reseals_after_committed_inventory_is_superseded() {
+    full_forest_reseals_after_competing_source(true);
+}
+
+fn full_forest_reseals_after_competing_source(after_commit: bool) {
+    use mundus_world::placement_overrides::{self, PlacementOverride};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (raw, baseline) = fixture_with_control_root(temp.path(), true);
+    let base = Mount::packed(&baseline).unwrap();
+    let assets = Arc::new(Vfs::new(vec![base.clone()]));
+    let tiers = ForestTierPolicy::read_optional(&assets).unwrap().unwrap();
+    let lower = ForestPacketPolicy::read_optional(&assets).unwrap().unwrap();
+    let (world, space) = tiers.scope();
+    let world_index = WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap();
+    let scene = SpaceScene::from_bytes(
+        &fs::read(raw.join(&world_index.space(space).unwrap().scene)).unwrap(),
+    )
+    .unwrap();
+    let mut placement = scene
+        .placements
+        .into_iter()
+        .find(|item| item.id == MOVED)
+        .unwrap();
+    placement.pose.translation[0] += 10.;
+    let stage = temp.path().join("mod-loose");
+    let overlay = temp.path().join("mod-pack");
+    let key = placement_overrides::key(world, space, MOVED).unwrap();
+    let bytes = PlacementOverride::Put { placement }
+        .into_bytes(world, space, MOVED)
+        .unwrap();
+    mundus_cook::staged_file(&stage, &key)
+        .unwrap()
+        .write_all(&bytes)
+        .unwrap();
+    mundus_vfs::publish(&Vfs::new(vec![Mount::loose(&stage).unwrap()]), &overlay).unwrap();
+    let cache = temp.path().join("cache");
+    let start = |mounts: &[Mount], paths: &[&Path]| {
+        Startup::prepare_game(
+            Arc::new(Vfs::new(mounts.to_vec())),
+            &baseline,
+            paths,
+            Some(&cache),
+            None,
+            Some(ForestStartupInputs {
+                scope: (world, space),
+                tiers: Some(&tiers),
+                mounts,
+            }),
+            None,
+            || true,
+        )
+        .unwrap()
+    };
+    let first = start(std::slice::from_ref(&base), &[&baseline]);
+    let second = start(
+        &[base, Mount::packed(&overlay).unwrap()],
+        &[&baseline, &overlay],
+    );
+    let store = first.forest_products.as_ref().unwrap();
+    assert_eq!(second.forest_products.as_ref(), Some(store));
+    let pages_a = first.cut.as_ref().unwrap().room(space).unwrap().0;
+    let pages_b = second.cut.as_ref().unwrap().room(space).unwrap().0;
+    assert_ne!(pages_a.index_fingerprint(), pages_b.index_fingerprint());
+
+    let root = HlodNode::new(HlodLevel::Cell1024, [0, 0]).unwrap();
+    let control_root = HlodNode::new(HlodLevel::Cell1024, [1, 0]).unwrap();
+    let control_leaf = HlodNode::new(HlodLevel::Cell256, [5, 0]).unwrap();
+    let moved_leaf = HlodNode::new(HlodLevel::Cell256, [1, 0]).unwrap();
+    let request = HlodRequest {
+        source_generation: 1,
+        sequence: 1,
+    };
+    let live = || true;
+    let open = |pages| {
+        ForestPreprocess::validate(
+            pages,
+            &lower,
+            &tiers,
+            store,
+            ForestPreprocessOptions {
+                canopy: false,
+                visual: true,
+                host_budget_bytes: 0,
+                selected: None,
+            },
+            &live,
+        )
+        .unwrap()
+    };
+    let compete = || {
+        let report = open(pages_b).generate(request, &live).unwrap();
+        let window = report
+            .prepared
+            .unwrap()
+            .load_window(&[root], request, &Default::default(), live)
+            .unwrap()
+            .unwrap();
+        assert!(window.slabs[&moved_leaf].packet().members().is_empty());
+    };
+    let sealing = AtomicBool::new(false);
+    let overtaken = AtomicBool::new(false);
+    let current = || {
+        // This check first sees A's inventory before opening its readback, after
+        // the publication lock has been released. B uses the normal producer.
+        let marker = b"/prepared-forest.json";
+        if after_commit
+            && sealing.load(Ordering::Relaxed)
+            && !overtaken.load(Ordering::Relaxed)
+            && fs::read(store.join("active.idx"))
+                .unwrap()
+                .windows(marker.len())
+                .any(|key| key == marker)
+        {
+            overtaken.store(true, Ordering::Relaxed);
+            compete();
+        }
+        true
+    };
+    let result = open(pages_a).generate_with_publication(request, &current, || {
+        if after_commit {
+            sealing.store(true, Ordering::Relaxed);
+        } else {
+            overtaken.store(true, Ordering::Relaxed);
+            compete();
+        }
+    });
+    assert!(overtaken.load(Ordering::Relaxed));
+    let recovered = result.expect("the original effective forest must recover after B publishes");
+    assert_eq!(recovered.stats.private_scrub.checked_shards, 0);
+    assert_eq!(recovered.stats.repaired_windows, 1);
+    let prepared = recovered.prepared.unwrap();
+    let window = prepared
+        .load_window(&[root], request, &Default::default(), live)
+        .unwrap()
+        .unwrap();
+    assert_eq!(window.slabs[&moved_leaf].packet().members().len(), 1);
+    let control = prepared
+        .load_window(&[control_root], request, &Default::default(), live)
+        .unwrap()
+        .unwrap();
+    assert_eq!(control.slabs[&control_leaf].packet().members().len(), 1);
+    assert!(
+        open(pages_a)
+            .generate(request, &live)
+            .unwrap()
+            .stats
+            .reused_completion
+    );
+}
+
+#[test]
+#[ignore = "requires the ordinary packed Coastal forest world as a donor fixture"]
 fn packed_startup_recovers_a_damaged_private_tier_body() {
     let temp = tempfile::tempdir().unwrap();
     let (_, baseline) = fixture(temp.path());
@@ -371,6 +531,10 @@ fn upper_publication(editor: &Editor) -> Option<&ForestTierReport> {
 }
 
 fn fixture(temp: &Path) -> (PathBuf, PathBuf) {
+    fixture_with_control_root(temp, false)
+}
+
+fn fixture_with_control_root(temp: &Path, control_root: bool) -> (PathBuf, PathBuf) {
     let stock = PathBuf::from(
         std::env::var_os("MUNDUS_COASTAL_FOREST_PACK")
             .expect("ordinary cooked Coastal forest pack"),
@@ -408,7 +572,7 @@ fn fixture(temp: &Path) -> (PathBuf, PathBuf) {
         marker: None,
         origin: None,
     };
-    let scene = SpaceScene {
+    let mut scene = SpaceScene {
         version: WORLD_FORMAT_VERSION,
         space: room,
         placements: vec![
@@ -421,6 +585,11 @@ fn fixture(temp: &Path) -> (PathBuf, PathBuf) {
         water_surfaces: Vec::new(),
         grass_patches: Vec::new(),
     };
+    if control_root {
+        scene
+            .placements
+            .push(placement("unaffected-tree", [1300., 0., 20.]));
+    }
     let raw = temp.join("authoring");
     let stage = temp.join("stage");
     let write = |directory: &Path, key, bytes: &[u8]| {

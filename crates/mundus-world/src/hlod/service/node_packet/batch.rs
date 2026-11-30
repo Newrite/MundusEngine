@@ -22,8 +22,8 @@ use super::super::{
 };
 use super::{
     Body, DeltaPublishStats, HlodLevel, HlodNode, HlodProductTarget, HlodRequest, NodeManifest,
-    NodePacket, NodePacketIdentity, NodePacketSource, NodePacketStore, Record, ResourceFingerprint,
-    Shard, WorldError, codec, invalid, read_receipt, resource_io,
+    NodePacket, NodePacketIdentity, NodePacketReader, NodePacketSource, NodePacketStore, Record,
+    ResourceFingerprint, Shard, WorldError, codec, invalid, read_receipt, resource_io,
 };
 
 #[derive(Deserialize, Serialize)]
@@ -108,6 +108,7 @@ impl NodePacketStore {
         request: HlodRequest,
         inventory: &[u8],
         visual_catalogue: Option<&[u8]>,
+        canopy_catalogue: Option<&[u8]>,
         guard: PublicationGuard<'_>,
     ) -> Result<DeltaPublishStats, WorldError> {
         let mut batch = self.prepare_batch(source, request, [])?;
@@ -115,6 +116,9 @@ impl NodePacketStore {
         let mut records = vec![(key, inventory)];
         if let Some(catalogue) = visual_catalogue {
             records.push((CATALOGUE_KEY.into(), catalogue));
+        }
+        if let Some(catalogue) = canopy_catalogue {
+            records.push((self.canopy_catalogue_key()?, catalogue));
         }
         for (key, bytes) in records {
             if retained_body(&self.derived, &key, Body::of(bytes))? {
@@ -162,29 +166,12 @@ impl NodePacketStore {
         guard: PublicationGuard<'_>,
     ) -> Result<PublishedCanopyCatalogue, WorldError> {
         let before = Instant::now();
-        let recipe = self
-            .canopy_recipe_fingerprint(source)?
-            .ok_or_else(|| invalid("canopy catalogue requires its current recipe"))?;
         let key = self.canopy_catalogue_key()?;
         let mut batch = self.prepare_batch(source, request, [])?;
-        let mut record = if replace.is_some() {
-            read_receipt::<CanopyCatalogueRecord>(&self.derived, &key, max_bytes)?
-                .map(|(_, record)| record)
-                .filter(|record| record.target == self.target && record.recipe == recipe.into())
-        } else {
-            None
-        }
-        .unwrap_or_else(|| CanopyCatalogueRecord::new(self.target.clone(), recipe));
-        record.update(regions, replace)?;
+        let record = self.build_canopy_catalogue(source, regions, replace, max_bytes)?;
         let construction = before.elapsed();
         let before = Instant::now();
-        let bytes = serde_json::to_vec(&record).map_err(|source| WorldError::Json {
-            record: CanopyCatalogueRecord::NAME,
-            source,
-        })?;
-        if bytes.len() as u64 > max_bytes {
-            return Err(invalid("canopy catalogue exceeds its publication grant"));
-        }
+        let bytes = encode_canopy_catalogue(&record, max_bytes)?;
         let body = Body::of(&bytes);
         let serialization = before.elapsed();
         let before = Instant::now();
@@ -193,7 +180,7 @@ impl NodePacketStore {
                 construction,
                 serialization,
                 writing: before.elapsed(),
-                stats: DeltaPublishStats::default(),
+                stats: batch.finish()?.publish_guarded(request, guard)?.stats,
             });
         }
         let mut file = stage_file(ensure_stage(&mut batch.prepared.stage)?, &key)?;
@@ -216,6 +203,7 @@ impl NodePacketStore {
         source: NodePacketSource<'_>,
         request: HlodRequest,
         geometry: &ForestGeometry,
+        tier_snapshot: &NodePacketReader,
         recipe: ResourceFingerprint,
         outcomes: impl IntoIterator<Item = (&'p NodeTierPlan, Option<&'p ForestCanopyBuild>)>,
         grant: NodeTierGrant,
@@ -236,13 +224,26 @@ impl NodePacketStore {
             })?
             .len() as u64;
         for (plan, canopy) in outcomes {
-            if !publication.is_current()
-                || plan.request() != request
-                || !staged.insert(plan.node())
-                || !self.has_current_canopy_tier(source, plan, grant)?
+            if !publication.is_current() || plan.request() != request || !staged.insert(plan.node())
             {
                 return Err(invalid(
                     "canopy publication requires distinct current ordinary tiers",
+                ));
+            }
+            if !self.has_current_canopy_tier(source, plan, grant)? {
+                if self.catalog_digest() != tier_snapshot.catalog_digest()
+                    && tier_snapshot.reopen_tier(source, plan, grant)?.is_some()
+                {
+                    return Err(resource_io(
+                        &self.tier_key(plan.node())?,
+                        std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "validated ordinary tier was superseded before canopy publication",
+                        ),
+                    ));
+                }
+                return Err(invalid(
+                    "canopy publication requires a verified ordinary tier",
                 ));
             }
             let (key, mesh_key) = self.canopy_keys(plan.node())?;
@@ -413,7 +414,7 @@ impl NodePacketStore {
                 output: self.output.clone(),
                 marker,
                 predecessor,
-                catalog_digest: self.catalog_digest,
+                catalog_digest: self.catalog_digest(),
                 stage: None,
                 changed: Vec::new(),
                 removed: Vec::new(),
@@ -426,6 +427,45 @@ impl NodePacketStore {
 }
 
 impl super::NodePacketReader {
+    pub fn encode_full_canopy_catalogue(
+        &self,
+        source: NodePacketSource<'_>,
+        regions: impl IntoIterator<Item = ForestCanopyRegionBuild>,
+        max_bytes: u64,
+    ) -> Result<(Vec<u8>, Duration), WorldError> {
+        let before = Instant::now();
+        let record =
+            self.build_canopy_catalogue(source, regions.into_iter().collect(), None, max_bytes)?;
+        let construction = before.elapsed();
+        Ok((encode_canopy_catalogue(&record, max_bytes)?, construction))
+    }
+
+    fn build_canopy_catalogue(
+        &self,
+        source: NodePacketSource<'_>,
+        regions: Vec<ForestCanopyRegionBuild>,
+        replace: Option<HlodNode>,
+        max_bytes: u64,
+    ) -> Result<CanopyCatalogueRecord, WorldError> {
+        let recipe = self
+            .canopy_recipe_fingerprint(source)?
+            .ok_or_else(|| invalid("canopy catalogue requires its current recipe"))?;
+        let mut record = if replace.is_some() {
+            read_receipt::<CanopyCatalogueRecord>(
+                &self.derived,
+                &self.canopy_catalogue_key()?,
+                max_bytes,
+            )?
+            .map(|(_, record)| record)
+            .filter(|record| record.target == self.target && record.recipe == recipe.into())
+        } else {
+            None
+        }
+        .unwrap_or_else(|| CanopyCatalogueRecord::new(self.target.clone(), recipe));
+        record.update(regions, replace)?;
+        Ok(record)
+    }
+
     fn forest_preparation_key(&self) -> Result<String, WorldError> {
         Ok(format!("{}/prepared-forest.json", self.target.prefix()?))
     }
@@ -444,6 +484,20 @@ impl super::NodePacketReader {
     pub fn prepared_product_snapshot(&self) -> &super::Vfs {
         &self.derived
     }
+}
+
+fn encode_canopy_catalogue(
+    record: &CanopyCatalogueRecord,
+    max_bytes: u64,
+) -> Result<Vec<u8>, WorldError> {
+    let bytes = serde_json::to_vec(record).map_err(|source| WorldError::Json {
+        record: CanopyCatalogueRecord::NAME,
+        source,
+    })?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(invalid("canopy catalogue exceeds its publication grant"));
+    }
+    Ok(bytes)
 }
 
 impl NodePacketBatch<'_> {
@@ -467,18 +521,42 @@ impl NodePacketBatch<'_> {
         for slab in plan.slabs() {
             match slabs.entry(slab.cell) {
                 std::collections::btree_map::Entry::Occupied(entry) if entry.get() == slab => {}
-                std::collections::btree_map::Entry::Vacant(entry)
-                    if self.store.tier_slab_is_current(
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    if !self.store.tier_slab_is_current(
                         self.source,
                         slab,
                         &mut self.read_metadata,
-                    )? =>
-                {
+                    )? {
+                        let node = HlodNode::new(HlodLevel::Cell256, slab.cell)?;
+                        let (marker, _) = self.store.keys(node)?;
+                        if let Some(proof) = plan.publication_witness(slab.cell)
+                            && self
+                                .store
+                                .reader
+                                .private_catalog
+                                .is_some_and(|catalogue| catalogue.root == proof.private_root)
+                            && proof.placement_index == self.source.pages.index_fingerprint()
+                            && proof.selection == codec::selection_identity(self.source, node)?
+                            && super::fingerprint(&self.store.derived, &marker)?
+                                != Some(proof.manifest.into())
+                        {
+                            return Err(resource_io(
+                                &marker,
+                                std::io::Error::new(
+                                    std::io::ErrorKind::WouldBlock,
+                                    "validated lower slab was replaced before tier publication",
+                                ),
+                            ));
+                        }
+                        return Err(invalid(
+                            "HLOD tier publication refers to a stale lower slab",
+                        ));
+                    }
                     entry.insert(*slab);
                 }
-                _ => {
+                std::collections::btree_map::Entry::Occupied(_) => {
                     return Err(invalid(
-                        "HLOD tier publication refers to a stale lower slab",
+                        "HLOD tier publication supplied inconsistent lower slabs",
                     ));
                 }
             }

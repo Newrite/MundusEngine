@@ -278,6 +278,7 @@ pub struct ForestTierWork<'source> {
     request: HlodRequest,
     ordered: Vec<HlodNode>,
     lower_count: usize,
+    planning_reader: Option<NodePacketReader>,
     plans: BTreeMap<HlodNode, NodeTierPlan>,
     missing: Vec<HlodNode>,
     planned_rows: u64,
@@ -288,6 +289,8 @@ pub struct ForestTierReport {
     pub request: HlodRequest,
     pub plans: BTreeMap<HlodNode, NodeTierPlan>,
     pub geometry: Arc<ForestGeometry>,
+    /// The exact snapshot which authenticated the plan and lower dependencies.
+    pub reader: NodePacketReader,
     pub warm: usize,
     /// Rows assembled in requested tier plans, counting distinct tier work.
     pub planned_rows: u64,
@@ -327,6 +330,7 @@ impl<'source> ForestTierWork<'source> {
             request,
             ordered,
             lower_count,
+            planning_reader: None,
             plans: BTreeMap::new(),
             missing: Vec::new(),
             planned_rows: 0,
@@ -342,11 +346,13 @@ impl<'source> ForestTierWork<'source> {
 
     /// Accept a complete closure read from shipped immutable resources.
     pub fn finish_mounted(self) -> Option<ForestTierReport> {
+        let reader = self.planning_reader?;
         (!self.cancelled && self.missing.is_empty() && self.plans.len() == self.ordered.len())
             .then_some(ForestTierReport {
                 request: self.request,
                 plans: self.plans,
                 geometry: self.geometry,
+                reader,
                 warm: self.ordered.len(),
                 planned_rows: self.planned_rows,
                 publication: None,
@@ -393,7 +399,8 @@ impl<'source> ForestTierWork<'source> {
                 return Ok(ForestTierProgress::More);
             }
             let plan = self.prepare(node, &local)?;
-            let warm = store
+            let reader = self.planning_reader.get_or_insert_with(|| store.clone());
+            let warm = reader
                 .reopen_tier(self.source, &plan, self.limits.node_grant())?
                 .is_some();
             if !current() {
@@ -498,6 +505,14 @@ impl<'source> ForestTierWork<'source> {
             )?)
         };
         let current_store = open_store()?;
+        let plan_catalogue = publication
+            .as_ref()
+            .and_then(DeltaPublishStats::catalog_digest)
+            .or_else(|| {
+                self.planning_reader
+                    .as_ref()
+                    .and_then(NodePacketReader::catalog_digest)
+            });
         for plan in self.plans.values_mut() {
             if !current() {
                 return Err(invalid("forest tier readback is no longer current"));
@@ -506,6 +521,13 @@ impl<'source> ForestTierWork<'source> {
                 .reopen_tier(self.source, plan, grant)?
                 .ok_or_else(|| {
                     let node = plan.node();
+                    if plan_catalogue
+                        .is_some_and(|digest| current_store.catalog_digest() == Some(digest))
+                    {
+                        return invalid(format!(
+                            "forest tier {node:?} is missing from its verified catalogue"
+                        ));
+                    }
                     io(
                         &format!("forest tier {node:?}"),
                         std::io::Error::new(
@@ -522,6 +544,7 @@ impl<'source> ForestTierWork<'source> {
             request: self.request,
             plans: self.plans,
             geometry: self.geometry,
+            reader: current_store.into_reader(),
             warm: self.ordered.len() - self.missing.len(),
             planned_rows: self.planned_rows,
             publication,

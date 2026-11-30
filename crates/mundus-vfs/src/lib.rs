@@ -3,7 +3,8 @@ mod catalog;
 mod publish;
 
 pub use publish::{
-    DeltaPublication, DeltaPublishStats, PrivatePackScrub, PublicationGuard, PublishStats, publish,
+    DeltaPublication, DeltaPublishStats, PrivatePackReconciliation, PrivatePackScrub,
+    PublicationGuard, PublishStats, lock_private_pack_reconciliation_if_current, publish,
     publish_delta, publish_delta_growth_if_current, publish_delta_guarded,
     publish_delta_if_current, repair_private_delta, repair_private_delta_growth_guarded,
     repair_private_delta_growth_if_current, repair_private_delta_guarded,
@@ -132,6 +133,14 @@ impl Mount {
     /// Identity of the checked packed catalogue, including shard locations.
     pub fn catalog_digest(&self) -> Option<[u8; 32]> {
         self.catalog_digest
+    }
+
+    /// Identity of the canonical directory, independent of its active catalogue.
+    pub fn root_identity(&self) -> [u8; 32] {
+        blake3::derive_key(
+            "mundus.vfs/mount-root/v1",
+            self.root.as_os_str().as_encoded_bytes(),
+        )
     }
 
     fn resolve(&self, key: &str) -> io::Result<Option<ResourceLocation<'_>>> {

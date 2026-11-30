@@ -109,7 +109,7 @@ impl Record for CanopyCatalogueRecord {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RegionRecord {
     width: u32,
@@ -122,7 +122,7 @@ struct RegionRecord {
     donors: Vec<DonorRecord>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CellRecord {
     cell: [i128; 2],
@@ -138,7 +138,7 @@ struct PageRecord {
     body: NodeTierPayload,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DonorRecord {
     id: String,
@@ -147,9 +147,14 @@ struct DonorRecord {
 
 /// Publishable standalone coverage from an authenticated fitted product and
 /// the exact slabs consumed by its cooker.
+#[derive(Clone)]
 pub struct ForestCanopyRegionBuild(RegionRecord);
 
 impl ForestCanopyRegionBuild {
+    pub fn mesh(&self) -> &ForestCanopyMesh {
+        &self.0.mesh
+    }
+
     pub fn from_cooked(
         proxy: &ForestCanopyProxy,
         plan: &NodeTierPlan,
