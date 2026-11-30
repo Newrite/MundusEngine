@@ -119,3 +119,12 @@ same physical adapter selected on DX12 and Vulkan.
   is zero. Separate buffer readbacks verify the subject's descriptor, weights
   and target contents using its actual allocation. The missing-allocation test
   in `bevy_pbr` exercises the CPU producer.
+
+  Run `morph_descriptor_identity vulkan replacement` for the published-mesh
+  replacement case. It first verifies the settled pose and live animation of
+  A, then replaces its handle on the same visible entity while withholding B.
+  A second morph instance takes ownership of A's old weight range. The fixture
+  observes prepared draw items and their storage resources alongside physical
+  color, depth and motion from the same submission. Publishing B as an asset
+  must restore its distinct pose automatically, with another stable frame
+  and a consistent control draw.

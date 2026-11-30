@@ -79,11 +79,13 @@ another view's metadata slot. [Stale-view fixture](../crates/mundus-viewer/examp
 
 Storage-path morph descriptors are readiness-gated at the producer. Morph
 extraction captures the mesh asset, a missing render mesh or its morph-target
-allocation marks the instance pending, and the GPU instance builder returns its
-ordinary not-ready result so the existing re-extraction retry publishes the
-instance on the first frame its descriptor exists. An ordinary mesh without
-morph targets is never pending. The shader bounds-checks the descriptor before
-reading `weight_count`, and the previous-weight read checks the offset against
+allocation marks the instance pending. The GPU instance builder withdraws a
+published row with a pending morph descriptor and invalidates its cached
+draws because extraction has already repacked the weights. The existing
+re-extraction retry publishes the instance once its descriptor exists.
+An ordinary mesh without morph targets is never pending. The shader
+bounds-checks the descriptor before reading `weight_count`. The previous-weight
+read checks the offset against
 the previous-weight storage before forming an index, falling back to the current
 weight when history is missing or too short. [Morph fixture](../crates/mundus-viewer/examples/README.md#morph-descriptor-and-history)
 

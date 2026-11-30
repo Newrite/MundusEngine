@@ -5,7 +5,8 @@
 //! - a morphed subject whose mesh arrives late (whole-mesh hold),
 //! - an ordinary mesh without morph targets or a storage morph descriptor,
 //! - live animated history, three forced invalid previous offsets, hiding and
-//!   reentry.
+//!   reentry,
+//! - replacement of a published morph mesh while its successor is withheld.
 //!
 //! The direct camera uses GPU-built instances. Run the same fixture source
 //! against the baseline and fixed renderers.
@@ -20,6 +21,7 @@ use bevy::{
     app::PluginsState,
     camera::{RenderTarget, ScalingMode, visibility::NoFrustumCulling},
     core_pipeline::{
+        core_3d::Opaque3d,
         prepass::{DepthPrepass, MotionVectorPrepass, Opaque3dPrepass, ViewPrepassTextures},
         schedule::camera_driver,
     },
@@ -55,6 +57,7 @@ use serde_json::json;
 use std::{
     convert::Infallible,
     error::Error,
+    ops::Range,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU8, Ordering},
@@ -67,11 +70,16 @@ const SIDE: u32 = 64;
 const SUBJECT_ROW: i32 = 32;
 const SUBJECT_COLUMNS: [i32; 4] = [24, 32, 40, 56];
 const CONTROL_PIXEL: [i32; 2] = [24, 44];
-const SAMPLE_SLOTS: u64 = 11;
+const SAMPLE_SLOTS: u64 = 16;
 const SAMPLE_BYTES: u64 = SAMPLE_SLOTS * 16;
 const DEPTH_TOLERANCE: f32 = 0.000002;
 /// Updates the fixture allows for autonomous arrival after the asset is published.
 const RECOVERY_WINDOW: u32 = 8;
+const REPLACEMENT_PENDING_FRAMES: usize = 3;
+const B_MORPH_PER_WEIGHT: f32 = 4.;
+const A_WEIGHTS: [f32; 2] = [0., 1.];
+const NARROW_CONTROL: [f32; 2] = [0.125, 0.];
+const WIDE_CONTROL: [f32; 4] = [0.125, 0., 0.625, 0.5];
 
 const SUBJECT_X: f32 = -1.;
 const CONTROL_Y: f32 = -1.5;
@@ -122,8 +130,51 @@ struct Probe {
     control_mesh: AssetId<Mesh>,
     target: AssetId<Image>,
     history_edit: AtomicU8,
-    sample_positions: Mutex<Option<[Vec3; 2]>>,
+    replacement: bool,
+    sample_request: Mutex<Option<SampleRequest>>,
     result: Mailbox,
+}
+
+struct SampleRequest {
+    positions: [Vec3; 2],
+    main_mesh: AssetId<Mesh>,
+    subject_visible: bool,
+}
+
+#[derive(Debug)]
+struct PackedWeights {
+    current: Range<u32>,
+    previous_start: Option<u32>,
+    values: Vec<f32>,
+}
+
+#[derive(Debug)]
+struct DrawObservation {
+    mesh: AssetId<Mesh>,
+    instances: Range<u32>,
+}
+
+#[derive(Debug, Default)]
+struct StorageRead {
+    descriptor: Option<[u32; 5]>,
+    current: Option<Vec<f32>>,
+    previous: Option<Vec<f32>>,
+}
+
+#[derive(Debug)]
+struct ReplacementObservation {
+    main_mesh: AssetId<Mesh>,
+    subject_visible: bool,
+    render_mesh: Option<AssetId<Mesh>>,
+    renderer_pending: Option<bool>,
+    subject_opaque: Option<DrawObservation>,
+    control_opaque: Option<DrawObservation>,
+    control_prepass: Option<PrepassVariant>,
+    owned_subject: Option<PackedWeights>,
+    owned_control: Option<PackedWeights>,
+    drawn_subject: StorageRead,
+    drawn_control: StorageRead,
+    buffer_ids: [Option<String>; 4],
 }
 
 #[derive(Debug)]
@@ -158,11 +209,13 @@ struct Sample {
     gpu_descriptor: Option<[u32; 5]>,
     gpu_weights: Option<[f32; 2]>,
     gpu_target_positions: Option<[[f32; 3]; 2]>,
+    replacement: Option<ReplacementObservation>,
 }
 
 #[derive(Debug)]
 struct PrepassVariant {
     pipeline: String,
+    draw: DrawObservation,
     direct_draw: bool,
     morph_targets: bool,
     has_previous_morph: bool,
@@ -170,7 +223,111 @@ struct PrepassVariant {
     uniform_weights: bool,
 }
 
+impl DrawObservation {
+    fn report(&self) -> serde_json::Value {
+        json!({
+            "mesh": format!("{:?}", self.mesh),
+            "output_instance_range": [self.instances.start, self.instances.end],
+        })
+    }
+
+    fn matches(&self, mesh: AssetId<Mesh>) -> bool {
+        self.mesh == mesh && self.instances.len() == 1
+    }
+}
+
+impl PackedWeights {
+    fn report(&self) -> serde_json::Value {
+        json!({
+            "current_range": [self.current.start, self.current.end],
+            "current_values": self.values,
+            "previous_start": self.previous_start,
+        })
+    }
+}
+
+impl StorageRead {
+    fn report(&self) -> serde_json::Value {
+        let span = |offset: u32, values: &[f32]| [offset, offset + values.len() as u32];
+        json!({
+            "descriptor_fields": self.descriptor,
+            "current_range": self.descriptor.zip(self.current.as_deref())
+                .map(|(fields, weights)| span(fields[0], weights)),
+            "current_values": self.current,
+            "previous_range": self.descriptor.zip(self.previous.as_deref())
+                .map(|(fields, weights)| span(fields[1], weights)),
+            "previous_values": self.previous,
+        })
+    }
+
+    fn matches_packed(&self, owned: Option<&PackedWeights>, expected: &[f32]) -> bool {
+        self.descriptor.zip(owned).is_some_and(|(fields, owned)| {
+            fields[0] == owned.current.start
+                && fields[4] as usize == expected.len()
+                && owned.values == expected
+                && self.current.as_deref() == Some(expected)
+        })
+    }
+}
+
+impl ReplacementObservation {
+    fn report(&self) -> serde_json::Value {
+        json!({
+            "main_mesh": format!("{:?}", self.main_mesh),
+            "subject_visible": self.subject_visible,
+            "render_mesh": self.render_mesh.map(|mesh| format!("{mesh:?}")),
+            "native_morph_publication_pending": self.renderer_pending,
+            "subject_prepared_opaque": self.subject_opaque.as_ref().map(DrawObservation::report),
+            "control_prepared_opaque": self.control_opaque.as_ref().map(DrawObservation::report),
+            "control_prepared_prepass": self.control_prepass.as_ref().map(|variant| {
+                json!({
+                    "draw": variant.draw.report(),
+                    "direct_draw": variant.direct_draw,
+                    "HAS_PREVIOUS_MORPH": variant.has_previous_morph,
+                    "MORPH_TARGETS": variant.morph_targets,
+                    "MOTION_VECTOR_PREPASS": variant.motion_vectors,
+                    "SKINS_USE_UNIFORM_BUFFERS": variant.uniform_weights,
+                })
+            }),
+            "owned_subject_weights": self.owned_subject.as_ref().map(PackedWeights::report),
+            "owned_control_weights": self.owned_control.as_ref().map(PackedWeights::report),
+            "subject_input_descriptor_storage": self.drawn_subject.report(),
+            "control_input_descriptor_storage": self.drawn_control.report(),
+            "renderer_buffer_ids": {
+                "descriptors": self.buffer_ids[0],
+                "current_weights": self.buffer_ids[1],
+                "previous_weights": self.buffer_ids[2],
+                "subject_mesh_targets": self.buffer_ids[3],
+            },
+        })
+    }
+}
+
 impl Sample {
+    fn replacement(&self) -> &ReplacementObservation {
+        self.replacement.as_ref().expect("replacement observation")
+    }
+
+    fn replacement_history(&self) -> Option<(&'static str, f32)> {
+        let variant = self.prepass.as_ref()?;
+        if !variant.has_previous_morph {
+            return Some(("unmorphed_previous_vertex", 0.));
+        }
+        let storage = &self.replacement().drawn_subject;
+        let offset = storage.descriptor?[1];
+        let capacity = self.previous_storage?;
+        if offset >= capacity || capacity - offset <= 1 {
+            return Some((
+                "current_weight_fallback",
+                *storage.current.as_ref()?.get(1)?,
+            ));
+        }
+        Some((
+            "previous_weight_buffer",
+            *storage.previous.as_ref()?.get(1)?,
+        ))
+    }
+
     fn report(&self, passed: bool) -> serde_json::Value {
         json!({
             "frame": self.frame, "mesh_ready": self.mesh_ready,
@@ -186,6 +343,7 @@ impl Sample {
             "prepass": self.prepass.as_ref().map(|variant| json!({
                 "pipeline": variant.pipeline,
                 "direct_draw": variant.direct_draw,
+                "draw": variant.draw.report(),
                 "MORPH_TARGETS": variant.morph_targets,
                 "HAS_PREVIOUS_MORPH": variant.has_previous_morph,
                 "MOTION_VECTOR_PREPASS": variant.motion_vectors,
@@ -208,6 +366,7 @@ impl Sample {
             "storage_probe_descriptor_fields": self.gpu_descriptor,
             "storage_probe_current_weights": self.gpu_weights,
             "storage_probe_target_positions_at_vertex_zero": self.gpu_target_positions,
+            "replacement": self.replacement.as_ref().map(ReplacementObservation::report),
             "passed": passed,
         })
     }
@@ -239,10 +398,16 @@ impl Sample {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
-    let backend = match (args.next().as_deref(), args.next()) {
-        (Some("dx12"), None) => wgpu::Backends::DX12,
-        (Some("vulkan"), None) => wgpu::Backends::VULKAN,
-        _ => return Err("usage: morph_descriptor_identity dx12|vulkan".into()),
+    let (backend, replacement) = match (args.next().as_deref(), args.next().as_deref(), args.next())
+    {
+        (Some("dx12"), None, None) => (wgpu::Backends::DX12, false),
+        (Some("vulkan"), None, None) => (wgpu::Backends::VULKAN, false),
+        (Some("vulkan"), Some("replacement"), None) => (wgpu::Backends::VULKAN, true),
+        _ => {
+            return Err(
+                "usage: morph_descriptor_identity dx12|vulkan [replacement (Vulkan)]".into(),
+            );
+        }
     };
     let mut settings = WgpuSettings {
         backends: Some(backend),
@@ -268,6 +433,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             .disable::<PipelinedRenderingPlugin>(),
     )
     .insert_resource(ClearColor(Color::BLACK));
+    while app.plugins_state() == PluginsState::Adding {
+        bevy::tasks::tick_global_task_pools_on_main_thread();
+    }
+    app.finish();
+    app.cleanup();
+
+    if replacement {
+        return mesh_replacement(&mut app);
+    }
+
     let (eye, target) = camera(app.world_mut());
     let delayed = app.world().resource::<Assets<Mesh>>().reserve_handle();
     let subject = morph_actor(app.world_mut(), delayed.clone(), 0., [0., 2.]);
@@ -277,19 +452,31 @@ fn main() -> Result<(), Box<dyn Error>> {
         .add(Mesh::from(Rectangle::new(0.7, 0.7)));
     let control_mesh = ready.id();
     let control = plain_actor(app.world_mut(), ready);
-    let result = Mailbox::default();
+    let probe = Probe {
+        eye,
+        subject,
+        mesh: delayed.id(),
+        control,
+        control_mesh,
+        target,
+        history_edit: AtomicU8::new(HistoryEdit::None as u8),
+        replacement: false,
+        sample_request: Mutex::new(None),
+        result: Mailbox::default(),
+    };
+    let result = install_probe(&mut app, probe);
+    for _ in 0..4 {
+        app.update();
+    }
+    check_adapter(&app)?;
+
+    existing_cases(&mut app, &result, delayed, subject)
+}
+
+fn install_probe(app: &mut App, probe: Probe) -> Mailbox {
+    let result = probe.result.clone();
     app.sub_app_mut(RenderApp)
-        .insert_resource(Probe {
-            eye,
-            subject,
-            mesh: delayed.id(),
-            control,
-            control_mesh,
-            target,
-            history_edit: AtomicU8::new(HistoryEdit::None as u8),
-            sample_positions: Mutex::new(None),
-            result: result.clone(),
-        })
+        .insert_resource(probe)
         .add_systems(
             Render,
             edit_history_offset
@@ -304,14 +491,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .after(camera_driver)
                 .before(RenderGraphSystems::Submit),
         );
-    while app.plugins_state() == PluginsState::Adding {
-        bevy::tasks::tick_global_task_pools_on_main_thread();
-    }
-    app.finish();
-    app.cleanup();
-    for _ in 0..4 {
-        app.update();
-    }
+    result
+}
+
+fn check_adapter(app: &App) -> Result<(), Box<dyn Error>> {
     let render = app.sub_app(RenderApp).world();
     let adapter = render.resource::<RenderAdapterInfo>();
     println!("adapter={} backend={:?}", adapter.name, adapter.backend);
@@ -325,6 +508,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("fixture requires GPU-built instances and storage-backed morphs".into());
     }
 
+    Ok(())
+}
+
+fn existing_cases(
+    app: &mut App,
+    result: &Mailbox,
+    delayed: Handle<Mesh>,
+    subject: Entity,
+) -> Result<(), Box<dyn Error>> {
     let mut passed = true;
     let mut reports: Vec<serde_json::Value> = Vec::new();
     macro_rules! record {
@@ -340,7 +532,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // 1. The whole mesh is withheld; the subject must not publish anything and
     //    the ordinary non-morph actor must still render.
-    let pending = sample(&mut app, &result, HistoryEdit::None, 2.)?;
+    let pending = sample(app, result, HistoryEdit::None, 2.)?;
     record!(
         "missing_mesh",
         &pending,
@@ -364,7 +556,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut window: Vec<(Sample, bool)> = Vec::new();
     let mut ready_at = None;
     for elapsed in 1..=RECOVERY_WINDOW {
-        let sample = sample(&mut app, &result, HistoryEdit::None, 2.)?;
+        let sample = sample(app, result, HistoryEdit::None, 2.)?;
         let ready = ready_pose(&sample, 2., 3) && motion_x(&sample, 3, 0.);
         window.push((sample, ready));
         if ready {
@@ -394,7 +586,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "window": window.iter().map(|(sample, ready)| sample.report(*ready)).collect::<Vec<_>>(),
         "passed": first_ready_ok,
     }));
-    let settled = sample(&mut app, &result, HistoryEdit::None, 2.)?;
+    let settled = sample(app, result, HistoryEdit::None, 2.)?;
     record!(
         "settled",
         &settled,
@@ -403,17 +595,17 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Deliberately re-extract an existing input after the descriptor exists so a
     // later history guard remains observable even when arrival already failed.
-    set_weight(&mut app, subject, 2.);
+    set_weight(app, subject, 2.);
     app.world_mut()
         .get_mut::<Transform>(subject)
         .expect("subject transform")
         .translation
         .z += 0.05;
-    sample(&mut app, &result, HistoryEdit::None, 2.)?;
-    set_weight(&mut app, subject, 0.);
-    sample(&mut app, &result, HistoryEdit::None, 0.)?;
-    set_weight(&mut app, subject, 0.5);
-    let animated = sample(&mut app, &result, HistoryEdit::None, 0.5)?;
+    sample(app, result, HistoryEdit::None, 2.)?;
+    set_weight(app, subject, 0.);
+    sample(app, result, HistoryEdit::None, 0.)?;
+    set_weight(app, subject, 0.5);
+    let animated = sample(app, result, HistoryEdit::None, 0.5)?;
     record!(
         "valid_history",
         &animated,
@@ -432,10 +624,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         HistoryEdit::AtEnd,
         HistoryEdit::ShortSpan,
     ] {
-        set_weight(&mut app, subject, 0.);
-        sample(&mut app, &result, HistoryEdit::None, 0.)?;
-        set_weight(&mut app, subject, 1.);
-        let forced = sample(&mut app, &result, edit, 1.)?;
+        set_weight(app, subject, 0.);
+        sample(app, result, HistoryEdit::None, 0.)?;
+        set_weight(app, subject, 1.);
+        let forced = sample(app, result, edit, 1.)?;
         let offset_ok = match edit {
             HistoryEdit::Maximum => forced.previous_offset == Some(u32::MAX),
             HistoryEdit::AtEnd => {
@@ -463,7 +655,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     *app.world_mut()
         .get_mut::<Visibility>(subject)
         .expect("subject visibility") = Visibility::Hidden;
-    let hidden = sample(&mut app, &result, HistoryEdit::None, 1.)?;
+    let hidden = sample(app, result, HistoryEdit::None, 1.)?;
     record!(
         "hidden",
         &hidden,
@@ -475,7 +667,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     *app.world_mut()
         .get_mut::<Visibility>(subject)
         .expect("subject visibility") = Visibility::Visible;
-    let shown = sample(&mut app, &result, HistoryEdit::None, 1.)?;
+    let shown = sample(app, result, HistoryEdit::None, 1.)?;
     let reveal_motion = shown.expected_reveal_motion(1.);
     record!(
         "first_reveal",
@@ -485,7 +677,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             && shown.previous_offset == Some(u32::MAX)
             && reveal_motion.is_some_and(|expected| motion_x(&shown, 2, expected)),
     );
-    let shown_settled = sample(&mut app, &result, HistoryEdit::None, 1.)?;
+    let shown_settled = sample(app, result, HistoryEdit::None, 1.)?;
     record!(
         "reveal_settled",
         &shown_settled,
@@ -508,6 +700,401 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     }
     Ok(())
+}
+
+fn mesh_replacement(app: &mut App) -> Result<(), Box<dyn Error>> {
+    let (eye, target) = camera(app.world_mut());
+    let a = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(rectangle());
+    let b = app.world().resource::<Assets<Mesh>>().reserve_handle();
+    let control_mesh = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(morph_rectangle(0.7, [0.; 4]));
+    let shared_material = material(app.world_mut());
+    // Give the control the first row in the actors' shared archetype. The
+    // pending oracle still requires measured range ownership before passing.
+    let control = spawn_morph_actor(
+        app.world_mut(),
+        control_mesh.clone(),
+        shared_material.clone(),
+        CONTROL_Y,
+        NARROW_CONTROL,
+    );
+    for _ in 0..4 {
+        app.update();
+    }
+    check_adapter(app)?;
+    let render = app.sub_app(RenderApp).world();
+    if render
+        .resource::<RenderAssets<RenderMesh>>()
+        .get(a.id())
+        .is_none()
+        || render
+            .resource::<MeshAllocator>()
+            .mesh_morph_target_slice(&a.id())
+            .is_none()
+    {
+        return Err("mesh A was not prepared before subject spawn".into());
+    }
+    let subject = spawn_morph_actor(app.world_mut(), a.clone(), shared_material, 0., [0., 0.]);
+    // Warm up both inputs and refresh them after descriptor allocation so the
+    // historical initial-publication failure cannot contaminate the transition.
+    // The subject's transform, visibility, material and weights stay fixed
+    // from the last A sample through the whole pending and recovery window.
+    for _ in 0..4 {
+        app.update();
+    }
+    for actor in [subject, control] {
+        app.world_mut()
+            .get_mut::<Transform>(actor)
+            .expect("morph actor transform")
+            .translation
+            .z += 0.05;
+    }
+    let result = install_probe(
+        app,
+        Probe {
+            eye,
+            subject,
+            mesh: a.id(),
+            control,
+            control_mesh: control_mesh.id(),
+            target,
+            history_edit: AtomicU8::new(HistoryEdit::None as u8),
+            replacement: true,
+            sample_request: Mutex::new(None),
+            result: Mailbox::default(),
+        },
+    );
+    let mut reports = Vec::new();
+    let at_rest = sample(app, &result, HistoryEdit::None, 0.)?;
+    let rest_ok = at_rest.replacement().main_mesh == a.id()
+        && replacement_pose(&at_rest, a.id(), [0., 0.], MORPH_PER_WEIGHT, 0)
+        && motion_x(&at_rest, 0, 0.)
+        && replacement_control(&at_rest, control_mesh.id(), &NARROW_CONTROL);
+    reports.push(replacement_report("a_initial_rest", &at_rest, rest_ok));
+    set_weight(app, subject, A_WEIGHTS[1]);
+    let animated = sample(app, &result, HistoryEdit::None, A_WEIGHTS[1])?;
+    let animated_ok = replacement_pose(&animated, a.id(), A_WEIGHTS, MORPH_PER_WEIGHT, 2)
+        && replacement_control(&animated, control_mesh.id(), &NARROW_CONTROL)
+        && animated.replacement_history() == Some(("previous_weight_buffer", 0.))
+        && motion_x(&animated, 2, 0.25);
+    reports.push(replacement_report(
+        "a_valid_animation",
+        &animated,
+        animated_ok,
+    ));
+    let settled = sample(app, &result, HistoryEdit::None, A_WEIGHTS[1])?;
+    let settled_ok = replacement_pose(&settled, a.id(), A_WEIGHTS, MORPH_PER_WEIGHT, 2)
+        && replacement_control(&settled, control_mesh.id(), &NARROW_CONTROL)
+        && settled.replacement_history() == Some(("previous_weight_buffer", 1.))
+        && motion_x(&settled, 2, 0.);
+    reports.push(replacement_report("a_settled", &settled, settled_ok));
+    if !(rest_ok && animated_ok && settled_ok) {
+        return finish_replacement(subject, a.id(), b.id(), control_mesh.id(), reports, false);
+    }
+    let old_range = settled
+        .replacement()
+        .owned_subject
+        .as_ref()
+        .unwrap()
+        .current
+        .clone();
+
+    // This is the only subject mutation during the transition. B's strong
+    // handle has been reserved but its mesh and morph slab are absent.
+    *app.world_mut().get_mut::<Mesh3d>(subject).unwrap() = Mesh3d(b.clone());
+    let mut control_weights = app
+        .world_mut()
+        .get_mut::<MeshMorphWeights>(control)
+        .unwrap();
+    *control_weights = MeshMorphWeights::Value {
+        weights: WIDE_CONTROL.to_vec(),
+    };
+    let mut passed = true;
+    let mut preceding = settled;
+    for _ in 0..REPLACEMENT_PENDING_FRAMES {
+        let pending = sample(app, &result, HistoryEdit::None, A_WEIGHTS[1])?;
+        let observed = pending.replacement();
+        let repacked = observed
+            .owned_subject
+            .as_ref()
+            .zip(observed.owned_control.as_ref())
+            .is_some_and(|(subject, control)| {
+                let control_start = control.current.start;
+                let contained =
+                    control_start <= old_range.start && old_range.end <= control.current.end;
+                subject.current.start != old_range.start
+                    && subject.current.start >= control.current.end
+                    && subject.values == A_WEIGHTS
+                    && contained
+                    && control.values[(old_range.start - control_start) as usize
+                        ..(old_range.end - control_start) as usize]
+                        == WIDE_CONTROL[2..]
+            });
+        let previous_owned = previous_owners_match(&preceding, &pending);
+        let withheld =
+            observed.subject_opaque.is_none() && pending.prepass.is_none() && dark(&pending);
+        let coherent_a = replacement_pose(&pending, a.id(), A_WEIGHTS, MORPH_PER_WEIGHT, 2)
+            && pending.replacement_history() == Some(("previous_weight_buffer", 1.))
+            && motion_x(&pending, 2, 0.);
+        let ok = observed.main_mesh == b.id()
+            && observed.subject_visible
+            && observed.renderer_pending != Some(false)
+            && !pending.mesh_ready
+            && !pending.targets_ready
+            && repacked
+            && previous_owned
+            && replacement_control(&pending, control_mesh.id(), &WIDE_CONTROL)
+            && (withheld || coherent_a);
+        let mut report = replacement_report("b_withheld", &pending, ok);
+        report["old_a_weight_range_now_owned_by_control"] = json!(repacked);
+        report["previous_offset_tracks_rotation"] = json!(previous_owned);
+        report["previous_packed_owners"] = previous_owners_report(&preceding);
+        report["policy"] = json!(if withheld {
+            "subject_withheld"
+        } else if coherent_a {
+            "coherent_a"
+        } else {
+            "incoherent"
+        });
+        reports.push(report);
+        passed &= ok;
+        preceding = pending;
+    }
+
+    app.world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .insert(b.id(), morph_rectangle(0.5, [0., B_MORPH_PER_WEIGHT]))?;
+    let mut first_b = false;
+    for _ in 0..RECOVERY_WINDOW {
+        let ready = sample(app, &result, HistoryEdit::None, 2.)?;
+        let draw = ready.replacement().subject_opaque.is_some() || ready.prepass.is_some();
+        let presented_b = ready.replacement().render_mesh == Some(b.id()) && draw;
+        let visible_ok = ready.replacement().main_mesh == b.id()
+            && ready.replacement().subject_visible
+            && replacement_control(&ready, control_mesh.id(), &WIDE_CONTROL);
+        let ok = visible_ok
+            && if presented_b {
+                replacement_b(&ready, b.id()) && replacement_motion(&ready, 3, B_MORPH_PER_WEIGHT)
+            } else {
+                (!draw && dark(&ready))
+                    || (replacement_pose(&ready, a.id(), A_WEIGHTS, MORPH_PER_WEIGHT, 2)
+                        && replacement_motion(&ready, 2, MORPH_PER_WEIGHT))
+            };
+        let mut report = replacement_report(
+            if presented_b {
+                "b_first_draw"
+            } else {
+                "b_recovery_wait"
+            },
+            &ready,
+            ok,
+        );
+        report["previous_packed_owners"] = previous_owners_report(&preceding);
+        reports.push(report);
+        passed &= ok;
+        preceding = ready;
+        if presented_b {
+            first_b = true;
+            break;
+        }
+    }
+    if first_b {
+        let stable = sample(app, &result, HistoryEdit::None, 2.)?;
+        let ok = replacement_b(&stable, b.id())
+            && replacement_control(&stable, control_mesh.id(), &WIDE_CONTROL)
+            && stable.replacement_history() == Some(("previous_weight_buffer", 1.))
+            && motion_x(&stable, 3, 0.);
+        let mut report = replacement_report("b_stable", &stable, ok);
+        report["previous_packed_owners"] = previous_owners_report(&preceding);
+        reports.push(report);
+        passed &= ok;
+    } else {
+        reports.push(json!({ "case": "b_recovery_timeout", "passed": false }));
+    }
+
+    finish_replacement(
+        subject,
+        a.id(),
+        b.id(),
+        control_mesh.id(),
+        reports,
+        passed && first_b,
+    )
+}
+
+fn previous_owners_match(preceding: &Sample, current: &Sample) -> bool {
+    let before = preceding.replacement();
+    let after = current.replacement();
+    let matches = |owner: Option<&PackedWeights>, next: Option<&PackedWeights>| {
+        owner
+            .zip(next)
+            .is_some_and(|(owner, next)| next.previous_start == Some(owner.current.start))
+    };
+    matches(before.owned_subject.as_ref(), after.owned_subject.as_ref())
+        && matches(before.owned_control.as_ref(), after.owned_control.as_ref())
+}
+
+fn previous_owners_report(preceding: &Sample) -> serde_json::Value {
+    let observed = preceding.replacement();
+    let owner = |weights: Option<&PackedWeights>| {
+        weights.map(|weights| {
+            json!({
+                "range": [weights.current.start, weights.current.end],
+                "values": weights.values,
+            })
+        })
+    };
+    json!({
+        "source_frame": preceding.frame,
+        "subject": owner(observed.owned_subject.as_ref()),
+        "control": owner(observed.owned_control.as_ref()),
+    })
+}
+
+fn replacement_report(case: &str, sample: &Sample, passed: bool) -> serde_json::Value {
+    let mut report = sample.report(passed);
+    report["case"] = json!(case);
+    report["selected_morph_history"] = json!(sample.replacement_history());
+    report
+}
+
+fn finish_replacement(
+    subject: Entity,
+    a: AssetId<Mesh>,
+    b: AssetId<Mesh>,
+    control: AssetId<Mesh>,
+    reports: Vec<serde_json::Value>,
+    passed: bool,
+) -> Result<(), Box<dyn Error>> {
+    println!(
+        "{}",
+        json!({
+            "case": "mesh_replacement",
+            "subject": format!("{subject:?}"),
+            "mesh_a": format!("{a:?}"),
+            "mesh_b": format!("{b:?}"),
+            "control_mesh": format!("{control:?}"),
+            "pending_frame_count": REPLACEMENT_PENDING_FRAMES,
+            "recovery_window": RECOVERY_WINDOW,
+            "subject_columns_rest_wrong_a_b": SUBJECT_COLUMNS,
+            "storage_probe": "Reads the direct MeshInputUniform descriptor index from each row, then the same current and previous weight and descriptor buffers used by the draws. Targets come from the published mesh's MeshAllocator slab. Prepared output ranges and physical color, depth and motion are from the same camera submission.",
+            "cases": reports,
+            "failed": !passed,
+        })
+    );
+    if !passed {
+        return Err("morph mesh replacement witness disagreed with the oracle".into());
+    }
+    Ok(())
+}
+
+fn replacement_pose(
+    sample: &Sample,
+    mesh: AssetId<Mesh>,
+    weights: [f32; 2],
+    displacement: f32,
+    location: usize,
+) -> bool {
+    let observed = sample.replacement();
+    let lit_expected = std::array::from_fn(|i| i == location);
+    let target_layout = sample
+        .morph_target_range
+        .zip(observed.drawn_subject.descriptor)
+        .is_some_and(|([start, end], fields)| {
+            fields[2] == start && fields[3] * fields[4] == end - start
+        });
+    observed.subject_visible
+        && sample.direct_eye
+        && observed.render_mesh == Some(mesh)
+        && observed
+            .subject_opaque
+            .as_ref()
+            .is_some_and(|draw| draw.matches(mesh))
+        && sample
+            .prepass
+            .as_ref()
+            .is_some_and(|variant| storage_prepass(variant, mesh))
+        && sample
+            .descriptor
+            .is_some_and(|descriptor| sample.input.is_some_and(|(_, index)| index == descriptor))
+        && observed.drawn_subject.descriptor == sample.descriptor_fields
+        && observed
+            .drawn_subject
+            .matches_packed(observed.owned_subject.as_ref(), &weights)
+        && target_layout
+        && sample.gpu_target_positions == Some([[0.; 3], [displacement, 0., 0.]])
+        && sample.color.map(|color| color > 0.5) == lit_expected
+        && sample.depth.iter().zip(lit_expected).all(|(&depth, lit)| {
+            if lit {
+                depth > 0. && (depth - sample.expected_depth).abs() < DEPTH_TOLERANCE
+            } else {
+                depth <= 0. || depth >= 1.
+            }
+        })
+}
+
+fn replacement_b(sample: &Sample, mesh: AssetId<Mesh>) -> bool {
+    let observed = sample.replacement();
+    observed.main_mesh == mesh
+        && observed.renderer_pending != Some(true)
+        && sample.mesh_ready
+        && sample.targets_ready
+        && replacement_pose(sample, mesh, A_WEIGHTS, B_MORPH_PER_WEIGHT, 3)
+}
+
+fn replacement_motion(sample: &Sample, location: usize, displacement: f32) -> bool {
+    let observed = sample.replacement();
+    sample.replacement_history().is_some_and(|(mode, weight)| {
+        let legal_history = match mode {
+            "previous_weight_buffer" => {
+                let own_previous = observed
+                    .owned_subject
+                    .as_ref()
+                    .and_then(|owned| owned.previous_start);
+                let read_previous = observed.drawn_subject.descriptor.map(|fields| fields[1]);
+                own_previous == read_previous && weight == A_WEIGHTS[1]
+            }
+            _ => true,
+        };
+        legal_history
+            && motion_x(
+                sample,
+                location,
+                (A_WEIGHTS[1] - weight) * displacement * NDC_PER_WORLD_UNIT / 2.,
+            )
+    })
+}
+
+fn storage_prepass(variant: &PrepassVariant, mesh: AssetId<Mesh>) -> bool {
+    variant.draw.matches(mesh)
+        && variant.direct_draw
+        && variant.morph_targets
+        && variant.motion_vectors
+        && !variant.uniform_weights
+}
+
+fn replacement_control(sample: &Sample, mesh: AssetId<Mesh>, weights: &[f32]) -> bool {
+    let observed = sample.replacement();
+    control_pixel(sample)
+        && sample.control_has_morph_targets == Some(true)
+        && observed
+            .control_opaque
+            .as_ref()
+            .is_some_and(|draw| draw.matches(mesh))
+        && observed
+            .control_prepass
+            .as_ref()
+            .is_some_and(|variant| storage_prepass(variant, mesh))
+        && sample.control_descriptor.is_some()
+        && sample.control_input == sample.control_descriptor
+        && observed
+            .drawn_control
+            .matches_packed(observed.owned_control.as_ref(), weights)
 }
 
 fn camera(world: &mut World) -> (Entity, AssetId<Image>) {
@@ -544,17 +1131,19 @@ fn camera(world: &mut World) -> (Entity, AssetId<Image>) {
 
 /// Two morph targets: 0 is a no-op, 1 moves every vertex `+2` on X per unit weight.
 fn rectangle() -> Mesh {
-    let mut mesh = Mesh::from(Rectangle::new(0.7, 0.7));
+    morph_rectangle(0.7, [0., MORPH_PER_WEIGHT])
+}
+
+fn morph_rectangle(width: f32, displacements: impl IntoIterator<Item = f32>) -> Mesh {
+    let mut mesh = Mesh::from(Rectangle::new(width, 0.7));
     let vertices = mesh.count_vertices();
-    let mut targets = Vec::with_capacity(vertices * 2);
-    targets.extend(std::iter::repeat_n(
-        MorphAttributes::new(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO),
-        vertices,
-    ));
-    targets.extend(std::iter::repeat_n(
-        MorphAttributes::new(Vec3::new(MORPH_PER_WEIGHT, 0., 0.), Vec3::ZERO, Vec3::ZERO),
-        vertices,
-    ));
+    let targets = displacements
+        .into_iter()
+        .flat_map(|x| {
+            let attributes = MorphAttributes::new(Vec3::new(x, 0., 0.), Vec3::ZERO, Vec3::ZERO);
+            std::iter::repeat_n(attributes, vertices)
+        })
+        .collect();
     mesh.set_morph_targets(targets);
     mesh
 }
@@ -572,6 +1161,16 @@ fn material(world: &mut World) -> Handle<StandardMaterial> {
 
 fn morph_actor(world: &mut World, mesh: Handle<Mesh>, y: f32, weights: [f32; 2]) -> Entity {
     let material = material(world);
+    spawn_morph_actor(world, mesh, material, y, weights)
+}
+
+fn spawn_morph_actor(
+    world: &mut World,
+    mesh: Handle<Mesh>,
+    material: Handle<StandardMaterial>,
+    y: f32,
+    weights: [f32; 2],
+) -> Entity {
     world
         .spawn((
             Mesh3d(mesh),
@@ -620,10 +1219,19 @@ fn sample(
     let probe = app.sub_app(RenderApp).world().resource::<Probe>();
     let subject_from_local = app.world().get::<Transform>(probe.subject).unwrap();
     let control_from_local = app.world().get::<Transform>(probe.control).unwrap();
-    *probe.sample_positions.lock().unwrap() = Some([
-        subject_from_local.transform_point(Vec3::new(MORPH_PER_WEIGHT * expected_weight, 0., 0.)),
-        control_from_local.transform_point(Vec3::ZERO),
-    ]);
+    *probe.sample_request.lock().unwrap() = Some(SampleRequest {
+        positions: [
+            subject_from_local.transform_point(Vec3::new(
+                MORPH_PER_WEIGHT * expected_weight,
+                0.,
+                0.,
+            )),
+            control_from_local.transform_point(Vec3::ZERO),
+        ],
+        main_mesh: app.world().get::<Mesh3d>(probe.subject).unwrap().id(),
+        subject_visible: *app.world().get::<Visibility>(probe.subject).unwrap()
+            == Visibility::Visible,
+    });
     probe.history_edit.store(edit as u8, Ordering::Relaxed);
     app.update();
     app.sub_app(RenderApp)
@@ -689,10 +1297,14 @@ fn dark(sample: &Sample) -> bool {
 }
 
 fn control_lit(sample: &Sample) -> bool {
-    sample.direct_eye
-        && sample.control_has_morph_targets == Some(false)
+    sample.control_has_morph_targets == Some(false)
         && sample.control_descriptor.is_none()
         && sample.control_input == Some(u32::MAX)
+        && control_pixel(sample)
+}
+
+fn control_pixel(sample: &Sample) -> bool {
+    sample.direct_eye
         && sample.control_color > 0.5
         && sample.control_depth > 0.
         && (sample.control_depth - sample.expected_control_depth).abs() < DEPTH_TOLERANCE
@@ -747,10 +1359,10 @@ fn capture(
     mut context: RenderContext,
     mut pipeline: Local<Option<wgpu::ComputePipeline>>,
 ) {
-    let Some([subject_position, control_position]) = probe.sample_positions.lock().unwrap().take()
-    else {
+    let Some(request) = probe.sample_request.lock().unwrap().take() else {
         return;
     };
+    let [subject_position, control_position] = request.positions;
     let mut encode = || -> Option<()> {
         let (view, prepass, direct_eye) = views
             .iter()
@@ -793,13 +1405,58 @@ fn capture(
                 .get(queue.current_uniform_index.0)
         });
         let meshes = world.resource::<RenderAssets<RenderMesh>>();
-        let target_slice = world
-            .resource::<MeshAllocator>()
-            .mesh_morph_target_slice(&probe.mesh);
+        let allocator = world.resource::<MeshAllocator>();
+        let render_mesh = instances.mesh_asset_id(entity);
+        let requested_mesh = if probe.replacement {
+            request.main_mesh
+        } else {
+            probe.mesh
+        };
+        let draw_mesh = render_mesh.unwrap_or(requested_mesh);
+        let target_slice = allocator.mesh_morph_target_slice(&draw_mesh);
+        let target_ready = allocator.mesh_morph_target_slice(&requested_mesh).is_some();
+        let storage_descriptor = if probe.replacement {
+            input.map(|(_, input)| input.morph_descriptor_index)
+        } else {
+            descriptor
+        };
+        let control_storage_descriptor = probe
+            .replacement
+            .then(|| control_input.map(|input| input.morph_descriptor_index))
+            .flatten();
+        let replacement = probe.replacement.then(|| ReplacementObservation {
+            main_mesh: requested_mesh,
+            subject_visible: request.subject_visible,
+            render_mesh,
+            renderer_pending: indices.morph_publication_pending(entity),
+            subject_opaque: selected_opaque(world, view, entity),
+            control_opaque: selected_opaque(world, view, control),
+            control_prepass: selected_prepass(world, view, control),
+            owned_subject: packed_weights(indices, uniforms, entity),
+            owned_control: packed_weights(indices, uniforms, control),
+            drawn_subject: StorageRead::default(),
+            drawn_control: StorageRead::default(),
+            buffer_ids: [
+                descriptors
+                    .buffer()
+                    .map(|buffer| format!("{:?}", buffer.id())),
+                uniforms
+                    .current_buffer
+                    .buffer()
+                    .map(|buffer| format!("{:?}", buffer.id())),
+                uniforms
+                    .prev_buffer
+                    .buffer()
+                    .map(|buffer| format!("{:?}", buffer.id())),
+                target_slice
+                    .as_ref()
+                    .map(|slice| format!("{:?}", slice.buffer.id())),
+            ],
+        });
         let mut sample = Sample {
             frame: world.resource::<FrameCount>().0,
-            mesh_ready: meshes.get(probe.mesh).is_some(),
-            targets_ready: target_slice.is_some(),
+            mesh_ready: meshes.get(requested_mesh).is_some(),
+            targets_ready: target_ready,
             descriptor,
             input: input.map(|(slot, input)| (slot, input.morph_descriptor_index)),
             instance_flags: flags.map(|flags| flags.bits()),
@@ -823,7 +1480,9 @@ fn capture(
             morph_target_range: target_slice
                 .as_ref()
                 .map(|slice| [slice.range.start, slice.range.end]),
-            subject_has_morph_targets: meshes.get(probe.mesh).map(RenderMesh::has_morph_targets),
+            subject_has_morph_targets: meshes
+                .get(requested_mesh)
+                .map(RenderMesh::has_morph_targets),
             control_has_morph_targets: meshes
                 .get(probe.control_mesh)
                 .map(RenderMesh::has_morph_targets),
@@ -832,6 +1491,7 @@ fn capture(
             gpu_descriptor: None,
             gpu_weights: None,
             gpu_target_positions: None,
+            replacement,
         };
         let device = context.render_device().wgpu_device();
         // Keep the storage bindings valid before the subject has a target slab.
@@ -850,10 +1510,14 @@ fn capture(
         };
         let [start, end] = sample.morph_target_range.unwrap_or_default();
         let probe_parameters = [
-            descriptor.unwrap_or(u32::MAX),
+            storage_descriptor.unwrap_or(u32::MAX),
             start,
             end,
             uniforms.current_buffer.len() as u32,
+            control_storage_descriptor.unwrap_or(u32::MAX),
+            previous_storage.unwrap_or_default(),
+            0,
+            0,
         ]
         .map(u32::to_le_bytes);
         let probe_parameters =
@@ -925,6 +1589,14 @@ fn capture(
                     binding: 7,
                     resource: probe_parameters.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: uniforms.prev_buffer.buffer()?,
+                        offset: 0,
+                        size: None,
+                    }),
+                },
             ],
         });
         let encoder = context.command_encoder();
@@ -965,21 +1637,21 @@ fn capture(
                 sample.control_color = color;
                 sample.control_motion = [motion_x, motion_y];
                 sample.control_depth = depth;
-                let [weight_count, descriptor_read, weights_read, targets_read] = slots[7];
-                if descriptor_read != 0 {
-                    let [current, previous, targets, vertex_count] = slots[6];
-                    sample.gpu_descriptor =
-                        Some([current, previous, targets, vertex_count, weight_count]);
-                }
-                if weights_read != 0 {
-                    let [weight_0, weight_1, ..] = as_float(8);
-                    sample.gpu_weights = Some([weight_0, weight_1]);
-                }
-                if targets_read != 0 {
+                let subject_storage = storage_read(&slots, 6);
+                sample.gpu_descriptor = subject_storage.descriptor;
+                sample.gpu_weights = subject_storage
+                    .current
+                    .as_deref()
+                    .and_then(|weights| weights.try_into().ok());
+                if slots[7][3] & 2 != 0 {
                     sample.gpu_target_positions = Some([
-                        as_float(9)[..3].try_into().unwrap(),
-                        as_float(10)[..3].try_into().unwrap(),
+                        as_float(14)[..3].try_into().unwrap(),
+                        as_float(15)[..3].try_into().unwrap(),
                     ]);
+                }
+                if let Some(replacement) = &mut sample.replacement {
+                    replacement.drawn_subject = subject_storage;
+                    replacement.drawn_control = storage_read(&slots, 10);
                 }
                 drop(bytes);
                 source.unmap();
@@ -994,6 +1666,77 @@ fn capture(
             "camera color, motion or depth target unavailable".into(),
         ));
     }
+}
+
+fn storage_read(slots: &[[u32; 4]], start: usize) -> StorageRead {
+    let [weight_count, current_count, previous_count, flags] = slots[start + 1];
+    let [current, previous, targets, vertex_count] = slots[start];
+    let weights = |slot: usize, count: u32| {
+        (count != 0).then(|| {
+            slots[slot][..count as usize]
+                .iter()
+                .copied()
+                .map(f32::from_bits)
+                .collect()
+        })
+    };
+    StorageRead {
+        descriptor: (flags & 1 != 0).then_some([
+            current,
+            previous,
+            targets,
+            vertex_count,
+            weight_count,
+        ]),
+        current: weights(start + 2, current_count),
+        previous: weights(start + 3, previous_count),
+    }
+}
+
+fn packed_weights(
+    indices: &MorphIndices,
+    uniforms: &MorphUniforms,
+    entity: MainEntity,
+) -> Option<PackedWeights> {
+    let (current, previous_start) = indices.morph_weight_ranges(entity)?;
+    let values = current
+        .clone()
+        .map(|index| uniforms.current_buffer.get(index).copied())
+        .collect::<Option<_>>()?;
+    Some(PackedWeights {
+        current,
+        previous_start,
+        values,
+    })
+}
+
+fn selected_opaque(
+    world: &World,
+    view: &ExtractedView,
+    entity: MainEntity,
+) -> Option<DrawObservation> {
+    let phase = world
+        .resource::<ViewBinnedRenderPhases<Opaque3d>>()
+        .get(&view.retained_view_entity)?;
+    let cache = world.resource::<PipelineCache>();
+    let mut draw = None;
+    phase
+        .visit_prepared::<Infallible>(world, |item, _| {
+            if item.representative_entity.1 != entity
+                || cache
+                    .get_render_pipeline(item.batch_set_key.pipeline)
+                    .is_none()
+            {
+                return Ok(true);
+            }
+            draw = Some(DrawObservation {
+                mesh: item.bin_key.asset_id.typed(),
+                instances: item.batch_range,
+            });
+            Ok(false)
+        })
+        .unwrap();
+    draw
 }
 
 fn descriptor_fields(value: &GpuMorphDescriptor) -> [u32; 5] {
@@ -1026,11 +1769,15 @@ fn selected_prepass(
             draw = Some((
                 item.batch_set_key.pipeline,
                 matches!(item.extra_index, PhaseItemExtraIndex::None),
+                DrawObservation {
+                    mesh: item.bin_key.asset_id.typed(),
+                    instances: item.batch_range,
+                },
             ));
             Ok(false)
         })
         .unwrap();
-    let (pipeline, direct_draw) = draw?;
+    let (pipeline, direct_draw, draw) = draw?;
     let cache = world.resource::<PipelineCache>();
     cache.get_render_pipeline(pipeline)?;
     let descriptor = cache.get_render_pipeline_descriptor(pipeline);
@@ -1043,6 +1790,7 @@ fn selected_prepass(
     };
     Some(PrepassVariant {
         pipeline: format!("{pipeline:?}"),
+        draw,
         direct_draw,
         morph_targets: has_def("MORPH_TARGETS"),
         has_previous_morph: has_def("HAS_PREVIOUS_MORPH"),
@@ -1065,12 +1813,17 @@ fn make_pipeline(device: &wgpu::Device) -> wgpu::ComputePipeline {
 @group(0) @binding(5) var<storage, read> weights: array<f32>;
 @group(0) @binding(6) var<storage, read> targets: array<MorphAttributes>;
 @group(0) @binding(7) var<uniform> probe: Probe;
+@group(0) @binding(8) var<storage, read> previous_weights: array<f32>;
 
 struct Probe {{
     descriptor_index: u32,
     target_start: u32,
     target_end: u32,
     weight_len: u32,
+    control_descriptor_index: u32,
+    previous_weight_len: u32,
+    pad_a: u32,
+    pad_b: u32,
 }};
 
 // Layouts from bevy_pbr's render/mesh_types.wesl.
@@ -1090,30 +1843,42 @@ struct MorphDescriptor {{
     weight_count: u32,
 }};
 
-fn sample_storage() {{
+fn sample_storage(descriptor_index: u32, slot: u32) {{
+    if (descriptor_index >= arrayLength(&descriptors)) {{
+        return;
+    }}
+    let descriptor = descriptors[descriptor_index];
+    samples[slot] = vec4(descriptor.current_weights_offset, descriptor.prev_weights_offset,
+                        descriptor.targets_offset, descriptor.vertex_count);
+    let current_end = min(probe.weight_len, arrayLength(&weights));
+    let previous_end = min(probe.previous_weight_len, arrayLength(&previous_weights));
+    let count = min(descriptor.weight_count, 4u);
+    let offset = descriptor.current_weights_offset;
+    let prev_offset = descriptor.prev_weights_offset;
+    let current_count = min(count, current_end - min(offset, current_end));
+    let previous_count = min(count, previous_end - min(prev_offset, previous_end));
+    for (var i = 0u; i < current_count; i++) {{
+        samples[slot + 2u][i] = bitcast<u32>(weights[offset + i]);
+    }}
+    for (var i = 0u; i < previous_count; i++) {{
+        samples[slot + 3u][i] = bitcast<u32>(previous_weights[prev_offset + i]);
+    }}
+    samples[slot + 1u] = vec4(descriptor.weight_count, current_count, previous_count, 1u);
+}}
+
+fn sample_targets() {{
     if (probe.descriptor_index >= arrayLength(&descriptors)) {{
         return;
     }}
     let descriptor = descriptors[probe.descriptor_index];
-    samples[6] = vec4(descriptor.current_weights_offset, descriptor.prev_weights_offset,
-                      descriptor.targets_offset, descriptor.vertex_count);
-    samples[7] = vec4(descriptor.weight_count, 1u, 0u, 0u);
-
-    let weight_end = min(probe.weight_len, arrayLength(&weights));
-    let offset = descriptor.current_weights_offset;
-    if (descriptor.weight_count == 2u && offset < weight_end && weight_end - offset >= 2u) {{
-        samples[8] = bitcast<vec4<u32>>(vec4(weights[offset], weights[offset + 1u], 0.0, 0.0));
-        samples[7].z = 1u;
-    }}
-
     let start = descriptor.targets_offset;
     let end = min(probe.target_end, arrayLength(&targets));
     if (start == probe.target_start && start < end && descriptor.vertex_count > 0u &&
         descriptor.weight_count == 2u && descriptor.vertex_count <= (end - start) / 2u) {{
         // Vertex zero of the stationary target and of the displaced target.
-        samples[9] = bitcast<vec4<u32>>(vec4(targets[start].position, 0.0));
-        samples[10] = bitcast<vec4<u32>>(vec4(targets[start + descriptor.vertex_count].position, 0.0));
-        samples[7].w = 1u;
+        samples[14] = bitcast<vec4<u32>>(vec4(targets[start].position, 0.0));
+        samples[15] = bitcast<vec4<u32>>(vec4(targets[start + descriptor.vertex_count].position, 0.0));
+        samples[7].w |= 2u;
     }}
 }}
 
@@ -1135,7 +1900,9 @@ fn main(@builtin(local_invocation_id) id: vec3<u32>) {{
                                           textureLoad(plane, vec2<i32>(columns[1], row), 0),
                                           textureLoad(plane, vec2<i32>(columns[2], row), 0),
                                           textureLoad(plane, vec2<i32>(columns[3], row), 0)));
-        sample_storage();
+        sample_storage(probe.descriptor_index, 6u);
+        sample_storage(probe.control_descriptor_index, 10u);
+        sample_targets();
     }}
 }}
 "#,

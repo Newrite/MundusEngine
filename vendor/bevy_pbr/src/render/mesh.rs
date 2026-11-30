@@ -1836,8 +1836,7 @@ impl RenderMeshInstanceGpuPrepared {
     }
 }
 
-/// Removes a [`MeshInputUniform`] corresponding to an entity that became
-/// invisible from the buffer.
+/// Removes a mesh instance and its input uniform when it can no longer draw.
 fn remove_mesh_input_uniform(
     entity: MainEntity,
     render_mesh_instances: &mut MainEntityHashMap<RenderMeshInstanceGpu>,
@@ -2780,6 +2779,7 @@ pub fn collect_meshes_for_gpu_building(
     morph_indices: Res<MorphIndices>,
     frame_count: Res<FrameCount>,
     mut meshes_to_reextract_next_frame: ResMut<MeshesToReextractNextFrame>,
+    mut dirty_specializations: ResMut<DirtySpecializations>,
 ) {
     let RenderMeshInstances::GpuBuilding(render_mesh_instances) =
         render_mesh_instances.into_inner()
@@ -3018,6 +3018,16 @@ pub fn collect_meshes_for_gpu_building(
     }
     while let Ok(batch) = reextract_rx.recv() {
         let entity = batch;
+        // Extraction has already repacked the morph weights. A pending
+        // descriptor cannot be refreshed, so its old row is no longer
+        // drawable. Other preparation failures keep their existing row.
+        if morph_indices.morph_descriptor_pending(entity)
+            && remove_mesh_input_uniform(entity, render_mesh_instances, current_input_buffer)
+                .is_some()
+        {
+            render_gpu_culled_entities.remove(entity);
+            dirty_specializations.changed_renderables.insert(entity);
+        }
         meshes_to_reextract_next_frame.insert(entity);
     }
     // Buffers can't be empty. Make sure there's something in the previous input buffer.

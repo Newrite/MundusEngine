@@ -4,19 +4,19 @@ use bevy_asset::AssetId;
 use bevy_camera::visibility::ViewVisibility;
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::prelude::*;
-use bevy_mesh::morph::{MeshMorphWeights, MorphWeights, MAX_MORPH_WEIGHTS};
+use bevy_mesh::morph::{MAX_MORPH_WEIGHTS, MeshMorphWeights, MorphWeights};
 use bevy_mesh::{Mesh, Mesh3d};
 use bevy_platform::collections::hash_map::Entry;
-use bevy_render::mesh::allocator::MeshAllocator;
 use bevy_render::mesh::RenderMesh;
+use bevy_render::mesh::allocator::MeshAllocator;
 use bevy_render::render_asset::RenderAssets;
 use bevy_render::render_resource::ShaderType;
 use bevy_render::sync_world::{MainEntity, MainEntityHashMap, MainEntityHashSet};
 use bevy_render::{
+    Extract,
     batching::NoAutomaticBatching,
     render_resource::{BufferUsages, RawBufferVec},
     renderer::{RenderDevice, RenderQueue},
-    Extract,
 };
 use bytemuck::{NoUninit, Pod, Zeroable};
 
@@ -166,6 +166,28 @@ impl MorphUniforms {
 }
 
 impl MorphIndices {
+    /// Returns the extracted current storage range and previous offset owned
+    /// by this entity before descriptor publication.
+    pub fn morph_weight_ranges(
+        &self,
+        main_entity: MainEntity,
+    ) -> Option<(Range<u32>, Option<u32>)> {
+        let Self::Storage {
+            morph_weights_info, ..
+        } = self
+        else {
+            return None;
+        };
+        let info = morph_weights_info.get(&main_entity)?;
+        let start = info.current_weight_offset;
+        Some((start..start + info.weight_count, info.prev_weight_offset))
+    }
+
+    /// Returns the publication gate status for the storage path.
+    pub fn morph_publication_pending(&self, main_entity: MainEntity) -> Option<bool> {
+        matches!(self, Self::Storage { .. }).then(|| self.morph_descriptor_pending(main_entity))
+    }
+
     /// Returns the index of the morph descriptor in the morph descriptor table
     /// for the given entity.
     ///
@@ -556,7 +578,11 @@ pub fn prepare_morph_descriptors(
         }
     }
 
-    expire_absent_descriptors(gpu_descriptor_indices, gpu_descriptor_free_list, morph_target_info);
+    expire_absent_descriptors(
+        gpu_descriptor_indices,
+        gpu_descriptor_free_list,
+        morph_target_info,
+    );
 }
 
 // NOTE: Because morph targets require per-morph target texture bindings, they cannot
@@ -734,7 +760,10 @@ mod tests {
                 &mut free_list,
                 &mut descriptors,
             );
-            assert_eq!(placed, MorphDescriptorStep::Placed(MorphDescriptorIndex(slot)));
+            assert_eq!(
+                placed,
+                MorphDescriptorStep::Placed(MorphDescriptorIndex(slot))
+            );
         }
 
         // `second` leaves the extracted set; only extracted entities are live.
