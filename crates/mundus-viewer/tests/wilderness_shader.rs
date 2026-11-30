@@ -83,6 +83,52 @@ fn atmosphere_diffuse_sh_stages_link_and_validate_without_a_device() {
 }
 
 #[test]
+fn morph_motion_prepass_composes_for_storage_and_uniform_history() {
+    let (mut cache, ids) = shaders();
+    let id = ids["embedded://bevy_pbr/prepass/prepass.wesl"];
+    for (pipeline, uniform) in [false, true].into_iter().enumerate() {
+        let label = if uniform { "uniform" } else { "storage" };
+        let mut defs: Vec<_> = [
+            "MORPH_TARGETS",
+            "HAS_PREVIOUS_MORPH",
+            "MOTION_VECTOR_PREPASS",
+            "MOTION_VECTOR_PREPASS_OR_DEFERRED_PREPASS",
+            "PREPASS_FRAGMENT",
+        ]
+        .into_iter()
+        .map(ShaderDefVal::from)
+        .collect();
+        if uniform {
+            defs.extend([
+                "SKINS_USE_UNIFORM_BUFFERS".into(),
+                ShaderDefVal::UInt("PER_OBJECT_BUFFER_BATCH_SIZE".into(), 64),
+            ]);
+        }
+        let source = cache
+            .get(pipeline, id, &defs)
+            .unwrap_or_else(|error| panic!("{label} morph prepass: {error}"));
+        let module = validate(label, &source);
+        assert_eq!(module.entry_points.len(), 2);
+        let morph_binding = |slot| {
+            module.global_variables.iter().find_map(|(_, variable)| {
+                let binding = variable.binding.as_ref()?;
+                (binding.group == 2 && binding.binding == slot).then_some(variable.space)
+            })
+        };
+        let weight_space = if uniform {
+            naga::AddressSpace::Uniform
+        } else {
+            naga::AddressSpace::Storage {
+                access: naga::StorageAccess::LOAD,
+            }
+        };
+        assert_eq!(morph_binding(2), Some(weight_space));
+        assert_eq!(morph_binding(7), Some(weight_space));
+        assert_eq!(morph_binding(8), (!uniform).then_some(weight_space));
+    }
+}
+
+#[test]
 fn static_gpu_scene_cull_links_with_compact_dispatch_and_optional_statistics() {
     let (mut cache, ids) = shaders();
     let id = ids["embedded://bevy_pbr/render/mesh/deferred_static/static_gpu_scene.wesl"];

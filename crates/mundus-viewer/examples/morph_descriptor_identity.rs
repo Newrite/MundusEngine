@@ -3,41 +3,32 @@
 //! The fixture drives real color, depth and motion-vector GPU readbacks for:
 //!
 //! - a morphed subject whose mesh arrives late (whole-mesh hold),
-//! - an ordinary mesh without morph targets, which must stay eligible while the
-//!   morph path is pending (the non-morph control),
-//! - previous-weight history cases: a live animated history, a forced
-//!   `u32::MAX` previous offset, an offset at the end of the previous storage,
-//!   and an offset whose remaining span is too short for the second weight.
+//! - an ordinary mesh without morph targets or a storage morph descriptor,
+//! - live animated history, three forced invalid previous offsets, hiding and
+//!   reentry.
 //!
-//! There is no mode argument: the same binary is run against the unfixed and the
-//! fixed renderer. The unfixed renderer publishes a `MeshInputUniform` carrying
-//! `u32::MAX` before the descriptor exists, so the arrival cases fail there.
+//! The direct camera uses GPU-built instances. Run the same fixture source
+//! against the baseline and fixed renderers.
 //!
-//! Pose oracle: morph target 0 has zero displacement and morph target 1 moves
-//! every vertex by `+2` local units on X per unit weight. The camera is
-//! orthographic over 8 world units, so one world unit is `0.25` in NDC and the
-//! motion vector is `0.25 * Δweight` on X. Subject pixels sit at the unmorphed,
-//! half-morphed and fully-morphed centers, so the lit pixel names the pose.
-//!
-//! `HAS_PREVIOUS_MORPH` is a pipeline key, not a runtime branch. When the
-//! previous frame has no morph storage for the subject — as after the hidden
-//! stage — the prepass uses the *unmorphed* vertex for the previous pose, which
-//! is a different contract from the forced-offset cases (where the runtime
-//! guard falls back to the current weight). The fixture records the observed
-//! variant on the reveal frame (see `first_reveal`) instead of imposing either.
+//! Target 0 is stationary and target 1 moves each vertex +2 local units on X
+//! per unit weight. The orthographic view maps that displacement to 0.25 units
+//! of screen-space motion per unit of weight change. The reveal oracle uses the
+//! selected prepass shader definitions and the actual previous-weight offset.
+//! The separate storage probe observes backing buffers at the subject's indices.
 
 use bevy::{
     app::PluginsState,
     camera::{RenderTarget, ScalingMode, visibility::NoFrustumCulling},
     core_pipeline::{
-        prepass::{DepthPrepass, MotionVectorPrepass, ViewPrepassTextures},
+        prepass::{DepthPrepass, MotionVectorPrepass, Opaque3dPrepass, ViewPrepassTextures},
         schedule::camera_driver,
     },
     diagnostic::FrameCount,
     mesh::morph::{MeshMorphWeights, MorphAttributes},
     pbr::{
-        MeshInputUniform, MeshUniform, MorphIndices, MorphUniforms, RenderMeshInstances,
-        prepare_morph_descriptors, write_morph_buffers,
+        GpuMorphDescriptor, MeshInputUniform, MeshUniform, MorphIndices, MorphUniforms,
+        RenderMeshInstanceFlags, RenderMeshInstances, prepare_morph_descriptors,
+        write_morph_buffers,
     },
     prelude::*,
     render::{
@@ -46,23 +37,27 @@ use bevy::{
         mesh::{RenderMesh, allocator::MeshAllocator},
         pipelined_rendering::PipelinedRenderingPlugin,
         render_asset::RenderAssets,
+        render_phase::{PhaseItemExtraIndex, ViewBinnedRenderPhases},
+        render_resource::PipelineCache,
         renderer::{
             RenderAdapterInfo, RenderContext, RenderDevice, RenderGraph, RenderGraphSystems,
         },
         settings::WgpuSettings,
         sync_world::MainEntity,
         texture::GpuImage,
-        view::{ExtractedView, Tonemapping},
+        view::{ExtractedView, NoIndirectDrawing, Tonemapping},
     },
+    shader::ShaderDefVal,
     window::ExitCondition,
     winit::WinitPlugin,
 };
 use serde_json::json;
 use std::{
+    convert::Infallible,
     error::Error,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -74,6 +69,7 @@ const SUBJECT_COLUMNS: [i32; 4] = [24, 32, 40, 56];
 const CONTROL_PIXEL: [i32; 2] = [24, 44];
 const SAMPLE_SLOTS: u64 = 11;
 const SAMPLE_BYTES: u64 = SAMPLE_SLOTS * 16;
+const DEPTH_TOLERANCE: f32 = 0.000002;
 /// Updates the fixture allows for autonomous arrival after the asset is published.
 const RECOVERY_WINDOW: u32 = 8;
 
@@ -122,12 +118,11 @@ struct Probe {
     eye: Entity,
     subject: Entity,
     mesh: AssetId<Mesh>,
+    control: Entity,
+    control_mesh: AssetId<Mesh>,
     target: AssetId<Image>,
-    take: AtomicBool,
     history_edit: AtomicU8,
-    expected_weight: AtomicU32,
-    /// Observation of the weight buffer as written for the current frame.
-    write_report: Arc<Mutex<Option<String>>>,
+    sample_positions: Mutex<Option<[Vec3; 2]>>,
     result: Mailbox,
 }
 
@@ -140,6 +135,12 @@ struct Sample {
     input: Option<(u32, u32)>,
     previous_offset: Option<u32>,
     previous_storage: Option<u32>,
+    previous_weight: Option<f32>,
+    instance_flags: Option<u32>,
+    instance_has_previous_morph: Option<bool>,
+    previous_input_index: Option<u32>,
+    prepass: Option<PrepassVariant>,
+    direct_eye: bool,
     color: [f32; 4],
     motion: [[f32; 2]; 4],
     depth: [f32; 4],
@@ -149,17 +150,91 @@ struct Sample {
     control_depth: f32,
     expected_control_depth: f32,
     descriptor_fields: Option<[u32; 5]>,
-    current_weights: Vec<f32>,
-    previous_weights: Vec<f32>,
     morph_target_range: Option<[u32; 2]>,
-    /// GPU-visible descriptor/weight storage: [descriptor_len, weights_len,
-    /// current_offset, previous_offset, targets_offset, vertex_count,
-    /// weight_count, weights[0..4]].
-    gpu_storage: [f32; 11],
-    capture_weight_buffer: Option<String>,
-    /// RenderMesh::has_morph_targets(), the bit that adds the MORPH_TARGETS shader def.
-    mesh_pipeline_has_morph: Option<bool>,
-    gpu_targets: Option<[f32; 6]>,
+    subject_has_morph_targets: Option<bool>,
+    control_has_morph_targets: Option<bool>,
+    control_descriptor: Option<u32>,
+    control_input: Option<u32>,
+    gpu_descriptor: Option<[u32; 5]>,
+    gpu_weights: Option<[f32; 2]>,
+    gpu_target_positions: Option<[[f32; 3]; 2]>,
+}
+
+#[derive(Debug)]
+struct PrepassVariant {
+    pipeline: String,
+    direct_draw: bool,
+    morph_targets: bool,
+    has_previous_morph: bool,
+    motion_vectors: bool,
+    uniform_weights: bool,
+}
+
+impl Sample {
+    fn report(&self, passed: bool) -> serde_json::Value {
+        json!({
+            "frame": self.frame, "mesh_ready": self.mesh_ready,
+            "direct_eye": self.direct_eye,
+            "morph_allocation_ready": self.targets_ready, "descriptor": self.descriptor,
+            "input_slot_and_descriptor": self.input,
+            "instance_flags": self.instance_flags,
+            "instance_has_previous_morph": self.instance_has_previous_morph,
+            "previous_input_index": self.previous_input_index,
+            "previous_offset": self.previous_offset,
+            "previous_storage_len": self.previous_storage,
+            "previous_weight": self.previous_weight,
+            "prepass": self.prepass.as_ref().map(|variant| json!({
+                "pipeline": variant.pipeline,
+                "direct_draw": variant.direct_draw,
+                "MORPH_TARGETS": variant.morph_targets,
+                "HAS_PREVIOUS_MORPH": variant.has_previous_morph,
+                "MOTION_VECTOR_PREPASS": variant.motion_vectors,
+                "SKINS_USE_UNIFORM_BUFFERS": variant.uniform_weights,
+            })),
+            "color_at_rest_half_full_double": self.color,
+            "motion_at_rest_half_full_double": self.motion,
+            "depth_at_rest_half_full_double": self.depth,
+            "expected_depth": self.expected_depth,
+            "subject_has_morph_targets": self.subject_has_morph_targets,
+            "control_has_morph_targets": self.control_has_morph_targets,
+            "control_descriptor": self.control_descriptor,
+            "control_input_descriptor": self.control_input,
+            "control_color": self.control_color,
+            "control_motion": self.control_motion,
+            "control_depth": self.control_depth,
+            "expected_control_depth": self.expected_control_depth,
+            "descriptor_fields": self.descriptor_fields,
+            "morph_target_range": self.morph_target_range,
+            "storage_probe_descriptor_fields": self.gpu_descriptor,
+            "storage_probe_current_weights": self.gpu_weights,
+            "storage_probe_target_positions_at_vertex_zero": self.gpu_target_positions,
+            "passed": passed,
+        })
+    }
+
+    fn has_previous_morph_variant(&self) -> bool {
+        self.prepass
+            .as_ref()
+            .is_some_and(|variant| variant.has_previous_morph)
+    }
+
+    fn expected_reveal_motion(&self, current_weight: f32) -> Option<f32> {
+        let variant = self.prepass.as_ref()?;
+        let previous_weight = if !variant.has_previous_morph {
+            0.
+        } else {
+            // The storage shader uses the current weight if the previous
+            // allocation cannot address the displaced target's weight (index 1).
+            let offset = self.previous_offset?;
+            let storage = self.previous_storage?;
+            if offset >= storage || storage - offset <= 1 {
+                current_weight
+            } else {
+                self.previous_weight?
+            }
+        };
+        Some((current_weight - previous_weight) * MORPH_PER_WEIGHT * NDC_PER_WORLD_UNIT / 2.)
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -199,28 +274,22 @@ fn main() -> Result<(), Box<dyn Error>> {
     let ready = app
         .world_mut()
         .resource_mut::<Assets<Mesh>>()
-        .add(rectangle());
-    plain_actor(app.world_mut(), ready);
+        .add(Mesh::from(Rectangle::new(0.7, 0.7)));
+    let control_mesh = ready.id();
+    let control = plain_actor(app.world_mut(), ready);
     let result = Mailbox::default();
-    let write_report = Arc::new(Mutex::new(None));
     app.sub_app_mut(RenderApp)
         .insert_resource(Probe {
             eye,
             subject,
             mesh: delayed.id(),
+            control,
+            control_mesh,
             target,
-            take: AtomicBool::new(false),
             history_edit: AtomicU8::new(HistoryEdit::None as u8),
-            expected_weight: AtomicU32::new(0f32.to_bits()),
-            write_report: write_report.clone(),
+            sample_positions: Mutex::new(None),
             result: result.clone(),
         })
-        .add_systems(
-            Render,
-            observe_weight_write
-                .in_set(RenderSystems::PrepareResourcesFlush)
-                .after(write_morph_buffers),
-        )
         .add_systems(
             Render,
             edit_history_offset
@@ -263,28 +332,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             let sample: &Sample = $sample;
             let ok: bool = $ok;
             passed &= ok;
-            reports.push(json!({
-                "case": $name, "frame": sample.frame, "mesh_ready": sample.mesh_ready,
-                "written_weight_buffer": format!("{:?}", write_report.lock().unwrap().clone()),
-                "morph_allocation_ready": sample.targets_ready, "descriptor": sample.descriptor,
-                "input_slot_and_descriptor": sample.input,
-                "previous_offset": sample.previous_offset,
-                "previous_storage_len": sample.previous_storage,
-                "color_at_rest_half_full": sample.color,
-                "motion_at_rest_half_full": sample.motion,
-                "depth_at_rest_half_full": sample.depth,
-                "expected_depth": sample.expected_depth,
-                "control_color": sample.control_color,
-                "control_motion": sample.control_motion,
-                "control_depth": sample.control_depth,
-                "expected_control_depth": sample.expected_control_depth,
-                "descriptor_fields": sample.descriptor_fields,
-                "current_weights": sample.current_weights,
-                "previous_weights": sample.previous_weights,
-                "morph_target_range": sample.morph_target_range,
-                "gpu_storage": sample.gpu_storage, "mesh_pipeline_has_morph": sample.mesh_pipeline_has_morph, "gpu_targets": sample.gpu_targets, "capture_weight_buffer": sample.capture_weight_buffer,
-                "passed": ok,
-            }));
+            let mut report = sample.report(ok);
+            report["case"] = json!($name);
+            reports.push(report);
         }};
     }
 
@@ -328,7 +378,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let waiting_clean = window
         .iter()
         .take(ready_index.saturating_sub(1))
-        .all(|(sample, _)| sample.input.is_none() && sample.descriptor.is_none() && dark(sample));
+        .all(|(sample, _)| {
+            sample.input.is_none()
+                && sample.descriptor.is_none()
+                && dark(sample)
+                && control_lit(sample)
+        });
     let first_ready_ok = ready_at.is_some() && waiting_clean;
     passed &= first_ready_ok;
     reports.push(json!({
@@ -336,16 +391,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "frames_until_ready": ready_at,
         "recovery_window": RECOVERY_WINDOW,
         "waiting_frames_published_nothing": waiting_clean,
-        "window": window.iter().map(|(sample, ready)| json!({
-            "frame": sample.frame,
-            "mesh_ready": sample.mesh_ready,
-            "morph_allocation_ready": sample.targets_ready,
-            "descriptor": sample.descriptor,
-            "input_slot_and_descriptor": sample.input,
-            "color_at_rest_half_full": sample.color,
-            "motion_at_rest_half_full": sample.motion,
-            "passed": ready,
-        })).collect::<Vec<_>>(),
+        "window": window.iter().map(|(sample, ready)| sample.report(*ready)).collect::<Vec<_>>(),
         "passed": first_ready_ok,
     }));
     let settled = sample(&mut app, &result, HistoryEdit::None, 2.)?;
@@ -371,7 +417,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     record!(
         "valid_history",
         &animated,
-        ready_pose(&animated, 0.5, 1) && motion_x(&animated, 1, 0.125),
+        ready_pose(&animated, 0.5, 1)
+            && animated.instance_has_previous_morph == Some(true)
+            && animated.has_previous_morph_variant()
+            && animated.previous_weight == Some(0.)
+            && motion_x(&animated, 1, 0.125),
     );
 
     // 3. Forced previous offsets. Each pair first settles a zero-weight frame so
@@ -401,13 +451,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         record!(
             edit.name(),
             &forced,
-            offset_ok && ready_pose(&forced, 1., 2) && motion_x(&forced, 2, 0.),
+            offset_ok
+                && ready_pose(&forced, 1., 2)
+                && forced.instance_has_previous_morph == Some(true)
+                && forced.has_previous_morph_variant()
+                && motion_x(&forced, 2, 0.),
         );
     }
 
-    // 4. Visibility lifecycle. The subject is hidden, then revealed without any
-    //    other change; the previous morph storage is gone, so the prepass uses the
-    //    unmorphed previous pose.
+    // 4. Hide the subject, then reveal it without any other entity change.
     *app.world_mut()
         .get_mut::<Visibility>(subject)
         .expect("subject visibility") = Visibility::Hidden;
@@ -424,18 +476,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         .get_mut::<Visibility>(subject)
         .expect("subject visibility") = Visibility::Visible;
     let shown = sample(&mut app, &result, HistoryEdit::None, 1.)?;
-    // Recorded natural variant: on the reveal frame the previous weight storage
-    // is empty (the subject was not extracted while hidden) and the prepass still
-    // runs the previous-weight path, so the runtime guard falls back to the
-    // current weight and the reported morph motion is zero. The alternative
-    // contract — a pipeline without HAS_PREVIOUS_MORPH, whose previous pose would
-    // be the unmorphed vertex at the same transform and therefore `0.25 * weight`
-    // of motion — is *not* what this frame does; the fixture records the observed
-    // zero rather than redefining that policy.
+    let reveal_motion = shown.expected_reveal_motion(1.);
     record!(
         "first_reveal",
         &shown,
-        ready_pose(&shown, 1., 2) && motion_x(&shown, 2, 0.),
+        ready_pose(&shown, 1., 2)
+            && shown.instance_has_previous_morph == Some(false)
+            && shown.previous_offset == Some(u32::MAX)
+            && reveal_motion.is_some_and(|expected| motion_x(&shown, 2, expected)),
     );
     let shown_settled = sample(&mut app, &result, HistoryEdit::None, 1.)?;
     record!(
@@ -449,7 +497,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         json!({
             "cases": reports,
             "morph_motion_per_weight": MORPH_PER_WEIGHT * NDC_PER_WORLD_UNIT / 2.,
-            "first_reveal_motion_contract": "guarded previous-weight path reports zero morph motion on the reveal frame",
+            "first_reveal_expected_motion_x": reveal_motion,
+            "instance_preparation": "gpu_building",
             "failed": !passed,
         })
     );
@@ -474,6 +523,7 @@ fn camera(world: &mut World) -> (Entity, AssetId<Image>) {
     let eye = world
         .spawn((
             Camera3d::default(),
+            NoIndirectDrawing,
             DepthPrepass,
             MotionVectorPrepass,
             Msaa::Off,
@@ -567,17 +617,14 @@ fn sample(
     edit: HistoryEdit,
     expected_weight: f32,
 ) -> Result<Sample, Box<dyn Error>> {
-    {
-        let probe = app
-            .sub_app_mut(RenderApp)
-            .world_mut()
-            .resource_mut::<Probe>();
-        probe.take.store(true, Ordering::Relaxed);
-        probe.history_edit.store(edit as u8, Ordering::Relaxed);
-        probe
-            .expected_weight
-            .store(expected_weight.to_bits(), Ordering::Relaxed);
-    }
+    let probe = app.sub_app(RenderApp).world().resource::<Probe>();
+    let subject_from_local = app.world().get::<Transform>(probe.subject).unwrap();
+    let control_from_local = app.world().get::<Transform>(probe.control).unwrap();
+    *probe.sample_positions.lock().unwrap() = Some([
+        subject_from_local.transform_point(Vec3::new(MORPH_PER_WEIGHT * expected_weight, 0., 0.)),
+        control_from_local.transform_point(Vec3::ZERO),
+    ]);
+    probe.history_edit.store(edit as u8, Ordering::Relaxed);
     app.update();
     app.sub_app(RenderApp)
         .world()
@@ -593,23 +640,6 @@ fn sample(
         .take()
         .ok_or("no submitted morph readback")?;
     Ok(sample.map_err(|error| -> Box<dyn Error> { error.into() })?)
-}
-
-/// Records the weight buffer the frame just wrote, for diagnosing whether the
-/// GPU readback observes the same buffer.
-fn observe_weight_write(probe: Res<Probe>, uniforms: Res<MorphUniforms>) {
-    let buffer = uniforms.current_buffer.buffer();
-    let len = uniforms.current_buffer.len();
-    let values = (0..len.min(4) as u32)
-        .filter_map(|index| uniforms.current_buffer.get(index).copied())
-        .collect::<Vec<f32>>();
-    *probe.write_report.lock().unwrap() = Some(format!(
-        "id={:?} size={:?} len={} values={:?}",
-        buffer.map(|buffer| buffer.id()),
-        buffer.map(|buffer| buffer.size()),
-        len,
-        values,
-    ));
 }
 
 /// Rewrites the subject's previous-weight offset for one frame.
@@ -659,8 +689,13 @@ fn dark(sample: &Sample) -> bool {
 }
 
 fn control_lit(sample: &Sample) -> bool {
-    sample.control_color > 0.5
-        && (sample.control_depth.is_finite() && sample.control_depth > 0.)
+    sample.direct_eye
+        && sample.control_has_morph_targets == Some(false)
+        && sample.control_descriptor.is_none()
+        && sample.control_input == Some(u32::MAX)
+        && sample.control_color > 0.5
+        && sample.control_depth > 0.
+        && (sample.control_depth - sample.expected_control_depth).abs() < DEPTH_TOLERANCE
         && (sample.control_motion[0].abs() < 0.004 && sample.control_motion[1].abs() < 0.004)
 }
 
@@ -679,9 +714,17 @@ fn ready_pose(sample: &Sample, weight: f32, location: usize) -> bool {
         lit[i] = *red > 0.5;
     }
     let depth_ok = sample.depth[location] > 0.
-        && (sample.depth[location] - sample.expected_depth).abs() < 0.002;
+        && (sample.depth[location] - sample.expected_depth).abs() < DEPTH_TOLERANCE;
     sample.mesh_ready
         && sample.targets_ready
+        && sample.subject_has_morph_targets == Some(true)
+        && sample.prepass.as_ref().is_some_and(|variant| {
+            variant.direct_draw && variant.morph_targets && variant.motion_vectors && !variant.uniform_weights
+        })
+        && sample.descriptor_fields.is_some()
+        && sample.gpu_descriptor == sample.descriptor_fields
+        && sample.gpu_weights == Some([0., weight])
+        && sample.gpu_target_positions == Some([[0.; 3], [MORPH_PER_WEIGHT, 0., 0.]])
         && sample
             .descriptor
             .is_some_and(|descriptor| sample.input.is_some_and(|(_, input)| input == descriptor))
@@ -700,18 +743,18 @@ fn motion_x(sample: &Sample, location: usize, expected: f32) -> bool {
 fn capture(
     world: &World,
     probe: Res<Probe>,
-    views: Query<(&ExtractedView, &ViewPrepassTextures)>,
+    views: Query<(&ExtractedView, &ViewPrepassTextures, Has<NoIndirectDrawing>)>,
     mut context: RenderContext,
     mut pipeline: Local<Option<wgpu::ComputePipeline>>,
 ) {
-    if !probe.take.swap(false, Ordering::Relaxed) {
+    let Some([subject_position, control_position]) = probe.sample_positions.lock().unwrap().take()
+    else {
         return;
-    }
-    let expected_weight = f32::from_bits(probe.expected_weight.load(Ordering::Relaxed));
+    };
     let mut encode = || -> Option<()> {
-        let (view, prepass) = views
+        let (view, prepass, direct_eye) = views
             .iter()
-            .find(|(view, _)| view.retained_view_entity.main_entity.id() == probe.eye)?;
+            .find(|(view, _, _)| view.retained_view_entity.main_entity.id() == probe.eye)?;
         let color = &world
             .resource::<RenderAssets<GpuImage>>()
             .get(probe.target)?
@@ -719,114 +762,108 @@ fn capture(
         let motion = prepass.motion_vectors_view()?;
         let depth = prepass.depth_only_view()?;
         let clip_from_world = view.clip_from_view * view.world_from_view.to_matrix().inverse();
-        let expected_depth = clip_from_world
-            .project_point3(Vec3::new(
-                SUBJECT_X + MORPH_PER_WEIGHT * expected_weight,
-                0.,
-                0.,
-            ))
-            .z;
-        let expected_control_depth = clip_from_world
-            .project_point3(Vec3::new(SUBJECT_X, CONTROL_Y, 0.))
-            .z;
         let entity = MainEntity::from(probe.subject);
-        let descriptor = world
-            .resource::<MorphIndices>()
-            .morph_descriptor_index(entity)
-            .map(|index| *index);
+        let control = MainEntity::from(probe.control);
+        let indices = world.resource::<MorphIndices>();
+        let descriptor = indices.morph_descriptor_index(entity).map(|index| *index);
         let uniforms = world.resource::<MorphUniforms>();
-        let previous_offset = descriptor.and_then(|index| {
-            Some(
-                uniforms
-                    .descriptors_buffer
-                    .as_ref()?
-                    .get(index)?
-                    .prev_weights_offset,
-            )
-        });
+        let descriptors = uniforms.descriptors_buffer.as_ref()?;
+        let descriptor_value = descriptor.and_then(|index| descriptors.get(index));
+        let previous_offset = descriptor_value.map(|value| value.prev_weights_offset);
         let previous_storage = uniforms
             .prev_buffer
             .buffer()
             .map(|buffer| (buffer.size() / size_of::<f32>() as u64) as u32);
-        let input = world
-            .resource::<RenderMeshInstances>()
-            .render_mesh_queue_data(entity)
-            .and_then(|queue| {
-                let slot = queue.current_uniform_index.0;
-                let buffers =
-                    world.resource::<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>();
-                let input = buffers.current_input_buffer.get(slot)?;
-                Some((slot, input.morph_descriptor_index))
-            });
+        let previous_weight = previous_offset
+            .and_then(|offset| offset.checked_add(1))
+            .and_then(|index| uniforms.prev_buffer.get(index))
+            .copied();
+
+        let instances = world.resource::<RenderMeshInstances>();
+        let buffers = world.resource::<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>();
+        let queue = instances.render_mesh_queue_data(entity);
+        let input = queue.as_ref().and_then(|queue| {
+            let slot = queue.current_uniform_index.0;
+            Some((slot, buffers.current_input_buffer.get(slot)?))
+        });
+        let flags = queue.map(|queue| queue.flags());
+        let control_input = instances.render_mesh_queue_data(control).and_then(|queue| {
+            buffers
+                .current_input_buffer
+                .get(queue.current_uniform_index.0)
+        });
+        let meshes = world.resource::<RenderAssets<RenderMesh>>();
+        let target_slice = world
+            .resource::<MeshAllocator>()
+            .mesh_morph_target_slice(&probe.mesh);
         let mut sample = Sample {
             frame: world.resource::<FrameCount>().0,
-            mesh_ready: world
-                .resource::<RenderAssets<RenderMesh>>()
-                .get(probe.mesh)
-                .is_some(),
-            targets_ready: world
-                .resource::<MeshAllocator>()
-                .mesh_morph_target_slice(&probe.mesh)
-                .is_some(),
+            mesh_ready: meshes.get(probe.mesh).is_some(),
+            targets_ready: target_slice.is_some(),
             descriptor,
-            input,
+            input: input.map(|(slot, input)| (slot, input.morph_descriptor_index)),
+            instance_flags: flags.map(|flags| flags.bits()),
+            instance_has_previous_morph: flags
+                .map(|flags| flags.contains(RenderMeshInstanceFlags::HAS_PREVIOUS_MORPH)),
+            previous_input_index: input.map(|(_, input)| input.previous_input_index),
+            prepass: selected_prepass(world, view, entity),
+            direct_eye,
             previous_offset,
             previous_storage,
+            previous_weight,
             color: [0.; 4],
             motion: [[0.; 2]; 4],
             depth: [0.; 4],
-            expected_depth,
+            expected_depth: clip_from_world.project_point3(subject_position).z,
             control_color: 0.,
             control_motion: [0.; 2],
             control_depth: 0.,
-            expected_control_depth,
-            descriptor_fields: descriptor
-                .and_then(|index| uniforms.descriptors_buffer.as_ref()?.get(index).copied())
-                .map(|value| {
-                    [
-                        value.current_weights_offset,
-                        value.prev_weights_offset,
-                        value.targets_offset,
-                        value.vertex_count,
-                        value.weight_count,
-                    ]
-                }),
-            current_weights: (0..uniforms.current_buffer.len().min(8) as u32)
-                .filter_map(|index| uniforms.current_buffer.get(index).copied())
-                .collect(),
-            previous_weights: (0..uniforms.prev_buffer.len().min(8) as u32)
-                .filter_map(|index| uniforms.prev_buffer.get(index).copied())
-                .collect(),
-            morph_target_range: world
-                .resource::<MeshAllocator>()
-                .mesh_morph_target_slice(&probe.mesh)
+            expected_control_depth: clip_from_world.project_point3(control_position).z,
+            descriptor_fields: descriptor_value.map(descriptor_fields),
+            morph_target_range: target_slice
+                .as_ref()
                 .map(|slice| [slice.range.start, slice.range.end]),
-            gpu_storage: [0.; 11],
-            gpu_targets: None,
-            mesh_pipeline_has_morph: world
-                .resource::<RenderAssets<RenderMesh>>()
-                .get(probe.mesh)
+            subject_has_morph_targets: meshes.get(probe.mesh).map(RenderMesh::has_morph_targets),
+            control_has_morph_targets: meshes
+                .get(probe.control_mesh)
                 .map(RenderMesh::has_morph_targets),
-            capture_weight_buffer: uniforms
-                .current_buffer
-                .buffer()
-                .map(|buffer| format!("{:?}/{}", buffer.id(), buffer.size())),
+            control_descriptor: indices.morph_descriptor_index(control).map(|index| *index),
+            control_input: control_input.map(|input| input.morph_descriptor_index),
+            gpu_descriptor: None,
+            gpu_weights: None,
+            gpu_target_positions: None,
         };
         let device = context.render_device().wgpu_device();
-        // A small zero buffer stands in until the subject mesh is allocated.
-        let empty_targets = context
-            .render_device()
-            .create_buffer(&wgpu::BufferDescriptor {
+        // Keep the storage bindings valid before the subject has a target slab.
+        // The probe will not read this placeholder.
+        let empty_targets = target_slice.is_none().then(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("empty morph targets"),
-                size: 48,
+                size: size_of::<MorphAttributes>() as u64,
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
-            });
-        let morph_targets_buffer = world
-            .resource::<MeshAllocator>()
-            .mesh_morph_target_slice(&probe.mesh)
-            .map(|slice| slice.buffer)
-            .unwrap_or(&empty_targets);
+            })
+        });
+        let morph_targets_buffer: &wgpu::Buffer = match &target_slice {
+            Some(slice) => slice.buffer,
+            None => empty_targets.as_ref()?,
+        };
+        let [start, end] = sample.morph_target_range.unwrap_or_default();
+        let probe_parameters = [
+            descriptor.unwrap_or(u32::MAX),
+            start,
+            end,
+            uniforms.current_buffer.len() as u32,
+        ]
+        .map(u32::to_le_bytes);
+        let probe_parameters =
+            context
+                .render_device()
+                .create_buffer_with_data(&wgpu::util::BufferInitDescriptor {
+                    label: Some("subject morph descriptor and allocation range"),
+                    contents: probe_parameters.as_flattened(),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
         let pipeline = pipeline.get_or_insert_with(|| make_pipeline(device));
         let output = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("morph color, motion and depth samples"),
@@ -863,7 +900,7 @@ fn capture(
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: uniforms.descriptors_buffer.as_ref()?.buffer()?,
+                        buffer: descriptors.buffer()?,
                         offset: 0,
                         size: None,
                     }),
@@ -883,6 +920,10 @@ fn capture(
                         offset: 0,
                         size: None,
                     }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: probe_parameters.as_entire_binding(),
                 },
             ],
         });
@@ -907,29 +948,38 @@ fn capture(
                     .chunks_exact(16)
                     .map(|pixel| {
                         std::array::from_fn(|index| {
-                            f32::from_le_bytes(
+                            u32::from_le_bytes(
                                 pixel[index * 4..(index + 1) * 4].try_into().unwrap(),
                             )
                         })
                     })
-                    .collect::<Vec<[f32; 4]>>();
+                    .collect::<Vec<[u32; 4]>>();
+                let as_float = |slot: usize| slots[slot].map(f32::from_bits);
                 for i in 0..4 {
-                    sample.color[i] = slots[i][0];
-                    sample.motion[i] = [slots[i][1], slots[i][2]];
-                    sample.depth[i] = slots[5][i];
+                    let [color, motion_x, motion_y, _] = as_float(i);
+                    sample.color[i] = color;
+                    sample.motion[i] = [motion_x, motion_y];
+                    sample.depth[i] = as_float(5)[i];
                 }
-                sample.control_color = slots[4][0];
-                sample.control_motion = [slots[4][1], slots[4][2]];
-                sample.control_depth = slots[4][3];
-                sample.gpu_storage[0..4].copy_from_slice(&slots[6]);
-                sample.gpu_storage[4..7].copy_from_slice(&slots[7][0..3]);
-                sample.gpu_storage[7] = slots[7][3];
-                sample.gpu_storage[8..11].copy_from_slice(&slots[8][0..3]);
-                if slots.len() > 10 {
-                    let mut targets = [0f32; 6];
-                    targets[0..3].copy_from_slice(&slots[9][0..3]);
-                    targets[3..6].copy_from_slice(&slots[10][0..3]);
-                    sample.gpu_targets = Some(targets);
+                let [color, motion_x, motion_y, depth] = as_float(4);
+                sample.control_color = color;
+                sample.control_motion = [motion_x, motion_y];
+                sample.control_depth = depth;
+                let [weight_count, descriptor_read, weights_read, targets_read] = slots[7];
+                if descriptor_read != 0 {
+                    let [current, previous, targets, vertex_count] = slots[6];
+                    sample.gpu_descriptor =
+                        Some([current, previous, targets, vertex_count, weight_count]);
+                }
+                if weights_read != 0 {
+                    let [weight_0, weight_1, ..] = as_float(8);
+                    sample.gpu_weights = Some([weight_0, weight_1]);
+                }
+                if targets_read != 0 {
+                    sample.gpu_target_positions = Some([
+                        as_float(9)[..3].try_into().unwrap(),
+                        as_float(10)[..3].try_into().unwrap(),
+                    ]);
                 }
                 drop(bytes);
                 source.unmap();
@@ -946,6 +996,61 @@ fn capture(
     }
 }
 
+fn descriptor_fields(value: &GpuMorphDescriptor) -> [u32; 5] {
+    [
+        value.current_weights_offset,
+        value.prev_weights_offset,
+        value.targets_offset,
+        value.vertex_count,
+        value.weight_count,
+    ]
+}
+
+fn selected_prepass(
+    world: &World,
+    view: &ExtractedView,
+    entity: MainEntity,
+) -> Option<PrepassVariant> {
+    let phase = world
+        .resource::<ViewBinnedRenderPhases<Opaque3dPrepass>>()
+        .get(&view.retained_view_entity)?;
+    // The subject has its own mesh asset and is the representative of its bin.
+    // Read the prepared item so retained direct bins report the pipeline that
+    // will draw, even when its specialization flags differ from today's flags.
+    let mut draw = None;
+    phase
+        .visit_prepared::<Infallible>(world, |item, _| {
+            if item.representative_entity.1 != entity {
+                return Ok(true);
+            }
+            draw = Some((
+                item.batch_set_key.pipeline,
+                matches!(item.extra_index, PhaseItemExtraIndex::None),
+            ));
+            Ok(false)
+        })
+        .unwrap();
+    let (pipeline, direct_draw) = draw?;
+    let cache = world.resource::<PipelineCache>();
+    cache.get_render_pipeline(pipeline)?;
+    let descriptor = cache.get_render_pipeline_descriptor(pipeline);
+    let has_def = |name: &str| {
+        descriptor
+            .vertex
+            .shader_defs
+            .iter()
+            .any(|def| matches!(def, ShaderDefVal::Bool(key, true) if key.as_ref() == name))
+    };
+    Some(PrepassVariant {
+        pipeline: format!("{pipeline:?}"),
+        direct_draw,
+        morph_targets: has_def("MORPH_TARGETS"),
+        has_previous_morph: has_def("HAS_PREVIOUS_MORPH"),
+        motion_vectors: has_def("MOTION_VECTOR_PREPASS"),
+        uniform_weights: has_def("SKINS_USE_UNIFORM_BUFFERS"),
+    })
+}
+
 fn make_pipeline(device: &wgpu::Device) -> wgpu::ComputePipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("observe the stock morph pose, motion and depth"),
@@ -955,22 +1060,62 @@ fn make_pipeline(device: &wgpu::Device) -> wgpu::ComputePipeline {
 @group(0) @binding(0) var color: texture_2d<f32>;
 @group(0) @binding(1) var motion: texture_2d<f32>;
 @group(0) @binding(2) var plane: texture_depth_2d;
-@group(0) @binding(3) var<storage, read_write> samples: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read> descriptors: array<MorphDescriptorStorage>;
+@group(0) @binding(3) var<storage, read_write> samples: array<vec4<u32>>;
+@group(0) @binding(4) var<storage, read> descriptors: array<MorphDescriptor>;
 @group(0) @binding(5) var<storage, read> weights: array<f32>;
-@group(0) @binding(6) var<storage, read> targets: array<MorphAttributesStorage>;
-struct MorphAttributesStorage {{
-    position: vec3<f32>,
-    normal: vec3<f32>,
-    tangent: vec3<f32>,
+@group(0) @binding(6) var<storage, read> targets: array<MorphAttributes>;
+@group(0) @binding(7) var<uniform> probe: Probe;
+
+struct Probe {{
+    descriptor_index: u32,
+    target_start: u32,
+    target_end: u32,
+    weight_len: u32,
 }};
-struct MorphDescriptorStorage {{
+
+// Layouts from bevy_pbr's render/mesh_types.wesl.
+struct MorphAttributes {{
+    position: vec3<f32>,
+    pad_a: f32,
+    normal: vec3<f32>,
+    pad_b: f32,
+    tangent: vec3<f32>,
+    pad_c: f32,
+}};
+struct MorphDescriptor {{
     current_weights_offset: u32,
-    previous_weights_offset: u32,
+    prev_weights_offset: u32,
     targets_offset: u32,
     vertex_count: u32,
     weight_count: u32,
 }};
+
+fn sample_storage() {{
+    if (probe.descriptor_index >= arrayLength(&descriptors)) {{
+        return;
+    }}
+    let descriptor = descriptors[probe.descriptor_index];
+    samples[6] = vec4(descriptor.current_weights_offset, descriptor.prev_weights_offset,
+                      descriptor.targets_offset, descriptor.vertex_count);
+    samples[7] = vec4(descriptor.weight_count, 1u, 0u, 0u);
+
+    let weight_end = min(probe.weight_len, arrayLength(&weights));
+    let offset = descriptor.current_weights_offset;
+    if (descriptor.weight_count == 2u && offset < weight_end && weight_end - offset >= 2u) {{
+        samples[8] = bitcast<vec4<u32>>(vec4(weights[offset], weights[offset + 1u], 0.0, 0.0));
+        samples[7].z = 1u;
+    }}
+
+    let start = descriptor.targets_offset;
+    let end = min(probe.target_end, arrayLength(&targets));
+    if (start == probe.target_start && start < end && descriptor.vertex_count > 0u &&
+        descriptor.weight_count == 2u && descriptor.vertex_count <= (end - start) / 2u) {{
+        // Vertex zero of the stationary target and of the displaced target.
+        samples[9] = bitcast<vec4<u32>>(vec4(targets[start].position, 0.0));
+        samples[10] = bitcast<vec4<u32>>(vec4(targets[start + descriptor.vertex_count].position, 0.0));
+        samples[7].w = 1u;
+    }}
+}}
 
 @compute @workgroup_size(6)
 fn main(@builtin(local_invocation_id) id: vec3<u32>) {{
@@ -979,37 +1124,18 @@ fn main(@builtin(local_invocation_id) id: vec3<u32>) {{
     let control = vec2<i32>({cx}, {cy});
     if (id.x < 4u) {{
         let pixel = vec2<i32>(columns[id.x], row);
-        samples[id.x] = vec4(textureLoad(color, pixel, 0).r,
-                             textureLoad(motion, pixel, 0).rg, 0.0);
+        samples[id.x] = bitcast<vec4<u32>>(vec4(textureLoad(color, pixel, 0).r,
+                                             textureLoad(motion, pixel, 0).rg, 0.0));
     }} else if (id.x == 4u) {{
-        samples[4] = vec4(textureLoad(color, control, 0).r,
-                          textureLoad(motion, control, 0).rg,
-                          textureLoad(plane, control, 0));
+        samples[4] = bitcast<vec4<u32>>(vec4(textureLoad(color, control, 0).r,
+                                          textureLoad(motion, control, 0).rg,
+                                          textureLoad(plane, control, 0)));
     }} else if (id.x == 5u) {{
-        samples[5] = vec4(textureLoad(plane, vec2<i32>(columns[0], row), 0),
-                          textureLoad(plane, vec2<i32>(columns[1], row), 0),
-                          textureLoad(plane, vec2<i32>(columns[2], row), 0),
-                          textureLoad(plane, vec2<i32>(columns[3], row), 0));
-        samples[6] = vec4<f32>(f32(arrayLength(&descriptors)), f32(arrayLength(&weights)), 0.0, 0.0);
-        samples[7] = vec4<f32>(0.0);
-        samples[8] = vec4<f32>(0.0);
-        if (arrayLength(&descriptors) > 0u) {{
-            samples[6].z = f32(descriptors[0u].current_weights_offset);
-            samples[6].w = f32(descriptors[0u].previous_weights_offset);
-        }}
-        if (arrayLength(&targets) > 5u) {{
-            samples[9] = vec4<f32>(targets[4u].position, targets[4u].normal.x);
-            samples[10] = vec4<f32>(targets[5u].position, targets[5u].tangent.x);
-        }}
-        if (arrayLength(&descriptors) > 1u) {{            let descriptor = descriptors[1u];
-            samples[8].z = f32(descriptor.current_weights_offset);
-            samples[8].w = f32(descriptor.previous_weights_offset);
-            samples[7] = vec4<f32>(f32(descriptor.targets_offset), f32(descriptor.vertex_count),
-                                   f32(descriptor.weight_count), weights[0u]);
-            if (arrayLength(&weights) > 1u) {{
-                samples[8] = vec4<f32>(weights[1u], 0.0, 0.0, 0.0);
-            }}
-        }}
+        samples[5] = bitcast<vec4<u32>>(vec4(textureLoad(plane, vec2<i32>(columns[0], row), 0),
+                                          textureLoad(plane, vec2<i32>(columns[1], row), 0),
+                                          textureLoad(plane, vec2<i32>(columns[2], row), 0),
+                                          textureLoad(plane, vec2<i32>(columns[3], row), 0)));
+        sample_storage();
     }}
 }}
 "#,

@@ -88,22 +88,34 @@ same physical adapter selected on DX12 and Vulkan.
   leaves and re-enters a retained local-shadow view, with an unaffected control
   light. Build it with the other native fixtures, then run
   `shadow_view_reentry dx12|vulkan baseline|candidate|fixed [point|spot] [indirect-camera|direct-camera]`.
-  `baseline` records orphaned jobs/groups and quarantines them before graph
-  execution; `candidate` injects the reset in the example only; `fixed` requires
-  the production reset. Acceptance requires zero nonempty orphan keys, no
-  metadata index shared by two views, current resumed work from its first
-  frame, and projection-derived depth for both lights. `NoIndirectDrawing`
-  covers the main camera only, so `direct-camera` is not a direct-shadow
-  control. Metal is unavailable on the Windows test host.
+  `baseline` records orphaned jobs and quarantines their nonempty groups before
+  graph execution. `candidate` injects the paired reset in the example.
+  `fixed` requires the production reset to leave zero nonempty orphan groups.
+  The audit covers all point faces, all matching phase keys including retired
+  roots, job and group identity, and logical and physical output ranges. A
+  separate reset check reuses real, same-count metadata under a different view
+  at the original indices. Point retains its root and spot recreates it. The
+  fixture audits the first resumed frame structurally and verifies
+  projection-derived physical depth for both lights on a later frame.
+  `direct-camera` applies `NoIndirectDrawing` to the eye while local shadows
+  continue to use GPU preprocessing.
 
 ## Morph descriptor and history
 
-- [morph_descriptor_identity.rs](morph_descriptor_identity.rs) drives storage
-  morphs with GPU-built instances through real color, depth and motion-vector
-  readbacks: late mesh arrival, an ordinary non-morph control, live animated
-  history, forced previous-offset cases (`u32::MAX`, offset at the end of the
-  previous storage, span one short), hiding and re-entry. It has no mode
-  argument; run `morph_descriptor_identity dx12|vulkan` against both the
-  unfixed and the fixed renderer. The previous pose after a hidden stage has no
-  `HAS_PREVIOUS_MORPH` pipeline key, so its first reveal carries real morph
-  motion rather than the forced-offset zero.
+- [morph_descriptor_identity.rs](morph_descriptor_identity.rs) uses a direct
+  eye with GPU-built instances and checks autonomous mesh arrival, color,
+  projected depth, and motion vectors. The ordinary mesh has no morph targets
+  and draws without a storage descriptor. Run
+  `morph_descriptor_identity dx12|vulkan` against both the unfixed and fixed
+  renderer. The fixture checks live animated history, hiding and re-entry, and
+  forced previous offsets (`u32::MAX`, end of the previous storage, and a span
+  one weight short). For reveal, it records the instance flags and the prepared
+  prepass item's shader definition. `HAS_PREVIOUS_MORPH` uses the descriptor's
+  previous weights, including its current-pose fallback for an invalid
+  offset. The variant without that definition uses the unmorphed previous
+  vertex. On the observed Vulkan reveal frame, the instance's previous-morph
+  flag is clear and the prepared pipeline includes `HAS_PREVIOUS_MORPH`.
+  The previous offset is `u32::MAX` and morph motion
+  is zero. Separate buffer readbacks verify the subject's descriptor, weights
+  and target contents using its actual allocation. The missing-allocation test
+  in `bevy_pbr` exercises the CPU producer.

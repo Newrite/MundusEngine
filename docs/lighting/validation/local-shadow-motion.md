@@ -14,14 +14,15 @@ python docs/lighting/validation/local_shadow_motion_fixture.py $fixture
 & $cooker --placement-pages "$fixture/authoring" "$fixture/pack"
 $env:WGPU_BACKEND = 'vulkan'
 $env:RUST_LOG = 'info,wgpu_core=warn,wgpu_hal=error'
+$capture = 'docs/lighting/validation/capture_local_shadow_motion.py'
 $options = @('--config', "$fixture/viewer.json", '--local-shadow-motion-fixture', "$fixture/motion.json")
-& $viewer --pack "$fixture/pack" --hlod-cache "$fixture/game-cache" @options --local-shadow-motion-route "$fixture/game" *> "$fixture/game.log"
+python $capture "$fixture/game.log" $viewer --pack "$fixture/pack" --hlod-cache "$fixture/game-cache" @options --local-shadow-motion-route "$fixture/game"
 python docs/lighting/validation/validate_local_shadow_motion.py "$fixture/motion.json" "$fixture/game/local-shadow-motion.json" "$fixture/game.log" game
-& $viewer --loose "$fixture/authoring" --editor "$fixture/user" @options --local-shadow-motion-route "$fixture/editor" *> "$fixture/editor.log"
+python $capture "$fixture/editor.log" $viewer --loose "$fixture/authoring" --editor "$fixture/user" @options --local-shadow-motion-route "$fixture/editor"
 python docs/lighting/validation/validate_local_shadow_motion.py "$fixture/motion.json" "$fixture/editor/local-shadow-motion.json" "$fixture/editor.log" editor
 ```
 
-Use fresh route output and editor-layer directories. The route writes its observed light poses, caster location, matched receiver depth, queue submission, prepared phase membership and timestamp intervals into `local-shadow-motion.json`. The validator joins each viewport HDR pair by exact request and submitted frame. The same graph submit samples the center of each bound local depth layer and 3×3 neighborhoods at projected receiver and control rays. The verifier checks the physical texture and layer, recomputes receiver projections, and checks the reverse-Z separation between nearer casters and lit controls. The optical verifier uses each pixel's green channel as its neutral baseline for the pure red and blue emitters, and retains all raw scene-linear RGB values.
+Use fresh log, route output and editor-layer paths. The capture helper writes the native output bytes directly, preserving complete `viewport_hdr` records for the validator. The route writes its observed light poses, caster location, matched receiver depth, queue submission, prepared phase membership and timestamp intervals into `local-shadow-motion.json`. The validator joins each viewport HDR pair by exact request and submitted frame. The same graph submit samples the center of each bound local depth layer and 3×3 neighborhoods at projected receiver and control rays. The verifier checks the physical texture and layer, recomputes receiver projections, and checks the reverse-Z separation between nearer casters and lit controls. The optical verifier uses each pixel's green channel as its neutral baseline for the pure red and blue emitters, and retains all raw scene-linear RGB values.
 
 Every raster action needs a mapped pair of positive endpoints. A short pass may have equal nonzero endpoints at the timer's observed resolution. The route records those pairs separately as `subresolution` and requires the mapped depth witness from the same submit. The verifier excludes those pairs from duration sums and counts them separately. A missing, zero or reversed endpoint cannot certify a raster. Retained layers must have no new raster pair. A timed-out route preserves its latest rejected submission receipt.
 
@@ -64,9 +65,10 @@ $fixture = 'local-data/local-shadow-motion-generated'
 python docs/lighting/validation/local_shadow_motion_fixture.py $fixture --grouped-cooker $cooker --generated-tier
 & $cooker --placement-pages "$fixture/authoring" "$fixture/pack" *> "$fixture/cook.log"
 $options = @('--config', "$fixture/viewer.json", '--local-shadow-motion-fixture', "$fixture/motion.json")
-& $viewer --pack "$fixture/pack" --hlod-cache "$fixture/game-cache" @options --local-shadow-motion-route "$fixture/game" *> "$fixture/game.log"
+$capture = 'docs/lighting/validation/capture_local_shadow_motion.py'
+python $capture "$fixture/game.log" $viewer --pack "$fixture/pack" --hlod-cache "$fixture/game-cache" @options --local-shadow-motion-route "$fixture/game"
 python docs/lighting/validation/validate_local_shadow_motion.py "$fixture/motion.json" "$fixture/game/local-shadow-motion.json" "$fixture/game.log" game --generated-cook-log "$fixture/cook.log"
-& $viewer --loose "$fixture/authoring" --editor "$fixture/user" @options --local-shadow-motion-route "$fixture/editor" *> "$fixture/editor.log"
+python $capture "$fixture/editor.log" $viewer --loose "$fixture/authoring" --editor "$fixture/user" @options --local-shadow-motion-route "$fixture/editor"
 python docs/lighting/validation/validate_local_shadow_motion.py "$fixture/motion.json" "$fixture/editor/local-shadow-motion.json" "$fixture/editor.log" editor --generated-cook-log "$fixture/cook.log"
 ```
 

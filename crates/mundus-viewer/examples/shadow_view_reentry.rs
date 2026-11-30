@@ -30,6 +30,7 @@ use bevy::{
     camera::{RenderTarget, ScalingMode},
     core_pipeline::schedule::{RootNonCameraView, camera_driver},
     diagnostic::FrameCount,
+    ecs::system::RunSystemOnce,
     light::{DirectionalLightShadowMap, PointLightShadowMap},
     pbr::{
         BinUnpackingBindGroups, ExtractedPointLight, LightEntity, MeshInputUniform, MeshUniform,
@@ -41,7 +42,8 @@ use bevy::{
         Render, RenderApp, RenderPlugin, RenderSystems,
         batching::gpu_preprocessing::{
             BatchedInstanceBuffers, PreprocessWorkItem, PreprocessWorkItemBuffers,
-            SceneUnpackingBuffers, SceneUnpackingBuffersKey, clear_scene_unpacking_buffers,
+            SceneUnpackingBuffers, SceneUnpackingBuffersKey, SceneUnpackingJob,
+            clear_scene_unpacking_buffers,
         },
         pipelined_rendering::PipelinedRenderingPlugin,
         render_phase::ViewBinnedRenderPhases,
@@ -60,7 +62,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::{
     any::TypeId,
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     error::Error,
     sync::{
         Arc, Mutex,
@@ -112,9 +114,9 @@ impl LightKind {
 #[derive(Resource)]
 struct Probe {
     lights: [Entity; 2],
-    /// The audited shadow subview, selected from the face that the renderer
-    /// actually bins the casters into. `u32::MAX` until the first such frame.
-    selected_face: Arc<AtomicU32>,
+    kind: LightKind,
+    /// Face used for physical depth readback. The audit covers every face.
+    depth_face: Arc<AtomicU32>,
     mode: Mode,
     capture: AtomicBool,
     depth: DepthMailbox,
@@ -125,21 +127,10 @@ type DepthMailbox = Arc<Mutex<[Option<Depth>; 2]>>;
 
 #[derive(Default)]
 struct ProbeState {
-    /// The retained view key of each audited light, captured the first time the
-    /// light produced a shadow view. Keys are stable across retirement and
-    /// recreation, so the maps can be audited even when the root is gone.
-    known: Vec<KnownView>,
     frames: VecDeque<FrameRecord>,
-    /// Nonempty orphan keys the fixture removed before graph execution.
-    quarantined_keys: usize,
-    /// Nonempty orphan keys seen in a mode that must not need quarantine.
-    quarantine_violations: usize,
-}
-
-#[derive(Clone, Copy)]
-struct KnownView {
-    slot: usize,
-    view: RetainedViewEntity,
+    /// Nonempty orphan group observations removed before graph execution.
+    quarantined_group_observations: usize,
+    orphan_group_observations: usize,
 }
 
 #[derive(Clone)]
@@ -158,20 +149,17 @@ struct FaceAudit {
     light: u64,
     face: u32,
     view_entity: Option<u64>,
+    is_shadow_phase: bool,
     light_extracted: bool,
     phase_present: bool,
     root_scheduled: bool,
-    /// The light is extracted and its root is scheduled this frame, so this
-    /// (view, phase) is expected to publish preprocessing work.
+    /// This phase can publish current work. A live face may have no casters.
     expects_work: bool,
     /// Whether this (view, shadow phase) key exists in the scene unpacking map.
     scene_key_present: bool,
     /// Whether this view has preprocessing work-item buffers for the shadow phase.
     work_items_present: bool,
     work_items_indirect: Option<bool>,
-    /// Per retained scene key for this view: `[is_shadow_phase, main_entity,
-    /// indexed_jobs, non_indexed_jobs]`.
-    scene_keys: Vec<[u64; 4]>,
     metadata_len: [usize; 2],
     jobs: Vec<JobAudit>,
     unpack_groups: Vec<u32>,
@@ -183,10 +171,9 @@ struct FaceAudit {
     metadata_in_range: bool,
     /// Job metadata indices and bind-group metadata indices agree one-for-one.
     jobs_match_groups: bool,
-    /// Job metadata indices the fixture shares with another audited view.
-    aliased_unpack_indices: Vec<u32>,
+    metadata_indices_unique: bool,
     #[serde(skip)]
-    key: RetainedViewEntity,
+    key: SceneUnpackingBuffersKey,
 }
 
 #[derive(Clone, Serialize)]
@@ -196,6 +183,7 @@ struct JobAudit {
     allocate_index: u32,
     /// Destination work-item interval the current metadata describes.
     metadata_work_items: Option<[u64; 2]>,
+    allocation_metadata_bin_count: Option<u32>,
     /// Bounds only: the range fits this view's work-item buffer. Ranges that
     /// fit say nothing about which view the metadata belongs to.
     range_within_work_buffer: bool,
@@ -273,14 +261,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         size: SIDE as usize,
     });
     let lights = setup(app.world_mut(), kind, direct_camera);
-    let selected_face = Arc::new(AtomicU32::new(u32::MAX));
+    let depth_face = Arc::new(AtomicU32::new(u32::MAX));
     let depth = DepthMailbox::default();
     let state = Arc::new(Mutex::new(ProbeState::default()));
     let render = app.sub_app_mut(RenderApp);
     render
         .insert_resource(Probe {
             lights,
-            selected_face: selected_face.clone(),
+            kind,
+            depth_face: depth_face.clone(),
             mode,
             capture: AtomicBool::new(false),
             depth: depth.clone(),
@@ -318,13 +307,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     app.finish();
     app.cleanup();
-    // Warm the renderer once so the audited shadow face can be selected from the
-    // renderer's own binning before any lifecycle change.
+    // Select the depth face from real renderer work before any lifecycle change.
     for _ in 0..WARMUP {
         app.update();
     }
-    let audited_face = selected_face.load(Ordering::Relaxed);
-    if audited_face == u32::MAX {
+    let depth_face = depth_face.load(Ordering::Relaxed);
+    if depth_face == u32::MAX {
         return Err("no shadow face produced preprocessing jobs for the focus light".into());
     }
     let mut last_frame = state
@@ -342,9 +330,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             "backend": format!("{:?}", info.backend), "adapter": info.name,
             "vendor": info.vendor, "device": info.device, "driver": info.driver,
             "driver_info": info.driver_info,
-            "audited_shadow_subview": audited_face,
+            "depth_shadow_subview": depth_face,
             "orphan_guard": match mode {
-                Mode::Baseline => "orphan keys are audited then quarantined before the graph",
+                Mode::Baseline => "nonempty orphan groups are audited then quarantined before the graph",
                 _ => "no quarantine is applied; any orphan key fails the stage",
             },
             "direct_camera_scope": "NoIndirectDrawing covers the main camera only; local shadow views keep GPU preprocessing",
@@ -353,8 +341,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
 
     let mut failures: Vec<String> = Vec::new();
-    let mut baseline_orphan_evidence = 0usize;
-    let mut first_view_entities: [Option<u64>; 2] = [None, None];
+    let recycled_metadata = check_recycled_metadata(render, lights, depth_face, mode)?;
+    if !recycled_metadata.passed {
+        failures
+            .push("recycled metadata: stale job lifetime did not match the selected arm".into());
+    }
+    let mut orphan_observations = 0usize;
+    let mut orphan_keys = HashSet::new();
+    let mut first_focus_view = None;
     let mut staging = Vec::new();
 
     for (stage_name, present, z) in [
@@ -394,7 +388,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         if let Some(record) = state.frames.back_mut() {
             for (slot, sample) in sampled.iter().enumerate() {
                 if sample.as_ref().is_some_and(|d| d.frame == record.frame) {
-                    record.depth[slot] = sample.clone();
+                    record.depth[slot] = *sample;
                 }
             }
         }
@@ -408,31 +402,22 @@ fn main() -> Result<(), Box<dyn Error>> {
             last_frame = max;
         }
 
-        for record in frames.iter().take(1) {
-            for slot in 0..2 {
-                if first_view_entities[slot].is_none() {
-                    first_view_entities[slot] = record
-                        .faces
-                        .iter()
-                        .find(|face| face.slot == slot)
-                        .and_then(|face| face.view_entity);
-                }
-            }
+        if stage_name == "initial" {
+            first_focus_view = frames
+                .first()
+                .and_then(|record| depth_audit(record, 0, depth_face))
+                .and_then(|face| face.view_entity);
         }
 
-        // Baseline reproduces the fault; it does not have to pass acceptance.
-        // Only the fixed/candidate arms must show current ownership.
+        // The baseline arm succeeds when it reproduces the stale lifetime.
         let strict = mode != Mode::Baseline;
         let mut stage_failures = Vec::new();
         for record in &frames {
-            baseline_orphan_evidence += record
-                .faces
-                .iter()
-                .filter(|face| face.orphan_jobs || face.orphan_groups)
-                .count();
-            if mode != Mode::Baseline {
-                for face in &record.faces {
-                    if face.orphan_jobs || face.orphan_groups {
+            for face in &record.faces {
+                if face.orphan_jobs || face.orphan_groups {
+                    orphan_observations += 1;
+                    orphan_keys.insert(face.key);
+                    if strict {
                         stage_failures.push(format!(
                             "frame {}: {} face {} kept {} jobs / {} unpack groups / {} allocation groups with no current work",
                             record.frame,
@@ -443,26 +428,16 @@ fn main() -> Result<(), Box<dyn Error>> {
                             face.allocation_groups.len(),
                         ));
                     }
-                }
-            }
-            for face in record.faces.iter().filter(|_| strict) {
-                if !face.aliased_unpack_indices.is_empty() {
-                    stage_failures.push(format!(
-                        "frame {}: {} face {} shares unpack metadata indices {:?} with another view",
-                        record.frame,
-                        if face.slot == 0 { "focus" } else { "control" },
-                        face.face,
-                        face.aliased_unpack_indices,
+                } else if face.expects_work && face.has_work() {
+                    stage_failures.extend(check_resumed(
+                        &format!(
+                            "frame {}: light {} face {}",
+                            record.frame, face.light, face.face
+                        ),
+                        Some(face),
+                        strict,
                     ));
                 }
-            }
-        }
-        if mode != Mode::Baseline {
-            let violations = state.quarantine_violations;
-            if violations > 0 {
-                stage_failures.push(format!(
-                    "{violations} nonempty orphan key(s) needed quarantine; fixed/candidate must not rely on it"
-                ));
             }
         }
 
@@ -470,7 +445,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         // The unaffected light must keep publishing current work every frame.
         for record in &frames {
-            let Some(face) = control(record) else {
+            let Some(face) = depth_audit(record, 1, depth_face) else {
                 stage_failures.push(format!("frame {}: control face missing", record.frame));
                 continue;
             };
@@ -486,13 +461,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
 
-        let mut resumed_frame = None;
+        let mut resumed_record = None;
         match stage_name {
             "initial" => {
                 for record in &frames {
-                    if let Some(face) = focus(record)
-                        && !face.expects_work
-                    {
+                    if !depth_audit(record, 0, depth_face).is_some_and(|face| face.expects_work) {
                         stage_failures
                             .push(format!("frame {}: focus light not extracted", record.frame));
                     }
@@ -500,49 +473,44 @@ fn main() -> Result<(), Box<dyn Error>> {
                 if let Some(record) = sampled_record {
                     stage_failures.extend(check_active(
                         "initial focus",
-                        focus(record),
+                        depth_audit(record, 0, depth_face),
                         &record.depth[0],
                         strict,
                     ));
                     stage_failures.extend(check_active(
                         "initial control",
-                        control(record),
+                        depth_audit(record, 1, depth_face),
                         &record.depth[1],
                         strict,
                     ));
-                    if direct_camera {
-                        // Shadow preprocessing must stay active even with a
-                        // direct main camera.
-                        if let Some(face) = focus(record)
-                            && !active(face, strict)
-                        {
-                            stage_failures.push(
-                                "direct-camera: focus shadow preprocessing work is not active"
-                                    .into(),
-                            );
-                        }
-                    }
                 }
             }
             "departed" => {
                 // The last frame of the stage must show the retired lifecycle.
                 if let Some(record) = frames.last() {
-                    if let Some(face) = focus(record) {
-                        if face.expects_work {
-                            stage_failures
-                                .push("focus light still expects work after departure".into());
+                    if let Some(face) = depth_audit(record, 0, depth_face) {
+                        if record
+                            .faces
+                            .iter()
+                            .any(|face| face.slot == 0 && face.expects_work)
+                        {
+                            stage_failures.push(
+                                "focus light still has an eligible face after departure".into(),
+                            );
                         }
                         match kind {
                             LightKind::Point => {
-                                if face.view_entity.is_none() {
+                                if face.view_entity.is_none()
+                                    || face.view_entity != first_focus_view
+                                {
                                     stage_failures.push(
-                                        "point light: retained root view disappeared on departure"
+                                        "point light: retained root entity changed on departure"
                                             .into(),
                                     );
                                 }
                             }
                             LightKind::Spot => {
-                                if face.view_entity.is_some() && face.root_scheduled {
+                                if face.view_entity.is_some() {
                                     stage_failures
                                         .push("spot light: root view survived departure".into());
                                 }
@@ -565,44 +533,45 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                     stage_failures.extend(check_active(
                         "departed control",
-                        control(record),
+                        depth_audit(record, 1, depth_face),
                         &record.depth[1],
                         strict,
                     ));
                 }
             }
             "returned" => {
-                resumed_frame = frames
-                    .iter()
-                    .find(|record| focus(record).is_some_and(|face| face.expects_work))
-                    .map(|record| record.frame);
-                if let Some(frame) = resumed_frame {
-                    let record = frames.iter().find(|r| r.frame == frame).unwrap();
-                    // First eligible resumed work must already be current. Only
-                    // the structural/ownership state exists on this frame; the
-                    // depth oracle belongs to the sampled frame below.
+                resumed_record = frames.iter().find(|record| {
+                    depth_audit(record, 0, depth_face).is_some_and(|face| face.expects_work)
+                });
+                if let Some(record) = resumed_record {
+                    // Depth is read on a later frame.
+                    let face = depth_audit(record, 0, depth_face);
                     if strict {
-                        stage_failures.extend(check_resumed(
-                            "resumed focus",
-                            focus(record),
-                            strict,
+                        stage_failures.extend(check_resumed("resumed focus", face, strict));
+                    }
+                    let reused = face
+                        .and_then(|face| face.view_entity)
+                        .zip(first_focus_view)
+                        .map(|(current, first)| current == first);
+                    if reused != Some(matches!(kind, LightKind::Point)) {
+                        stage_failures.push(format!(
+                            "{} light: unexpected root entity lifetime on return",
+                            kind.name()
                         ));
                     }
                 } else {
                     stage_failures.push("focus light never re-entered during the stage".into());
                 }
-                if let Some(record) = sampled_record
-                    && strict
-                {
+                if let Some(record) = sampled_record {
                     stage_failures.extend(check_active(
                         "returned focus",
-                        focus(record),
+                        depth_audit(record, 0, depth_face),
                         &record.depth[0],
                         strict,
                     ));
                     stage_failures.extend(check_active(
                         "returned control",
-                        control(record),
+                        depth_audit(record, 1, depth_face),
                         &record.depth[1],
                         strict,
                     ));
@@ -616,17 +585,18 @@ fn main() -> Result<(), Box<dyn Error>> {
             "frames_audited": frames.len(),
             "first_frame": frames.first().map(|r| r.frame),
             "last_frame": frames.last().map(|r| r.frame),
-            "resumed_frame": resumed_frame,
+            "resumed_frame": resumed_record.map(|r| r.frame),
+            "resumed_faces": resumed_record.map(|r| &r.faces),
             "sampled_frame": sampled_record.map(|r| r.frame),
-            "focus_view_entity": sampled_record.and_then(|r| focus(r)).and_then(|f| f.view_entity),
-            "first_focus_view_entity": first_view_entities[0],
+            "focus_view_entity": sampled_record.and_then(|r| depth_audit(r, 0, depth_face)).and_then(|f| f.view_entity),
+            "first_focus_view_entity": first_focus_view,
             "reused_focus_view_entity": sampled_record
-                .and_then(focus)
+                .and_then(|record| depth_audit(record, 0, depth_face))
                 .and_then(|face| face.view_entity)
-                .zip(first_view_entities[0])
+                .zip(first_focus_view)
                 .map(|(current, first)| current == first),
             "faces": sampled_record.map(|r| r.faces.clone()),
-            "depth": sampled_record.map(|r| r.depth.clone()),
+            "depth": sampled_record.map(|r| r.depth),
             "scene_dump": sampled_record.map(|r| r.scene_dump.clone()),
             "passed": stage_failures.is_empty(),
         });
@@ -639,8 +609,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     }
 
-    let quarantined = state.lock().unwrap().quarantined_keys;
-    if mode == Mode::Baseline && baseline_orphan_evidence == 0 {
+    let state = state.lock().unwrap();
+    let quarantined = state.quarantined_group_observations;
+    let orphan_groups = state.orphan_group_observations;
+    if mode == Mode::Baseline && orphan_groups != quarantined {
+        failures.push("baseline: an observed orphan group escaped quarantine".into());
+    }
+    if mode != Mode::Baseline && orphan_groups != 0 {
+        failures.push(format!(
+            "{orphan_groups} nonempty orphan group observations required quarantine"
+        ));
+    }
+    if mode == Mode::Baseline && orphan_observations == 0 {
         failures.push(
             "baseline: no orphaned jobs or bind groups were observed, so the reproduction oracle did not fire"
                 .into(),
@@ -650,8 +630,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         "{}",
         json!({
             "stages": staging,
-            "quarantined_orphan_keys": quarantined,
-            "baseline_orphan_observations": baseline_orphan_evidence,
+            "recycled_metadata": recycled_metadata,
+            "quarantined_orphan_group_observations": quarantined,
+            "orphan_group_observations": orphan_groups,
+            "orphan_key_observations": orphan_observations,
+            "distinct_orphan_keys": orphan_keys.len(),
             "failures": failures,
         })
     );
@@ -664,17 +647,25 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn focus(record: &FrameRecord) -> Option<&FaceAudit> {
-    record.faces.iter().find(|face| face.slot == 0)
+fn depth_audit(record: &FrameRecord, slot: usize, depth_face: u32) -> Option<&FaceAudit> {
+    record.faces.iter().find(|face| {
+        face.slot == slot
+            && face.face == depth_face
+            && face.is_shadow_phase
+            && face.key.view.auxiliary_entity.is_none()
+    })
 }
 
-fn control(record: &FrameRecord) -> Option<&FaceAudit> {
-    record.faces.iter().find(|face| face.slot == 1)
+impl FaceAudit {
+    fn has_work(&self) -> bool {
+        !self.jobs.is_empty()
+            || !self.unpack_groups.is_empty()
+            || !self.allocation_groups.is_empty()
+    }
 }
 
-/// A view has current preprocessing work when it expects work and its jobs and
-/// bind groups agree, resolve in the current metadata, and — in the strict arms —
-/// are unaliased.
+/// A view has current preprocessing work when its jobs and groups agree, its
+/// metadata resolves, and the output fits both the logical and GPU buffers.
 fn active(face: &FaceAudit, strict: bool) -> bool {
     face.expects_work
         && !face.jobs.is_empty()
@@ -682,7 +673,10 @@ fn active(face: &FaceAudit, strict: bool) -> bool {
         && !face.allocation_groups.is_empty()
         && face.metadata_in_range
         && face.jobs_match_groups
-        && (!strict || face.aliased_unpack_indices.is_empty())
+        && face.jobs.iter().all(|job| {
+            job.range_within_work_buffer && job.allocation_metadata_bin_count == Some(job.bin_count)
+        })
+        && (!strict || face.metadata_indices_unique)
 }
 
 /// Work-only check for a frame that has no depth readback, such as the first
@@ -693,14 +687,15 @@ fn check_resumed(label: &str, face: Option<&FaceAudit>, strict: bool) -> Vec<Str
     };
     if !active(face, strict) {
         return vec![format!(
-            "{label}: work is not current (expects_work={}, jobs={}, unpack_groups={}, allocation_groups={}, in_range={}, match={}, aliased={:?})",
+            "{label}: work is not current (expects_work={}, jobs={}, unpack_groups={}, allocation_groups={}, in_range={}, match={}, output_in_bounds={}, unique_indices={})",
             face.expects_work,
             face.jobs.len(),
             face.unpack_groups.len(),
             face.allocation_groups.len(),
             face.metadata_in_range,
             face.jobs_match_groups,
-            face.aliased_unpack_indices,
+            face.jobs.iter().all(|job| job.range_within_work_buffer),
+            face.metadata_indices_unique,
         )];
     }
     Vec::new()
@@ -712,22 +707,10 @@ fn check_active(
     depth: &Option<Depth>,
     strict: bool,
 ) -> Vec<String> {
-    let mut failures = Vec::new();
+    let mut failures = check_resumed(label, face, strict);
     let Some(face) = face else {
-        return vec![format!("{label}: audited face missing")];
+        return failures;
     };
-    if !active(face, strict) {
-        failures.push(format!(
-            "{label}: work is not current (expects_work={}, jobs={}, unpack_groups={}, allocation_groups={}, in_range={}, match={}, aliased={:?})",
-            face.expects_work,
-            face.jobs.len(),
-            face.unpack_groups.len(),
-            face.allocation_groups.len(),
-            face.metadata_in_range,
-            face.jobs_match_groups,
-            face.aliased_unpack_indices,
-        ));
-    }
     match depth {
         None => failures.push(format!("{label}: no depth readback for the sampled frame")),
         Some(depth) => {
@@ -842,162 +825,311 @@ fn reset_groups(
     uniforms.clear();
 }
 
+#[derive(Serialize)]
+struct RecycledMetadataAudit {
+    stale_view: u64,
+    replacement_view: u64,
+    stale_source_buffer: String,
+    replacement_source_buffer: String,
+    unpack_index: u32,
+    allocation_index: u32,
+    replacement_work_items: [u64; 2],
+    instance_count: u32,
+    bin_count: u32,
+    stale_job_retained: bool,
+    passed: bool,
+}
+
+/// Reuse the old metadata indices with compatible work published under a
+/// different view key. Use jobs and metadata made by the native fixture, then
+/// exercise the real frame reset in an isolated World with no GPU dispatch.
+fn check_recycled_metadata(
+    render: &World,
+    lights: [Entity; 2],
+    face: u32,
+    mode: Mode,
+) -> Result<RecycledMetadataAudit, Box<dyn Error>> {
+    let source = render.resource::<SceneUnpackingBuffers>();
+    let [stale_key, replacement_key] = lights.map(|light| SceneUnpackingBuffersKey {
+        phase: TypeId::of::<Shadow>(),
+        view: RetainedViewEntity::new(light.into(), None, face),
+    });
+    let indexed_jobs = |key| {
+        source
+            .view_phase_buffers
+            .get(&key)
+            .map(|buffers| buffers.indexed_unpacking_jobs.as_slice())
+            .unwrap_or_default()
+    };
+    let stale_jobs = indexed_jobs(stale_key);
+    let replacement_jobs = indexed_jobs(replacement_key);
+    let (stale, replacement) = stale_jobs
+        .iter()
+        .find_map(|stale| {
+            replacement_jobs
+                .iter()
+                .find(|replacement| {
+                    stale.mesh_instance_count == replacement.mesh_instance_count
+                        && stale.bin_count == replacement.bin_count
+                        && stale.render_binned_mesh_instance_buffer.id()
+                            != replacement.render_binned_mesh_instance_buffer.id()
+                })
+                .map(|replacement| (stale, replacement))
+        })
+        .ok_or("recycled metadata: fixture did not produce two distinct same-count jobs")?;
+
+    let unpack_index = stale.bin_unpacking_metadata_index.get();
+    let allocation_index = stale.uniform_allocation_metadata_index.get();
+    let original_unpack = *source
+        .bin_unpacking_metadata
+        .get(unpack_index)
+        .ok_or("recycled metadata: original unpacking slot missing")?;
+    let original_allocation = *source
+        .uniform_allocation_metadata
+        .get(allocation_index)
+        .ok_or("recycled metadata: original allocation slot missing")?;
+    let replacement_unpack = *source
+        .bin_unpacking_metadata
+        .get(replacement.bin_unpacking_metadata_index.get())
+        .ok_or("recycled metadata: replacement unpacking slot missing")?;
+    let replacement_allocation = *source
+        .uniform_allocation_metadata
+        .get(replacement.uniform_allocation_metadata_index.get())
+        .ok_or("recycled metadata: replacement allocation slot missing")?;
+    let stale_source_buffer = stale.render_binned_mesh_instance_buffer.id();
+    let replacement_source_buffer = replacement.render_binned_mesh_instance_buffer.id();
+
+    let with_reused_indices = |job: &SceneUnpackingJob| SceneUnpackingJob {
+        render_binned_mesh_instance_buffer: job.render_binned_mesh_instance_buffer.clone(),
+        bin_metadata_buffer: job.bin_metadata_buffer.clone(),
+        fan_buffer: job.fan_buffer.clone(),
+        bin_index_to_bin_metadata_index_buffer: job.bin_index_to_bin_metadata_index_buffer.clone(),
+        bin_unpacking_metadata_index: stale.bin_unpacking_metadata_index,
+        uniform_allocation_metadata_index: stale.uniform_allocation_metadata_index,
+        mesh_instance_count: job.mesh_instance_count,
+        bin_count: job.bin_count,
+    };
+
+    let populate_prefix = |scene: &mut SceneUnpackingBuffers| -> Result<(), Box<dyn Error>> {
+        for index in 0..unpack_index {
+            scene.bin_unpacking_metadata.push(
+                *source
+                    .bin_unpacking_metadata
+                    .get(index)
+                    .ok_or("recycled metadata: unpacking prefix missing")?,
+            );
+        }
+        for index in 0..allocation_index {
+            scene.uniform_allocation_metadata.push(
+                *source
+                    .uniform_allocation_metadata
+                    .get(index)
+                    .ok_or("recycled metadata: allocation prefix missing")?,
+            );
+        }
+        Ok(())
+    };
+    let mut scene = SceneUnpackingBuffers::default();
+    populate_prefix(&mut scene)?;
+    scene.bin_unpacking_metadata.push(original_unpack);
+    scene.uniform_allocation_metadata.push(original_allocation);
+    scene
+        .view_phase_buffers
+        .entry(stale_key)
+        .or_default()
+        .indexed_unpacking_jobs
+        .push(with_reused_indices(stale));
+
+    let mut isolated = World::new();
+    isolated.insert_resource(scene);
+    if mode == Mode::Candidate {
+        isolated
+            .run_system_once(reset_jobs)
+            .map_err(|error| format!("recycled metadata: fixture reset failed: {error:?}"))?;
+    }
+    isolated
+        .run_system_once(clear_scene_unpacking_buffers)
+        .map_err(|error| format!("recycled metadata: scene reset failed: {error:?}"))?;
+    let mut scene = isolated.resource_mut::<SceneUnpackingBuffers>();
+
+    populate_prefix(&mut scene)?;
+    if scene.bin_unpacking_metadata.push(replacement_unpack) != unpack_index as usize
+        || scene
+            .uniform_allocation_metadata
+            .push(replacement_allocation)
+            != allocation_index as usize
+    {
+        return Err(
+            "recycled metadata: frame reset did not release the original metadata slots".into(),
+        );
+    }
+    scene
+        .view_phase_buffers
+        .entry(replacement_key)
+        .or_default()
+        .indexed_unpacking_jobs
+        .push(with_reused_indices(replacement));
+
+    let stale_job_retained = scene
+        .view_phase_buffers
+        .get(&stale_key)
+        .is_some_and(|buffers| !buffers.indexed_unpacking_jobs.is_empty());
+    let range = replacement_unpack.work_item_range();
+    let compatible = range.end - range.start == u64::from(stale.mesh_instance_count)
+        && replacement_allocation.bin_count == stale.bin_count;
+    Ok(RecycledMetadataAudit {
+        stale_view: stale_key.view.main_entity.id().to_bits(),
+        replacement_view: replacement_key.view.main_entity.id().to_bits(),
+        stale_source_buffer: format!("{stale_source_buffer:?}"),
+        replacement_source_buffer: format!("{replacement_source_buffer:?}"),
+        unpack_index,
+        allocation_index,
+        replacement_work_items: [range.start, range.end],
+        instance_count: stale.mesh_instance_count,
+        bin_count: stale.bin_count,
+        stale_job_retained,
+        passed: compatible && stale_job_retained == (mode == Mode::Baseline),
+    })
+}
+
 fn audit_jobs(world: &mut World) {
-    let (lights, selected_face, mode, state) = {
+    let (lights, kind, depth_face, mode, state) = {
         let probe = world.resource::<Probe>();
         (
             probe.lights,
-            probe.selected_face.clone(),
+            probe.kind,
+            probe.depth_face.clone(),
             probe.mode,
             probe.state.clone(),
         )
     };
     let frame = world.resource::<FrameCount>().0;
+    let shadow = TypeId::of::<Shadow>();
+    let scene = world.resource::<SceneUnpackingBuffers>();
 
-    // Select the audited face from the renderer's own binning: the face whose
-    // shadow phase produced preprocessing jobs for the focus light. This is
-    // recorded once, before any lifecycle change, so later stages audit the same
-    // view while it stays retired.
-    let mut subview_index = selected_face.load(Ordering::Relaxed);
-    if subview_index == u32::MAX {
-        let scene = world.resource::<SceneUnpackingBuffers>();
-        let mut best: Option<(usize, u32)> = None;
-        for (key, buffers) in &scene.view_phase_buffers {
-            if key.phase != TypeId::of::<Shadow>() || key.view.main_entity.id() != lights[0] {
-                continue;
-            }
-            let jobs =
-                buffers.indexed_unpacking_jobs.len() + buffers.non_indexed_unpacking_jobs.len();
-            if jobs == 0 {
-                continue;
-            }
-            if best.is_none_or(|(best_jobs, best_face)| {
-                jobs > best_jobs || (jobs == best_jobs && key.view.subview_index < best_face)
-            }) {
-                best = Some((jobs, key.view.subview_index));
-            }
-        }
-        if let Some((_, face)) = best {
-            subview_index = face;
-            selected_face.store(face, Ordering::Relaxed);
-        }
-    }
-
-    // Locate the audited views that exist this frame.
-    let mut located = Vec::new();
-    {
-        let mut query = world.query::<(
-            Entity,
-            &ExtractedView,
-            &LightEntity,
-            Has<RootNonCameraView>,
-            Has<SkipGpuPreprocess>,
-        )>();
-        for (entity, view, light, root, skip) in query.iter(world) {
-            let (light_entity, face) = match light {
-                LightEntity::Point {
-                    light_entity,
-                    face_index,
-                } => (*light_entity, *face_index as u32),
-                LightEntity::Spot { light_entity } => (*light_entity, 0),
-                LightEntity::Directional { .. } => continue,
-            };
-            if face != subview_index {
-                continue;
-            }
-            let key = view.retained_view_entity;
-            if !lights.contains(&key.main_entity.id()) {
-                continue;
-            }
-            located.push((key, entity, root && !skip, light_entity));
-        }
-    }
-
-    let mut guarded = state.lock().unwrap();
-    for slot in 0..2 {
-        if guarded.known.iter().any(|known| known.slot == slot) {
-            continue;
-        }
-        if let Some((key, ..)) = located
+    if depth_face.load(Ordering::Relaxed) == u32::MAX
+        && let Some(face) = scene
+            .view_phase_buffers
             .iter()
-            .find(|(key, ..)| key.main_entity.id() == lights[slot])
-        {
-            guarded.known.push(KnownView { slot, view: *key });
+            .filter(|(key, _)| key.phase == shadow && key.view.main_entity.id() == lights[0])
+            .filter(|(_, buffers)| {
+                !buffers.indexed_unpacking_jobs.is_empty()
+                    || !buffers.non_indexed_unpacking_jobs.is_empty()
+            })
+            .max_by_key(|(key, buffers)| {
+                (
+                    buffers.indexed_unpacking_jobs.len() + buffers.non_indexed_unpacking_jobs.len(),
+                    std::cmp::Reverse(key.view.subview_index),
+                )
+            })
+            .map(|(key, _)| key.view.subview_index)
+    {
+        depth_face.store(face, Ordering::Relaxed);
+    }
+
+    // Seed every cubemap face even when no work was ever published or the root
+    // has retired. The union also covers any keys still held only by a map.
+    let face_count = match kind {
+        LightKind::Point => 6,
+        LightKind::Spot => 1,
+    };
+    let mut keys = HashSet::new();
+    for light in lights {
+        for face in 0..face_count {
+            keys.insert(SceneUnpackingBuffersKey {
+                phase: shadow,
+                view: RetainedViewEntity::new(light.into(), None, face),
+            });
         }
     }
-    let known = guarded.known.clone();
+    for key in scene
+        .view_phase_buffers
+        .keys()
+        .chain(world.resource::<BinUnpackingBindGroups>().keys())
+        .chain(world.resource::<UniformAllocationBindGroups>().keys())
+        .filter(|key| lights.contains(&key.view.main_entity.id()))
+    {
+        keys.insert(*key);
+    }
+
+    // Metadata arrays are frame-wide, so also look for aliases outside the
+    // fixture lights (for example in the eye's preprocessing jobs).
+    let mut unpack_owners = HashMap::<u32, usize>::new();
+    let mut allocation_owners = HashMap::<u32, usize>::new();
+    for buffers in scene.view_phase_buffers.values() {
+        for job in buffers
+            .indexed_unpacking_jobs
+            .iter()
+            .chain(&buffers.non_indexed_unpacking_jobs)
+        {
+            *unpack_owners
+                .entry(job.bin_unpacking_metadata_index.get())
+                .or_default() += 1;
+            *allocation_owners
+                .entry(job.uniform_allocation_metadata_index.get())
+                .or_default() += 1;
+        }
+    }
+
+    let mut located = HashMap::new();
+    let mut query = world.query::<(
+        Entity,
+        &ExtractedView,
+        &LightEntity,
+        Has<RootNonCameraView>,
+        Has<SkipGpuPreprocess>,
+    )>();
+    for (entity, view, light, root, skip) in query.iter(world) {
+        let light_entity = match light {
+            LightEntity::Point { light_entity, .. } | LightEntity::Spot { light_entity } => {
+                *light_entity
+            }
+            LightEntity::Directional { .. } => continue,
+        };
+        let view = view.retained_view_entity;
+        if lights.contains(&view.main_entity.id()) {
+            keys.insert(SceneUnpackingBuffersKey {
+                phase: shadow,
+                view,
+            });
+            located.insert(view, (entity, root && !skip, light_entity));
+        }
+    }
 
     let mut faces = Vec::new();
-    for entry in &known {
-        let site = located
+    for key in keys {
+        let slot = lights
             .iter()
-            .find(|(key, ..)| *key == entry.view)
-            .map(|(_, entity, root, light)| (*entity, *root, *light));
-        faces.push(inspect_face(world, entry.slot, entry.view, site));
+            .position(|&light| light == key.view.main_entity.id())
+            .expect("key belongs to a fixture light");
+        let mut face = inspect_face(world, slot, key, located.get(&key.view).copied());
+        face.metadata_indices_unique = face.jobs.iter().all(|job| {
+            unpack_owners[&job.unpack_index] == 1 && allocation_owners[&job.allocate_index] == 1
+        });
+        faces.push(face);
     }
+    faces.sort_unstable_by_key(|face| (face.slot, face.face, face.key.phase, face.view_entity));
 
-    // One-for-one ownership: a metadata slot may describe only one view's work.
-    let mut owners: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
-    for (index, face) in faces.iter().enumerate() {
-        for job in &face.jobs {
-            owners.entry(job.unpack_index).or_default().push(index);
+    let mut guarded = state.lock().unwrap();
+    for face in faces.iter().filter(|face| face.orphan_groups) {
+        guarded.orphan_group_observations += 1;
+        if mode == Mode::Baseline {
+            world
+                .resource_mut::<BinUnpackingBindGroups>()
+                .remove(&face.key);
+            world
+                .resource_mut::<UniformAllocationBindGroups>()
+                .remove(&face.key);
+            guarded.quarantined_group_observations += 1;
         }
     }
-    let aliases = faces
-        .iter()
-        .map(|face| {
-            let mut shared = Vec::new();
-            for job in &face.jobs {
-                if owners
-                    .get(&job.unpack_index)
-                    .is_some_and(|owners| owners.iter().any(|owner| *owner != face.slot))
-                {
-                    shared.push(job.unpack_index);
-                }
-            }
-            shared.sort_unstable();
-            shared.dedup();
-            shared
-        })
-        .collect::<Vec<_>>();
-    for (face, shared) in faces.iter_mut().zip(aliases) {
-        face.aliased_unpack_indices = shared;
-    }
-
-    let mut quarantined = 0usize;
-    let mut violations = 0usize;
-    for face in faces.iter().filter(|face| !face.expects_work) {
-        let orphan = face.orphan_jobs || face.orphan_groups;
-        match mode {
-            Mode::Baseline if orphan => {
-                world
-                    .resource_mut::<BinUnpackingBindGroups>()
-                    .remove(&SceneUnpackingBuffersKey {
-                        phase: TypeId::of::<Shadow>(),
-                        view: face.key,
-                    });
-                world.resource_mut::<UniformAllocationBindGroups>().remove(
-                    &SceneUnpackingBuffersKey {
-                        phase: TypeId::of::<Shadow>(),
-                        view: face.key,
-                    },
-                );
-                quarantined += 1;
-            }
-            Mode::Baseline => {}
-            _ if orphan => violations += 1,
-            _ => {}
-        }
-    }
-    guarded.quarantined_keys += quarantined;
-    guarded.quarantine_violations += violations;
     let scene_dump = world
         .resource::<SceneUnpackingBuffers>()
         .view_phase_buffers
         .iter()
         .map(|(key, buffers)| {
             [
-                u64::from(key.phase == TypeId::of::<Shadow>()),
+                u64::from(key.phase == shadow),
                 key.view.main_entity.id().to_bits(),
                 u64::from(key.view.subview_index),
                 buffers.indexed_unpacking_jobs.len() as u64,
@@ -1019,22 +1151,23 @@ fn audit_jobs(world: &mut World) {
 fn inspect_face(
     world: &World,
     slot: usize,
-    key: RetainedViewEntity,
+    key: SceneUnpackingBuffersKey,
     site: Option<(Entity, bool, Entity)>,
 ) -> FaceAudit {
     let scene = world.resource::<SceneUnpackingBuffers>();
     let active_buffers = world.resource::<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>();
     let phases = world.resource::<ViewBinnedRenderPhases<Shadow>>();
-    let phase_present = phases.get(&key).is_some();
+    let is_shadow_phase = key.phase == TypeId::of::<Shadow>();
+    let phase_present = is_shadow_phase && phases.get(&key.view).is_some();
     let light_extracted = site
         .map(|(_, _, light)| world.get::<ExtractedPointLight>(light).is_some())
         .unwrap_or(false);
     let root_scheduled = site.map(|(_, root, _)| root).unwrap_or(false);
-    let expects_work = light_extracted && root_scheduled;
+    let expects_work = light_extracted && root_scheduled && phase_present;
     let (indexed_work_items, nonindexed_work_items) = active_buffers
         .phase_instance_buffers
-        .get(&TypeId::of::<Shadow>())
-        .and_then(|buffers| buffers.work_item_buffers.get(&key))
+        .get(&key.phase)
+        .and_then(|buffers| buffers.work_item_buffers.get(&key.view))
         .and_then(|buffers| match buffers {
             PreprocessWorkItemBuffers::Indirect {
                 indexed,
@@ -1049,16 +1182,8 @@ fn inspect_face(
         .unwrap_or_default();
 
     let mut jobs = Vec::new();
-    let scene_key_present = scene
-        .view_phase_buffers
-        .contains_key(&SceneUnpackingBuffersKey {
-            phase: TypeId::of::<Shadow>(),
-            view: key,
-        });
-    if let Some(buffers) = scene.view_phase_buffers.get(&SceneUnpackingBuffersKey {
-        phase: TypeId::of::<Shadow>(),
-        view: key,
-    }) {
+    let scene_buffers = scene.view_phase_buffers.get(&key);
+    if let Some(buffers) = scene_buffers {
         for (source, indexed, work_items) in [
             (&buffers.indexed_unpacking_jobs, true, &indexed_work_items),
             (
@@ -1081,18 +1206,22 @@ fn inspect_face(
                     metadata_work_items: metadata_range
                         .as_ref()
                         .map(|range| [range.start, range.end]),
+                    allocation_metadata_bin_count: scene
+                        .uniform_allocation_metadata
+                        .get(allocate_index)
+                        .map(|metadata| metadata.bin_count),
                     range_within_work_buffer: metadata_range
                         .as_ref()
                         .zip(work_items.as_ref())
-                        .is_some_and(|(range, (_, logical, physical))| {
+                        .is_some_and(|(range, (logical, physical))| {
                             range.end <= *logical as u64
                                 && range.end <= *physical
                                 && range.end - range.start == u64::from(job.mesh_instance_count)
                         }),
                     bin_count: job.bin_count,
                     instance_count: job.mesh_instance_count,
-                    work_items_logical: work_items.as_ref().map(|(_, logical, _)| *logical),
-                    work_items_physical: work_items.as_ref().map(|(_, _, physical)| *physical),
+                    work_items_logical: work_items.as_ref().map(|(logical, _)| *logical),
+                    work_items_physical: work_items.as_ref().map(|(_, physical)| *physical),
                 });
             }
         }
@@ -1100,29 +1229,26 @@ fn inspect_face(
 
     let unpack_groups = world
         .resource::<BinUnpackingBindGroups>()
-        .get(&SceneUnpackingBuffersKey {
-            phase: TypeId::of::<Shadow>(),
-            view: key,
-        })
+        .get(&key)
         .into_iter()
         .flat_map(|entry| entry.iter())
-        .map(|group| group.metadata_index.get())
+        .map(|group| (group.metadata_index.get(), group.mesh_instance_count))
         .collect::<Vec<_>>();
     let allocation_groups = world
         .resource::<UniformAllocationBindGroups>()
-        .get(&SceneUnpackingBuffersKey {
-            phase: TypeId::of::<Shadow>(),
-            view: key,
-        })
+        .get(&key)
         .into_iter()
         .flat_map(|entry| entry.iter())
-        .map(|group| group.metadata_index.get())
+        .map(|group| (group.metadata_index.get(), group.bin_count))
         .collect::<Vec<_>>();
 
-    let mut job_unpack = jobs.iter().map(|job| job.unpack_index).collect::<Vec<_>>();
+    let mut job_unpack = jobs
+        .iter()
+        .map(|job| (job.unpack_index, job.instance_count))
+        .collect::<Vec<_>>();
     let mut job_allocate = jobs
         .iter()
-        .map(|job| job.allocate_index)
+        .map(|job| (job.allocate_index, job.bin_count))
         .collect::<Vec<_>>();
     job_unpack.sort_unstable();
     job_allocate.sort_unstable();
@@ -1132,44 +1258,28 @@ fn inspect_face(
     group_allocate.sort_unstable();
 
     let metadata_in_range = jobs.iter().all(|job| {
-        job.metadata_work_items.is_some()
-            && (job.allocate_index as usize) < scene.uniform_allocation_metadata.len()
+        job.metadata_work_items.is_some() && job.allocation_metadata_bin_count.is_some()
     });
-    // Diagnostic: every retained scene key for this view, whether its phase is
-    // the shadow phase, and how many jobs it holds.
-    let scene_keys = scene
-        .view_phase_buffers
-        .iter()
-        .filter(|(scene_key, _)| scene_key.view == key)
-        .map(|(scene_key, buffers)| {
-            [
-                u64::from(scene_key.phase == TypeId::of::<Shadow>()),
-                scene_key.view.main_entity.id().to_bits(),
-                buffers.indexed_unpacking_jobs.len() as u64,
-                buffers.non_indexed_unpacking_jobs.len() as u64,
-            ]
-        })
-        .collect::<Vec<_>>();
     FaceAudit {
         slot,
-        light: key.main_entity.id().to_bits(),
-        face: key.subview_index,
+        light: key.view.main_entity.id().to_bits(),
+        face: key.view.subview_index,
         view_entity: site.map(|(entity, ..)| entity.to_bits()),
+        is_shadow_phase,
         light_extracted,
         phase_present,
         root_scheduled,
         expects_work,
-        scene_key_present,
+        scene_key_present: scene_buffers.is_some(),
         work_items_present: active_buffers
             .phase_instance_buffers
-            .get(&TypeId::of::<Shadow>())
-            .is_some_and(|buffers| buffers.work_item_buffers.contains_key(&key)),
+            .get(&key.phase)
+            .is_some_and(|buffers| buffers.work_item_buffers.contains_key(&key.view)),
         work_items_indirect: active_buffers
             .phase_instance_buffers
-            .get(&TypeId::of::<Shadow>())
-            .and_then(|buffers| buffers.work_item_buffers.get(&key))
+            .get(&key.phase)
+            .and_then(|buffers| buffers.work_item_buffers.get(&key.view))
             .map(|buffers| matches!(buffers, PreprocessWorkItemBuffers::Indirect { .. })),
-        scene_keys,
         metadata_len: [
             scene.bin_unpacking_metadata.len(),
             scene.uniform_allocation_metadata.len(),
@@ -1179,18 +1289,20 @@ fn inspect_face(
             && (!unpack_groups.is_empty() || !allocation_groups.is_empty()),
         metadata_in_range,
         jobs_match_groups: job_unpack == group_unpack && job_allocate == group_allocate,
-        aliased_unpack_indices: Vec::new(),
+        metadata_indices_unique: false,
         jobs,
-        unpack_groups,
-        allocation_groups,
+        unpack_groups: unpack_groups.into_iter().map(|(index, _)| index).collect(),
+        allocation_groups: allocation_groups
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect(),
         key,
     }
 }
 
-fn buffer_record(buffer: Option<&Buffer>, logical: usize) -> Option<(String, usize, u64)> {
+fn buffer_record(buffer: Option<&Buffer>, logical: usize) -> Option<(usize, u64)> {
     buffer.map(|buffer| {
         (
-            format!("{:?}", buffer.id()),
             logical,
             buffer.size() / size_of::<PreprocessWorkItem>() as u64,
         )
@@ -1207,7 +1319,7 @@ fn capture_depth(
     if !probe.capture.swap(false, Ordering::Relaxed) {
         return;
     }
-    let selected = probe.selected_face.load(Ordering::Relaxed);
+    let selected = probe.depth_face.load(Ordering::Relaxed);
     if selected == u32::MAX {
         return;
     }
