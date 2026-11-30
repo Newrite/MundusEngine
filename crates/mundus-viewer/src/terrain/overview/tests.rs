@@ -258,6 +258,30 @@ fn initial_main_cover_publishes_before_full_view_readiness() {
 }
 
 #[test]
+fn overview_readmits_at_the_same_eye_after_device_limits_arrive() {
+    let mut f = fixture();
+    until(&mut f, true, |o| o.rooms["yard"].1.active.len() == 1);
+    let device_limit = f.terrain.device_limit;
+    let old_queue_done = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    f.terrain
+        .replace_device(&mut f.rooms, &mut f.world.commands(), |surface| {
+            surface.revoke(Some(&mut f.images), Some(&mut f.materials), &old_queue_done);
+        })
+        .unwrap();
+    f.world.flush();
+
+    // Update can run before extraction reports the replacement device's limit.
+    assert_eq!(f.terrain.device_limit, 0);
+    tick(&mut f);
+    assert!(f.terrain.overview.jobs.is_empty());
+
+    f.terrain.device_limit = device_limit;
+    tick(&mut f);
+    assert!(!f.terrain.overview.jobs.is_empty());
+    until(&mut f, true, |o| o.rooms["yard"].1.active.len() == 1);
+}
+
+#[test]
 fn startup_requires_the_held_eye_cut_and_its_confirmed_exclusive_draw_owners() {
     let mut f = fixture_grid(8, 1);
     f.upload(1, 0, true);

@@ -11,6 +11,8 @@ cache validation, CPU generation, catalogue publication, world initialization,
 and initial streaming. The held main eye waits for its selected working set and
 an acknowledged primary-window handoff before gameplay starts. Host and GPU
 memory limits still apply while the gameplay publication deadlines are suspended.
+Closing the Windows loading window cancels startup before world initialization,
+including when CPU preparation finishes at the same time.
 
 ## World and residency
 

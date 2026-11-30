@@ -111,11 +111,10 @@ pub(crate) fn prepare<T: Send>(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        #[cfg(windows)]
+        use std::sync::atomic::Ordering;
         use std::{
-            sync::{
-                atomic::Ordering,
-                mpsc::{RecvTimeoutError, sync_channel},
-            },
+            sync::mpsc::{RecvTimeoutError, sync_channel},
             time::Duration,
         };
         let alive = AtomicBool::new(true);
@@ -131,21 +130,24 @@ pub(crate) fn prepare<T: Send>(
                 let _ = sender.send(work(alive).map_err(|error| error.to_string()));
             });
             loop {
-                match receiver.recv_timeout(Duration::from_millis(16)) {
+                let result = receiver.recv_timeout(Duration::from_millis(16));
+                #[cfg(windows)]
+                if let Some(shell) = &mut shell
+                    && !shell.update(timeline.stage())
+                {
+                    alive.store(false, Ordering::Release);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "startup canceled",
+                    )
+                    .into());
+                }
+                match result {
                     Ok(result) => return result.map_err(Into::into),
                     Err(RecvTimeoutError::Disconnected) => {
                         return Err("startup worker stopped without a prepared world".into());
                     }
-                    Err(RecvTimeoutError::Timeout) => {
-                        #[cfg(windows)]
-                        if let Some(shell) = &mut shell
-                            && !shell.update(timeline.stage())
-                        {
-                            alive.store(false, Ordering::Release);
-                        }
-                        #[cfg(not(windows))]
-                        let _ = Ordering::Release;
-                    }
+                    Err(RecvTimeoutError::Timeout) => {}
                 }
             }
         })

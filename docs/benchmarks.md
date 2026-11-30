@@ -1,6 +1,6 @@
 # Benchmark workloads
 
-Run from the repository root. Use a fresh output directory per run. Rebuild derived world data with the pinned toolchain when its format changes. These original corpora exercise selected production paths for development and regression checks. Milestone workloads and acceptance targets are specified in the [project requirements](requirements.md). Use the [measurement procedure](performance.md) when comparing runs.
+Run from the repository root. Use a fresh output directory per run. Rebuild derived world data with the pinned toolchain when its format changes. These original corpora exercise selected production paths for development and regression checks. Milestone workloads and acceptance targets are specified in the [project requirements](requirements.md). Use the [measurement procedure](performance.md) when comparing runs. Keep the native viewer focused during timing captures. Bevy requests 60 Hz updates when the viewer loses focus, regardless of the display refresh rate.
 
 ## Portal Lab
 

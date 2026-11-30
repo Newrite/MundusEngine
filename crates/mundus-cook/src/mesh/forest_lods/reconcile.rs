@@ -111,31 +111,41 @@ pub fn reconcile(
     let mut effective = source.clone();
     if let Some(mount) = private_mount {
         let private = Vfs::new(vec![mount.clone()]);
-        let recorded = read_manifest(&private, &recipe, &marker, manifest_grant)?
-            .ok_or_else(|| invalid("private forest geometry pack lacks its manifest"))?;
-        private_bodies =
-            private_mesh_keys(&private, recorded.assets.values(), &namespace, &marker)?;
-        previous_marker = Some(recorded.body);
-        if recorded.distance_bands == bands_body {
-            private_assets = recorded.assets;
-        }
-        effective = with_private(&source, mount, &recipe.world, &recipe.profile, &marker)?;
-        if let Some(geometry) = current_geometry(open(&effective))? {
-            require_current(&current)?;
-            return Ok(reused(effective, geometry));
+        match read_manifest(&private, &recipe, &marker, manifest_grant)? {
+            Some(Predecessor::Current(recorded)) => {
+                private_bodies =
+                    private_mesh_keys(&private, recorded.assets.values(), &namespace, &marker)?;
+                previous_marker = Some(recorded.body);
+                if recorded.distance_bands == bands_body {
+                    private_assets = recorded.assets;
+                }
+                effective = with_private(&source, mount, &recipe.world, &recipe.profile, &marker)?;
+                if let Some(geometry) = current_geometry(open(&effective))? {
+                    require_current(&current)?;
+                    return Ok(reused(effective, geometry));
+                }
+            }
+            Some(Predecessor::Obsolete(body)) => {
+                // Check namespace ownership before dropping obsolete private payloads.
+                with_private(&source, mount, &recipe.world, &recipe.profile, &marker)?;
+                previous_marker = Some(body);
+                private_bodies = private
+                    .keys()
+                    .map_err(|error| io_error(&marker, error))?
+                    .into_iter()
+                    .filter(|key| key != &marker)
+                    .collect();
+            }
+            None => return Err(invalid("private forest geometry pack lacks its manifest")),
         }
     }
 
-    let recorded = match read_manifest(&source, &recipe, &marker, manifest_grant) {
-        Ok(recorded) => recorded,
-        // Current manifests are the only readable predecessors. Authored
-        // outputs from an earlier cooker are rebuilt into the private store.
-        Err(WorldError::Version { .. }) => None,
-        Err(error) => return Err(error),
+    let mut authored_assets = match read_manifest(&source, &recipe, &marker, manifest_grant)? {
+        Some(Predecessor::Current(recorded)) if recorded.distance_bands == bands_body => {
+            recorded.assets
+        }
+        _ => BTreeMap::new(),
     };
-    let mut authored_assets = recorded
-        .filter(|recorded| recorded.distance_bands == bands_body)
-        .map_or_else(BTreeMap::new, |recorded| recorded.assets);
     let selections: BTreeMap<_, _> = recipe
         .assets
         .iter()
@@ -324,16 +334,25 @@ struct Recorded {
     assets: BTreeMap<String, ForestGeometryAsset>,
 }
 
+enum Predecessor {
+    Current(Recorded),
+    Obsolete(ResourceFingerprint),
+}
+
 fn read_manifest(
     vfs: &Vfs,
     recipe: &ForestGeometryRecipe,
     key: &str,
     grant: u64,
-) -> Result<Option<Recorded>, WorldError> {
+) -> Result<Option<Predecessor>, WorldError> {
     let Some((body, bytes)) = optional_record(vfs, key, grant)? else {
         return Ok(None);
     };
-    let manifest = ForestGeometryManifest::decode(&bytes)?;
+    let manifest = match ForestGeometryManifest::decode(&bytes) {
+        Ok(manifest) => manifest,
+        Err(WorldError::Version { .. }) => return Ok(Some(Predecessor::Obsolete(body))),
+        Err(error) => return Err(error),
+    };
     if manifest.world != recipe.world || manifest.profile != recipe.profile {
         return Err(invalid(
             "forest geometry predecessor does not match the repair scope",
@@ -348,11 +367,11 @@ fn read_manifest(
     if assets.len() != expected {
         return Err(invalid("forest geometry predecessor has duplicate assets"));
     }
-    Ok(Some(Recorded {
+    Ok(Some(Predecessor::Current(Recorded {
         body,
         distance_bands: manifest.distance_bands,
         assets,
-    }))
+    })))
 }
 
 fn private_mesh_keys<'a>(

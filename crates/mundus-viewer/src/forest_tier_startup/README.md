@@ -6,7 +6,9 @@
 - [cook.rs](cook.rs) reconciles the Editor's current tier windows against live source edits with the shared cooker.
 - [regional.rs](regional.rs) acquires the sealed standalone C3 canopy catalogue and selected shadow meshes under the shared memory budget. An early-pinned canopy submission identifies its live mesh allocation, main eye, light and C3 projection. Nearer cascades and secondary views keep independent stock demand. Page admission and retirement update the physical stock roster.
   Host pressure can release upload payloads while their GPU mesh stays resident. Current stock coverage claims protect qualified offers from ordinary GPU pressure. Withdrawal restores live stock casters before extraction and returns uncovered cohorts to ordinary demand.
+  At startup, a branch that cannot acquire its regional mesh can use eligible descendants and stock. The initial frame still waits for the ordinary placement and shadow readiness of the resulting cut.
 - [visual.rs](visual.rs) acquires sealed regional color products for Game and uses the shared cooker to regenerate Editor changes. The prepared [visual catalogue](visual/catalogue.rs) can start eligible products before the rolling tier window arrives. Coverage starts after canonical membership and physical bindings are confirmed.
+  If memory cannot admit the optional early catalogue index, startup can use ordinary coverage while still requiring physical receipts for regional targets admitted through the canonical window. The catalogue retries after the initial frame.
   The ordinary mesh allocator confirms slices before a product can be offered for
   a render cut. Valid backing can survive view changes and be reauthorized after
   Undo, including reuse when memory admission would reject a new allocation.

@@ -76,7 +76,7 @@ fn pin_regional_canopies(main: &mut World, render: &mut World, ready: bool) {
     let requested = main.get_resource::<RegionalCanopyHandoff>();
     let mut pinned = PinnedRegionalCanopies::default();
     let mut protected = BTreeSet::new();
-    if ready
+    let compatible = ready
         && !render.contains_resource::<crate::DirectionalDepthHistory>()
         && !render.contains_resource::<StaticShadowPlans>()
         && !render.contains_resource::<ForestShadowPacket>()
@@ -85,7 +85,32 @@ fn pin_regional_canopies(main: &mut World, render: &mut World, ready: bool) {
         && !render.contains_resource::<crate::ShadowFragmentProbe>()
         && render.get_resource::<crate::ShadowMaskBypass>().is_none_or(|b| b.view.is_none())
         && render.get_resource::<ForestDirectionalOrder>()
-            .is_none_or(|order| *order == ForestDirectionalOrder::Suffix)
+            .is_none_or(|order| *order == ForestDirectionalOrder::Suffix);
+    if ready
+        && let Some(requests) = requested
+        && requests.0.first().is_some_and(|offer| offer.startup)
+        && let Some(frame) = main.get_resource::<FrameCount>()
+    {
+        let max_buffer = render.get_resource::<RenderDevice>()
+            .map_or(u64::MAX, |device| device.limits().max_buffer_size);
+        let supported = compatible
+            && render.get_resource::<PrepassPipeline>()
+                .is_none_or(|prepass| prepass.depth_clip_control_supported)
+            && render.get_resource::<ForestCanopyGeometry>()
+                .is_none_or(|geometry| !geometry.pipeline_failed(render));
+        for offer in &requests.0 {
+            let view = DirectionalShadowView {
+                camera: offer.eye.id(),
+                light: offer.sun.id(),
+            };
+            if !supported || !offer.mesh.fits_buffer(max_buffer)
+                || (main.get::<Camera>(view.camera).is_some() && !handoff_view_supported(main, view))
+            {
+                offer.reject(frame.0);
+            }
+        }
+    }
+    if compatible
         && let Some(requests) = requested
         && let Some(geometry) = render.get_resource::<ForestCanopyGeometry>()
         && let Some((pipeline_id, pipeline)) = geometry.ready_pipeline(render)
@@ -163,11 +188,7 @@ fn current_handoff_projection(
     let cascades = &main.get::<Cascades>(view.light)?.cascades;
     let cascade = cascades.get(&view.camera)?.get(3)?;
     if !camera.is_active || !light.shadow_maps_enabled
-        || main.get::<NoIndirectDrawing>(view.camera).is_none()
-        || main.get::<OcclusionCulling>(view.camera).is_some()
-        || main.get::<OcclusionCulling>(view.light).is_some()
-        || main.get::<crate::PlanarDepthRetention>(view.camera).is_some()
-        || main.get::<MipBias>(view.camera).is_some_and(|bias| bias.0 != 0.)
+        || !handoff_view_supported(main, view)
         || cascade.shared_with.is_some()
         || cascades.values().any(|cascades| cascades.get(3)
             .is_some_and(|cascade| cascade.shared_with == Some(view.camera)))
@@ -180,6 +201,14 @@ fn current_handoff_projection(
     let light_up = main.get::<GlobalTransform>(view.light)?.back().dot(Vec3::Y);
     let projection = canopy::CanopyProjection::from_clip(clip, [size; 2], light_up)?;
     Some((clip.to_cols_array().map(f32::to_bits), projection))
+}
+
+fn handoff_view_supported(main: &World, view: DirectionalShadowView) -> bool {
+    main.get::<NoIndirectDrawing>(view.camera).is_some()
+        && main.get::<OcclusionCulling>(view.camera).is_none()
+        && main.get::<OcclusionCulling>(view.light).is_none()
+        && main.get::<crate::PlanarDepthRetention>(view.camera).is_none()
+        && main.get::<MipBias>(view.camera).is_none_or(|bias| bias.0 == 0.)
 }
 
 /// A producer will refine primary C3 source groups after queueing.
@@ -324,26 +353,28 @@ impl RegionalView {
             if trace_gate {
                 eligible_offers += 1;
             }
-            if accepted.iter().any(|prior| prior.overlaps(offer)) {
-                // An overlapping parent can finish uploading while its ready
-                // children own today's pass.
-                if !offer.receipt.ready()
-                    && let Some(resident) = geometry.regional(device, &offer.mesh)
-                {
-                    offer.receipt.prepare(&resident);
-                }
+            let overlaps = accepted.iter().any(|prior| prior.overlaps(offer));
+            if overlaps && offer.receipt.ready() {
                 continue;
             }
-            let Some(resident) = geometry.regional(device, &offer.mesh) else {
-                if trace_gate {
-                    waiting_uploads += 1;
-                    first_upload_gate.get_or_insert_with(|| {
-                        geometry.regional_upload_gate(device, &offer.mesh)
-                    });
+            let resident = match geometry.regional(device, &offer.mesh) {
+                Ok(resident) => resident,
+                Err(reason) => {
+                    if reason.needs_stock() {
+                        offer.reject(stamp.frame);
+                    }
+                    if trace_gate && !overlaps {
+                        waiting_uploads += 1;
+                        first_upload_gate.get_or_insert(reason);
+                    }
+                    continue;
                 }
-                continue;
             };
             offer.receipt.prepare(&resident);
+            // A parent can finish uploading while its ready children own this pass.
+            if overlaps {
+                continue;
+            }
             draws.push(RegionalDraw {
                 fingerprint: offer.mesh.fingerprint,
                 receipt: offer.receipt.clone(),

@@ -794,6 +794,11 @@ impl Overview {
                 job.stale |= job.ticket.root == root;
             }
         }
+        // A proposal caches its size check until its target changes. Wait for
+        // extraction to report this device's limit before proposing a cut.
+        if device_limit == 0 {
+            return self.poll(pages);
+        }
         // The main view gets first claim on available headroom.
         for main in [true, false] {
             for (space, room) in rooms

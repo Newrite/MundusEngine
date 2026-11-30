@@ -17,7 +17,8 @@ motion, and edits.
   captures current editor input and prepares replacement page groups.
 - [retention.rs](retention.rs) parks prepared near pages with their reusable
   grass fields. [recovery.rs](recovery.rs) revokes device-specific readiness
-  and readmits the current source after device replacement.
+  and readmits the current source after device replacement. Overview proposal
+  sizing waits for extraction to report the replacement device's limit.
 - [ray.rs](ray.rs) exposes confirmed terrain samples and geometry to ray
   consumers.
 - [tests.rs](tests.rs) exercises progressive coverage, pressure, shared

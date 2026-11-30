@@ -50,6 +50,37 @@ mod editor_proof;
 mod candidates;
 use candidates::Candidates;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mundus_world::hlod::HlodLevel;
+
+    #[test]
+    fn rejected_parent_leaves_its_descendants_eligible_for_startup() {
+        let parent = HlodNode::new(HlodLevel::Cell512, [-1, 0]).unwrap();
+        let child = parent.children().unwrap()[0];
+        let mut coverage = StartupCanopyCoverage::default();
+        coverage.record(parent, StartupCanopy::Stock);
+        coverage.record(child, StartupCanopy::Pending);
+        assert_eq!(coverage.counts(), (1, 0));
+
+        let mut coverage = StartupCanopyCoverage::default();
+        coverage.record(parent, StartupCanopy::Stock);
+        coverage.record(child, StartupCanopy::Submitted);
+        assert_eq!(coverage.counts(), (1, 1));
+    }
+
+    #[test]
+    fn a_pending_parent_keeps_its_startup_requirement() {
+        let parent = HlodNode::new(HlodLevel::Cell512, [0, 0]).unwrap();
+        let child = parent.children().unwrap()[0];
+        let mut coverage = StartupCanopyCoverage::default();
+        coverage.record(parent, StartupCanopy::Pending);
+        coverage.record(child, StartupCanopy::Submitted);
+        assert_eq!(coverage.counts(), (1, 0));
+    }
+}
+
 #[derive(Resource)]
 pub(crate) struct RegionalCanopies {
     account: Account,
@@ -71,6 +102,7 @@ pub(crate) struct RegionalCanopies {
     startup_required: bool,
     startup_ready: Option<(Entity, Entity)>,
     startup_progress: Option<(Entity, Entity, usize, usize)>,
+    startup_stock: BTreeSet<HlodNode>,
     applied: BTreeSet<HlodNode>,
     stock_coverage: StockCoverage,
     planned_view: Option<CanopyStockView>,
@@ -86,6 +118,33 @@ struct CanopyStockView {
     shadow: DirectionalShadowView,
     sun_revision: u64,
     clip: [u32; 16],
+}
+
+enum StartupCanopy {
+    Stock,
+    Pending,
+    Submitted,
+}
+
+#[derive(Default)]
+struct StartupCanopyCoverage {
+    required: BTreeSet<HlodNode>,
+    submitted: usize,
+}
+
+impl StartupCanopyCoverage {
+    fn record(&mut self, node: HlodNode, target: StartupCanopy) {
+        if !matches!(target, StartupCanopy::Stock)
+            && !has_ancestor(&self.required, node)
+            && self.required.insert(node)
+        {
+            self.submitted += usize::from(matches!(target, StartupCanopy::Submitted));
+        }
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        (self.required.len(), self.submitted)
+    }
 }
 
 #[derive(Default)]
@@ -527,6 +586,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         startup_required: false,
         startup_ready: None,
         startup_progress: None,
+        startup_stock: BTreeSet::new(),
         applied: BTreeSet::new(),
         stock_coverage: StockCoverage::default(),
         planned_view: None,
@@ -747,6 +807,9 @@ fn select(
         .phase
         .as_deref()
         .is_some_and(|phase| phase.is_initial_loading());
+    if !startup {
+        state.startup_stock.clear();
+    }
     state.startup_ready = None;
     let game = sources
         .owner
@@ -852,6 +915,14 @@ fn select(
 
     state.planned_view = stock_view;
     if !state.poll_catalogue(&input, now) {
+        if startup
+            && state.catalogue_task.is_none()
+            && (now < state.catalogue_after || !state.account.allows_growth())
+        {
+            // No new regional coverage was acquired. The placement stream
+            // still requires its current stock caster pages before presentation.
+            state.startup_ready = Some((room, view.pass.eye));
+        }
         return;
     }
     state.update_taints(&sources);
@@ -860,6 +931,7 @@ fn select(
     };
     if state.room != Some(room) {
         state.room = Some(room);
+        state.startup_stock.clear();
         for entry in state.entries.values_mut() {
             entry.stock = StockRoster::default();
         }
@@ -919,8 +991,7 @@ fn select(
     let eye = stock_view.and_then(|view| transforms.get(view.shadow.camera).ok());
     let mut requested = BTreeSet::new();
     let mut covered = BTreeSet::new();
-    let mut required = BTreeSet::new();
-    let mut submitted = 0;
+    let mut startup_coverage = StartupCanopyCoverage::default();
     let mut early_pages = Vec::new();
     let node_at = |index: usize| products[index].node();
     while let Some((index, rows)) = state.candidates.next(node_at, &covered, |index| {
@@ -935,18 +1006,37 @@ fn select(
     }) {
         let product = &products[index];
         let node = product.node();
-        if startup && !has_ancestor(&required, node) {
-            required.insert(node);
-            submitted += usize::from(state.entries.get(&index).is_some_and(|entry| {
-                entry
-                    .receipt
-                    .submitted_to(
-                        view.pass.eye.into(),
-                        view.pass.sun.into(),
-                        view.clip_from_world,
-                    )
-                    .is_some()
-            }));
+        let entry = state.entries.get(&index);
+        let submitted_to_view = |entry: &Entry| {
+            entry.receipt.submitted_to(
+                view.pass.eye.into(),
+                view.pass.sun.into(),
+                view.clip_from_world,
+            )
+        };
+        if startup {
+            let rejected = state.startup_stock.contains(&node)
+                || entry.is_some_and(|entry| {
+                    matches!(entry.body, Body::Failed)
+                        || entry.receipt.rejected_for(
+                            view.pass.eye.into(),
+                            view.pass.sun.into(),
+                            view.clip_from_world,
+                        )
+                });
+            let target = if rejected {
+                StartupCanopy::Stock
+            } else if entry.and_then(submitted_to_view).is_some() {
+                StartupCanopy::Submitted
+            } else {
+                StartupCanopy::Pending
+            };
+            startup_coverage.record(node, target);
+            if rejected {
+                stats.read_failed +=
+                    usize::from(entry.is_some_and(|entry| matches!(entry.body, Body::Failed)));
+                continue;
+            }
         }
 
         let needs_upload = state.entries.get(&index).is_none_or(|entry| {
@@ -1022,16 +1112,7 @@ fn select(
             if entry.receipt.frame().is_some() {
                 state.applied.insert(node);
             }
-            if let Some(stock_view) = stock_view
-                && entry
-                    .receipt
-                    .submitted_to(
-                        stock_view.shadow.camera.into(),
-                        stock_view.shadow.light.into(),
-                        stock_view.clip,
-                    )
-                    .is_some()
-            {
+            if stock_view.is_some() && submitted_to_view(entry).is_some() {
                 state.stock_coverage.next.push(index);
             }
             stats.ready += 1;
@@ -1072,11 +1153,12 @@ fn select(
             mesh,
             excluded,
             receipt: entry.receipt.clone(),
+            startup,
         });
     }
 
     if startup {
-        let expected = required.len();
+        let (expected, submitted) = startup_coverage.counts();
         let progress = (room, view.pass.eye, expected, submitted);
         if state.startup_progress.replace(progress) != Some(progress) {
             debug!(?room, camera = ?view.pass.eye, expected, submitted,
@@ -1128,6 +1210,11 @@ fn select(
             }
         } else {
             stats.denied_host += 1;
+            if startup {
+                // Leave this branch to stock or a descendant for the held eye.
+                // Gameplay admission can retry it after the first present.
+                state.startup_stock.insert(product.node());
+            }
         }
     }
 

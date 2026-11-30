@@ -378,6 +378,33 @@ fn await_read_slot(stream: &TextureStream, slot: usize) {
 }
 
 #[test]
+fn late_staging_discards_reads_after_placement_demand_is_withdrawn() {
+    let (_dir, mut textures) = scheduler(true, 192, &[0]);
+    let mut projected = PlacementDemand::default();
+    projected.textures.entry(0).or_default().main = Some(4);
+    textures.apply_placement_demand(&projected, None);
+    textures.schedule();
+    await_read(&textures);
+
+    // Forest fallback can change the projected demand after TextureStream::update.
+    projected.textures.clear();
+    projected.aggregate_revision += 1;
+    textures.apply_placement_demand(&projected, None);
+    assert!(textures.demands.is_empty());
+
+    let mut app = App::new();
+    app.insert_resource(textures)
+        .init_resource::<Assets<Image>>()
+        .add_systems(PostUpdate, stage_completed_reads);
+    app.update();
+
+    let textures = app.world().resource::<TextureStream>();
+    assert!(textures.reads.is_empty());
+    assert!(textures.uploads.is_empty());
+    assert!(app.world().resource::<Assets<Image>>().is_empty());
+}
+
+#[test]
 fn forest_tail_demand_survives_stock_overlap_and_releases_on_handoff() {
     let (_dir, mut textures) = scheduler(false, 192, &[1]);
     let mut images = Assets::default();

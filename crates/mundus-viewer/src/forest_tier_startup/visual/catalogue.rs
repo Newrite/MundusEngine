@@ -41,6 +41,12 @@ enum Load {
     Unavailable,
 }
 
+impl Load {
+    fn deferred(now: Instant) -> Self {
+        Self::Deferred(now + Duration::from_millis(125))
+    }
+}
+
 pub(super) struct EarlyColors {
     scope: Option<ForestTierScope>,
     source: Weak<PlacementPages>,
@@ -84,8 +90,12 @@ impl EarlyColors {
     }
 
     pub(super) fn startup_targets(&self, scope: ForestTierScope) -> Option<&HashSet<HlodNode>> {
-        (self.scope == Some(scope) && self.view.is_some() && matches!(self.load, Load::Ready(_)))
-            .then_some(&self.selected)
+        let evaluated = match self.load {
+            Load::Ready(_) => self.view.is_some(),
+            Load::Deferred(_) | Load::Unavailable => true,
+            Load::Empty | Load::Reading(_) => false,
+        };
+        (self.scope == Some(scope) && evaluated).then_some(&self.selected)
     }
 
     pub(super) fn selected(&self, node: HlodNode) -> bool {
@@ -289,6 +299,7 @@ impl EarlyColors {
         prepared: &Arc<PreparedForest>,
         scope: ForestTierScope,
         account: &Account,
+        phase: StreamingPhase,
     ) -> Option<&Catalogue> {
         if self.scope != Some(scope) || self.source.as_ptr() != Arc::as_ptr(source) {
             *self = Self {
@@ -297,6 +308,7 @@ impl EarlyColors {
                 ..default()
             };
         }
+        let now = Instant::now();
         if let Load::Reading(task) = &mut self.load
             && let Some(result) = block_on(poll_once(task))
         {
@@ -308,30 +320,43 @@ impl EarlyColors {
                     );
                     Load::Ready(catalogue)
                 }
-                Ok(None) => Load::Deferred(Instant::now() + Duration::from_millis(125)),
+                Ok(None) => Load::deferred(now),
                 Err(error) => {
                     debug!(%error, "visual forest catalogue unavailable");
                     Load::Unavailable
                 }
             };
         }
-        if (matches!(self.load, Load::Empty)
-            || matches!(self.load, Load::Deferred(after) if Instant::now() >= after))
-            && account.allows_growth()
-        {
-            if let Some(products) = prepared.visual_catalogue() {
-                let account = account.clone();
-                self.load = Load::Reading(
-                    AsyncComputeTaskPool::get().spawn(async move { load(products, &account) }),
-                );
-            } else {
-                self.load = Load::Unavailable;
-            }
-        }
+        self.request_load(now, phase, account, || {
+            let products = prepared.visual_catalogue()?;
+            let account = account.clone();
+            Some(AsyncComputeTaskPool::get().spawn(async move { load(products, &account) }))
+        });
         let Load::Ready(catalogue) = &self.load else {
             return None;
         };
         Some(catalogue)
+    }
+
+    fn request_load(
+        &mut self,
+        now: Instant,
+        phase: StreamingPhase,
+        account: &Account,
+        spawn: impl FnOnce() -> Option<Task<Result<Option<Catalogue>, WorldError>>>,
+    ) {
+        let startup = phase.is_initial_loading();
+        // A denied optional index leaves the held eye with ordinary demand.
+        // Retry after presentation, when the ordinary readiness gate no longer waits on it.
+        let may_start = matches!(self.load, Load::Empty)
+            || !startup && matches!(self.load, Load::Deferred(after) if now >= after);
+        if may_start {
+            if account.allows_growth() {
+                self.load = spawn().map_or(Load::Unavailable, Load::Reading);
+            } else if startup {
+                self.load = Load::deferred(now);
+            }
+        }
     }
 
     fn choose(
@@ -620,7 +645,13 @@ fn acquire(
     let products = &mut *products;
     if products
         .early
-        .prepare(&source.source, owner.prepared(), scope, &products.account)
+        .prepare(
+            &source.source,
+            owner.prepared(),
+            scope,
+            &products.account,
+            phase,
+        )
         .is_none()
     {
         return;
@@ -1051,6 +1082,111 @@ pub(super) fn read_product(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroU64;
+
+    #[test]
+    fn denied_catalogue_admission_allows_stock_startup_for_its_scope() {
+        let mut app = App::new();
+        let (account, _) = crate::memory::install(
+            &mut app,
+            crate::memory::Settings {
+                host_limit_bytes: NonZeroU64::new(1),
+                ..Default::default()
+            },
+        );
+        let geometry_manifest = mundus_vfs::ResourceFingerprint {
+            len: 1,
+            digest: [1; 32],
+        };
+        let catalogue = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "geometry_version": mundus_world::hlod::forest_visual::geometry::VISUAL_FOREST_GEOMETRY_VERSION,
+            "world": "world",
+            "space": "room",
+            "placements": { "len": 1, "digest": geometry_manifest.digest },
+            "geometry": { "len": 1, "digest": geometry_manifest.digest },
+            "regions": []
+        }))
+        .unwrap();
+        let scope = ForestTierScope {
+            room: app.world_mut().spawn_empty().id(),
+            authority: [2; 32],
+            request: HlodRequest {
+                source_generation: 1,
+                sequence: 1,
+            },
+            geometry_manifest,
+        };
+        let mut early = EarlyColors {
+            scope: Some(scope),
+            ..EarlyColors::default()
+        };
+        assert!(early.startup_targets(scope).is_none());
+        assert!(account.allows_growth());
+        let pool = bevy::tasks::TaskPoolBuilder::new().num_threads(1).build();
+        early.load = Load::Reading(pool.spawn(async move { load(Arc::new(catalogue), &account) }));
+        assert!(early.startup_targets(scope).is_none());
+        let Load::Reading(task) = std::mem::replace(&mut early.load, Load::Empty) else {
+            unreachable!();
+        };
+        assert!(block_on(task).unwrap().is_none());
+        early.load = Load::Deferred(Instant::now());
+        let other = ForestTierScope {
+            authority: [3; 32],
+            ..scope
+        };
+        assert!(early.startup_targets(other).is_none());
+        assert!(early.startup_targets(scope).is_some_and(HashSet::is_empty));
+    }
+
+    #[test]
+    fn unavailable_growth_defers_the_index_until_gameplay() {
+        let mut app = App::new();
+        let limit = NonZeroU64::new(1024).unwrap();
+        let (account, _) = crate::memory::install(
+            &mut app,
+            crate::memory::Settings {
+                streaming_limit_bytes: Some(limit),
+                ..Default::default()
+            },
+        );
+        let occupy_budget = account.reserve(limit.get()).unwrap();
+        assert!(!account.allows_growth());
+        let scope = ForestTierScope {
+            room: app.world_mut().spawn_empty().id(),
+            authority: [2; 32],
+            request: HlodRequest {
+                source_generation: 1,
+                sequence: 1,
+            },
+            geometry_manifest: mundus_vfs::ResourceFingerprint {
+                len: 1,
+                digest: [1; 32],
+            },
+        };
+        let mut early = EarlyColors {
+            scope: Some(scope),
+            ..EarlyColors::default()
+        };
+        let now = Instant::now();
+        early.request_load(now, StreamingPhase::InitialLoading, &account, || {
+            panic!("index work must not spawn without growth")
+        });
+        assert!(early.startup_targets(scope).is_some_and(HashSet::is_empty));
+
+        drop(occupy_budget);
+        assert!(account.allows_growth());
+        let later = now + Duration::from_secs(1);
+        early.request_load(later, StreamingPhase::InitialLoading, &account, || {
+            panic!("the same startup keeps the stock fallback until presentation")
+        });
+        let mut retried = false;
+        early.request_load(later, StreamingPhase::Gameplay, &account, || {
+            retried = true;
+            None
+        });
+        assert!(retried);
+    }
 
     #[test]
     fn nearby_eligible_product_leads_unrelated_coarser_work() {

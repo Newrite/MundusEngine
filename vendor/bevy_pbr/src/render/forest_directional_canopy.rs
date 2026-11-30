@@ -8,11 +8,12 @@ use bevy_platform::time::Instant;
 use bevy_render::{
     dedicated_memory::{DedicatedGpuBudget, DedicatedGpuReservation},
     render_resource::{
-        BufferInitDescriptor, BufferUsages, CompareFunction, DepthBiasState, DepthStencilState,
-        PrimitiveState, StencilState, VertexAttribute, VertexFormat, VertexState,
+        BufferInitDescriptor, BufferUsages, CachedPipelineState, CompareFunction, DepthBiasState,
+        DepthStencilState, PrimitiveState, StencilState, VertexAttribute, VertexFormat, VertexState,
     },
     renderer::RenderQueue,
 };
+use bevy_shader::ShaderCacheError;
 use std::{
     collections::BTreeMap,
     sync::{Mutex, atomic::AtomicBool},
@@ -367,6 +368,10 @@ impl RegionalCanopyMesh {
     pub(super) fn eligible(&self, projection: CanopyProjection) -> bool {
         self.geometry.eligible(projection)
     }
+
+    pub(super) fn fits_buffer(&self, limit: u64) -> bool {
+        self.geometry.index_offset + u64::from(self.geometry.index_count) * 4 <= limit
+    }
 }
 
 /// The actual C3 submission for one regional mesh allocation.
@@ -390,6 +395,19 @@ impl RegionalCanopySubmission {
 struct RegionalCanopyBacking {
     resident: Weak<Resident>,
     submission: Option<RegionalCanopySubmission>,
+    rejected: Option<RegionalCanopyRejection>,
+}
+
+struct RegionalCanopyRejection {
+    view: RetainedViewEntity,
+    clip: [u32; 16],
+    frame: u32,
+}
+
+impl RegionalCanopyRejection {
+    fn matches(&self, view: RetainedViewEntity, clip: [u32; 16]) -> bool {
+        self.view == view && self.clip == clip
+    }
 }
 
 /// A regional mesh's GPU readiness and most recent physical submission.
@@ -418,8 +436,27 @@ impl RegionalCanopyReceipt {
     pub fn submitted_to(&self, eye: MainEntity, sun: MainEntity, clip: [u32; 16]) -> Option<u32> {
         let backing = self.backing.lock().unwrap();
         let submission = backing.submission?;
-        (backing.resident.strong_count() != 0 && submission.matches(eye, sun, clip))
-            .then_some(submission.frame)
+        (backing.resident.strong_count() != 0
+            && backing.rejected.as_ref().is_none_or(|rejection| {
+                !rejection.matches(submission.view, submission.clip)
+            })
+            && submission.matches(eye, sun, clip))
+        .then_some(submission.frame)
+    }
+
+    /// The renderer could not grant stock-independent coverage for this projection.
+    pub fn rejected_for(&self, eye: MainEntity, sun: MainEntity, clip: [u32; 16]) -> bool {
+        self.backing.lock().unwrap().rejected.as_ref().is_some_and(|rejection| {
+            rejection.matches(RetainedViewEntity::new(sun, Some(eye), 3), clip)
+        })
+    }
+
+    pub(super) fn reject(&self, eye: MainEntity, sun: MainEntity, clip: [u32; 16], frame: u32) {
+        self.backing.lock().unwrap().rejected = Some(RegionalCanopyRejection {
+            view: RetainedViewEntity::new(sun, Some(eye), 3),
+            clip,
+            frame,
+        });
     }
 
     /// Preserve this draw during pressure while the current offer still qualifies.
@@ -449,6 +486,14 @@ impl RegionalCanopyReceipt {
             })
         {
             backing.submission = Some(submission);
+            if submission.stock_independent
+                && backing.rejected.as_ref().is_some_and(|rejection| {
+                    rejection.matches(submission.view, submission.clip)
+                        && (1..=i32::MAX as u32).contains(&submission.frame.wrapping_sub(rejection.frame))
+                })
+            {
+                backing.rejected = None;
+            }
         }
     }
 }
@@ -465,6 +510,8 @@ pub struct RegionalCanopyOffer {
     pub mesh: Arc<RegionalCanopyMesh>,
     pub excluded: Arc<[Entity]>,
     pub receipt: Arc<RegionalCanopyReceipt>,
+    /// Return admission denials so the held startup eye can require ordinary coverage.
+    pub startup: bool,
 }
 
 impl RegionalCanopyOffer {
@@ -474,6 +521,27 @@ impl RegionalCanopyOffer {
 
     pub(super) fn overlaps(&self, other: &Self) -> bool {
         cells_overlap(&self.cell, &other.cell)
+    }
+
+    pub(super) fn reject(&self, frame: u32) {
+        if self.startup {
+            self.receipt.reject(self.eye, self.sun, self.clip_from_world, frame);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum CanopyUploadError {
+    HostBody,
+    FrameUploadBudget,
+    GpuPressure,
+    BufferSize,
+    GpuReservation,
+}
+
+impl CanopyUploadError {
+    pub(super) fn needs_stock(&self) -> bool {
+        matches!(self, Self::GpuPressure | Self::BufferSize | Self::GpuReservation)
     }
 }
 
@@ -593,6 +661,19 @@ impl ForestCanopyGeometry {
         Some((id, cache.get_render_pipeline(id)?.clone()))
     }
 
+    pub(super) fn pipeline_failed(&self, world: &World) -> bool {
+        self.pipeline.is_some_and(|id| {
+            world.get_resource::<PipelineCache>().is_some_and(|cache| {
+                matches!(
+                    cache.get_render_pipeline_state(id),
+                    CachedPipelineState::Err(
+                        ShaderCacheError::ProcessShaderError(_) | ShaderCacheError::CreateShaderModule(_)
+                    )
+                )
+            })
+        })
+    }
+
     pub(super) fn trace_regional_pipeline(&self, world: &World, frame: u32) {
         let pipeline_state = self.pipeline.and_then(|id| {
             let cache = world.get_resource::<PipelineCache>()?;
@@ -600,26 +681,6 @@ impl ForestCanopyGeometry {
         });
         tracing::trace!(target: C3_GATE_TRACE, frame, pipeline = ?self.pipeline,
             ?pipeline_state, "C3 canopy pipeline unavailable");
-    }
-
-    pub(super) fn regional_upload_gate(
-        &self,
-        device: &RenderDevice,
-        mesh: &RegionalCanopyMesh,
-    ) -> &'static str {
-        let upload = mesh.upload.lock().unwrap();
-        let Some(upload) = upload.as_ref() else {
-            return "host_body";
-        };
-        if self.upload_elapsed >= Self::FRAME_UPLOAD_TIME {
-            "frame_upload_budget"
-        } else if self.budget.pressure() > 0 {
-            "gpu_pressure"
-        } else if upload.bytes.len() as u64 > device.limits().max_buffer_size {
-            "buffer_size"
-        } else {
-            "gpu_reservation"
-        }
     }
 
     const FRAME_UPLOAD_TIME: Duration = Duration::from_micros(400);
@@ -688,17 +749,19 @@ impl ForestCanopyGeometry {
             &canopy.geometry,
             false,
         )
+        .ok()
     }
 
     pub(super) fn regional(
         &mut self,
         device: &RenderDevice,
         mesh: &RegionalCanopyMesh,
-    ) -> Option<Arc<Resident>> {
+    ) -> Result<Arc<Resident>, CanopyUploadError> {
         if let Some(resident) = self.resident.get(&mesh.fingerprint) {
-            return Some(resident.clone());
+            return Ok(resident.clone());
         }
-        let upload = mesh.upload.lock().unwrap().clone()?;
+        let upload = mesh.upload.lock().unwrap().clone()
+            .ok_or(CanopyUploadError::HostBody)?;
         self.upload(
             device,
             mesh.fingerprint,
@@ -715,20 +778,23 @@ impl ForestCanopyGeometry {
         bytes: &[u8],
         geometry: &CanopyGeometry,
         regional: bool,
-    ) -> Option<Arc<Resident>> {
+    ) -> Result<Arc<Resident>, CanopyUploadError> {
         if let Some(resident) = self.resident.get(&fingerprint) {
-            return Some(resident.clone());
+            return Ok(resident.clone());
         }
         // Creation includes the mapped write. Cap repeated uploads by their
         // observed CPU time while guaranteeing progress for one large mesh.
-        if self.upload_elapsed >= Self::FRAME_UPLOAD_TIME
-            || (!regional && self.legacy_uploaded)
-            || self.budget.pressure() > 0
-            || bytes.len() as u64 > device.limits().max_buffer_size
-        {
-            return None;
+        if self.upload_elapsed >= Self::FRAME_UPLOAD_TIME || (!regional && self.legacy_uploaded) {
+            return Err(CanopyUploadError::FrameUploadBudget);
         }
-        let mut reservation = self.budget.reserve(bytes.len() as u64)?;
+        if self.budget.pressure() > 0 {
+            return Err(CanopyUploadError::GpuPressure);
+        }
+        if bytes.len() as u64 > device.limits().max_buffer_size {
+            return Err(CanopyUploadError::BufferSize);
+        }
+        let mut reservation = self.budget.reserve(bytes.len() as u64)
+            .ok_or(CanopyUploadError::GpuReservation)?;
         reservation.begin_allocation();
         let start = Instant::now();
         let buffer = device.create_buffer_with_data(&BufferInitDescriptor {
@@ -748,7 +814,7 @@ impl ForestCanopyGeometry {
         });
         self.resident.insert(fingerprint, resident.clone());
         self.legacy_uploaded |= !regional;
-        Some(resident)
+        Ok(resident)
     }
 }
 
@@ -799,6 +865,50 @@ mod tests {
             }
             .matches(eye, sun, clip)
         );
+    }
+
+    #[test]
+    fn regional_rejection_is_specific_to_the_eye_light_and_projection() {
+        let mut world = World::new();
+        let eye = world.spawn_empty().id().into();
+        let sun = world.spawn_empty().id().into();
+        let other = world.spawn_empty().id().into();
+        let clip = [1; 16];
+        let receipt = RegionalCanopyReceipt::default();
+        receipt.reject(eye, sun, clip, 17);
+        assert!(receipt.rejected_for(eye, sun, clip));
+        assert!(!receipt.rejected_for(other, sun, clip));
+        assert!(!receipt.rejected_for(eye, other, clip));
+        assert!(!receipt.rejected_for(eye, sun, [0; 16]));
+    }
+
+    #[test]
+    fn a_prior_submission_cannot_clear_a_scoped_regional_rejection() {
+        let mut world = World::new();
+        let eye = world.spawn_empty().id().into();
+        let sun = world.spawn_empty().id().into();
+        let clip = [1; 16];
+        let submission = RegionalCanopySubmission {
+            view: RetainedViewEntity::new(sun, Some(eye), 3),
+            clip,
+            frame: 16,
+            stock_independent: true,
+        };
+        let receipt = RegionalCanopyReceipt::default();
+        receipt.reject(eye, sun, clip, 17);
+        receipt.record(submission, Weak::new());
+        assert!(receipt.rejected_for(eye, sun, clip));
+        receipt.record(RegionalCanopySubmission { frame: 18, ..submission }, Weak::new());
+        assert!(!receipt.rejected_for(eye, sun, clip));
+    }
+
+    #[test]
+    fn regional_admission_distinguishes_backing_denial_from_upload_wait() {
+        assert!(CanopyUploadError::GpuReservation.needs_stock());
+        assert!(CanopyUploadError::GpuPressure.needs_stock());
+        assert!(CanopyUploadError::BufferSize.needs_stock());
+        assert!(!CanopyUploadError::HostBody.needs_stock());
+        assert!(!CanopyUploadError::FrameUploadBudget.needs_stock());
     }
 
     use super::*;

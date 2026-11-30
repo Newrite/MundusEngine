@@ -245,4 +245,28 @@ fn spatial_tiers_share_one_unchanged_lod_when_simplification_cannot_save_triangl
             .reused_assets,
         1
     );
+
+    let old_private_stage = directory.path().join("old-private-far");
+    let retired_key = "forest-geometry/grove/far/retired.mesh";
+    let old_marker = serde_json::json!({"version": FOREST_GEOMETRY_VERSION - 1});
+    write_staged(
+        &old_private_stage,
+        manifest_key,
+        &serde_json::to_vec(&old_marker).unwrap(),
+    )
+    .unwrap();
+    write_staged(&old_private_stage, retired_key, &expected_bytes).unwrap();
+    mundus_vfs::publish(
+        &Vfs::new(vec![Mount::loose(&old_private_stage).unwrap()]),
+        &private_pack,
+    )
+    .unwrap();
+    let rebuilt = reconcile(&mounts, recipe_key, &private_pack, 1 << 20, || true).unwrap();
+    assert_eq!(rebuilt.rebuilt_assets, ["tree"]);
+    assert_eq!(rebuilt.manifest, repaired.manifest);
+    let private = Vfs::new(vec![Mount::packed(&private_pack).unwrap()]);
+    assert_eq!(
+        private.keys().unwrap(),
+        [manifest_key, "forest-geometry/grove/far/tree.mesh"]
+    );
 }

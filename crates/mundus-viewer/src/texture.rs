@@ -1769,14 +1769,6 @@ impl TextureStream {
                     .get_or_insert(StaleReason::ReplacementBytesChanged);
             }
         }
-        for read in self.reads.values_mut() {
-            read.update_staleness(
-                &self.demands,
-                &self.resident,
-                self.demand_room,
-                under_pressure,
-            );
-        }
         let confirmed: Vec<_> = self
             .uploads
             .iter()
@@ -1862,7 +1854,7 @@ impl TextureStream {
         }
 
         self.staging = TextureStaging::default();
-        self.poll_reads(images, publication, phase)
+        self.poll_reads(images, publication, phase, under_pressure)
     }
 
     fn poll_reads(
@@ -1870,6 +1862,7 @@ impl TextureStream {
         images: &mut Assets<Image>,
         mut publication: Option<&mut PublicationBudget>,
         phase: StreamingPhase,
+        under_pressure: bool,
     ) -> io::Result<()> {
         if self.reads.is_empty() {
             return Ok(());
@@ -1888,6 +1881,12 @@ impl TextureStream {
         let started = Instant::now();
         for &slot in slots.iter() {
             let read = self.reads.get_mut(&slot).expect("pending read");
+            read.update_staleness(
+                &self.demands,
+                &self.resident,
+                self.demand_room,
+                under_pressure,
+            );
             let first_main = !self.resident.contains_key(&slot)
                 && self.demands.get(&slot).is_some_and(|d| d.main.is_some());
             let reserve = usize::from(self.read_ahead && !first_main);
@@ -2631,7 +2630,13 @@ pub(crate) fn stage_completed_reads(
     }
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.update.texture.late_stage").entered();
-    if let Err(error) = textures.poll_reads(&mut images, publication.as_deref_mut(), phase) {
+    let under_pressure = textures.memory.as_ref().is_some_and(|a| a.pressure() > 0);
+    if let Err(error) = textures.poll_reads(
+        &mut images,
+        publication.as_deref_mut(),
+        phase,
+        under_pressure,
+    ) {
         error!("texture streaming: {error}");
         exit.write(AppExit::error());
     }
