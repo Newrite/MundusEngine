@@ -121,6 +121,19 @@ enum Draws {
     },
 }
 
+#[derive(Default)]
+struct EncodingSample {
+    fallback_runs: u64,
+    fallback_draws: u64,
+    fallback_indices: u64,
+    fallback_encode_ns: u64,
+    single_draws: u64,
+    counted_calls: u64,
+    counted_commands: u64,
+    unavailable_runs: u64,
+    unavailable_commands: u64,
+}
+
 struct RunMember {
     args: DrawIndexedIndirectArgs,
     visible: bool,
@@ -797,6 +810,9 @@ pub(super) fn record<'w>(
         .get_resource::<DirectionalPackedDrawProbe>()
         .filter(|probe| probe.matches(world, view));
     let mut recorded = probe.map(|_| Vec::new());
+    let mut encoding_sample = (tracing::enabled!(target: "bevy_pbr::directional_encoding", tracing::Level::DEBUG)
+        && world.resource::<FrameCount>().0 % 16 == 0)
+        .then(EncodingSample::default);
     for (key, run) in &scene.runs {
         if run.commands.is_empty() {
             continue;
@@ -811,6 +827,10 @@ pub(super) fn record<'w>(
             .buffers(key.streams, allocator)
             .zip(cache.get_render_pipeline(key.pipeline).zip(material))
         else {
+            if let Some(sample) = &mut encoding_sample {
+                sample.unavailable_runs += 1;
+                sample.unavailable_commands += run.commands.len() as u64;
+            }
             unavailable.extend(
                 run.members
                     .iter()
@@ -835,12 +855,24 @@ pub(super) fn record<'w>(
         );
         match run.draws {
             Draws::Direct => {
+                let fallback_started = (encoding_sample.is_some() && run.commands.len() > 1)
+                    .then(std::time::Instant::now);
                 for draw in &run.commands {
                     pass.draw_indexed(
                         draw.first_index..draw.first_index + draw.index_count,
                         draw.base_vertex,
                         draw.first_instance..draw.first_instance + draw.instance_count,
                     );
+                }
+                if let Some(sample) = &mut encoding_sample {
+                    if let Some(started) = fallback_started {
+                        sample.fallback_encode_ns += started.elapsed().as_nanos() as u64;
+                        sample.fallback_runs += 1;
+                        sample.fallback_draws += run.commands.len() as u64;
+                        sample.fallback_indices += run.index_references;
+                    } else {
+                        sample.single_draws += 1;
+                    }
                 }
             }
             Draws::Counted {
@@ -855,6 +887,10 @@ pub(super) fn record<'w>(
                     count_offset,
                     count,
                 );
+                if let Some(sample) = &mut encoding_sample {
+                    sample.counted_calls += 1;
+                    sample.counted_commands += u64::from(count);
+                }
             }
         }
         if let Some(recorded) = recorded.as_mut() {
@@ -907,6 +943,21 @@ pub(super) fn record<'w>(
     }
     if let Some(compact) = world.get_resource::<crate::CompactShadowGeometry>() {
         compact.record_directional_draws(view, compact_draws);
+    }
+    if let Some(sample) = encoding_sample
+        && let Some(extracted) = world.get::<ExtractedView>(view)
+    {
+        let retained = extracted.retained_view_entity;
+        tracing::debug!(target: "bevy_pbr::directional_encoding",
+            frame = world.resource::<FrameCount>().0, view = ?view,
+            eye = ?retained.auxiliary_entity, light = ?retained.main_entity,
+            cascade = retained.subview_index,
+            fallback_runs = sample.fallback_runs, fallback_draws = sample.fallback_draws,
+            fallback_indices = sample.fallback_indices, fallback_encode_ns = sample.fallback_encode_ns,
+            single_draws = sample.single_draws,
+            counted_calls = sample.counted_calls, counted_commands = sample.counted_commands,
+            unavailable_runs = sample.unavailable_runs, unavailable_commands = sample.unavailable_commands,
+            "directional GPU scene encoding");
     }
     Some(phase.render_external(
         pass,
