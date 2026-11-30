@@ -45,7 +45,7 @@ use encase::{ShaderSize, internal::WriteInto};
 use indexmap::IndexMap;
 use nonmax::NonMaxU32;
 pub use rangefinder::*;
-use wgpu::{BufferUsages, Features};
+use wgpu::BufferUsages;
 
 use crate::RenderDebugFlags;
 use crate::batching::gpu_preprocessing::{
@@ -1941,11 +1941,11 @@ where
             BinnedRenderPhaseBatchSets::MultidrawIndirect(ref batch_sets) => {
                 let render_device = world.resource::<RenderDevice>();
                 let render_adapter_info = world.resource::<RenderAdapterInfo>();
-                let multi_draw_indirect_count_supported = render_device
-                    .features()
-                    .contains(Features::MULTI_DRAW_INDIRECT_COUNT)
-                    // wgpu does not support multi-draw indirect count on Dx12.
-                    && !matches!(render_adapter_info.backend, wgpu::Backend::Dx12);
+                let multi_draw_indirect_count_supported =
+                    gpu_preprocessing::supports_binned_indirect_count(
+                        render_device.features(),
+                        render_adapter_info.backend,
+                    );
 
                 for (batch_set_key, batch_set) in self
                     .multidrawable_meshes

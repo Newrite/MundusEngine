@@ -105,9 +105,11 @@ model-role and pipeline changes invalidate the saved bin. Ordinary casters
 use the current Bevy input row on re-entry because it can be recycled while
 the source is invisible. They still use stock per-view instance preparation.
 The argument cache updates from queue, model, mesh and representation changes.
-Compatible contiguous ranges can share an argument. The renderer issues
-groups through counted multidraw and uses a direct indexed command for a
-single range.
+Compatible contiguous ranges can share an argument. The renderer uses a
+direct indexed command for a single range. On DX12 it records each coalesced
+range with the run's shared bindings because the counted command signature
+cannot supply the model-row base instance to the shadow shader. Other eligible
+backends issue multi-range runs through counted multidraw.
 
 Regional canopy, prepared forest carriers and terrain retain their existing
 ownership. Shared eyes address the same physical cascade. The direct fallback

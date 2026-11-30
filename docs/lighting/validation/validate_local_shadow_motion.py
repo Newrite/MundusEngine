@@ -78,7 +78,12 @@ def layer_actions(name, sub, phases, previous):
     require(len(phases) == len(sub["prepared"]) == 7, f"{name}: duplicate or missing physical phase")
     require(all(span["end_tick"] > span["begin_tick"] > 0 for span in sub["submitted"]),
             f"{name}: invalid GPU interval")
+    subresolution = sub.get("subresolution", [])
+    require(all(span["end_tick"] == span["begin_tick"] > 0 for span in subresolution),
+            f"{name}: invalid equal-endpoint GPU interval")
+    require("depth_taps" in sub, f"{name}: GPU submission needs physical depth")
     spans = Counter(span["pass"] for span in sub["submitted"])
+    spans.update(span["pass"] for span in subresolution)
     expected = Counter()
     current = {}
     counts = Counter()
@@ -125,6 +130,56 @@ def layer_actions(name, sub, phases, previous):
     return current, counts
 
 
+def depth_taps(name, sub, phases, points):
+    """Validate the mapped texture/layer and return receiver taps keyed by light, face and ray."""
+    targets = {phase["view"]: (key, phase) for key, phase in phases.items()}
+    result = {}
+    for sample in sub["depth_taps"]:
+        view, ray = sample["view"], sample["point"]
+        require(view in targets and ray in (None, 0, 1), f"{name}: unknown physical depth sample")
+        key, phase = targets[view]
+        bind = phase["depth"]
+        require((sample["texture"], sample["layer"]) == (bind["texture"], bind["layer"]),
+                f"{name}: depth tap read another texture or layer")
+        require(len(sample["pixel"]) == 2 and len(sample["taps"]) == 9
+                and all(isinstance(coord, int) and 0 <= coord < extent
+                        for coord, extent in zip(sample["pixel"], phase["viewport"][2:]))
+                and all(math.isfinite(value) and 0 <= value <= 1 for value in sample["taps"]),
+                f"{name}: invalid physical depth footprint")
+        projected = sample["projected_depth"]
+        require((ray is None and projected is None)
+                or (ray is not None and projected is not None and 0 <= projected <= 1),
+                f"{name}: invalid reference depth")
+        if ray is not None:
+            world_matrix, clip_matrix = phase["world_from_view"], phase["clip_from_view"]
+            offset = [position - origin for position, origin in zip(points[ray], world_matrix[12:15])]
+            # Local shadow transforms have an orthonormal basis and no scale.
+            view_point = [sum(a * b for a, b in zip(offset, world_matrix[i:i + 3]))
+                          for i in (0, 4, 8)] + [1]
+            clip = [sum(view_point[i] * clip_matrix[4 * i + c] for i in range(4))
+                    for c in range(4)]
+            require(clip[3] > 0, f"{name}: alleged receiver tap is behind the light")
+            x, y, z = [value / clip[3] for value in clip[:3]]
+            require(abs(x) < 1.00001 and abs(y) < 1.00001
+                    and math.isclose(projected, z, rel_tol=1e-5, abs_tol=1e-6)
+                    and abs(sample["pixel"][0] - (x * .5 + .5) * phase["viewport"][2]) < 1.01
+                    and abs(sample["pixel"][1] - (.5 - y * .5) * phase["viewport"][3]) < 1.01,
+                    f"{name}: depth tap is not on the authored receiver ray")
+        else:
+            require(sample["pixel"] == [extent // 2 for extent in phase["viewport"][2:]],
+                    f"{name}: bound layer center was not sampled")
+        require((*key, ray) not in result, f"{name}: duplicate physical depth tap")
+        result[(*key, ray)] = sample
+    require(all((*key, None) in result for key in phases),
+            f"{name}: no mapped depth from one or more bound layers")
+    return result
+
+
+def blocker_margin(sample):
+    # The median of a 3x3 footprint tolerates a single texel on a triangle edge.
+    return sorted(sample["taps"])[4] - sample["projected_depth"]
+
+
 def validate(fixture, receipt, lines, mode, cook=None):
     stages = receipt["completed_stages"]
     specification = fixture["steps"]
@@ -153,6 +208,8 @@ def validate(fixture, receipt, lines, mode, cook=None):
     control_origin = None
     control_reuse = []
     measured_ms = 0.0
+    subresolution_passes = 0
+    depth_samples = {}
     for stage, spec in zip(stages, specification):
         name = stage["stage"]
         require(name == spec["name"], f"unexpected stage {name}")
@@ -178,6 +235,8 @@ def validate(fixture, receipt, lines, mode, cook=None):
         layer_history, counts = layer_actions(name, sub, phases, layer_history)
         layer_counts.update(counts)
         measured_ms += sum(span["end_tick"] - span["begin_tick"] for span in sub["submitted"]) * sub["timestamp_period_ns"] / 1e6
+        subresolution_passes += len(sub.get("subresolution", []))
+        depth_samples[name] = depth_taps(name, sub, phases, spec["pair"])
         if fixture.get("retained_control") is not None:
             rear = phases[("point", 5)]
             control = rear["control_group"]
@@ -290,6 +349,7 @@ def validate(fixture, receipt, lines, mode, cook=None):
                    for key, phase in a.items() if key[0] == kind
                    for field in ("world_from_view", "clip_from_view"))
 
+    margins = {}
     for kind, channel, receiver_face, blocker in (("point", 0, 4, 0), ("spot", 2, 0, 1)):
         still, stationary_control = (signal(f"{kind}-stationary", i, channel) for i in range(2))
         require(stationary_control > 1e-4 and still < stationary_control * 0.45,
@@ -313,6 +373,29 @@ def validate(fixture, receipt, lines, mode, cook=None):
                 and math.isclose(signal(f"{kind}-caster-clear", 1, channel),
                                  signal(f"{kind}-caster-block", 1, channel), rel_tol=0.05, abs_tol=1e-4),
                 f"{kind}: unchanged lit control moved")
+        def margin(name, ray=0):
+            tap = depth_samples[name].get((kind, receiver_face, ray))
+            require(tap is not None, f"{name}: receiver ray missing from the actual shadow map")
+            return blocker_margin(tap)
+
+        shadowed = ["stationary", "return", "caster-block"]
+        lit = ["translate", "caster-clear"]
+        values = {stage: margin(f"{kind}-{stage}") for stage in shadowed + lit}
+        if kind == "point":
+            values["caster-return"] = margin("point-caster-return")
+            lit.append("caster-return")
+        else:
+            values["settled-return"] = margin("settled-return")
+            shadowed.append("settled-return")
+        values["stationary_control"] = margin(f"{kind}-stationary", 1)
+        values["moving_control"] = margin(f"{kind}-caster-block", 1)
+        lit.extend(("stationary_control", "moving_control"))
+        threshold = 0.001
+        require(all(values[stage] > threshold for stage in shadowed),
+                f"{kind}: shadow-layer read did not find the expected nearer caster")
+        require(all(values[stage] < threshold for stage in lit),
+                f"{kind}: a nearer caster survived in a lit shadow-map footprint")
+        margins[kind] = values
         other = "spot" if kind == "point" else "point"
         for phase in ("rotate", "translate-mid", "translate", "range", "caster-block"):
             require(static_matrices(f"{kind}-stationary", f"{kind}-{phase}", other),
@@ -325,12 +408,18 @@ def validate(fixture, receipt, lines, mode, cook=None):
     require(not static_matrices("spot-stationary", "spot-rotate", "spot")
             and signal("spot-rotate", 1, 2) < signal("spot-stationary", 1, 2) * 0.25,
             "spot rotation did not move the cone")
+    for before, after, channel in (("point-caster-clear", "point-caster-return", 0),
+                                   ("spot-stationary", "settled-return", 2)):
+        require(all(math.isclose(signal(before, i, channel), signal(after, i, channel),
+                                 rel_tol=0.05, abs_tol=1e-4) for i in range(2)),
+                f"{after}: receiver or control did not return to its reference lighting")
     if fixture.get("retained_control") is not None:
         require(control_reuse, "no completed nonempty control layer was retained")
     return {"mode": mode, "stages": len(stages), "receiver_pairs": len(stages),
             "point_passes": layer_counts["point", "raster"], "spot_passes": layer_counts["spot", "raster"],
             "point_retained": layer_counts["point", "retained"], "spot_retained": layer_counts["spot", "retained"],
-            "sampled_local_gpu_ms": measured_ms, "nonempty_control_reuse": control_reuse,
+            "sampled_local_gpu_ms": measured_ms, "subresolution_passes": subresolution_passes,
+            "physical_depth_blocker_margins": margins, "nonempty_control_reuse": control_reuse,
             "groups": group_samples,
             "direct_light_signal": {name: [[rgb[0] - rgb[1], rgb[2] - rgb[1]] for rgb in rgb_pairs]
                                     for name, (rgb_pairs, _) in records.items()},

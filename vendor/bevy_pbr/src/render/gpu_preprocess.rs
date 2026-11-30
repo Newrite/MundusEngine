@@ -36,7 +36,8 @@ use bevy_math::Vec4;
 use bevy_platform::collections::HashMap;
 use bevy_render::{
     batching::gpu_preprocessing::{
-        clear_scene_unpacking_buffers, BatchedInstanceBuffers, BinUnpackingMetadataIndex,
+        clear_scene_unpacking_buffers, supports_binned_indirect_count, BatchedInstanceBuffers,
+        BinUnpackingMetadataIndex,
         BuildIndirectParametersMetadata, GpuBinMetadata, GpuBinUnpackingMetadata,
         GpuOcclusionCullingWorkItemBuffers, GpuPreprocessingMode, GpuPreprocessingSupport,
         GpuUniformAllocationMetadata, IndirectBatchSet, IndirectParametersBuffers,
@@ -60,8 +61,7 @@ use bevy_render::{
         SpecializedComputePipeline, SpecializedComputePipelines, TextureSampleType,
         UninitBufferVec,
     },
-    renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
-    settings::WgpuFeatures,
+    renderer::{RenderAdapterInfo, RenderContext, RenderDevice, RenderQueue, ViewQuery},
     view::{
         ExtractedView, NoIndirectDrawing, RenderVisibilityRanges, RetainedViewEntity, ViewUniform,
         ViewUniformOffset, ViewUniforms,
@@ -1811,6 +1811,7 @@ fn uniform_allocation_bind_group_layout_entries() -> BindGroupLayoutEntries<4> {
 pub fn prepare_preprocess_pipelines(
     pipeline_cache: Res<PipelineCache>,
     render_device: Res<RenderDevice>,
+    render_adapter_info: Res<RenderAdapterInfo>,
     mut specialized_preprocess_pipelines: ResMut<SpecializedComputePipelines<PreprocessPipeline>>,
     mut specialized_reset_indirect_batch_sets_pipelines: ResMut<
         SpecializedComputePipelines<ResetIndirectBatchSetsPipeline>,
@@ -1867,13 +1868,8 @@ pub fn prepare_preprocess_pipelines(
 
     let mut build_indirect_parameters_pipeline_key = BuildIndirectParametersPipelineKey::empty();
 
-    // If the GPU and driver support `multi_draw_indirect_count`, tell the
-    // shader that.
-    if render_device
-        .wgpu_device()
-        .features()
-        .contains(WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT)
-    {
+    // Compaction is valid only when the stock draw consumes the GPU count.
+    if supports_binned_indirect_count(render_device.features(), render_adapter_info.backend) {
         build_indirect_parameters_pipeline_key
             .insert(BuildIndirectParametersPipelineKey::MULTI_DRAW_INDIRECT_COUNT_SUPPORTED);
     }

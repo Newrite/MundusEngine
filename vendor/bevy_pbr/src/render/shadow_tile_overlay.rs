@@ -70,6 +70,10 @@ pub(crate) use forest_directional::DrawQueuedDirectionalForest;
 #[path = "directional_stock_runs.rs"]
 mod directional_stock_runs;
 pub(crate) use directional_stock_runs::{DirectionalScene, prepare_directional_scene};
+pub use directional_stock_runs::{
+    DirectionalPackedDrawProbe, DirectionalPackedDrawReceipt, DirectionalPackedRunReceipt,
+    DirectionalPackedSubmission,
+};
 pub(crate) use directional_stock_runs::render_directional_stock_runs;
 
 /// The layer actually addressed by Bevy's directional shadow binding.

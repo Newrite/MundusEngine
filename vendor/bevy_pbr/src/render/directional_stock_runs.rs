@@ -9,6 +9,10 @@ use core::hash::Hash;
 #[path = "directional_scene.rs"]
 mod directional_scene;
 pub(crate) use directional_scene::{DirectionalScene, prepare as prepare_directional_scene};
+pub use directional_scene::{
+    DirectionalPackedDrawProbe, DirectionalPackedDrawReceipt, DirectionalPackedRunReceipt,
+    DirectionalPackedSubmission,
+};
 
 struct Run<C> {
     command: C,

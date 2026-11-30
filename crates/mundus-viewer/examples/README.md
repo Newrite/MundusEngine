@@ -52,3 +52,31 @@ adapter. Keep generated captures and reports under the ignored `artifacts/`.
   `MUNDUS_STATIC_GPU_SCENE=direct`. The fixture requires a Vulkan adapter with
   pipeline statistics. Camera pixels check geometry, color and alpha coverage.
   A hardware query identifies the phase that issued the masked fragments.
+
+## Native indirect draw identity
+
+Build the fixtures with `cargo build --locked --release -j 2 -p mundus-viewer --example stock_indirect_identity --example packed_indirect_identity --example packed_directional_identity`.
+Run the binaries from the repository root after the build exits, with the
+same physical adapter selected on DX12 and Vulkan.
+
+- [stock_indirect_identity.rs](stock_indirect_identity.rs) reads both
+  indexed and non-indexed stock Bevy argument buffers, the live count tables,
+  consumed ranges, and matching offscreen identities. Run
+  `stock_indirect_identity dx12 --check` and
+  `stock_indirect_identity vulkan --check`. Both arms enable indirect-call
+  validation.
+- [packed_indirect_identity.rs](packed_indirect_identity.rs) renders two
+  materials from different ranges of one shared model page through the
+  main deferred path and verifies a selected mesh and material LOD on one
+  of those ranges. Run `packed_indirect_identity dx12 counted` and
+  `packed_indirect_identity vulkan counted`. Enable
+  `bevy_core_pipeline::gbuffer_work=debug` in `RUST_LOG` to verify actual
+  counted dispatch. Repeat with `MUNDUS_STATIC_GPU_SCENE=direct` and the
+  `direct` argument to check the pooled-direct fallback.
+
+- [packed_directional_identity.rs](packed_directional_identity.rs) samples
+  physical C2 depth and captures the actual run commands as caster membership
+  changes. Run `packed_directional_identity vulkan counted` and
+  `packed_directional_identity dx12 direct-sequence`. The DX12 run also
+  passes with `--validation-off`. Set `MUNDUS_STATIC_GPU_SCENE=direct` and
+  use `ordinary-direct` for the same-scene direct control.

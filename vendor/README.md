@@ -47,8 +47,19 @@ prepare set. Reactivation validates the current bindings before exposing rows
 to direct draws, aliases, or coverage witnesses.
 The directional queue publishes rigid caster membership after coverage
 arbitration. The PBR fork reuses persistent model bindings and selected
-geometry for the cascade's indirect arguments. Separate native early
+geometry for coalesced cascade arguments. DX12 encodes these CPU-known
+arguments as direct draws with shared bindings so the shadow shader receives
+the base instance. Vulkan uploads and consumes the counted run. Separate native early
 cascade encoders preserve graph submission order.
+
+Stock binned argument generation and draw submission share the counted
+multidraw eligibility check. On DX12 the stock phases use fixed slots and
+write zero instance counts for culled batches. The main G-buffer's separate
+instance vertex stream still supports counted draws. The prepass materializes
+the shader's instance builtin once for direct and stock draws so HLSL uses
+the correct base instance. The selected color LOD keeps the material slot and
+metadata index in a two-word immediate struct for the HLSL backend.
+[Native identity fixtures](../crates/mundus-viewer/examples/README.md#native-indirect-draw-identity)
 
 Ordinary direct mesh phases can deactivate a bin while retaining its prepared
 key. Reactivation uses the current instance input from the existing mesh owner.

@@ -18,7 +18,14 @@ import package::{
 import package::render::rgb9e5;
 
 @if(STATIC_COLOR_LOD)
-var<immediate> color_lod: vec2<u32>;
+struct ColorLod {
+    material_slot: u32,
+    metadata_index: u32,
+}
+
+// Naga's HLSL backend requires a struct for immediates in wgpu 30.0.2.
+@if(STATIC_COLOR_LOD)
+var<immediate> color_lod: ColorLod;
 
 @if(MORPH_TARGETS)
 // The instance_index parameter must match vertex_in.instance_index. This is a work around for a wgpu dx12 bug.
@@ -76,15 +83,17 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
 @if(STATIC_SCENE_ROWS)
     let instance_index = vertex_no_morph.static_scene_row.x;
 @else
-    let instance_index = vertex_no_morph.instance_index;
+    // Materialize the builtin once so Naga's HLSL writer does not add the
+    // base instance again when this value is used (wgpu #4564).
+    var instance_index = vertex_no_morph.instance_index;
 @if(STATIC_SCENE_ROWS)
     let material_slot = vertex_no_morph.static_scene_row.y;
 @elif(STATIC_COLOR_LOD)
-    let material_slot = color_lod.x;
+    let material_slot = color_lod.material_slot;
 @if(STATIC_SCENE_ROWS)
     let metadata_index = vertex_no_morph.static_scene_row.z;
 @elif(STATIC_COLOR_LOD)
-    let metadata_index = color_lod.y;
+    let metadata_index = color_lod.metadata_index;
 @else
     let metadata_index = 0xffffffffu;
     let uncompressed_vertex_no_morph = decompress_vertex(vertex_no_morph, instance_index, metadata_index);

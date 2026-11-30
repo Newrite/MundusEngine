@@ -15,11 +15,68 @@ use bevy_render::{
     render_asset::ExtractedAssets,
     render_phase::CachedRenderPipelinePhaseItem,
     render_resource::{Buffer, BufferUsages, DrawIndexedIndirectArgs, RenderPipelineId},
-    renderer::RenderQueue,
+    renderer::{RenderAdapterInfo, RenderQueue},
     sync_world::MainEntityHashSet,
 };
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+/// Opt-in observation of encoded packed draws on one ordinary directional pass.
+#[derive(Resource)]
+pub struct DirectionalPackedDrawProbe {
+    eye: Entity,
+    light: Entity,
+    cascade: u32,
+    receipt: Mutex<Option<DirectionalPackedDrawReceipt>>,
+}
+
+impl DirectionalPackedDrawProbe {
+    /// Install before rendering so the argument backing can be read back.
+    pub fn new(eye: Entity, light: Entity, cascade: u32) -> Self {
+        Self {
+            eye,
+            light,
+            cascade,
+            receipt: Mutex::new(None),
+        }
+    }
+
+    pub fn take(&self) -> Option<DirectionalPackedDrawReceipt> {
+        self.receipt.lock().unwrap().take()
+    }
+
+    fn matches(&self, world: &World, view: Entity) -> bool {
+        world.get::<ExtractedView>(view).is_some_and(|view| {
+            let view = view.retained_view_entity;
+            view.main_entity.id() == self.light
+                && view.auxiliary_entity.map(|eye| eye.id()) == Some(self.eye)
+                && view.subview_index == self.cascade
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DirectionalPackedSubmission {
+    Direct,
+    Counted,
+    DirectSequence,
+}
+
+pub struct DirectionalPackedRunReceipt {
+    pub submission: DirectionalPackedSubmission,
+    /// The five words of each indexed command after coalescing.
+    pub commands: Vec<[u32; 5]>,
+    pub count_offset: Option<u64>,
+}
+
+pub struct DirectionalPackedDrawReceipt {
+    pub view: Entity,
+    pub frame: u32,
+    pub runs: Vec<DirectionalPackedRunReceipt>,
+    /// Argument buffer and the length of its initialized packed records in bytes.
+    pub arguments: Option<(Buffer, u64)>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Streams {
@@ -57,9 +114,8 @@ struct Run {
 #[derive(Clone, Copy, Default)]
 enum Draws {
     #[default]
-    Empty,
-    Direct(DrawIndexedIndirectArgs),
-    Indirect {
+    Direct,
+    Counted {
         count_offset: u64,
         count: u32,
     },
@@ -173,6 +229,9 @@ pub(crate) fn prepare(world: &mut World, mut views: Local<Option<ShadowViews>>) 
         world.resource_mut::<DirectionalScene>().compact_changes = changes;
         return;
     }
+    // The DX12 counted command signature does not supply the base instance
+    // used by the shadow vertex shader. These commands already live on the CPU.
+    let counted = world.resource::<RenderAdapterInfo>().backend != wgpu_types::Backend::Dx12;
     let views = views.get_or_insert_with(|| world.query_filtered());
     let current: EntityHashMap<_> = views
         .iter(world)
@@ -235,7 +294,7 @@ pub(crate) fn prepare(world: &mut World, mut views: Local<Option<ShadowViews>>) 
             }
             if changed || !scene.valid {
                 let pack_started = detailed.map(|_| std::time::Instant::now());
-                scene.pack();
+                scene.pack(counted);
                 scene.valid = scene.upload(world, &budget);
                 if let Some(pack_started) = pack_started {
                     pack_work += pack_started.elapsed();
@@ -470,7 +529,7 @@ impl View {
                             instances: 0,
                             index_references: 0,
                             dirty: false,
-                            draws: Draws::Empty,
+                            draws: Draws::Direct,
                         });
                         run.members.insert(
                             main,
@@ -556,7 +615,7 @@ impl View {
         false
     }
 
-    fn pack(&mut self) {
+    fn pack(&mut self, counted: bool) {
         self.packed.clear();
         self.index_references = 0;
         self.commands = 0;
@@ -589,19 +648,17 @@ impl View {
             let args = run.commands.as_slice();
             self.commands += args.len();
             self.index_references += run.index_references;
-            run.draws = match args {
-                [] => Draws::Empty,
-                [draw] => Draws::Direct(*draw),
-                _ => {
-                    let count_offset = self.packed.len() as u64 * 4;
-                    let count = args.len() as u32;
-                    self.packed.push(count);
-                    self.packed.extend_from_slice(bytemuck::cast_slice(args));
-                    Draws::Indirect {
-                        count_offset,
-                        count,
-                    }
+            run.draws = if counted && args.len() > 1 {
+                let count_offset = self.packed.len() as u64 * 4;
+                let count = args.len() as u32;
+                self.packed.push(count);
+                self.packed.extend_from_slice(bytemuck::cast_slice(args));
+                Draws::Counted {
+                    count_offset,
+                    count,
                 }
+            } else {
+                Draws::Direct
             };
         }
     }
@@ -630,12 +687,16 @@ impl View {
                 return false;
             };
             charge.begin_allocation();
+            let mut usage = BufferUsages::INDIRECT | BufferUsages::COPY_DST;
+            if world.contains_resource::<DirectionalPackedDrawProbe>() {
+                usage |= BufferUsages::COPY_SRC;
+            }
             self.arguments = Some(Arguments {
                 buffer: buffer(
                     device,
                     "directional scene indirect arguments",
                     capacity,
-                    BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+                    usage,
                 ),
                 capacity,
                 _charge: charge,
@@ -732,8 +793,12 @@ pub(super) fn record<'w>(
     let allocator = world.resource::<MeshAllocator>();
     let mut unavailable = Vec::new();
     let mut compact_draws: [crate::CompactShadowStats; 2] = Default::default();
+    let probe = world
+        .get_resource::<DirectionalPackedDrawProbe>()
+        .filter(|probe| probe.matches(world, view));
+    let mut recorded = probe.map(|_| Vec::new());
     for (key, run) in &scene.runs {
-        if matches!(run.draws, Draws::Empty) {
+        if run.commands.is_empty() {
             continue;
         }
         let material = match key.material {
@@ -769,13 +834,16 @@ pub(super) fn record<'w>(
             },
         );
         match run.draws {
-            Draws::Empty => {}
-            Draws::Direct(draw) => pass.draw_indexed(
-                draw.first_index..draw.first_index + draw.index_count,
-                draw.base_vertex,
-                draw.first_instance..draw.first_instance + draw.instance_count,
-            ),
-            Draws::Indirect {
+            Draws::Direct => {
+                for draw in &run.commands {
+                    pass.draw_indexed(
+                        draw.first_index..draw.first_index + draw.index_count,
+                        draw.base_vertex,
+                        draw.first_instance..draw.first_instance + draw.instance_count,
+                    );
+                }
+            }
+            Draws::Counted {
                 count_offset,
                 count,
             } => {
@@ -788,6 +856,28 @@ pub(super) fn record<'w>(
                     count,
                 );
             }
+        }
+        if let Some(recorded) = recorded.as_mut() {
+            let (submission, count_offset) = match run.draws {
+                Draws::Direct if run.commands.len() == 1 => {
+                    (DirectionalPackedSubmission::Direct, None)
+                }
+                Draws::Direct => (DirectionalPackedSubmission::DirectSequence, None),
+                Draws::Counted { count_offset, .. } => {
+                    (DirectionalPackedSubmission::Counted, Some(count_offset))
+                }
+            };
+            recorded.push(DirectionalPackedRunReceipt {
+                submission,
+                count_offset,
+                commands: run.commands.iter().map(|draw| [
+                    draw.index_count,
+                    draw.instance_count,
+                    draw.first_index,
+                    draw.base_vertex as u32,
+                    draw.first_instance,
+                ]).collect(),
+            });
         }
         if let Streams::Compact { kind, .. } = key.streams {
             let stats = &mut compact_draws[kind.layout as usize];
@@ -803,6 +893,17 @@ pub(super) fn record<'w>(
                 stats.opaque_alternate_draws += draws;
             }
         }
+    }
+    if let Some((probe, runs)) = probe.zip(recorded) {
+        let arguments = scene.arguments.as_ref()
+            .filter(|_| !scene.packed.is_empty())
+            .map(|args| (args.buffer.clone(), scene.packed.len() as u64 * 4));
+        *probe.receipt.lock().unwrap() = Some(DirectionalPackedDrawReceipt {
+            view,
+            frame: world.resource::<FrameCount>().0,
+            runs,
+            arguments,
+        });
     }
     if let Some(compact) = world.get_resource::<crate::CompactShadowGeometry>() {
         compact.record_directional_draws(view, compact_draws);

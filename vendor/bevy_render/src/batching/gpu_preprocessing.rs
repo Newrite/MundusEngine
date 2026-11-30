@@ -104,6 +104,15 @@ impl Plugin for BatchingPlugin {
     }
 }
 
+/// Whether stock binned draws and their GPU argument builder can use counted multidraw.
+///
+/// DX12 counted draws do not supply the base instance to shaders that use
+/// the instance-index builtin ([wgpu #7974](https://github.com/gfx-rs/wgpu/issues/7974)).
+/// The stock builder must keep a fixed slot for every batch on that backend.
+pub fn supports_binned_indirect_count(features: Features, backend: wgpu::Backend) -> bool {
+    features.contains(Features::MULTI_DRAW_INDIRECT_COUNT) && backend != wgpu::Backend::Dx12
+}
+
 /// Records whether GPU preprocessing and/or GPU culling are supported on the
 /// device.
 ///

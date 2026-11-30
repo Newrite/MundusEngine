@@ -1,5 +1,7 @@
 //! Opt-in observation of the ordinary local shadow phases and submitted GPU intervals.
 
+mod depth;
+
 use super::{CompactWitness, MixedBuild, Route};
 use crate::geometry::MeshStream;
 use bevy::{
@@ -18,8 +20,8 @@ use bevy::{
         render_asset::RenderAssets,
         render_phase::ViewBinnedRenderPhases,
         renderer::{
-            PendingCommandBuffers, PendingSubmitBoundary, RenderGraph, RenderGraphSystems,
-            RenderQueue,
+            PendingCommandBuffers, PendingSubmitBoundary, RenderContext, RenderGraph,
+            RenderGraphSystems, RenderQueue,
         },
         sync_world::MainEntity,
         view::ExtractedView,
@@ -57,7 +59,9 @@ pub(super) struct Submission {
     pub group_draws: Vec<GroupDraw>,
     pub prepared: Vec<Phase>,
     pub submitted: Vec<Interval>,
+    pub subresolution: Vec<Interval>,
     pub mixed_build_spans: Vec<Interval>,
+    pub depth_taps: Vec<depth::DepthTap>,
 }
 
 impl Submission {
@@ -82,7 +86,20 @@ impl Submission {
                 let Some(layer) = &phase.depth else {
                     return false;
                 };
+                if self
+                    .depth_taps
+                    .iter()
+                    .filter(|tap| tap.point.is_none() && tap.valid(phase, layer))
+                    .count()
+                    != 1
+                {
+                    return false;
+                }
                 let mut spans = self.submitted.iter().filter(|span| span.pass == phase.pass);
+                let mut subresolution = self
+                    .subresolution
+                    .iter()
+                    .filter(|span| span.pass == phase.pass);
                 if phase.requested_build
                     && !phase
                         .mixed
@@ -135,13 +152,23 @@ impl Submission {
                 match layer.action {
                     "raster" => {
                         layer.producer_frame.is_none()
-                            && spans.next().is_some_and(|span| {
-                                span.begin_tick > 0 && span.end_tick > span.begin_tick
-                            })
-                            && spans.next().is_none()
+                            && match (spans.next(), subresolution.next()) {
+                                (Some(span), None) => {
+                                    span.begin_tick > 0
+                                        && span.end_tick > span.begin_tick
+                                        && spans.next().is_none()
+                                }
+                                (None, Some(span)) => {
+                                    span.begin_tick > 0
+                                        && span.end_tick == span.begin_tick
+                                        && subresolution.next().is_none()
+                                }
+                                _ => false,
+                            }
                     }
                     "retained" => {
                         spans.next().is_none()
+                            && subresolution.next().is_none()
                             && layer.static_groups.is_some()
                             && layer.producer_frame.is_some_and(|origin| {
                                 origin < self.frame
@@ -163,10 +190,26 @@ impl Submission {
                                 == Some(phase.pass.as_str())
                     })
             })
-            && self.submitted.iter().all(|span| {
+            && self
+                .submitted
+                .iter()
+                .chain(&self.subresolution)
+                .all(|span| {
+                    self.prepared
+                        .iter()
+                        .filter(|phase| phase.pass == span.pass)
+                        .count()
+                        == 1
+                })
+            && self.depth_taps.iter().all(|tap| {
                 self.prepared
                     .iter()
-                    .filter(|phase| phase.pass == span.pass)
+                    .filter(|phase| {
+                        phase
+                            .depth
+                            .as_ref()
+                            .is_some_and(|depth| tap.valid(phase, depth))
+                    })
                     .count()
                     == 1
             })
@@ -359,6 +402,8 @@ struct Capture {
     tag: Option<(u64, u32, Owners)>,
     start: Option<PendingSubmitBoundary>,
     before: Option<PendingSubmitBoundary>,
+    depth: Option<Arc<Mutex<FrameReadback>>>,
+    points: [[f32; 3]; 2],
     prepared: Vec<Phase>,
     inbox: Inbox,
     groups: Option<[Option<GroupBacking>; 2]>,
@@ -367,6 +412,27 @@ struct Capture {
     stationary_draw: Option<usize>,
     mixed_build: Option<MixedBuild>,
     group_draws: Arc<Mutex<DrawLog>>,
+}
+
+#[derive(Default)]
+struct FrameReadback {
+    submission: Option<Submission>,
+    depth: Option<Vec<depth::DepthTap>>,
+}
+
+impl FrameReadback {
+    fn publish(&mut self, inbox: &Inbox) {
+        if self.submission.is_none() || self.depth.is_none() {
+            return;
+        }
+        let mut sample = self.submission.take().unwrap();
+        sample.depth_taps = self.depth.take().unwrap();
+        let mut inbox = inbox.lock().unwrap();
+        if inbox.len() == 32 {
+            inbox.pop_front();
+        }
+        inbox.push_back(sample);
+    }
 }
 
 /// A request stays observable across extracts until its asynchronous receiver readback arrives.
@@ -441,6 +507,10 @@ fn latch(
     capture.start = capture
         .tag
         .map(|_| PendingSubmitBoundary::observe(&mut queue, &mut pending));
+    capture.depth = None;
+    if capture.tag.is_some() {
+        capture.points = route.fixture.steps[route.index].pair;
+    }
     capture.before = None;
     capture.prepared.clear();
     capture.groups = None;
@@ -621,10 +691,12 @@ fn observe(
 
 fn before_submit(
     mut capture: ResMut<Capture>,
-    layers: Query<&StockLocalDepth>,
+    layers: Query<(&StockLocalDepth, &ShadowView)>,
     seeds: Option<Res<MixedLocalShadowSeeds>>,
     queue: Res<RenderQueue>,
     pending: Res<PendingCommandBuffers>,
+    mut sampler: Local<depth::Sampler>,
+    mut context: RenderContext,
 ) {
     if let Some((_, frame, _)) = capture.tag {
         let shared = capture.group_draws.clone();
@@ -655,7 +727,7 @@ fn before_submit(
             phase.depth = layers
                 .get(Entity::from_bits(phase.view))
                 .ok()
-                .and_then(|layer| layer.receipt(frame))
+                .and_then(|(layer, _)| layer.receipt(frame))
                 .map(|receipt| LayerDepth {
                     frame: receipt.frame,
                     texture: std::num::NonZeroU32::from(receipt.texture).get(),
@@ -669,6 +741,22 @@ fn before_submit(
                     static_groups: receipt.static_groups,
                 });
         }
+        drop(log);
+        let readback = Arc::new(Mutex::new(FrameReadback::default()));
+        capture.depth = Some(readback.clone());
+        let inbox = capture.inbox.clone();
+        depth::read(
+            &mut sampler,
+            &mut context,
+            &capture.prepared,
+            &layers,
+            capture.points,
+            move |taps| {
+                let mut result = readback.lock().unwrap();
+                result.depth = Some(taps);
+                result.publish(&inbox);
+            },
+        );
         capture.before = PendingSubmitBoundary::snapshot(&queue, &pending);
     }
 }
@@ -680,6 +768,9 @@ fn submitted(
     pending: Res<PendingCommandBuffers>,
 ) {
     let Some((request, frame, _)) = capture.tag.take() else {
+        return;
+    };
+    let Some(readback) = capture.depth.take() else {
         return;
     };
     let submit = PendingSubmitBoundary::submitted_batch(
@@ -714,13 +805,10 @@ fn submitted(
         .collect();
     let inbox = capture.inbox.clone();
     recorder.observe_submitted_gpu_spans(move |spans| {
-        let submitted = local_intervals(&spans, &prepared, false);
-        let mixed_build_spans = local_intervals(&spans, &prepared, true);
-        let mut inbox = inbox.lock().unwrap();
-        if inbox.len() == 32 {
-            inbox.pop_front();
-        }
-        inbox.push_back(Submission {
+        let mut result = readback.lock().unwrap();
+        let (submitted, subresolution) = local_intervals(&spans, &prepared, false);
+        let (mixed_build_spans, _) = local_intervals(&spans, &prepared, true);
+        result.submission = Some(Submission {
             request,
             frame,
             queue: submit.ok().map(|s| [s.queue_id, s.submitted]),
@@ -734,31 +822,56 @@ fn submitted(
             mixed_build_spans,
             prepared,
             submitted,
+            subresolution,
+            depth_taps: Vec::new(),
         });
+        result.publish(&inbox);
     });
 }
 
-fn local_intervals(spans: &RawGpuSpans, prepared: &[Phase], build: bool) -> Vec<Interval> {
-    spans
-        .spans
-        .iter()
-        .filter_map(|span| {
-            let pass = span.path.rsplit('/').next()?;
-            let root = if build {
-                pass.strip_suffix("_mixed_static_build")?
-            } else {
-                pass
+fn local_intervals(
+    spans: &RawGpuSpans,
+    prepared: &[Phase],
+    build: bool,
+) -> (Vec<Interval>, Vec<Interval>) {
+    let mut measured = Vec::new();
+    let mut subresolution = Vec::new();
+    for span in &spans.spans {
+        let Some(pass) = span.path.rsplit('/').next() else {
+            continue;
+        };
+        let root = if build {
+            let Some(root) = pass.strip_suffix("_mixed_static_build") else {
+                continue;
             };
-            if span.status != "ok" || !prepared.iter().any(|phase| phase.pass == root) {
-                return None;
-            }
-            Some(Interval {
-                pass: pass.to_owned(),
-                begin_tick: span.begin?,
-                end_tick: span.end?,
-            })
-        })
-        .collect()
+            root
+        } else {
+            pass
+        };
+        let (Some(begin_tick), Some(end_tick)) = (span.begin, span.end) else {
+            continue;
+        };
+        if !prepared.iter().any(|phase| phase.pass == root) || span.kind != "render" {
+            continue;
+        }
+        let destination = if span.status == "ok" && begin_tick > 0 && end_tick > begin_tick {
+            &mut measured
+        } else if !build
+            && span.status == "invalid_ticks"
+            && begin_tick > 0
+            && end_tick == begin_tick
+        {
+            &mut subresolution
+        } else {
+            continue;
+        };
+        destination.push(Interval {
+            pass: pass.to_owned(),
+            begin_tick,
+            end_tick,
+        });
+    }
+    (measured, subresolution)
 }
 
 #[cfg(test)]
@@ -819,6 +932,19 @@ mod tests {
             groups: None,
             group_draws: vec![],
             mixed_build_spans: vec![],
+            subresolution: vec![],
+            depth_taps: prepared
+                .iter()
+                .map(|phase| depth::DepthTap {
+                    view: phase.view,
+                    texture: 1,
+                    layer: phase.face + if phase.kind == "spot" { 6 } else { 0 },
+                    point: None,
+                    pixel: [512; 2],
+                    projected_depth: None,
+                    taps: [0.; 9],
+                })
+                .collect(),
             submitted: prepared
                 .iter()
                 .map(|phase| Interval {
@@ -841,6 +967,24 @@ mod tests {
         receipt.queue = Some([1, 32]);
         receipt.submitted[0].end_tick = 1;
         assert!(!receipt.complete());
+        let flat = receipt.submitted.remove(0);
+        receipt.subresolution.push(flat);
+        assert!(receipt.complete());
+        receipt.depth_taps[0].layer = 7;
+        assert!(
+            !receipt.complete(),
+            "a flat timer cannot replace the physical depth evidence"
+        );
+        receipt.depth_taps[0].layer = 0;
+        receipt.subresolution[0].begin_tick = 0;
+        receipt.subresolution[0].end_tick = 0;
+        assert!(
+            !receipt.complete(),
+            "unwritten query values are still invalid"
+        );
+        let flat = receipt.subresolution.pop().unwrap();
+        receipt.submitted.insert(0, flat);
+        receipt.submitted[0].begin_tick = 1;
         receipt.submitted[0].end_tick = 2;
         let removed = receipt.submitted.pop().unwrap();
         assert!(
@@ -913,5 +1057,58 @@ mod tests {
         );
         receipt.prepared[6].direct_static = DirectStatic::default();
         assert!(receipt.complete());
+    }
+
+    #[test]
+    fn local_span_extraction_preserves_only_equal_nonzero_render_ticks() {
+        use bevy::render::diagnostic::RawGpuSpan;
+        let make = |name: &str, begin, end, kind| RawGpuSpan {
+            view: None,
+            ordinal: 0,
+            pending_owner: None,
+            job_id: None,
+            path: format!("shadow/{name}"),
+            kind,
+            begin,
+            end,
+            status: "invalid_ticks",
+        };
+        let mut phase = Phase {
+            light: 1,
+            kind: "point",
+            face: 4,
+            view: 2,
+            pass: "target".into(),
+            viewport: [0, 0, 1024, 1024],
+            world_from_view: [0.; 16],
+            clip_from_view: [0.; 16],
+            depth: None,
+            control_group: None,
+            direct_static: Default::default(),
+            stock_commands: None,
+            mixed: None,
+            requested_build: false,
+            queued: [false; 3],
+        };
+        let spans = RawGpuSpans {
+            status: "mapped",
+            period_ns: 1.,
+            omitted: 0,
+            spans: vec![
+                make("target", Some(2048), Some(2048), "render"),
+                make("target", Some(0), Some(0), "render"),
+                make("target", Some(2048), Some(1024), "render"),
+                make("target", Some(2048), None, "render"),
+                make("target", Some(2048), Some(2048), "encoder"),
+                make("other", Some(2048), Some(2048), "render"),
+            ],
+        };
+        let (positive, flat) = local_intervals(&spans, std::slice::from_ref(&phase), false);
+        assert!(positive.is_empty());
+        assert_eq!(flat.len(), 1);
+        assert_eq!(flat[0].begin_tick, 2048);
+        phase.pass = "target_mixed_static_build".into();
+        let (_, flat) = local_intervals(&spans, &[phase], true);
+        assert!(flat.is_empty());
     }
 }
