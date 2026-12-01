@@ -13,7 +13,7 @@ use windows::{
     core::{PCWSTR, w},
 };
 
-use super::Stage;
+use super::{Stage, Timeline};
 
 pub(super) struct LoadingShell {
     window: HWND,
@@ -21,7 +21,7 @@ pub(super) struct LoadingShell {
 }
 
 impl LoadingShell {
-    pub(super) fn open() -> Option<Self> {
+    pub(super) fn open(timeline: &Timeline) -> Option<Self> {
         // SAFETY: The built-in STATIC class needs no application callback or
         // borrowed data. The handle stays on this thread until destruction.
         let window = unsafe {
@@ -41,6 +41,13 @@ impl LoadingShell {
             )
         }
         .ok()?;
+        if timeline.detailed {
+            eprintln!(
+                "mundus_startup event=native_cover_created elapsed_us={} hwnd={:p}",
+                timeline.elapsed_us(Instant::now()),
+                window.0,
+            );
+        }
         Some(Self {
             window,
             stage: Stage::EffectiveContent,

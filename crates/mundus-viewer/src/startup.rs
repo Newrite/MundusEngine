@@ -10,6 +10,7 @@ use std::{
 mod native;
 
 use bevy::{
+    diagnostic::FrameCount,
     prelude::*,
     render::view::window::{WindowPresentDraws, WindowPresentPlugin, WindowPresentRequest},
     window::PrimaryWindow,
@@ -62,16 +63,18 @@ impl Stage {
 pub(crate) struct Timeline {
     origin: Instant,
     state: Arc<Mutex<(Stage, Instant)>>,
+    detailed: bool,
 }
 
 impl Timeline {
-    pub(crate) fn new(origin: Instant) -> Self {
+    pub(crate) fn new(origin: Instant, detailed: bool) -> Self {
         #[cfg(windows)]
         native::clock_anchor(origin);
         eprintln!("mundus_startup event=stage_started stage=engine_vfs elapsed_us=0");
         Self {
             origin,
             state: Arc::new(Mutex::new((Stage::EngineVfs, origin))),
+            detailed,
         }
     }
 
@@ -125,7 +128,7 @@ pub(crate) fn prepare<T: Send>(
         std::thread::scope(|scope| {
             let (sender, receiver) = sync_channel(1);
             #[cfg(windows)]
-            let mut shell = native::LoadingShell::open();
+            let mut shell = native::LoadingShell::open(timeline);
             #[cfg(not(windows))]
             let _ = timeline;
 
@@ -207,12 +210,14 @@ pub(crate) struct InitialLoad {
 struct PendingPresent {
     camera: Entity,
     window: Entity,
+    token: u64,
     request: WindowPresentRequest,
     window_title: String,
 }
 
 pub(crate) struct PresentCandidate {
     camera: Entity,
+    token: u64,
     pub(crate) generation: u64,
     request: WindowPresentRequest,
     timeline: Timeline,
@@ -227,6 +232,12 @@ impl PresentCandidate {
         self.timeline.enter(Stage::FirstWorldFrame);
         true
     }
+
+    pub(crate) fn diagnostic_stamp(&self) -> Option<(u64, u128)> {
+        self.timeline
+            .detailed
+            .then(|| (self.token, self.timeline.elapsed_us(Instant::now())))
+    }
 }
 
 impl InitialLoad {
@@ -234,6 +245,7 @@ impl InitialLoad {
         let pending = self.present.as_ref()?;
         Some(PresentCandidate {
             camera: pending.camera,
+            token: pending.token,
             generation: self.candidate_generation?,
             request: pending.request.clone(),
             timeline: self.timeline.clone(),
@@ -283,6 +295,7 @@ fn initial_streaming(load: Res<InitialLoad>) {
 fn request_present(
     mut commands: Commands,
     mut load: ResMut<InitialLoad>,
+    frame: Res<FrameCount>,
     coverage: Res<StartupCoverage>,
     main: Query<Entity, With<MainEye>>,
     mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
@@ -303,23 +316,51 @@ fn request_present(
             .remove::<WindowPresentRequest>();
     }
     if load.present.is_none() {
-        let request = WindowPresentRequest::new(window, load.next_token).gate_output();
+        let token = load.next_token;
+        let request = WindowPresentRequest::new(window, token).gate_output();
         load.next_token += 1;
         commands.entity(camera).insert(request.clone());
         let title = std::mem::replace(&mut window_state.title, "Mundus · Loading world".into());
         load.present = Some(PendingPresent {
             camera,
             window,
+            token,
             request,
             window_title: title,
         });
+        if load.timeline.detailed {
+            eprintln!(
+                "mundus_startup event=loading_cover_requested elapsed_us={} app_frame={} token={token} camera={} window={} client_width={} client_height={} requested_present_mode={:?}",
+                load.timeline.elapsed_us(Instant::now()),
+                frame.0,
+                camera.to_bits(),
+                window.to_bits(),
+                window_state.physical_width(),
+                window_state.physical_height(),
+                window_state.present_mode,
+            );
+        }
     }
-    load.candidate_generation = coverage.present_candidate_generation();
+    let generation = coverage.present_candidate_generation();
+    if load.timeline.detailed
+        && generation != load.candidate_generation
+        && let Some(generation) = generation
+        && let Some(pending) = &load.present
+    {
+        eprintln!(
+            "mundus_startup event=initial_world_ready elapsed_us={} app_frame={} token={} generation={generation}",
+            load.timeline.elapsed_us(Instant::now()),
+            frame.0,
+            pending.token,
+        );
+    }
+    load.candidate_generation = generation;
 }
 
 fn consume_present(
     mut commands: Commands,
     mut load: ResMut<InitialLoad>,
+    frame: Res<FrameCount>,
     mut phase: ResMut<StreamingPhase>,
     mut windows: Query<&mut Window>,
 ) {
@@ -335,13 +376,23 @@ fn consume_present(
     if let Ok(mut window) = windows.get_mut(pending.window) {
         window.title.clone_from(&pending.window_title);
     }
-    eprintln!(
-        "mundus_startup event=loaded_frame_handoff render_frame={} token={} before_us={} after_us={}",
-        receipt.render_frame,
-        receipt.token,
-        load.timeline.elapsed_us(receipt.before),
-        load.timeline.elapsed_us(receipt.after),
-    );
+    let before_us = load.timeline.elapsed_us(receipt.before);
+    let after_us = load.timeline.elapsed_us(receipt.after);
+    if load.timeline.detailed {
+        eprintln!(
+            "mundus_startup event=loaded_frame_handoff render_frame={} token={} before_us={before_us} after_us={after_us} consumed_app_frame={} camera={} window={}",
+            receipt.render_frame,
+            receipt.token,
+            frame.0,
+            receipt.camera.to_bits(),
+            receipt.window.to_bits(),
+        );
+    } else {
+        eprintln!(
+            "mundus_startup event=loaded_frame_handoff render_frame={} token={} before_us={before_us} after_us={after_us}",
+            receipt.render_frame, receipt.token,
+        );
+    }
     commands
         .entity(pending.camera)
         .remove::<WindowPresentRequest>();

@@ -27,6 +27,7 @@ use bevy::{
     prelude::*,
     render::{
         ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems,
+        camera::ExtractedCamera,
         erased_render_asset::{ErasedRenderAssets, ExtractedAssets, prepare_erased_assets},
         material_bind_groups::MaterialBindGroupAllocators,
         render_asset::RenderAssets,
@@ -853,10 +854,31 @@ fn confirm(world: &mut World) {
         if query.generation != candidate.generation || !ack.proves(query) {
             return;
         }
-        if let Some(mut draws) =
+        let Some(mut draws) =
             world.get_resource_mut::<bevy::render::view::window::WindowPresentDraws>()
-            && candidate.approve(ack.render_frame, &mut draws)
-        {
+        else {
+            return;
+        };
+        let first = candidate.approve(ack.render_frame, &mut draws);
+        if let Some((token, elapsed)) = candidate.diagnostic_stamp() {
+            let camera = query
+                .camera
+                .and_then(|entity| world.get::<ExtractedCamera>(entity));
+            let target = camera.and_then(|camera| camera.physical_target_size);
+            let viewport = camera.and_then(|camera| camera.physical_viewport_size);
+            eprintln!(
+                "mundus_startup event=initial_render_ready render_frame={} generation={} bindings={} groups={} color_lods={} elapsed_us={elapsed} token={token} target_width={:?} target_height={:?} viewport_width={:?} viewport_height={:?}",
+                ack.render_frame,
+                ack.generation,
+                query.bindings.len(),
+                ack.groups,
+                ack.color_lods.confirmed(),
+                target.map(|size| size.x),
+                target.map(|size| size.y),
+                viewport.map(|size| size.x),
+                viewport.map(|size| size.y),
+            );
+        } else if first {
             eprintln!("mundus_startup event=initial_render_ready render_frame={} generation={} bindings={} groups={} color_lods={}",
                 ack.render_frame, ack.generation, query.bindings.len(), ack.groups, ack.color_lods.confirmed());
         }

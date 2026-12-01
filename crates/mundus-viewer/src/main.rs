@@ -202,7 +202,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         launch::print_usage();
         return Ok(AppExit::Success);
     };
-    let timeline = startup::Timeline::new(started);
+    let flight_startup_turn = flight_profile == Some(route::FlightProfile::StartupTurn);
+    let timeline = startup::Timeline::new(started, flight_startup_turn);
     if hlod_editor_base.is_some() && (user_dir.is_none() || hlod_cache.is_none()) {
         return Err("--hlod-editor-base requires --editor and --hlod-cache".into());
     }
@@ -271,6 +272,19 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         .transpose()?;
     let (mut vfs, mut author, mut authored_mounts) =
         launch::open_inputs(&sources, user_dir.as_deref())?;
+    if flight_startup_turn
+        && (user_dir.is_some()
+            || !vfs.is_packed_snapshot()
+            || flight_coverage_control
+            || shadow_atlas_export.is_some()
+            || settings.startup_coverage
+            || settings.flight_settled_startup_capture
+            || flight_sun_degrees_per_second.is_some())
+    {
+        return Err(
+            "startup-turn requires a packed game flight without capture, atlas export, or sun controls".into(),
+        );
+    }
     timeline.enter(startup::Stage::EffectiveContent);
     let restored_vegetation = launch::restore_packed_vegetation(&sources, &vfs)?;
     if let Some(products) = &restored_vegetation {
@@ -1251,6 +1265,15 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         );
     }
     if let Some(route) = flight_route {
+        if flight_startup_turn {
+            app.add_systems(
+                Update,
+                route::observe_startup_turn
+                    .run_if(startup::gameplay)
+                    .after(portal::advance)
+                    .before(stream::stream_spaces),
+            );
+        }
         if flight_sun_degrees_per_second.is_some_and(|speed| speed != 0.) {
             app.add_systems(
                 Update,

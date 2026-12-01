@@ -21,7 +21,7 @@ Use --capture-spawn PNG to save one GPU frame at the authored spawn and exit. Ad
 Use --capture-spawn-fixture PATH with --capture-spawn for an optional settled camera path and linear HDR controls.
 Use --capture-spawn-ao FILE to save pre-lighting ambient visibility. This capture requires enabled ambient occlusion.
 Use --flight-laps N and --flight-speed UNITS_PER_SECOND to configure --terrain-flight-route (defaults: 2 laps, 8 units/s outbound, 25% faster returning).
-Use --flight-profile straight|sweep|valley-still|sea-still|snap-turn with --terrain-flight-route (default straight). Sweep turns left and right and varies altitude along the same path. Standing profiles hold at the eastern endpoint for eight seconds per view. Valley looks west, sea looks east, and snap-turn alternates six views starting west. Standing profiles take no speed or lap count. Use --flight-west-hold-seconds N to extend only the west-facing snap-turn holds.
+Use --flight-profile straight|sweep|valley-still|sea-still|snap-turn|startup-turn with --terrain-flight-route (default straight). Sweep turns left and right and varies altitude along the same path. Valley-still and sea-still hold west or east for eight seconds at the eastern endpoint. Snap-turn alternates six eight-second views starting west. Startup-turn faces west at launch, turns east after the loaded-frame handoff and holds for three seconds. Standing profiles take no speed or lap count. Use --flight-west-hold-seconds N to extend only the west-facing snap-turn holds.
 Use --flight-span-meters METERS to center a shorter moving flight inside the full route (at least one terrain page wide).
 Use --flight-coverage-control for the terrain-pressure fixture with confirmed coarse coverage and held screenshot checkpoints.
 Use --flight-sun-degrees-per-second RATE to sweep the mounted sun azimuth after startup. A signed rate rotates the sun; zero records the unchanged authored sun. Both write flight_sun.csv.
@@ -712,6 +712,7 @@ mod tests {
             ("valley-still", route::FlightProfile::ValleyStill),
             ("sea-still", route::FlightProfile::SeaStill),
             ("snap-turn", route::FlightProfile::SnapTurn),
+            ("startup-turn", route::FlightProfile::StartupTurn),
         ] {
             let options = parse_args(
                 [

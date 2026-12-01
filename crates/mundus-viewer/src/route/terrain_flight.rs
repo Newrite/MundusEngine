@@ -12,6 +12,7 @@ use std::{
 
 use bevy::{
     app::AppExit,
+    diagnostic::FrameCount,
     prelude::*,
     render::{
         render_resource::TextureFormat,
@@ -47,6 +48,7 @@ const SWEEP_YAW_AMPLITUDE: f64 = 55.0;
 const SWEEP_MAX_RISE: f32 = 40.0;
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const STANDING_HOLD: Duration = Duration::from_secs(8);
+const STARTUP_TURN_HOLD: Duration = Duration::from_secs(3);
 const SNAP_HOLDS: u32 = 6;
 pub(crate) const RECEIVER_FIXTURE_ENV: &str = "MUNDUS_C3_RECEIVER_FIXTURE";
 
@@ -162,6 +164,7 @@ pub(crate) enum FlightProfile {
     ValleyStill,
     SeaStill,
     SnapTurn,
+    StartupTurn,
 }
 
 impl FromStr for FlightProfile {
@@ -174,8 +177,9 @@ impl FromStr for FlightProfile {
             "valley-still" => Ok(Self::ValleyStill),
             "sea-still" => Ok(Self::SeaStill),
             "snap-turn" => Ok(Self::SnapTurn),
+            "startup-turn" => Ok(Self::StartupTurn),
             _ => Err(
-                "--flight-profile must be straight, sweep, valley-still, sea-still or snap-turn",
+                "--flight-profile must be straight, sweep, valley-still, sea-still, snap-turn or startup-turn",
             ),
         }
     }
@@ -183,13 +187,17 @@ impl FromStr for FlightProfile {
 
 impl FlightProfile {
     pub(crate) fn is_standing(self) -> bool {
-        matches!(self, Self::ValleyStill | Self::SeaStill | Self::SnapTurn)
+        matches!(
+            self,
+            Self::ValleyStill | Self::SeaStill | Self::SnapTurn | Self::StartupTurn
+        )
     }
 
     fn hold(self, number: u32) -> Option<StandingHold> {
         let direction = match self {
-            Self::ValleyStill if number == 1 => Leg(2),
+            Self::ValleyStill | Self::StartupTurn if number == 1 => Leg(2),
             Self::SeaStill if number == 1 => Leg(1),
+            Self::StartupTurn if number == 2 => Leg(1),
             Self::SnapTurn if (1..=SNAP_HOLDS).contains(&number) => {
                 if number.is_multiple_of(2) {
                     Leg(1)
@@ -210,7 +218,9 @@ impl FlightProfile {
         let pitch = pitch.unwrap_or_else(|| match self {
             Self::Straight => FlightPitch::default(),
             Self::Sweep => FlightPitch::from_degrees(SWEEP_PITCH_DEGREES),
-            Self::ValleyStill | Self::SeaStill | Self::SnapTurn => FlightPitch::from_degrees(-4.0),
+            Self::ValleyStill | Self::SeaStill | Self::SnapTurn | Self::StartupTurn => {
+                FlightPitch::from_degrees(-4.0)
+            }
         });
         FlightCamera {
             profile: self,
@@ -665,6 +675,7 @@ impl TerrainFlightRoute {
             FlightProfile::ValleyStill => Some("valley-still"),
             FlightProfile::SeaStill => Some("sea-still"),
             FlightProfile::SnapTurn => Some("snap-turn"),
+            FlightProfile::StartupTurn => Some("startup-turn"),
         };
         if let Some(name) = profile_name {
             setup["profile"] = serde_json::json!(name);
@@ -688,6 +699,10 @@ impl TerrainFlightRoute {
                     Duration::from_secs(seconds),
                     Duration::from_secs(seconds - 6),
                 )
+            } else if camera.profile == FlightProfile::StartupTurn {
+                setup["turn_yaw_degrees"] = serde_json::json!(180);
+                setup["post_turn_hold_seconds"] = serde_json::json!(STARTUP_TURN_HOLD.as_secs());
+                (STARTUP_TURN_HOLD, Duration::ZERO)
             } else {
                 (STANDING_HOLD, Duration::from_secs(4))
             };
@@ -696,7 +711,7 @@ impl TerrainFlightRoute {
             if let Some(hold) = camera.west_hold {
                 setup["west_hold_seconds"] = serde_json::json!(hold.0.as_secs());
             }
-            if standing_hold != STANDING_HOLD {
+            if standing_hold != STANDING_HOLD && camera.profile != FlightProfile::StartupTurn {
                 setup["depth_capture_after_seconds"] =
                     serde_json::json!(standing_depth_after.as_secs());
             }
@@ -1438,6 +1453,13 @@ pub(crate) fn drive(
     if route.end.is_some() {
         return;
     }
+    if route.camera.profile == FlightProfile::StartupTurn
+        && matches!(route.phase, Phase::Startup)
+        && let Some(hold) = route.camera.profile.hold(2)
+    {
+        route.phase = Phase::Standing(hold);
+        route.last_progress = Instant::now();
+    }
     let before = pilot.pose;
     let (eye, speed) = match route.phase {
         Phase::Startup | Phase::FinishingStartupCapture => (crate::transform(before), 0.0),
@@ -1471,6 +1493,28 @@ pub(crate) fn drive(
         delta: time.delta(),
         speed,
     });
+}
+
+pub(crate) fn observe_startup_turn(
+    route: Res<TerrainFlightRoute>,
+    pilot: Res<Pilot>,
+    frame: Res<FrameCount>,
+) {
+    if let Phase::Standing(StandingHold { start: None, .. }) = route.phase
+        && let Some(sample) = &route.sample
+        && sample.before.rotation != pilot.pose.rotation
+        && sample.proposed == pilot.pose
+    {
+        eprintln!(
+            "mundus_startup event=first_turn_applied elapsed_us={} app_frame={} flight_row={} eye={:?} from_rotation={:?} to_rotation={:?}",
+            route.started.elapsed().as_micros(),
+            frame.0,
+            route.recorded_rows + 1,
+            pilot.pose.translation,
+            sample.before.rotation,
+            pilot.pose.rotation,
+        );
+    }
 }
 
 pub(crate) fn sample_guard(
@@ -1750,6 +1794,7 @@ mod tests {
             FlightProfile::ValleyStill,
             FlightProfile::SeaStill,
             FlightProfile::SnapTurn,
+            FlightProfile::StartupTurn,
         ] {
             let camera = profile
                 .with_pitch(Some("-4".parse().unwrap()))
@@ -1779,13 +1824,14 @@ mod tests {
             }
             directions.push(eyes);
         }
-        let [valley, sea, snap] = directions.as_slice() else {
+        let [valley, sea, snap, startup] = directions.as_slice() else {
             unreachable!()
         };
         assert_eq!((valley.len(), sea.len()), (1, 1));
         assert!(valley[0].forward().x < -0.99 && sea[0].forward().x > 0.99);
         assert_eq!(valley[0].forward().y, sea[0].forward().y);
         assert_eq!(*snap, [valley[0], sea[0]].repeat(SNAP_HOLDS as usize / 2));
+        assert_eq!(*startup, [valley[0], sea[0]]);
     }
 
     #[test]
