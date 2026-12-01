@@ -164,6 +164,21 @@ The fork starts from the [registry release](https://crates.io/crates/wgpu-core/3
 
 Texture initialization registration remembers when all subresources of a texture without render-attachment usage are initialized. This fact is monotonic and reused across passes and command buffers. Attachment discards are indexed by the owning live texture and retain their subresource order. Each render pass registers all attachment discards before replaying draws and bundles. Bind groups collapse identical texture usages and initialization ranges for tracking, including repeated fallback entries in texture arrays. The backend descriptor retains every slot.
 
+## wgpu-hal 30.0.2
+
+The fork starts from the [registry release](https://crates.io/crates/wgpu-hal/30.0.2) (archive SHA-256 `a57452fe453658e141aafdb09de1028afa498805fab518238ddf372a518813ff`) and carries the upstream [MIT](wgpu-hal/LICENSE.MIT) and [Apache 2.0](wgpu-hal/LICENSE.APACHE) licenses. One file differs from the release: `src/vulkan/swapchain/native.rs`.
+
+On Windows the Vulkan swapchain waits on a fence after `vkAcquireNextImageKHR` to pace presentation through a DXGI-backed swapchain. The stock code sends a `VK_TIMEOUT` from that wait through `map_host_device_oom_and_lost_err`, which becomes `DeviceError::Unexpected`; wgpu-core's `handle_hal_error` then marks the device lost. The image has already been acquired at that point, its acquire semaphore is signaled, and neither is released, so the next acquire would both reacquire over an outstanding image and pass a signaled semaphore to `vkAcquireNextImageKHR` (VUID-vkAcquireNextImageKHR-semaphore-01286). A presentation stall longer than the caller's deadline therefore ends the renderer instead of costing one frame.
+
+The fork keeps the acquired image in `pending_acquire` and returns `SurfaceError::Timeout`, which wgpu-core maps to `SurfaceStatus::Timeout` and `CurrentSurfaceTexture::Timeout`: the frame is skipped, and the next acquire waits on the same fence for that image instead of acquiring another. The image is released, reset and returned when the fence signals; `Swapchain::release_resources` joins the pending fence before destroying it, so a reconfigure or surface drop with an unfinished acquire is still ordered. Real `VK_ERROR_DEVICE_LOST` and out-of-memory results keep their existing mapping to a lost device, and the ordinary successful path adds one `Option` test. The change follows [upstream PR #11000](https://github.com/gfx-rs/wgpu/pull/11000) and is limited to native Vulkan WSI; Metal, DX12 and browser backends are untouched.
+
+Two opt-in diagnostics gate the timeout branch, which a real 1 s deadline only reaches during a presentation stall:
+
+- `MUNDUS_VK_ACQUIRE_TRACE=1` logs one `mundus_vk_acquire` line per acquire with the previous-submission wait, `vkAcquireNextImageKHR` and post-acquire fence phases in nanoseconds. [`summarize_vulkan_acquire.py`](../tools/summarize_vulkan_acquire.py) reduces those lines.
+- `MUNDUS_VK_ACQUIRE_TIMEOUT_MS` replaces the deadline the caller passes, so the recoverable branch can be exercised on demand. It is a diagnostic on a local build, never a production setting.
+
+Both are inert unless the environment sets them. Verification used the `acquire-stand` fixture (stock, pending-image and synchronous-retry arms under a shortened deadline) and matched native Coastal Highlands startup-turn runs; the acquire phase census is in [the wgpu surface notes](../materials/geometry-and-terrain/client-forks/wgpu.md#vulkan-surface-acquire-and-device-loss).
+
 ## Provenance and updates
 
 Registry archive SHA-256 values below are from the existing import records and pre-patch lockfiles. Wilderness comes from the source revision above with its MIT license.
@@ -179,5 +194,6 @@ Registry archive SHA-256 values below are from the existing import records and p
 | `bevy_water` | `ca0ac215ef93ff22443af4e0102853ebc3214f9c0a1c14689b3ee628127b8f2` |
 | `offset-allocator` | `e234d535da3521eb95106f40f0b73483d80bfb3aacf27c40d7e2b72f1a3e00a2` |
 | `wgpu-core` | `ad661da2ee99f208c30090b585284b2ab5b8bf2358ddf2d2215592808ec62f1a` |
+| `wgpu-hal` | `a57452fe453658e141aafdb09de1028afa498805fab518238ddf372a518813ff` |
 
 For an upgrade, compare the local directory with the verified upstream source to identify patches to carry forward. Preserve provenance and licenses and verify each affected contract. [Diagnostic tools](../tools/README.md)

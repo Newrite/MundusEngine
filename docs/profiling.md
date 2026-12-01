@@ -32,6 +32,16 @@ New-Item -ItemType Directory -Path artifacts/profile-run
 
 Use a suitable capture duration for the route rather than the example's fixed duration. Start capture before launching for startup tests; for warm traversal, start after the intended warm-up and include the whole measured route. Keep the viewer in the intended foreground state. Use `--process_id` instead if the process is already running or more than one viewer can match the name. Do not combine unrelated processes, swapchains, present modes or refresh states. Check that ETW capture is working and rows belong to the intended viewer and primary swapchain.
 
+For a viewer that the capture tool should start, use [the PresentMon 2.6.0 capture tool](../tools/presentmon_capture.py) with `launch`. It starts PresentMon first, waits for the named ETW session to exist, then launches the viewer and verifies display intervals for the PID it started. Capturing a viewer that is already running by PID also works for a local same-user process; the PresentMon-first order is what lets the capture select the process by name and stop with its exit.
+
+```powershell
+python -B tools/presentmon_capture.py launch $presentMon artifacts/profile-run --seconds 25 -- `
+  .\target\release\mundus-viewer.exe --pack $pack --config $config
+python -B tools/presentmon_capture.py capture $presentMon artifacts/profile-pid $viewerPid --seconds 10
+```
+
+The tool records its exact command and stops its own named session by that name if PresentMon is interrupted. `verify OUTPUT [PID]` checks an existing v1-metrics capture. PresentMon writes its console log as UTF-16, so read it with a decoder for that encoding; its readiness messages are block-buffered into a redirected file, so the tool waits on the named session instead. If a capture produced no rows, look for an orphaned session from an interrupted run with `logman query -ets` and stop it by its exact recorded name once its collector has exited; a direct Kernel-Process provider enable needs elevation and can leave an empty session behind when it fails. Elevation is otherwise needed only to query short-lived processes or processes owned by another user.
+
 Read the CSV using the installed tool's metric schema. Distinguish application/present cadence (`FrameTime` or `MsBetweenPresents`, depending on schema) from displayed cadence (`DisplayedTime` or `MsBetweenDisplayChange`). Keep nondisplayed/dropped frames and unavailable observations visible in the analysis; do not silently exclude them or treat missing values as zero. Do not enable `--exclude_dropped` for the ordinary capture. Report valid counts, p50/p95/p99, maximum and deadline misses. PresentMon observes presentation/display events; it does not identify the cost of an individual engine system or directly measure physical panel response. A fast GPU duration or a frequent Present call is not proof of smooth display pacing.
 
 ## Tracy: CPU critical paths and task latency
@@ -66,6 +76,8 @@ python -B tools/verify_frame_timeline.py artifacts/terrain-flight
 ```
 
 Use the one-based `flight_row` and actual submission identity for native joins. Align external captures by verified timestamps, frame markers or matched route windows; do not assume a Tracy frame number or a PresentMon row equals the engine route row. CPU and GPU clocks have different timebases. Treat unobserved stages, unsupported timestamps, writer drops and incomplete submissions explicitly. [Timing source map](../crates/mundus-viewer/src/render/gpu_frame_timing/README.md) · [Diagnostic tools](../tools/README.md)
+
+The Vulkan `wgpu-hal` fork can label the three acquire waits. Set `MUNDUS_VK_ACQUIRE_TRACE=1` with `wgpu_hal::vulkan::swapchain::native=info` in `RUST_LOG`, then reduce the per-acquire lines with `python -B tools/summarize_vulkan_acquire.py <viewer.log> --output <summary.json>`. The phases are the wait for the submission that previously used the acquire semaphore, `vkAcquireNextImageKHR` and the post-acquire fence; `fence_ns` is normally most of the acquire and is presentation pacing, not a timeout. Only the `*_timeout` stages are deadlines. [Vendor contract](../vendor/README.md#wgpu-hal-3002) · [Surface notes](../materials/geometry-and-terrain/client-forks/wgpu.md#vulkan-surface-acquire-and-device-loss)
 
 Set `RUST_LOG=warn,bevy_core_pipeline::render_submission=debug` in a separate native attribution run to record command buffer count and wall times for encoder finish and queue submit. Encoder finish includes wgpu command replay, pass validation, resource tracking and backend command recording. Compare these spans with the render preparation interval and GPU execution before attributing a frame stall to any one stage.
 Add `bevy_render::renderer::encoder_finish=debug` to identify individual encoders that take at least 5 ms. These encoders can finish concurrently. Use the graph's finish span for elapsed CPU latency. Join submission timing to camera cut and hold markers, then sample the slow encoder threads during the affected frames. Within bindless passes, descriptor array width, number of distinct resources, and frequency of rebinds are separate sources of CPU work.
