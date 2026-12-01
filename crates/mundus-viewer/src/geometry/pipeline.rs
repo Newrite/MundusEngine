@@ -54,6 +54,8 @@ pub(super) struct Job {
 // window holds more than one update's uploads while extraction confirms them.
 // Time allowances and shared memory leases control ordinary throughput.
 const MAX_STAGE_JOBS: usize = 64;
+// Bound the linear decode work that can delay other reads on an I/O worker.
+const INLINE_STATIC_MESH_DECODE_BYTES: usize = 64 * 1024;
 
 fn stage_room(count: usize, priority: ManagedMeshPriority) -> usize {
     // Leave space in each stage for newly uncovered main-view geometry.
@@ -860,6 +862,9 @@ impl MeshStream {
                     };
                 }
             };
+            let decode_on_io_worker = read.bytes.len() <= INLINE_STATIC_MESH_DECODE_BYTES
+                && asset.skin.is_none()
+                && !certify;
             let decode = move || {
                 if let Some(timing) = &mut timing {
                     timing.decode_started = Some(Instant::now());
@@ -893,9 +898,9 @@ impl MeshStream {
                     timing,
                 }
             };
-            // The IO task can yield its worker while decoding runs, without
-            // waiting for a main-world update to advance the next stage.
-            if let Some(pool) = AsyncComputeTaskPool::try_get() {
+            // Short static decodes can finish without a second queue and wakeup.
+            // Longer work yields the I/O worker until the compute task completes.
+            if !decode_on_io_worker && let Some(pool) = AsyncComputeTaskPool::try_get() {
                 pool.spawn(async move { decode() }).await
             } else {
                 decode()

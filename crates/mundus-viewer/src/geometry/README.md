@@ -8,7 +8,10 @@ The mesh owner validates current source and render readiness before reuse.
 Visible coarse coverage gets first use of mesh intake. The CPU and renderer
 queues overlap under shared memory leases, with time allowances for read
 submission and ready handoffs. A worker can prepare multiple small meshes
-between updates.
+between updates. A static LOD of up to 64 KiB with no paired-index
+certificate decodes on its reading worker to avoid a second queue hop. Larger
+LODs, skinned LODs, and certificate work yield to the compute pool where
+available.
 When unified memory defers allocation and younger uploads fill the renderer
 window, the owner can drain their unallocated staging so the oldest decoded
 mesh can reach the allocator. Already allocated uploads retain their leases.
