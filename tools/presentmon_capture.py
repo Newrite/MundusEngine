@@ -83,15 +83,47 @@ def presentmon_command(exe, session, output, seconds, process_id=None, process_n
     ]
 
 
-def stop_session(presentmon, session, log):
-    """Stop an ETW session this tool created, by its exact recorded name."""
-    for command in ([str(presentmon), "--session_name", session, "--terminate_existing_session"],
-                    ["logman.exe", "stop", session, "-ets"]):
-        try:
-            subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=10, check=True)
-            return
-        except (OSError, subprocess.SubprocessError):
-            continue
+def try_stop_session(command, log):
+    try:
+        subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+def kill_running_process(process):
+    try:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        # The caller still reports the original capture or viewer failure.
+        pass
+
+
+def cleanup_capture(presentmon, session, log, process):
+    if process.poll() == 0:
+        return
+    stopped = False
+    try:
+        # Ask the collector to stop its named session before forcing it to exit.
+        stopped = try_stop_session(
+            [str(presentmon), "--session_name", session, "--terminate_existing_session"], log,
+        )
+        if stopped and process.poll() is None:
+            stopped = False
+            try:
+                process.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            else:
+                stopped = True
+    finally:
+        if not stopped:
+            try:
+                kill_running_process(process)
+            finally:
+                try_stop_session(["logman.exe", "stop", session, "-ets"], log)
 
 
 def session_running(session):
@@ -132,11 +164,7 @@ def capture(presentmon, output, process_id, seconds):
         try:
             status = process.wait(timeout=seconds + 10)
         finally:
-            if process.poll() != 0:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait(timeout=5)
-                stop_session(presentmon, session, log)
+            cleanup_capture(presentmon, session, log, process)
     if status != 0:
         raise RuntimeError(f"PresentMon exited with {status}. See {log_path}")
     return verify_capture(csv_path, log_path, process_id)
@@ -161,7 +189,10 @@ def launch(presentmon, output, seconds, viewer_argv):
             wait_for_recording(session, log_path, presentmon_process)
             with (output / "viewer.stdout.log").open("xb") as stdout, (output / "viewer.stderr.log").open("xb") as stderr:
                 viewer_process = subprocess.Popen(viewer_argv, stdout=stdout, stderr=stderr)
-                viewer_status = viewer_process.wait(timeout=seconds + 120)
+                try:
+                    viewer_status = viewer_process.wait(timeout=seconds + 120)
+                finally:
+                    kill_running_process(viewer_process)
             (output / "viewer-exit.json").write_text(json.dumps({
                 "process_id": viewer_process.pid,
                 "exit_code": viewer_status,
@@ -170,21 +201,15 @@ def launch(presentmon, output, seconds, viewer_argv):
             }, indent=2) + "\n", encoding="utf-8")
             try:
                 presentmon_process.wait(timeout=seconds + 30)
-            except subprocess.TimeoutExpired:
-                presentmon_process.kill()
-                presentmon_process.wait(timeout=10)
-                stop_session(presentmon, session, log)
-                raise RuntimeError(f"PresentMon outlived the capture window; see {log_path}")
+            except subprocess.TimeoutExpired as error:
+                raise RuntimeError(f"PresentMon outlived the capture window; see {log_path}") from error
             if presentmon_process.returncode != 0:
                 raise RuntimeError(f"PresentMon exited with {presentmon_process.returncode}. See {log_path}")
         finally:
-            if presentmon_process.poll() is None:
-                presentmon_process.kill()
-                presentmon_process.wait(timeout=5)
-                stop_session(presentmon, session, log)
+            cleanup_capture(presentmon, session, log, presentmon_process)
     if viewer_status != 0:
         raise RuntimeError(f"Viewer exited with {viewer_status}. See {output / 'viewer.stderr.log'}")
-    return verify_capture(csv_path, log_path)
+    return verify_capture(csv_path, log_path, viewer_process.pid)
 
 
 def main():

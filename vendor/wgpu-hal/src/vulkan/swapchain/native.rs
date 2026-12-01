@@ -345,6 +345,13 @@ impl AcquireDiagnostics {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PendingAcquire {
+    index: u32,
+    suboptimal: bool,
+    fence_ready: bool,
+}
+
 pub(crate) struct NativeSwapchain {
     raw: vk::SwapchainKHR,
     functor: khr::swapchain::Device,
@@ -352,16 +359,11 @@ pub(crate) struct NativeSwapchain {
     images: Vec<vk::Image>,
     /// Fence used to wait on the acquired image.
     fence: Option<vk::Fence>,
-    /// The image index and suboptimal flag of a `vkAcquireNextImageKHR` call
-    /// whose fence wait timed out.
-    ///
-    /// That call succeeded: the image is acquired and the acquire semaphore is
-    /// signaled. They stay pending, so the next acquire waits on the same fence
-    /// for this image instead of acquiring another one. Reissuing
-    /// `vkAcquireNextImageKHR` with the still-signaled semaphore would violate
-    /// VUID-vkAcquireNextImageKHR-semaphore-01286, and reacquiring would leave
-    /// this image outstanding.
-    pending_acquire: Option<(u32, bool)>,
+    /// The image index and suboptimal flag of an acquired image that has
+    /// not yet been handed off. Its acquire semaphore has a pending signal
+    /// operation or is already signaled. Keep the same acquire slot until the
+    /// fence wait and reset succeed.
+    pending_acquire: Option<PendingAcquire>,
     diagnostics: AcquireDiagnostics,
     config: crate::SurfaceConfiguration,
 
@@ -419,28 +421,56 @@ impl Drop for NativeSwapchain {
     }
 }
 
+/// Native device loss counts as completion for resource lifetime purposes
+/// (Vulkan specification, "Lost Device"). OOM and other failures do not.
+/// Teardown cannot hand live handles back to the caller. If a single retry
+/// still yields no completion proof, stop before any of those handles drop.
+fn finish_swapchain_wait(
+    operation: &str,
+    mut wait: impl FnMut() -> Result<(), vk::Result>,
+) -> vk::Result {
+    match wait() {
+        Ok(()) => return vk::Result::SUCCESS,
+        Err(vk::Result::ERROR_DEVICE_LOST) => return vk::Result::ERROR_DEVICE_LOST,
+        Err(error) => {
+            log::warn!("{operation} during Vulkan swapchain cleanup: {error:?}; retrying")
+        }
+    }
+    match wait() {
+        Ok(()) => vk::Result::SUCCESS,
+        Err(vk::Result::ERROR_DEVICE_LOST) => vk::Result::ERROR_DEVICE_LOST,
+        Err(error) => {
+            log::error!("{operation} during Vulkan swapchain cleanup: {error:?}; aborting before destroying in-use resources");
+            std::process::abort()
+        }
+    }
+}
+
 impl Swapchain for NativeSwapchain {
     unsafe fn release_resources(&mut self, device: &crate::vulkan::Device) {
         profiling::scope!("Swapchain::release_resources");
-        {
+        let idle = {
             profiling::scope!("vkDeviceWaitIdle");
-            // We need to also wait until all presentation work is done. Because there is no way to portably wait until
-            // the presentation work is done, we are forced to wait until the device is idle.
-            let _ = unsafe {
-                device
-                    .shared
-                    .raw
-                    .device_wait_idle()
-                    .map_err(map_host_device_oom_and_lost_err)
-            };
+            // Queue idle covers queued work. The Vulkan WSI acquire signal
+            // operation on a pending fence needs its own completion proof.
+            finish_swapchain_wait("vkDeviceWaitIdle", || unsafe {
+                device.shared.raw.device_wait_idle()
+            })
         };
 
-        if let Some(fence) = self.fence {
-            // A failed acquire may have left the image in flight; the fence
-            // cannot be destroyed while the presentation engine may still
-            // signal it.
-            if self.pending_acquire.take().is_some() {
-                let _ = unsafe { device.shared.raw.wait_for_fences(&[fence], true, u64::MAX) };
+        if let Some(fence) = self.fence.take() {
+            if let Some(pending) = self.pending_acquire {
+                let result = if idle == vk::Result::ERROR_DEVICE_LOST || pending.fence_ready {
+                    idle
+                } else {
+                    finish_swapchain_wait("vkWaitForFences", || unsafe {
+                        device.shared.raw.wait_for_fences(&[fence], true, u64::MAX)
+                    })
+                };
+                if self.diagnostics.trace {
+                    log::info!("mundus_vk_acquire_cleanup pending=true vk_result={result:?}");
+                }
+                self.pending_acquire = None;
             }
             unsafe { device.shared.raw.destroy_fence(fence, None) }
         }
@@ -476,11 +506,11 @@ impl Swapchain for NativeSwapchain {
         let mut trace_acquire_ns = 0u128;
         let mut trace_fence_ns = 0u128;
         macro_rules! trace_acquire {
-            ($stage:expr, $index:expr, $suboptimal:expr) => {
+            ($stage:expr, $index:expr, $suboptimal:expr, $result:expr) => {
                 if trace {
                     log::info!(
                         "mundus_vk_acquire stage={} prev_ns={} acquire_ns={} fence_ns={} \
-                         total_ns={} index={} suboptimal={}",
+                         total_ns={} index={} suboptimal={} vk_result={:?}",
                         $stage,
                         trace_prev_ns,
                         trace_acquire_ns,
@@ -488,6 +518,7 @@ impl Swapchain for NativeSwapchain {
                         trace_begin.map_or(0, |begin| begin.elapsed().as_nanos()),
                         $index,
                         $suboptimal,
+                        $result,
                     );
                 }
             };
@@ -546,90 +577,102 @@ impl Swapchain for NativeSwapchain {
             trace_prev_ns = start.elapsed().as_nanos();
         }
         if !completed {
-            trace_acquire!("previous_submission_timeout", "-", "-");
+            trace_acquire!("previous_submission_timeout", "-", "-", vk::Result::TIMEOUT);
             return Err(crate::SurfaceError::Timeout);
         }
 
         let acquire_fence = self.fence.unwrap_or_else(vk::Fence::null);
 
-        // An earlier call acquired an image and then timed out waiting for the
-        // presentation engine to release its fence. Wait for that image again
-        // instead of acquiring another one: its acquire semaphore is still
-        // signaled, and passing a signaled semaphore to
-        // `vkAcquireNextImageKHR` violates VUID-vkAcquireNextImageKHR-semaphore-01286.
+        // A pending image keeps its acquire semaphore and fence. A second
+        // vkAcquireNextImageKHR requires the semaphore to be unsignaled and
+        // have no pending operations (VUIDs 01286 and 01779).
         let reused_pending = self.pending_acquire.is_some();
-        let acquire_start = trace.then(std::time::Instant::now);
-
-        // will block if no image is available
-        let (index, suboptimal) = match self.pending_acquire.take() {
-            Some(acquired) => acquired,
-            None => match unsafe {
-                profiling::scope!("vkAcquireNextImageKHR");
-                self.functor.acquire_next_image(
-                    self.raw,
-                    timeout_ns,
-                    acquire_semaphore_guard.acquire,
-                    acquire_fence,
-                )
-            } {
-                // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
-                // See the comment in `Queue::present`.
-                #[cfg(target_os = "android")]
-                Ok((index, _)) => (index, false),
-                #[cfg(not(target_os = "android"))]
-                Ok(pair) => pair,
-                Err(error) => {
-                    // An unsuccessful acquire leaves the semaphore and fence
-                    // unchanged, so a later call can reuse them.
-                    trace_acquire!("acquire_error", "-", "-");
-                    return match error {
-                        vk::Result::TIMEOUT => Err(crate::SurfaceError::Timeout),
-                        vk::Result::NOT_READY | vk::Result::ERROR_OUT_OF_DATE_KHR => {
-                            Err(crate::SurfaceError::Outdated)
-                        }
-                        vk::Result::ERROR_SURFACE_LOST_KHR => Err(crate::SurfaceError::Lost),
-                        // We don't use VK_EXT_full_screen_exclusive
-                        // VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
-                        other => Err(map_host_device_oom_and_lost_err(other).into()),
-                    };
+        let (index, suboptimal, fence_ready) = match self.pending_acquire {
+            Some(acquired) => (acquired.index, acquired.suboptimal, acquired.fence_ready),
+            None => {
+                let acquire_start = trace.then(std::time::Instant::now);
+                let result = unsafe {
+                    profiling::scope!("vkAcquireNextImageKHR");
+                    self.functor.acquire_next_image(
+                        self.raw,
+                        timeout_ns,
+                        acquire_semaphore_guard.acquire,
+                        acquire_fence,
+                    )
+                };
+                if let Some(start) = acquire_start {
+                    trace_acquire_ns = start.elapsed().as_nanos();
                 }
-            },
+                match result {
+                    // We treat VK_SUBOPTIMAL_KHR as VK_SUCCESS on Android.
+                    // See the comment in Queue::present.
+                    #[cfg(target_os = "android")]
+                    Ok((index, _)) => (index, false, false),
+                    #[cfg(not(target_os = "android"))]
+                    Ok((index, suboptimal)) => (index, suboptimal, false),
+                    Err(error) => {
+                        // An unsuccessful acquire leaves both sync objects
+                        // unchanged. The same slot can be reused.
+                        let stage = if error == vk::Result::TIMEOUT {
+                            "acquire_timeout"
+                        } else {
+                            "acquire_error"
+                        };
+                        trace_acquire!(stage, "-", "-", error);
+                        return Err(match error {
+                            vk::Result::TIMEOUT => crate::SurfaceError::Timeout,
+                            vk::Result::NOT_READY | vk::Result::ERROR_OUT_OF_DATE_KHR => {
+                                crate::SurfaceError::Outdated
+                            }
+                            vk::Result::ERROR_SURFACE_LOST_KHR => crate::SurfaceError::Lost,
+                            // We don't use VK_EXT_full_screen_exclusive.
+                            other => map_host_device_oom_and_lost_err(other).into(),
+                        });
+                    }
+                }
+            }
         };
-        if let Some(start) = acquire_start {
-            trace_acquire_ns = start.elapsed().as_nanos();
-        }
 
         if let Some(fence) = self.fence {
-            let fence_start = trace.then(std::time::Instant::now);
-            let waited = unsafe {
-                // The `wait_all` argument must be `true` to avoid crash on some Android devices. See https://github.com/gfx-rs/wgpu/pull/8769
-                self.device.raw.wait_for_fences(&[fence], true, timeout_ns)
-            };
-            if let Some(start) = fence_start {
-                trace_fence_ns = start.elapsed().as_nanos();
-            }
-            match waited {
-                Ok(()) => {}
-                // The image is acquired and its fence will be signaled once
-                // the presentation engine releases it. Keep the image pending
-                // and report a recoverable timeout; the next call waits on the
-                // same fence instead of losing the device.
-                Err(vk::Result::TIMEOUT) => {
-                    self.pending_acquire = Some((index, suboptimal));
-                    trace_acquire!("fence_timeout", index, suboptimal);
-                    return Err(crate::SurfaceError::Timeout);
+            if !fence_ready {
+                let fence_start = trace.then(std::time::Instant::now);
+                let waited = unsafe {
+                    // The `wait_all` argument must be `true` to avoid crash on some Android devices. See https://github.com/gfx-rs/wgpu/pull/8769
+                    self.device.raw.wait_for_fences(&[fence], true, timeout_ns)
+                };
+                if let Some(start) = fence_start {
+                    trace_fence_ns = start.elapsed().as_nanos();
                 }
-                Err(other) => {
-                    trace_acquire!("fence_error", index, suboptimal);
-                    return Err(map_host_device_oom_and_lost_err(other).into());
+                if let Err(error) = waited {
+                    // Vulkan already owns a signal operation on this slot. Even
+                    // on OOM, keep it attached to the swapchain for teardown.
+                    self.pending_acquire = Some(PendingAcquire {
+                        index,
+                        suboptimal,
+                        fence_ready: false,
+                    });
+                    if error == vk::Result::TIMEOUT {
+                        trace_acquire!("fence_timeout", index, suboptimal, error);
+                        return Err(crate::SurfaceError::Timeout);
+                    }
+                    trace_acquire!("fence_error", index, suboptimal, error);
+                    return Err(map_host_device_oom_and_lost_err(error).into());
                 }
             }
 
-            unsafe {
-                self.device
-                    .raw
-                    .reset_fences(&[fence])
-                    .map_err(map_host_device_oom_and_lost_err)?;
+            if let Err(error) = unsafe { self.device.raw.reset_fences(&[fence]) } {
+                // The wait already proved completion. Even if reset changed
+                // the fence state before failing, cleanup must not wait on it.
+                self.pending_acquire = Some(PendingAcquire {
+                    index,
+                    suboptimal,
+                    fence_ready: true,
+                });
+                trace_acquire!("fence_reset_error", index, suboptimal, error);
+                return Err(map_host_device_oom_and_lost_err(error).into());
+            }
+            if reused_pending {
+                self.pending_acquire = None;
             }
         }
 
@@ -638,9 +681,18 @@ impl Swapchain for NativeSwapchain {
         // we should try to re-acquire using the same semaphores.
         self.advance_acquire_semaphore();
         trace_acquire!(
-            if reused_pending { "ok_reused_pending" } else { "ok" },
+            if reused_pending {
+                "ok_reused_pending"
+            } else {
+                "ok"
+            },
             index,
-            suboptimal
+            suboptimal,
+            if suboptimal {
+                vk::Result::SUBOPTIMAL_KHR
+            } else {
+                vk::Result::SUCCESS
+            }
         );
 
         let present_semaphore_arc = self.get_present_semaphores(index);
