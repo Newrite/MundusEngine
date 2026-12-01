@@ -1,6 +1,6 @@
 //! An opt-in receipt for a camera's final draw to an acquired primary window image.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 use bevy_app::{App, Plugin};
 use bevy_ecs::{entity::EntityHashMap, prelude::*};
@@ -32,6 +32,7 @@ pub struct WindowPresentRequest {
     window: Entity,
     token: u64,
     gate_output: bool,
+    covered_frame: Option<Arc<AtomicBool>>,
     state: Arc<Mutex<RequestState>>,
 }
 
@@ -67,6 +68,7 @@ impl WindowPresentRequest {
             window,
             token,
             gate_output: false,
+            covered_frame: None,
             state: Arc::new(Mutex::new(RequestState::Pending)),
         }
     }
@@ -81,6 +83,21 @@ impl WindowPresentRequest {
     /// Whether final output requires approval while this request is pending.
     pub fn gates_output(&self) -> bool {
         self.gate_output
+    }
+
+    /// Pace covered render graphs by GPU completion while this request holds
+    /// the output of the only window. Opt in when the graph's offscreen views
+    /// can advance together with the held camera.
+    ///
+    /// Render preparation continues on every update. An approved output frame
+    /// can always render and present, even with a covered frame in flight.
+    pub fn pace_covered_frames(mut self) -> Self {
+        self.covered_frame = Some(Arc::default());
+        self.gate_output()
+    }
+
+    pub(crate) fn covered_frame(&self) -> Option<Arc<AtomicBool>> {
+        self.covered_frame.as_ref().filter(|_| self.pending()).cloned()
     }
 
     /// Cancel a request, including copies already extracted to the render world.

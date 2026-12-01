@@ -317,7 +317,7 @@ fn request_present(
     }
     if load.present.is_none() {
         let token = load.next_token;
-        let request = WindowPresentRequest::new(window, token).gate_output();
+        let request = WindowPresentRequest::new(window, token).pace_covered_frames();
         load.next_token += 1;
         commands.entity(camera).insert(request.clone());
         let title = std::mem::replace(&mut window_state.title, "Mundus · Loading world".into());

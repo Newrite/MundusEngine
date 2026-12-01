@@ -14,14 +14,16 @@ pub use render_device::*;
 pub(crate) use wgpu_wrapper::wgpu_wrapper;
 
 use crate::{
+    diagnostic::DiagnosticsRecorder,
     settings::{RenderResources, WgpuSettings, WgpuSettingsPriority},
     sync_world::MainEntity,
     view::{
         ExtractedWindow, ViewTarget, screenshot::SubmitScreenshotCommandsState,
-        window::WindowPresentDraws,
+        window::{WindowPresentDraws, WindowPresentRequest},
     },
 };
-use bevy_camera::NormalizedRenderTarget;
+use bevy_camera::{CameraOutputMode, NormalizedRenderTarget};
+use bevy_diagnostic::FrameCount;
 use bevy_ecs::schedule::ScheduleLabel;
 use bevy_ecs::{prelude::*, system::SystemState};
 #[cfg(feature = "trace")]
@@ -30,6 +32,7 @@ use bevy_log::{debug, info, warn};
 use bevy_platform::time::Instant;
 use bevy_render::camera::ExtractedCamera;
 use bevy_window::{PrimaryWindow, RawHandleWrapperHolder};
+use core::sync::atomic::Ordering;
 use wgpu::{
     Adapter, AdapterInfo, Backends, DeviceType, ForceShaderModelToken, Instance,
     RequestAdapterOptions, Trace,
@@ -88,17 +91,57 @@ pub enum RenderGraphSystems {
 pub fn render_system(
     world: &mut World,
     present_state: &mut SystemState<(
-        Query<(&ViewTarget, &ExtractedCamera)>,
+        Query<(Entity, &ViewTarget, &ExtractedCamera)>,
         Query<(MainEntity, &mut ExtractedWindow, Has<PrimaryWindow>)>,
         Res<RenderQueue>,
         Option<ResMut<WindowPresentDraws>>,
+        Query<(Entity, &MainEntity, &ExtractedCamera, &WindowPresentRequest)>,
+        Option<Res<FrameCount>>,
     )>,
     screenshot_state: &mut SystemState<SubmitScreenshotCommandsState>,
 ) {
     #[cfg(feature = "trace")]
     let _span = info_span!("main_render_schedule").entered();
 
-    world.run_schedule(RenderGraph);
+    let covered_frame = present_state
+        .get_mut(world)
+        .ok()
+        .and_then(|(views, mut windows, _, draws, requests, frame)| {
+                let (entity, camera, camera_view, request) = requests.single().ok()?;
+                let work = request.covered_frame()?;
+                let (window, extracted, primary) = windows.single_mut().ok()?;
+                let target = |camera: &ExtractedCamera| {
+                    matches!(camera.target, Some(NormalizedRenderTarget::Window(w)) if w.entity() == window)
+                        && matches!(camera.output_mode, CameraOutputMode::Write { .. })
+                };
+                if !primary
+                    || extracted.needs_initial_present
+                    || !target(camera_view)
+                    || draws?.allows_output(window, camera.id(), frame?.0, request)
+                    || views.iter().any(|(other, _, view)| other != entity && target(view))
+                {
+                    return None;
+                }
+                Some(work)
+        })
+        .filter(|_| {
+            !crate::view::screenshot::has_prepared_screenshots(world)
+                && !crate::gpu_readback::has_requested_readbacks(world)
+                && !world.contains_resource::<DiagnosticsRecorder>()
+        });
+    if let Some(work) = &covered_frame
+        && work.load(Ordering::Acquire)
+    {
+        // Retire completed work before deciding whether another covered graph is needed.
+        // Resource preparation and pending writes continue even when the graph is deferred.
+        if world.resource::<RenderDevice>().poll(wgpu::PollType::Poll).is_err() {
+            work.store(false, Ordering::Release);
+        }
+    }
+    let render_graph = covered_frame.as_ref().is_none_or(|work| !work.load(Ordering::Acquire));
+    if render_graph {
+        world.run_schedule(RenderGraph);
+    }
 
     {
         let render_device = world.resource::<RenderDevice>();
@@ -120,15 +163,20 @@ pub fn render_system(
         // Flush writes from graph finish systems and service pending callbacks even
         // on frames where the graph or readback path recorded no command buffers.
         render_queue.submit(readback_commands);
+        if render_graph && let Some(work) = covered_frame {
+            work.store(true, Ordering::Release);
+            // Register against the submitted graph after the regular flush.
+            render_queue.on_submitted_work_done(move || work.store(false, Ordering::Release));
+        }
     }
 
     {
         #[cfg(feature = "trace")]
         let _span = info_span!("present_frames").entered();
 
-        if let Ok((views, mut windows, render_queue, mut draws)) = present_state.get_mut(world) {
+        if let Ok((views, mut windows, render_queue, mut draws, _, _)) = present_state.get_mut(world) {
             for (window_entity, mut window, primary) in &mut windows {
-                let view_needs_present = views.iter().any(|(view_target, camera)| {
+                let view_needs_present = views.iter().any(|(_, view_target, camera)| {
                     matches!(
                         camera.target,
                         Some(NormalizedRenderTarget::Window(w)) if w.entity() == window_entity

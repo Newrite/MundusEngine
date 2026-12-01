@@ -34,8 +34,12 @@ mesh slabs. The Render fork separates external model owners from stock
 preprocessing rows while retaining their exact queued witnesses. The Core
 Pipeline fork runs culling on the same encoder before the early deferred attachments are drawn.
 Startup can withhold a camera's final upscaling output while its intermediate
-passes prepare. A render-local approval identifies the exact camera, request and
-frame. The Render fork acknowledges that frame only when its final output
+passes prepare. A single-window startup can opt in to keeping one covered
+render graph in flight. GPU completion opens the next covered graph while
+resource preparation and upload flushing continue every update. The first
+approved graph and independent presentation or readback work can run immediately.
+A render-local approval identifies the exact camera, request and frame.
+The Render fork acknowledges that frame only when its final output
 draw reached the acquired primary swapchain view and that image was handed to
 the presentation queue. Native display timing belongs to the platform.
 Main-color representation changes resolve the selected mesh allocation,
