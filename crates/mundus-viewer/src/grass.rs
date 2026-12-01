@@ -350,7 +350,14 @@ pub(crate) fn far_cover(patches: &GrassPatchIndex, xz: [f32; 2], material: u16) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::ecs::system::SystemState;
+    use bevy::{
+        app::TaskPoolPlugin,
+        asset::{AssetApp, AssetEvent, AssetPlugin},
+        ecs::system::SystemState,
+        render::storage::ShaderBuffer,
+        shader::Shader,
+    };
+    use bevy_grass::{GrassWind, GrassWindFrame};
     use mundus_world::{Terrain, TerrainLod, TerrainSample};
 
     fn patch() -> GrassPatch {
@@ -365,6 +372,40 @@ mod tests {
             color: [0.2, 0.55, 0.1],
             terrain_materials: vec![7],
         }
+    }
+
+    #[test]
+    fn terrain_wind_does_not_republish_the_shader_buffer_asset() {
+        let mut app = App::new();
+        app.add_plugins((TaskPoolPlugin::default(), AssetPlugin::default()))
+            .init_asset::<Shader>()
+            .init_asset::<ShaderBuffer>()
+            .init_resource::<GrassSettings>()
+            .init_resource::<GrassWindFrame>()
+            .add_plugins(bevy_wilderness::streamed::StreamedTerrainPlugin);
+        app.update();
+        let buffers = app.world().resource::<Assets<ShaderBuffer>>();
+        assert_eq!(buffers.len(), 1);
+        let buffer = buffers.ids().next().unwrap();
+        let mut events = app
+            .world()
+            .resource::<Messages<AssetEvent<ShaderBuffer>>>()
+            .get_cursor_current();
+
+        app.world_mut()
+            .insert_resource(GrassWindFrame::from(GrassWind::STORM));
+        app.world_mut().resource_mut::<GrassSettings>().radius += 10.0;
+        app.update();
+
+        let buffers = app.world().resource::<Assets<ShaderBuffer>>();
+        assert_eq!(buffers.len(), 1);
+        assert!(buffers.get(buffer).is_some());
+        assert_eq!(
+            events
+                .read(app.world().resource::<Messages<AssetEvent<ShaderBuffer>>>())
+                .count(),
+            0
+        );
     }
 
     #[test]

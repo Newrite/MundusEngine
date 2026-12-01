@@ -30,10 +30,19 @@ use std::{
 #[cfg(feature = "grass")]
 use bevy::{
     asset::uuid_handle,
-    render::{render_resource::encase::StorageBuffer, storage::ShaderBuffer},
+    render::{
+        Render, RenderApp, RenderSystems,
+        extract_resource::{ExtractResource, ExtractResourcePlugin},
+        render_asset::RenderAssets,
+        render_resource::{BufferId, ShaderType, encase::StorageBuffer},
+        renderer::RenderQueue,
+        storage::{GpuShaderBuffer, ShaderBuffer},
+    },
 };
 #[cfg(feature = "grass")]
-use bevy_grass::{FarGrass, GrassSettings, GrassStyle, GrassWindFrame, GrassWindSystems};
+use bevy_grass::{
+    FarGrass, FarGrassUniform, GrassSettings, GrassStyle, GrassWindFrame, GrassWindSystems,
+};
 
 #[cfg(feature = "grass")]
 const FAR_GRASS_BUFFER: Handle<ShaderBuffer> = uuid_handle!("b1dbacb9-29c8-4687-8639-4fc556a8599b");
@@ -59,7 +68,18 @@ impl Plugin for StreamedTerrainPlugin {
         app.init_resource::<PatchMeshes>()
             .add_plugins(MaterialPlugin::<SurfaceMaterial>::default());
         #[cfg(feature = "grass")]
-        app.add_systems(Update, sync_far_grass.after(GrassWindSystems::Sample));
+        {
+            app.add_systems(Startup, init_far_grass)
+                .add_systems(Update, sample_far_grass.after(GrassWindSystems::Sample));
+            if app.get_sub_app(RenderApp).is_some() {
+                app.add_plugins(ExtractResourcePlugin::<FarGrassFrame>::default())
+                    .sub_app_mut(RenderApp)
+                    .add_systems(
+                        Render,
+                        upload_far_grass.in_set(RenderSystems::PrepareResources),
+                    );
+            }
+        }
     }
 }
 
@@ -80,31 +100,66 @@ pub struct StreamedSurface {
     gusts: Handle<Image>,
 }
 
-/// Update the contents of one fixed-size buffer shared by every streamed patch.
-/// Bevy reuses its GPU binding whenever the buffer size and usage stay constant.
 #[cfg(feature = "grass")]
-fn sync_far_grass(
+#[derive(Resource, ExtractResource, Clone, Copy, PartialEq)]
+#[extract_app(RenderApp)]
+struct FarGrassFrame(FarGrassUniform);
+
+#[cfg(feature = "grass")]
+fn init_far_grass(
+    mut commands: Commands,
     wind: Res<GrassWindFrame>,
     settings: Res<GrassSettings>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
 ) {
-    if !wind.is_changed() && !settings.is_changed() {
+    let mut buffer = ShaderBuffer::with_size(
+        FarGrassUniform::min_size().get(),
+        RenderAssetUsages::default(),
+    );
+    buffer.label = "streamed terrain far grass".into();
+    buffers
+        .insert(&FAR_GRASS_BUFFER, buffer)
+        .expect("fixed far grass buffer asset");
+    let uniform = FarGrass::new(&GrassStyle::MEADOW).uniform(&wind, &settings);
+    commands.insert_resource(FarGrassFrame(uniform));
+}
+
+#[cfg(feature = "grass")]
+fn sample_far_grass(
+    wind: Res<GrassWindFrame>,
+    settings: Res<GrassSettings>,
+    mut frame: ResMut<FarGrassFrame>,
+) {
+    if wind.is_changed() || settings.is_changed() {
+        let uniform = FarGrass::new(&GrassStyle::MEADOW).uniform(&wind, &settings);
+        frame.set_if_neq(FarGrassFrame(uniform));
+    }
+}
+
+/// Wind and fade are frame data. Keep the terrain's shader buffer asset and
+/// binding stable while the current bytes advance on the render queue.
+#[cfg(feature = "grass")]
+fn upload_far_grass(
+    frame: Option<Res<FarGrassFrame>>,
+    buffers: Res<RenderAssets<GpuShaderBuffer>>,
+    queue: Res<RenderQueue>,
+    mut previous: Local<Option<(BufferId, FarGrassFrame)>>,
+    mut bytes: Local<Vec<u8>>,
+) {
+    let Some((frame, gpu)) = frame.zip(buffers.get(FAR_GRASS_BUFFER.id())) else {
+        return;
+    };
+    let current = (gpu.buffer.id(), *frame);
+    if *previous == Some(current) {
         return;
     }
-    let uniform = FarGrass::new(&GrassStyle::MEADOW).uniform(&wind, &settings);
-    let mut data = StorageBuffer::new(Vec::<u8>::new());
-    data.write(&uniform)
-        .expect("far grass is a fixed-size storage uniform");
-    let bytes = data.into_inner();
-    if let Some(mut buffer) = buffers.get_mut(&FAR_GRASS_BUFFER) {
-        buffer.clear();
-        buffer.extend_from_slice(&bytes);
-    } else {
-        let _ = buffers.insert(
-            &FAR_GRASS_BUFFER,
-            ShaderBuffer::new(bytes, RenderAssetUsages::default()),
-        );
-    }
+    let mut storage = StorageBuffer::new(std::mem::take(&mut *bytes));
+    storage
+        .write(&frame.0)
+        .expect("fixed far grass payload fits the storage buffer");
+    *bytes = storage.into_inner();
+    queue.write_buffer(&gpu.buffer, 0, &bytes);
+    *previous = Some(current);
 }
 
 fn shader() -> ShaderRef {
