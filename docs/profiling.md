@@ -67,6 +67,10 @@ Inspect the game thread, render thread, workers, and the synchronization between
 
 Add targeted instrumentation only when existing spans and observations cannot distinguish plausible causes. Avoid per-object logging, excessive tracing, captures or readbacks in performance-sensitive loops. If profiling changes the workload materially, use the trace for diagnosis and confirm the benefit in the ordinary release.
 
+## Packed-file I/O on Windows
+
+Use the startup QPC anchor and stage receipts to bracket private pack validation. On a host with kernel profiling rights, collect FileIO and DiskIO together to relate file opens and logical reads to device traffic. Process I/O byte counts and VFS payload bytes include cached reads. Without kernel tracing, record cumulative read bytes for the physical disk holding the packs and sample background traffic before and after the run. The disk delta includes other processes. Classify runs by observed traffic and record preparation and cache state. For warmed range comparisons, use the existing VFS probes. [VFS probes](../crates/mundus-vfs/examples/README.md)
+
 ## Native frame and GPU timing
 
 Use a copy of the selected viewer configuration with `profiling.gpu_frame_timing` enabled for the terrain-flight workload in [benchmarks.md](benchmarks.md). Inspect the native timeline and pass receipts to separate game CPU, render CPU, GPU graph execution and presentation. For example, validate the generated sidecars:

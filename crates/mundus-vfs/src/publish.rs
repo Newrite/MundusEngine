@@ -4,10 +4,11 @@ use crate::{
     check_node, invalid, validate_key,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, BufWriter, Read, Write},
     path::{Component, Path, PathBuf},
+    sync::{Mutex, OnceLock},
     thread,
     time::Duration,
 };
@@ -645,13 +646,15 @@ pub struct PrivatePackScrub {
 /// Validate each referenced private shard once before trusting retained
 /// products. Atomically forget damaged shards' entries and leave their files
 /// for existing snapshots. The normal producer can rebuild those products.
+/// The request predicate must be cheap and remain false after withdrawal. It
+/// can be called concurrently during the scan.
 pub fn scrub_private_pack_if_current(
     authored: &Vfs,
     output: &Path,
-    current: impl Fn() -> bool,
+    current: impl Fn() -> bool + Sync,
 ) -> io::Result<PrivatePackScrub> {
-    let current = Current::Request(&current);
-    current.check()?;
+    let request = Current::Request(&current);
+    request.check()?;
     let output = destination(output)?;
     if authored
         .mounts
@@ -660,13 +663,12 @@ pub fn scrub_private_pack_if_current(
     {
         return Err(argument("private pack repair overlaps a source mount"));
     }
-    let mut stats = PrivatePackScrub::default();
     if !output.join(catalog::ACTIVE).try_exists()? {
-        return Ok(stats);
+        return Ok(PrivatePackScrub::default());
     }
-    let (output, _lock, previous) = open_for_publish(authored, &output, current)?;
+    let (output, _lock, previous) = open_for_publish(authored, &output, request)?;
     let Some((mut entries, _)) = previous else {
-        return Ok(stats);
+        return Ok(PrivatePackScrub::default());
     };
     let mut shards = BTreeMap::<_, u64>::new();
     for entry in entries.values() {
@@ -674,33 +676,100 @@ pub fn scrub_private_pack_if_current(
         let extent = shards.entry(entry.shard).or_default();
         *extent = (*extent).max(end);
     }
-    let mut damaged = std::collections::BTreeSet::new();
-    let mut buffer = vec![0; BLOCK];
-    for (digest, extent) in shards {
-        current.check()?;
-        stats.checked_shards += 1;
-        let path = output.join(catalog::shard_name(digest));
-        match checked_shard(&path, digest, extent, &mut buffer, &mut stats, current) {
-            Ok(true) => {}
-            Ok(false) => {
-                damaged.insert(digest);
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                damaged.insert(digest);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    stats.damaged_shards = damaged.len();
+    let (mut stats, damaged) = scan_private_shards(&output, shards, &current)?;
+    request.check()?;
     if !damaged.is_empty() {
         let original = entries.len();
         entries.retain(|_, entry| !damaged.contains(&entry.shard));
         stats.invalidated_entries = original - entries.len();
         let candidate = NamedTempFile::new_in(&output)?;
         catalog::write(&entries, candidate.as_file())?;
-        replace_catalog(&output, candidate, current)?;
+        replace_catalog(&output, candidate, request)?;
     }
     Ok(stats)
+}
+
+fn scan_private_shards(
+    output: &Path,
+    shards: BTreeMap<Digest, u64>,
+    current: &(impl Fn() -> bool + Sync),
+) -> io::Result<(PrivatePackScrub, BTreeSet<Digest>)> {
+    // Independent opens overlap Windows file-open stalls. Small stores stay on
+    // the caller and each additional worker uses one handle and one block buffer.
+    let parallelism = if cfg!(windows) {
+        thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8)
+    } else {
+        1
+    };
+    let worker_count = parallelism.min(shards.len().div_ceil(64)).max(1);
+    let pending = Mutex::new(shards.into_iter());
+    let failure = OnceLock::new();
+    let active = || failure.get().is_none() && current();
+    let scan = || {
+        let current = Current::Request(&active);
+        let mut stats = PrivatePackScrub::default();
+        let mut damaged = Vec::new();
+        let mut buffer = vec![0; BLOCK];
+        loop {
+            if let Err(error) = current.check() {
+                let _ = failure.set(error);
+                break;
+            }
+            let shard = pending.lock().expect("shard iterator lock").next();
+            let Some((digest, extent)) = shard else {
+                break;
+            };
+            stats.checked_shards += 1;
+            let path = output.join(catalog::shard_name(digest));
+            match checked_shard(&path, digest, extent, &mut buffer, &mut stats, current) {
+                Ok(true) => {}
+                Ok(false) => damaged.push(digest),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => damaged.push(digest),
+                Err(error) => {
+                    // Store the actual error before peers see the scan stop.
+                    let _ = failure.set(error);
+                    break;
+                }
+            }
+        }
+        (stats, damaged)
+    };
+    let scans = thread::scope(|scope| {
+        let mut workers = Vec::with_capacity(worker_count - 1);
+        for _ in 1..worker_count {
+            let Ok(worker) = thread::Builder::new()
+                .name("pack scrub".into())
+                .spawn_scoped(scope, &scan)
+            else {
+                // The caller and any already started workers can finish the scan.
+                break;
+            };
+            workers.push(worker);
+        }
+        std::iter::once(scan())
+            .chain(
+                workers
+                    .into_iter()
+                    .map(|worker| worker.join().expect("shard scan worker")),
+            )
+            .collect::<Vec<_>>()
+    });
+    if let Some(error) = failure.into_inner() {
+        return Err(error);
+    }
+    let mut stats = PrivatePackScrub::default();
+    let mut damaged = BTreeSet::new();
+    for (scan, rejected) in scans {
+        stats.checked_shards += scan.checked_shards;
+        stats.payload_bytes_read = stats
+            .payload_bytes_read
+            .saturating_add(scan.payload_bytes_read);
+        damaged.extend(rejected);
+    }
+    stats.damaged_shards = damaged.len();
+    Ok((stats, damaged))
 }
 
 fn checked_shard(
@@ -902,6 +971,81 @@ mod tests {
         assert!(!output.path().join(catalog::ACTIVE).exists());
         drop(first);
         lock_private_pack_reconciliation_if_current(output.path(), || true).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn withdrawn_parallel_scrub_preserves_catalog() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        if thread::available_parallelism()?.get() < 2 {
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        let output = root.path().join("output");
+        fs::create_dir(&source)?;
+        fs::create_dir(&output)?;
+        let mut entries = Catalog::new();
+        for i in 0..128u64 {
+            let bytes = i.to_le_bytes();
+            let digest = *blake3::hash(&bytes).as_bytes();
+            let path = output.join(catalog::shard_name(digest));
+            if i == 0 {
+                // A valid referenced extent with an appended byte fails the whole-shard check.
+                let mut file = File::create(path)?;
+                file.write_all(&bytes)?;
+                file.write_all(&[0])?;
+            } else {
+                fs::write(path, bytes)?;
+            }
+            entries.insert(
+                format!("asset/{i}"),
+                Entry {
+                    shard: digest,
+                    offset: 0,
+                    len: bytes.len() as u64,
+                    digest,
+                    blocks: Vec::new(),
+                },
+            );
+        }
+        let active = output.join(catalog::ACTIVE);
+        catalog::write(&entries, File::create(&active)?)?;
+        let original = fs::read(&active)?;
+        let authored = Vfs::new(vec![Mount::loose(&source)?]);
+        let caller = thread::current().id();
+        let withdrawn = AtomicBool::new(false);
+        let result = scrub_private_pack_if_current(&authored, &output, || {
+            if thread::current().id() != caller {
+                withdrawn.store(true, Ordering::Relaxed);
+            }
+            !withdrawn.load(Ordering::Relaxed)
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(fs::read(&active)?, original);
+
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(output.join(catalog::shard_name(entries["asset/1"].shard)))?;
+        let failure = scrub_private_pack_if_current(&authored, &output, || true).unwrap_err();
+        assert_eq!(failure.raw_os_error(), Some(32)); // ERROR_SHARING_VIOLATION
+        assert_eq!(fs::read(&active)?, original);
+        drop(held);
+
+        let finished = scrub_private_pack_if_current(&authored, &output, || true)?;
+        assert_eq!(finished.checked_shards, 128);
+        assert_eq!(finished.payload_bytes_read, 128 * 8 + 1);
+        assert_eq!(finished.damaged_shards, 1);
+        assert_eq!(finished.invalidated_entries, 1);
+        let current = Vfs::new(vec![Mount::packed(&output)?]);
+        assert_eq!(current.read("asset/1")?, 1u64.to_le_bytes());
+        assert_eq!(
+            current.read("asset/0").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        Ok(())
     }
 
     #[test]

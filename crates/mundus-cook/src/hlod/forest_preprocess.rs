@@ -350,7 +350,7 @@ impl<'a> ForestPreprocess<'a> {
         tiers: &'a ForestTierPolicy,
         output: &'a Path,
         options: ForestPreprocessOptions,
-        current: &impl Fn() -> bool,
+        current: &(impl Fn() -> bool + Sync),
     ) -> Result<Self, WorldError> {
         let started = Instant::now();
         let (assets, world) = pages.source();
