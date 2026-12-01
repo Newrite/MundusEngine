@@ -166,7 +166,7 @@ Texture initialization registration remembers when all subresources of a texture
 
 ## wgpu-hal 30.0.2
 
-The fork starts from the [registry release](https://crates.io/crates/wgpu-hal/30.0.2) (archive SHA-256 `a57452fe453658e141aafdb09de1028afa498805fab518238ddf372a518813ff`) and carries the upstream [MIT](wgpu-hal/LICENSE.MIT) and [Apache 2.0](wgpu-hal/LICENSE.APACHE) licenses. One file differs from the release: `src/vulkan/swapchain/native.rs`.
+The fork starts from the [registry release](https://crates.io/crates/wgpu-hal/30.0.2) (archive SHA-256 `a57452fe453658e141aafdb09de1028afa498805fab518238ddf372a518813ff`) and carries the upstream [MIT](wgpu-hal/LICENSE.MIT) and [Apache 2.0](wgpu-hal/LICENSE.APACHE) licenses. The source change is confined to `src/vulkan/swapchain/native.rs`. The workspace root lockfile pins the dependency graph, so the fork omits the archive's standalone `Cargo.lock`.
 
 On Windows the Vulkan swapchain waits on a fence after `vkAcquireNextImageKHR` to pace presentation through a DXGI-backed swapchain. The stock code maps a post-acquire `VK_TIMEOUT` to `DeviceError::Unexpected`, which wgpu-core treats as device loss.
 
@@ -174,7 +174,7 @@ The fork retains the image and its acquire slot across any post-acquire wait err
 
 Reconfigure and surface drop wait for the queue work and any unfinished acquire fence before destroying the synchronization objects. Vulkan treats a native `VK_ERROR_DEVICE_LOST` as completion for resource lifetime. Logical wgpu-core invalidation has no such effect. A cleanup operation that fails without establishing completion gets one retry. If completion remains unproven, teardown logs the failure and aborts before destroying the live handles. The HAL unconfigure API has no error return. [Upstream PR #11000](https://github.com/gfx-rs/wgpu/pull/11000) · [Vulkan WSI acquire waits](https://github.com/KhronosGroup/Vulkan-Docs/issues/1059) · [Vulkan device loss](https://docs.vulkan.org/spec/latest/chapters/devsandqueues.html#devsandqueues-lost-device)
 
-- `MUNDUS_VK_ACQUIRE_TRACE=1` logs the previous-submission wait, `vkAcquireNextImageKHR` and post-acquire fence durations separately in nanoseconds. It reports the Vulkan result and a distinct timeout stage. [Trace reducer](../tools/summarize_vulkan_acquire.py)
+- `MUNDUS_VK_ACQUIRE_TRACE=1` logs the previous-submission wait, `vkAcquireNextImageKHR` and post-acquire fence durations separately in nanoseconds. Each timeout stage has a distinct label. A non-timeout error from the previous-submission wait can return before the acquire trace row is emitted. [Trace reducer](../tools/summarize_vulkan_acquire.py)
 - `MUNDUS_VK_ACQUIRE_TIMEOUT_MS` overrides the caller's timeout for local diagnosis. Ordinary viewer runs use the wgpu-core deadline.
 
 ## Provenance and updates
