@@ -154,6 +154,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     let started = Instant::now();
     let Some(LaunchOptions {
         sources,
+        placement_lookups,
         user_dir,
         evidence,
         capture_spawn,
@@ -202,6 +203,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         launch::print_usage();
         return Ok(AppExit::Success);
     };
+    let lookup_only = !placement_lookups.is_empty();
     let flight_startup_turn = flight_profile == Some(route::FlightProfile::StartupTurn);
     let timeline = startup::Timeline::new(started, flight_startup_turn);
     if hlod_editor_base.is_some() && (user_dir.is_none() || hlod_cache.is_none()) {
@@ -429,7 +431,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 None,
             )
         } else {
-            startup::prepare(&timeline, |alive| -> Result<_, Box<dyn Error>> {
+            let prepare = |alive: &std::sync::atomic::AtomicBool| -> Result<_, Box<dyn Error>> {
                 use mundus_cook::hlod::{
                     forest_packets,
                     forest_preprocess::{ForestPreprocess, ForestPreprocessOptions},
@@ -499,6 +501,16 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                     Some(&timeline),
                     &current,
                 )?;
+                if lookup_only {
+                    return Ok((
+                        placements.world.clone(),
+                        Some(placements),
+                        None,
+                        None,
+                        None,
+                        None,
+                    ));
+                }
                 if hlod_cache.is_some() && placements.cut.is_none() {
                     return Err(
                         "--hlod-cache requires settings/packed-placements.json in the packed game"
@@ -653,8 +665,21 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                     forest_tiers,
                     prepared_forest_casters,
                 ))
-            })?
+            };
+            if lookup_only {
+                prepare(&std::sync::atomic::AtomicBool::new(true))?
+            } else {
+                startup::prepare(&timeline, prepare)?
+            }
         };
+    if lookup_only {
+        return stream::placement_lookup::probe(
+            placements.ok_or("placement lookup requires packed Game startup")?,
+            settings.memory,
+            settings.placement_page_read_bytes.get(),
+            &placement_lookups,
+        );
+    }
     timeline.enter(startup::Stage::WorldInitialization);
     let vfs = placements
         .as_ref()
@@ -1009,7 +1034,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     }
     render::scene_probe::install(&mut app, &vfs)?;
     if let Some(placements) = placements {
-        placements.install(&mut app)?;
+        placements.install(&mut app, &index)?;
     }
     if let Some((policy, report)) = forest {
         forest_startup::install(&mut app, &vfs, policy, report)?;

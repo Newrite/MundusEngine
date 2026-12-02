@@ -34,7 +34,8 @@ pub use local_lights::{AuthoredPointLight, AuthoredSpotLight, LOCAL_LIGHTS_PREFI
 pub use lod_categories::{LodCategories, LodCategory};
 pub use mesh::{MeshAsset, MeshGeometry, MeshLod, MeshVertex};
 pub use placement_pages::{
-    PackedPlacementSource, PackedPlacementStartup, PlacementPage, PlacementPageId,
+    PackedPlacementSource, PackedPlacementStartup, PlacementLookup, PlacementLookupOutcome,
+    PlacementLookupRequest, PlacementLookupResult, PlacementPage, PlacementPageId,
     PlacementPagePublisher, PlacementPages, PlacementPublishBudget, PlacementResolveBudget,
     PlacementResolveReads, PlacementStartupBudget, ResolvedPlacements,
 };
@@ -178,13 +179,16 @@ fn valid_color(color: [f32; 3]) -> bool {
 }
 
 fn validate_id(id: &str) -> Result<(), WorldError> {
-    let mut bytes = id.bytes();
-    if bytes.next().is_some_and(is_lower_alphanumeric)
-        && bytes.all(|byte| is_lower_alphanumeric(byte) || matches!(byte, b'-' | b'_'))
-    {
+    if is_valid_id(id) {
         return Ok(());
     }
     Err(invalid(format!("invalid record ID {id:?}")))
+}
+
+fn is_valid_id(id: &str) -> bool {
+    let mut bytes = id.bytes();
+    bytes.next().is_some_and(is_lower_alphanumeric)
+        && bytes.all(|byte| is_lower_alphanumeric(byte) || matches!(byte, b'-' | b'_'))
 }
 
 fn is_lower_alphanumeric(byte: u8) -> bool {

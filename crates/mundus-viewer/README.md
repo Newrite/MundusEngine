@@ -14,3 +14,10 @@ for mode-specific flags.
 provide Tracy instrumentation (`tracy`), the allocator comparison
 (`allocator-mimalloc`), and NVIDIA DLAA (`dlaa`). `rtgi-reference` also
 builds Solari support for the native reference example. It implies `dlaa`.
+
+For a headless check of the Game placement lookup, pass
+`--pack PACK --lookup-placement SPACE/ID`. Repeat the lookup flag to query
+several IDs in the same snapshot. The command prints one JSON record per
+query without loading the room or initializing rendering. Rooms need the
+private authority prepared by Game startup. The
+[lookup contract](src/stream/README.md) describes the runtime ticket and budgets.

@@ -15,7 +15,8 @@ use crate::{
 mod local_publish;
 mod startup;
 pub use local_publish::persistent::{
-    PackedPlacementSource, PlacementResolveBudget, PlacementResolveReads, ResolvedPlacements,
+    PackedPlacementSource, PlacementLookup, PlacementLookupOutcome, PlacementLookupRequest,
+    PlacementLookupResult, PlacementResolveBudget, PlacementResolveReads, ResolvedPlacements,
 };
 pub use local_publish::{PlacementPagePublisher, PlacementPublishBudget};
 pub use startup::{PackedPlacementStartup, PlacementStartupBudget};
@@ -617,7 +618,7 @@ pub(crate) fn write_pages(
     geometry: &GeometryLookup,
     write: &mut impl FnMut(&str, &[u8]) -> io::Result<()>,
 ) -> Result<(), WorldError> {
-    write_located_pages(scene, world, space, geometry, write, |_, _| {})
+    write_located_pages(scene, world, space, geometry, write, |_, _| {}).map(drop)
 }
 
 fn write_located_pages(
@@ -627,7 +628,7 @@ fn write_located_pages(
     geometry: &GeometryLookup,
     write: &mut impl FnMut(&str, &[u8]) -> io::Result<()>,
     mut locate: impl FnMut(&Placement, PlacementPageId),
-) -> Result<(), WorldError> {
+) -> Result<PageIndex, WorldError> {
     let placements = std::mem::take(&mut scene.placements);
     let mut cells = BTreeMap::<_, Vec<_>>::new();
     for placement in &placements {
@@ -669,7 +670,8 @@ fn write_located_pages(
     };
     let key = index_key(&prefix);
     let bytes = encode(&index).map_err(|error| resource_validation(&key, error))?;
-    write(&key, &bytes).map_err(|error| resource_io(&key, error))
+    write(&key, &bytes).map_err(|error| resource_io(&key, error))?;
+    Ok(index)
 }
 
 fn encode_cell(

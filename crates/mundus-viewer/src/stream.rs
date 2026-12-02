@@ -85,6 +85,7 @@ pub(crate) use deferred::DeferredReadiness;
 mod draw_lod;
 mod lod_materials;
 mod motion_deadlines;
+pub(crate) mod placement_lookup;
 pub(crate) use lod_materials::lod_material_profile_ids;
 use lod_materials::{MaterialLodDraw, MaterialProfile};
 pub(crate) mod material_textures;
@@ -682,6 +683,7 @@ pub struct Stream {
     delay: Duration,
     /// Installed once before streaming when startup opts particular rooms into resolved placements.
     effective_placements: Option<BTreeMap<String, EffectivePlacementSource>>,
+    placement_lookup_session: Arc<placement_lookup::Session>,
     editor_forest_source: Option<forest_source::EditorForestSource>,
     inflight: Option<Load>,
     page_work: PageWork,
@@ -741,6 +743,7 @@ pub(crate) type StartupPlacementRooms = BTreeMap<String, BTreeSet<String>>;
 struct EffectivePlacementSource {
     pages: Arc<PlacementPages>,
     authority: [u8; 32],
+    lookup: Result<Option<Arc<mundus_world::PlacementLookup>>, Arc<mundus_world::WorldError>>,
     legacy_index_matches: bool,
 }
 
@@ -809,7 +812,8 @@ impl StartupPlacementCut {
         current: impl Fn() -> bool,
     ) -> Result<Self, String> {
         let source = mundus_world::PackedPlacementSource::load(&vfs, max_world_bytes)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            .with_lookup();
         let scope = select_rooms(source.world(), &vfs)?;
         let mut rooms = BTreeMap::new();
         let mut receipts = BTreeMap::new();
@@ -826,6 +830,13 @@ impl StartupPlacementCut {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
                 Err(error) => return Err(error.to_string()),
             };
+            let lookup = resolved
+                .open_lookup(
+                    budget
+                        .metadata_bytes
+                        .saturating_sub(resolved.reads.metadata_bytes),
+                )
+                .map_err(Arc::new);
             receipts.insert(
                 id.clone(),
                 StartupPlacementReceipt {
@@ -840,6 +851,7 @@ impl StartupPlacementCut {
                 EffectivePlacementSource {
                     pages: resolved.pages,
                     authority: resolved.authority,
+                    lookup,
                     legacy_index_matches,
                 },
             );
@@ -980,6 +992,7 @@ impl Stream {
             vfs,
             delay,
             effective_placements: None,
+            placement_lookup_session: Arc::default(),
             editor_forest_source: None,
             inflight: None,
             page_work: default(),

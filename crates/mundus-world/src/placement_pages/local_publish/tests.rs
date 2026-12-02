@@ -865,3 +865,5 @@ fn persistent_pages_private_repair_uses_catalog_checked_marker_absence() {
     );
     assert_eq!(restored.read(unrelated).unwrap(), vec![2]);
 }
+
+mod lookup;

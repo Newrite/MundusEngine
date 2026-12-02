@@ -11,7 +11,7 @@ fn cooked_viewer(template_id: &str) -> (tempfile::TempDir, App, String) {
 #[test]
 fn startup_placement_cut_publishes_exact_room_arc_and_winner() {
     use mundus_world::{
-        PlacementResolveBudget,
+        PlacementLookupOutcome, PlacementResolveBudget,
         placement_overrides::{self, PlacementOverride},
     };
     let (fixture, mut app, space) = cooked_viewer("basin-orb");
@@ -79,20 +79,71 @@ fn startup_placement_cut_publishes_exact_room_arc_and_winner() {
     );
     app.insert_resource(SceneIndex::new(Arc::clone(&world)))
         .insert_resource(stream);
+    crate::memory::install(&mut app, crate::memory::Settings::default());
+    let lookup = |app: &App, id: &str| {
+        let stream = app.world().resource::<Stream>();
+        let memory = app.world().resource::<crate::memory::Memory>();
+        let mut ticket = stream
+            .request_placement_lookup(memory, &world.id, &space, id, u64::MAX)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(result) = ticket.poll(stream) {
+                let reply = result.unwrap();
+                assert_eq!(reply.authority, authority);
+                break reply.result.outcome;
+            }
+            assert!(Instant::now() < deadline, "placement lookup did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let expected = PlacementLookupOutcome::Found(
+        canonical
+            .placements
+            .iter()
+            .find(|row| row.id == "near-orb")
+            .unwrap()
+            .clone(),
+    );
+    assert_eq!(lookup(&app, "near-orb"), expected);
+    assert_eq!(
+        lookup(&app, "near-west-orb"),
+        PlacementLookupOutcome::Removed
+    );
+    assert!(
+        app.world()
+            .resource::<Stream>()
+            .resident_names()
+            .next()
+            .is_none()
+    );
+    assert_eq!(app.world().resource::<Stream>().requested, 0);
+
     until(&mut app, |w| {
         w.resource::<Stream>()
             .placement_page_source(&space)
             .is_some()
     });
+    until(&mut app, |w| {
+        placement_ids(w).iter().any(|id| id == "near-orb")
+    });
+    assert_eq!(lookup(&app, "near-orb"), expected);
     let stream = app.world().resource::<Stream>();
-    assert!(Arc::ptr_eq(
-        stream.placement_page_source(&space).unwrap().1,
-        &pages
-    ));
+    let (generation, source) = stream.placement_page_source(&space).unwrap();
+    assert!(Arc::ptr_eq(source, &pages));
     assert_eq!(stream.mounted_placement_authority(&space), Some(authority));
     assert!(!stream.accepts_legacy_placement_index(&space, &pages));
-    let ordinary = Arc::new(PlacementPages::read(&vfs, world, "observatory").unwrap());
+    let ordinary = Arc::new(PlacementPages::read(&vfs, world.clone(), "observatory").unwrap());
     assert!(stream.accepts_legacy_placement_index("observatory", &ordinary));
+    app.world_mut().resource_mut::<Pilot>().space = "observatory".into();
+    until(&mut app, |w| w.get_entity(generation).is_err());
+    assert!(
+        app.world()
+            .resource::<Stream>()
+            .placement_page_source(&space)
+            .is_none()
+    );
+    assert_eq!(lookup(&app, "near-orb"), expected);
 }
 
 pub(super) fn cooked_viewer_material(

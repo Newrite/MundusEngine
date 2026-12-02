@@ -30,6 +30,7 @@ Use --flight-altitude METERS to set the route's baseline world height inside the
 Use --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget hold.
 Use --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.
 Use --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.
+Use --lookup-placement SPACE/ID with packed inputs to print one JSON result per occurrence before loading any room.
 All modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-read-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.
 CLI settings override individual fields in the JSON config.
 WASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal."#;
@@ -174,6 +175,7 @@ pub(super) fn prepare_editor_vegetation(
 #[derive(Default)]
 pub(super) struct LaunchOptions {
     pub(super) sources: Vec<Source>,
+    pub(super) placement_lookups: Vec<(String, String)>,
     pub(super) user_dir: Option<PathBuf>,
     pub(super) evidence: Option<PathBuf>,
     pub(super) capture_spawn: Option<PathBuf>,
@@ -315,6 +317,15 @@ pub(super) fn parse_args(
             "--ray-editor-route" => options.ray_editor_evidence = Some(PathBuf::from(value)),
             "--terrain-edit-route" => options.edit_evidence = Some(PathBuf::from(value)),
             "--terrain-flight-route" => options.flight_evidence = Some(PathBuf::from(value)),
+            "--lookup-placement" => {
+                let (space, id) = text()?
+                    .split_once('/')
+                    .filter(|(space, id)| !space.is_empty() && !id.is_empty() && !id.contains('/'))
+                    .ok_or("--lookup-placement requires SPACE/ID")?;
+                options
+                    .placement_lookups
+                    .push((space.to_owned(), id.to_owned()));
+            }
             "--export-shadow-atlas" => {
                 if options
                     .shadow_atlas_export
@@ -480,6 +491,20 @@ pub(super) fn parse_args(
     .into_iter()
     .filter(|route| route.is_some())
     .count();
+    if !options.placement_lookups.is_empty()
+        && (routes != 0
+            || options.capture_spawn.is_some()
+            || options.shadow_atlas_export.is_some()
+            || options.user_dir.is_some()
+            || options
+                .sources
+                .iter()
+                .any(|source| matches!(source, Source::Loose(_))))
+    {
+        return Err(
+            "--lookup-placement requires packed Game input and no other diagnostic mode".into(),
+        );
+    }
     if routes != 0 && options.capture_spawn.is_some() {
         return Err("--capture-spawn and scripted routes are mutually exclusive".into());
     }

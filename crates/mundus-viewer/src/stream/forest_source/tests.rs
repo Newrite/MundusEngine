@@ -97,6 +97,7 @@ impl Fixture {
                         EffectivePlacementSource {
                             pages: source.clone(),
                             authority: AUTHORITY,
+                            lookup: Ok(None),
                             legacy_index_matches: true,
                         },
                     )]),

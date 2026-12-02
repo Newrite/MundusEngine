@@ -3,6 +3,12 @@ use super::*;
 use crate::WORLD_INDEX_KEY;
 use crate::placement_overrides::{self, PlacementOverride};
 
+mod lookup;
+use lookup::LookupSource;
+pub use lookup::{
+    PlacementLookup, PlacementLookupOutcome, PlacementLookupRequest, PlacementLookupResult,
+};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Stamp {
@@ -75,6 +81,7 @@ pub struct PackedPlacementSource {
     world: Arc<WorldIndex>,
     stamp: Stamp,
     asset_inputs: std::sync::OnceLock<[u8; 32]>,
+    retain_lookup_source: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -146,6 +153,7 @@ pub struct ResolvedPlacements {
     pub authority: [u8; 32],
     pub reads: PlacementResolveReads,
     pub publication: Option<DeltaPublishStats>,
+    lookup_source: Option<Arc<LookupSource>>,
 }
 
 fn bucket(id: &str) -> u8 {
@@ -178,6 +186,15 @@ fn read_checked(
     expected: Stamp,
     remaining: &mut u64,
 ) -> Result<Vec<u8>, WorldError> {
+    Ok(read_checked_measured(vfs, key, expected, remaining)?.bytes)
+}
+
+fn read_checked_measured(
+    vfs: &Vfs,
+    key: &str,
+    expected: Stamp,
+    remaining: &mut u64,
+) -> Result<mundus_vfs::RangeRead, WorldError> {
     if stamp(vfs, key)? != expected {
         return Err(resource_validation(
             key,
@@ -185,10 +202,22 @@ fn read_checked(
         ));
     }
     admit(remaining, key, expected.len)?;
-    Ok(vfs
-        .read_range_exact_measured(key, 0..expected.len, expected.len)
-        .map_err(|e| resource_io(key, e))?
-        .bytes)
+    vfs.read_range_exact_measured(key, 0..expected.len, expected.len)
+        .map_err(|e| resource_io(key, e))
+}
+
+fn read_canonical_index(
+    pages: &PlacementPages,
+    expected: Stamp,
+    remaining: &mut u64,
+) -> Result<PageIndex, WorldError> {
+    let key = canonical_key(&pages.prefix, &index_key(&pages.prefix));
+    let bytes = read_checked(&pages.bodies, &key, expected, remaining)?;
+    let index: PageIndex = decode(&bytes).map_err(|error| resource_validation(&key, error))?;
+    index
+        .validate(&pages.world, pages.space(), &pages.geometry)
+        .map_err(|error| resource_validation(&key, error))?;
+    Ok(index)
 }
 
 impl PackedPlacementSource {
@@ -210,8 +239,16 @@ impl PackedPlacementSource {
             assets: assets.clone(),
             stamp: fp.into(),
             asset_inputs: Default::default(),
+            retain_lookup_source: false,
         })
     }
+
+    /// Keep the resolved snapshot's locator and override metadata for later lookup preparation.
+    pub fn with_lookup(mut self) -> Self {
+        self.retain_lookup_source = true;
+        self
+    }
+
     pub fn world(&self) -> &Arc<WorldIndex> {
         &self.world
     }
@@ -558,7 +595,9 @@ impl Resolution<'_> {
     fn finish(
         &mut self,
         pages: Arc<PlacementPages>,
-        state: Stamp,
+        marker: Stamp,
+        state: PersistentState,
+        canonical: Option<PageIndex>,
         publication: Option<DeltaPublishStats>,
     ) -> ResolvedPlacements {
         self.reads.metadata_bytes = self.budget.metadata_bytes - self.metadata;
@@ -569,12 +608,23 @@ impl Resolution<'_> {
                 .packed_input_digest(PREFIX)
                 .expect("packed source was checked")
         }));
-        authority.update(&state.digest);
+        authority.update(&marker.digest);
+        let lookup_source = (self.owner.retain_lookup_source && self.mounts.is_packed_snapshot())
+            .then(|| {
+                let distinct_mounts = !self.owner.assets.shares_packed_snapshot(self.mounts);
+                Arc::new(LookupSource::new(
+                    distinct_mounts.then(|| self.mounts.clone()),
+                    state,
+                    canonical,
+                    self.budget.max_placements,
+                ))
+            });
         ResolvedPlacements {
             pages,
             authority: *authority.finalize().as_bytes(),
             reads: std::mem::take(&mut self.reads),
             publication,
+            lookup_source,
         }
     }
 
@@ -665,12 +715,11 @@ impl Resolution<'_> {
         let mut base_index = None;
         let mut index = None;
         let mut environment = None;
-        let mut canonical_index = None;
         let has_cooked_bodies = self.has_cooked_bodies();
         let index_resource = index_key(&self.prefix);
         let environment_resource = environment_key(&self.prefix);
         let unmodified = effective_scene.is_none();
-        write_located_pages(
+        let canonical = write_located_pages(
             scene,
             world,
             self.space,
@@ -688,10 +737,6 @@ impl Resolution<'_> {
                     if unmodified {
                         index = base_index;
                     }
-                    if has_cooked_bodies {
-                        canonical_index =
-                            Some(decode::<PageIndex>(bytes).map_err(io::Error::other)?);
-                    }
                 }
                 let canonical = canonical_key(&self.prefix, key);
                 put(&canonical, bytes)?;
@@ -707,6 +752,8 @@ impl Resolution<'_> {
                     .insert(p.id.clone(), id);
             },
         )?;
+        let canonical = (has_cooked_bodies || (self.owner.retain_lookup_source && !unmodified))
+            .then_some(canonical);
         let mut stamps = BTreeMap::new();
         for (bucket, rows) in buckets {
             let key = bucket_key(&self.prefix, bucket);
@@ -743,7 +790,11 @@ impl Resolution<'_> {
             winners,
         };
         self.check_environment(environment, state.base_index)?;
-        self.check_cooked_candidates(state.base_index, environment, canonical_index.as_ref())?;
+        self.check_cooked_candidates(
+            state.base_index,
+            environment,
+            canonical.as_ref().filter(|_| has_cooked_bodies),
+        )?;
         let key = state_key(&self.prefix);
         let bytes = encode(&state)?;
         if (bytes.len() as u64)
@@ -809,12 +860,15 @@ impl Resolution<'_> {
         if stamp(&packed, &key)? != expected {
             return Err(resource_io(
                 &key,
-                io::Error::new(io::ErrorKind::WouldBlock, "placement seed superseded before handoff"),
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "placement seed superseded before handoff",
+                ),
             ));
         }
         let pages = self.pages(&packed, state.index).map_err(|e| e.error)?;
         self.reads.repaired = repair.is_some();
-        Ok(self.finish(pages, expected, Some(stats)))
+        Ok(self.finish(pages, expected, state, canonical, Some(stats)))
     }
 
     fn restore(
@@ -874,11 +928,11 @@ impl Resolution<'_> {
         let pages = self.pages(pack, state.index)?;
         let environment = pages.environment_fingerprint().map_err(private)?;
         self.check_environment(environment, state.base_index)?;
-        let canonical = if self.has_cooked_bodies() {
-            let key = canonical_key(&self.prefix, &index_key(&self.prefix));
-            let bytes =
-                read_checked(pack, &key, state.base_index, &mut self.metadata).map_err(private)?;
-            Some(decode::<PageIndex>(&bytes).map_err(private)?)
+        let mut canonical = if self.has_cooked_bodies() {
+            Some(
+                read_canonical_index(&pages, state.base_index, &mut self.metadata)
+                    .map_err(private)?,
+            )
         } else {
             None
         };
@@ -894,10 +948,14 @@ impl Resolution<'_> {
             if stamp(&current.packed(&self.directory)?, &key)? != saved {
                 return Err(resource_io(
                     &key,
-                    io::Error::new(io::ErrorKind::WouldBlock, "placement state superseded during validation"),
-                ).into());
+                    io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "placement state superseded during validation",
+                    ),
+                )
+                .into());
             }
-            return Ok(self.finish(pages, saved, None));
+            return Ok(self.finish(pages, saved, state, canonical, None));
         }
         // Only a new mod or a withdrawal needs the immutable base placement. Replacing
         // one active Put/Remove with another uses the old writer's verified effective cell.
@@ -906,7 +964,7 @@ impl Resolution<'_> {
             .filter(|id| !state.winners.contains_key(*id) || !self.inputs.contains_key(*id))
             .map(String::as_str)
             .collect();
-        let mut base_rows = self.base_rows(pack, &state, &need_base, &pages)?;
+        let mut base_rows = self.base_rows(pack, &state, &need_base, &pages, &mut canonical)?;
         let mut edits = PlacementChanges {
             world: state.world.clone(),
             space: state.space.clone(),
@@ -1029,7 +1087,7 @@ impl Resolution<'_> {
             },
         )?;
         let marker = store.marker.expect("current persistent state");
-        Ok(self.finish(store.pages, marker.into(), Some(stats)))
+        Ok(self.finish(store.pages, marker.into(), state, canonical, Some(stats)))
     }
 
     fn base_rows(
@@ -1038,6 +1096,7 @@ impl Resolution<'_> {
         state: &PersistentState,
         ids: &BTreeSet<&str>,
         pages: &PlacementPages,
+        canonical: &mut Option<PageIndex>,
     ) -> Result<BTreeMap<String, Placement>, AttemptError> {
         let mut groups = BTreeMap::<u8, Vec<&str>>::new();
         for &id in ids {
@@ -1072,13 +1131,13 @@ impl Resolution<'_> {
         if wanted.is_empty() {
             return Ok(result);
         }
-        let key = canonical_key(&self.prefix, &index_key(&self.prefix));
-        let bytes =
-            read_checked(pack, &key, state.base_index, &mut self.metadata).map_err(private)?;
-        let index: PageIndex = decode(&bytes).map_err(private)?;
-        index
-            .validate(&pages.world, self.space, &pages.geometry)
-            .map_err(private)?;
+        if canonical.is_none() {
+            *canonical = Some(
+                read_canonical_index(pages, state.base_index, &mut self.metadata)
+                    .map_err(private)?,
+            );
+        }
+        let index = canonical.as_ref().expect("checked canonical index");
         for (id, mut needed) in wanted {
             let slot = index
                 .pages

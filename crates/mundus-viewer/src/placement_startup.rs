@@ -1,6 +1,5 @@
 //! Placement authority for normal game startup, independent of render settings.
 use crate::{
-    SceneIndex,
     startup::{Stage, Timeline},
     stream::{StartupPlacementCut, StartupPlacementRooms, Stream},
 };
@@ -220,11 +219,10 @@ impl Startup {
             .is_some_and(|receipt| !matches!(receipt.state, ForestGeometryState::Unavailable(_)))
     }
 
-    pub(crate) fn install(self, app: &mut App) -> Result<(), String> {
+    pub(crate) fn install(self, app: &mut App, world: &Arc<WorldIndex>) -> Result<(), String> {
         let Some(mut cut) = self.cut else {
             return Ok(());
         };
-        let world = app.world().resource::<SceneIndex>().0.clone();
         let receipts = std::mem::take(&mut cut.receipts);
         let placements = receipts.values().map(|room| room.placements).sum::<u64>();
         let authorities: Vec<_> = receipts
@@ -233,7 +231,7 @@ impl Startup {
             .collect();
         app.world_mut()
             .resource_mut::<Stream>()
-            .install_effective_placements(&world, cut)?;
+            .install_effective_placements(world, cut)?;
         info!(world = %world.id, placements, ?authorities, page_cache = ?receipts, "packed placement startup sealed");
         if let Some(receipt) = self.forest_geometry {
             receipt.log();
@@ -777,14 +775,113 @@ mod tests {
         );
         let equivalent = pack("equivalent");
         let paths = [&*base, &*equivalent, &*policy];
-        let resolved =
-            Startup::prepare(mounts(&paths), &base, &paths, Some(&cache), None, None).unwrap();
-        let cut = resolved.cut.unwrap();
+        let prepare =
+            || Startup::prepare(mounts(&paths), &base, &paths, Some(&cache), None, None).unwrap();
+        let resolved = prepare();
+        let cut = resolved.cut.as_ref().unwrap();
         assert!(cut.receipts[room].legacy_index_matches);
         assert_eq!(
             cut.room(room).unwrap().0.placement_count(),
             original.placements.len() as u64
         );
+        verify_cold_placement_lookup(&original.placements[0], room, resolved, prepare);
+    }
+
+    fn verify_cold_placement_lookup(
+        expected: &mundus_world::Placement,
+        room: &str,
+        startup: Startup,
+        prepare: impl FnOnce() -> Startup,
+    ) {
+        use crate::{memory, stream::placement_lookup::PlacementLookupError};
+        use bevy::tasks::{IoTaskPool, TaskPool};
+        use std::{num::NonZeroU64, thread};
+
+        IoTaskPool::get_or_init(TaskPool::new);
+        let world = startup.world.clone();
+        let authority = startup.cut.as_ref().unwrap().room(room).unwrap().1;
+        let vfs = startup.vfs.clone();
+        let mut app = App::new();
+        memory::install(&mut app, memory::Settings::default());
+        let mut stream = Stream::new(vfs.clone(), Duration::ZERO);
+        stream.placement_page_jobs = 1;
+        app.insert_resource(stream);
+        startup.install(&mut app, &world).unwrap();
+        let memory = app.world().resource::<memory::Memory>();
+        let stream = app.world().resource::<Stream>();
+        let request = |stream: &Stream| {
+            stream.request_placement_lookup(memory, &world.id, room, &expected.id, u64::MAX)
+        };
+        let wait_until_finished =
+            |task: &crate::stream::placement_lookup::PlacementLookupTicket| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !task.is_finished() {
+                    assert!(Instant::now() < deadline, "placement read did not finish");
+                    thread::sleep(Duration::from_millis(1));
+                }
+            };
+        let mut old = request(stream).unwrap();
+        wait_until_finished(&old);
+        let (gpu, host) = memory.allocation_snapshots();
+        assert!(host.reserved > 0);
+        assert_eq!((gpu.reserved, gpu.mesh, gpu.texture), (0, 0, 0));
+        assert!(matches!(
+            request(stream),
+            Err(PlacementLookupError::JobsFull)
+        ));
+        let other = Stream::new(vfs, Duration::ZERO);
+        assert!(matches!(
+            request(&other),
+            Err(PlacementLookupError::IndexUnavailable)
+        ));
+
+        let replacement = prepare();
+        assert_eq!(
+            authority,
+            replacement.cut.as_ref().unwrap().room(room).unwrap().1
+        );
+        let world = replacement.world.clone();
+        let mut next = App::new();
+        next.insert_resource(Stream::new(replacement.vfs.clone(), Duration::ZERO));
+        replacement.install(&mut next, &world).unwrap();
+        let next_stream = next.world().resource::<Stream>();
+        assert!(matches!(
+            old.poll(next_stream),
+            Some(Err(PlacementLookupError::StaleSnapshot))
+        ));
+        assert_eq!(memory.allocation_snapshots().1.reserved, 0);
+
+        let entities_before = next.world().entities().len();
+        let mut current = request(next_stream).unwrap();
+        wait_until_finished(&current);
+        let reply = current.poll(next_stream).unwrap().unwrap();
+        assert_eq!(reply.authority, authority);
+        assert!(
+            matches!(reply.result.outcome, mundus_world::PlacementLookupOutcome::Found(row) if row == *expected)
+        );
+        assert_eq!(reply.result.resources_read, 2);
+        assert_eq!(next_stream.requested, 0);
+        assert_eq!(next_stream.resident_names().count(), 0);
+        assert_eq!(next.world().entities().len(), entities_before);
+
+        let mut limited = App::new();
+        memory::install(
+            &mut limited,
+            memory::Settings {
+                host_limit_bytes: Some(NonZeroU64::MIN),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            next_stream.request_placement_lookup(
+                limited.world().resource::<memory::Memory>(),
+                &world.id,
+                room,
+                &expected.id,
+                u64::MAX
+            ),
+            Err(PlacementLookupError::HostBudget { .. })
+        ));
     }
 
     #[test]
