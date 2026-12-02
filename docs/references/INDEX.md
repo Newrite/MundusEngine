@@ -18,6 +18,7 @@ These optional checkouts are under `examples/` in the primary checkout. The entr
 
 | Directory | Use | Origin | Root notices |
 | --- | --- | --- | --- |
+| `AetherRust` | Skyrim SE/LE particle and VFX authoring with typed node graphs and undo/redo. | [Source](https://github.com/Newrite/AetherRust) | `Cargo.toml` (GPL-3.0) |
 | `AnvilLOD` | Exterior LOD generation and asset-tool integration. | [Source](https://github.com/CageTV/AnvilLOD) | `LICENSE.txt` |
 | `benilla` | WoW client renderer, native Vulkan surface recovery, static world and palette ownership, and the move to Bevy 0.20. | [Source](https://github.com/samwhosung/benilla) | `LICENSE-MIT`, `LICENSE-APACHE` |
 | `benilla-wotlk` | Bevy Render and ECS patch set, Metal staging reuse, pipeline warmup and Windows archive I/O. | [Source](https://github.com/Onixaz/benilla-wotlk) | `LICENSE-MIT`, `LICENSE-APACHE` |
@@ -38,7 +39,6 @@ These optional checkouts are under `examples/` in the primary checkout. The entr
 | `PGPatcher` | Material and shader flag migration. | [Source](https://github.com/hakasapl/PGPatcher) | `LICENSE` |
 | `serde-hkx` | Havok data contracts and serde decoding. | [Source](https://github.com/SARDONYX-sard/serde-hkx) | `LICENSE-APACHE`, `LICENSE-MIT` |
 | `serde-hkx-enhanced` | Havok reader variants and compatibility tests. | [Source](https://github.com/SARDONYX-sard/serde-hkx-enhanced) | `LICENSE` |
-| `Skyrim VFX Editor Rust` | Local VFX authoring reference. | Local snapshot | — |
 | `Skyrim-Animation-Studio` | Animation authoring workflow. | [Source](https://github.com/CultCCC/Skyrim-Animation-Studio) | `LICENSE` |
 | `skyrim-community-shaders` | Bethesda material and lighting interpretation, terrain shadows, local-light shadow scheduling, reflections, grass lighting, and atmospheric and volumetric rendering techniques. | [Source](https://github.com/community-shaders/skyrim-community-shaders) | `COPYING.txt` |
 | `SR-Exterior-Cities-Patcher` | Separate exterior worldspaces and placement overrides. | [Source](https://github.com/TheOneAndOnlyJ3w3ls/SR-Exterior-Cities-Patcher) | `LICENSE.md`, `LICENSE.txt` |
