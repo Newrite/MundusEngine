@@ -1,6 +1,6 @@
 # Reference index
 
-The [materials library](../../materials/README.md) groups local publications, videos, transcripts and source snapshots by topic. The [supplied-file manifest](materials-manifest.json) records provenance, hashes and reading ranges for the original ten files. The optional `materials/` and `examples/` directories are ignored and may only be present in the primary checkout. Architecture and implementation contracts live with [project documentation](../architecture.md) and [source READMEs](../../crates/README.md).
+The [materials library](../../materials/README.md) groups local publications, videos, transcripts and source snapshots by topic. The [supplied-file manifest](materials-manifest.json) records provenance, hashes and reading ranges for the original ten files. Downloaded materials and reference checkouts under `examples/` may only be present in the primary checkout. The repository includes the five project-authored world streaming notes listed below. Architecture and implementation contracts live with [project documentation](../architecture.md) and [source READMEs](../../crates/README.md).
 
 For Windows packed I/O, the local comparison follows MPQ readers in the Benilla family, Mudcrab archive conversion, and storage paths in Godot, Flax and Stride. It covers independent file handles, read windows and the limits of applying those designs to private shard validation and runtime requests. [Packed I/O source comparison](../../materials/geometry-and-terrain/client-forks/windows-packed-io.md)
 
@@ -59,6 +59,7 @@ Use these starting points to locate the relevant implementation, then follow its
 
 ## Focused notes
 
+- The [world streaming synthesis](../../materials/geometry-and-terrain/client-forks/world-streaming-research/synthesis.md) draws on studies of the [WoW client family](../../materials/geometry-and-terrain/client-forks/world-streaming-research/wow-family/README.md), [persistent world state](../../materials/geometry-and-terrain/client-forks/world-streaming-research/world-state/README.md), [resource pipelines](../../materials/geometry-and-terrain/client-forks/world-streaming-research/resource-pipeline/README.md) and [Mundus at the research revision](../../materials/geometry-and-terrain/client-forks/world-streaming-research/mundus/README.md). See the [current lookup scope](../STATE.md) and [reproduction commands](../../crates/mundus-world/examples/README.md#stable-placement-id-lookup). The [Coastal acceptance report and raw measurements](../../artifacts/placement-id-lookup-b025abf5/README.md) are local to the primary checkout.
 - [Source-reading notes](RESEARCH.md) point to concrete terrain, streaming, and import behavior in external source.
 - [Client engine forks and renderer patches](../../materials/geometry-and-terrain/client-forks/README.md) traces the local WoW clients and Mudcrab to their published dependency bases, active paths and Mundus comparisons.
 - [Skill sources](SKILL-SOURCES.md) records skill provenance and licenses.
