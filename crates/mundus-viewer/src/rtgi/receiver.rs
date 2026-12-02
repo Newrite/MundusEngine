@@ -330,6 +330,7 @@ mod tests {
             id,
             submitted_render_frame: Some(10),
             raster_shadow_filter: None,
+            placement_tag: None,
             depth: Some(0.5),
             world: Some(Vec3::Z),
         };
@@ -346,6 +347,7 @@ mod tests {
             id: 3,
             submitted_render_frame: Some(11),
             raster_shadow_filter: None,
+            placement_tag: None,
             depth: Some(0.),
             world: None,
         });

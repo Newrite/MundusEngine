@@ -49,6 +49,8 @@ struct FragmentOutput {
     @location(2) deferred: vec4<u32>,
     @if(DEFERRED_PREPASS)
     @location(3) deferred_lighting_pass_id: u32,
+    @if(PLACEMENT_ID_PREPASS)
+    @location(4) placement_id: u32,
 }
 
 @vertex
@@ -93,6 +95,9 @@ fn vertex(
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var out: FragmentOutput;
+
+@if(PLACEMENT_ID_PREPASS)
+    out.placement_id = 0u;
 
 @if(NORMAL_PREPASS_OR_DEFERRED_PREPASS) {
     // Blades are two-sided: the back face's normal is flipped.

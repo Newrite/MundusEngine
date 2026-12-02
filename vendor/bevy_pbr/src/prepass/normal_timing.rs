@@ -85,15 +85,16 @@ pub fn install_normal_prepass_timing(render_app: &mut SubApp) {
 #[derive(Component)]
 struct Scratch {
     depth: CachedTexture,
-    color: [Option<CachedTexture>; 4],
+    color: [Option<CachedTexture>; 5],
 }
 
-fn color_sources(textures: &ViewPrepassTextures) -> [Option<&ColorAttachment>; 4] {
+fn color_sources(textures: &ViewPrepassTextures) -> [Option<&ColorAttachment>; 5] {
     [
         textures.normal.as_ref(),
         textures.motion_vectors.as_ref(),
         textures.deferred.as_ref(),
         textures.deferred_lighting_pass_id.as_ref(),
+        textures.placement_id.as_ref(),
     ]
 }
 
@@ -143,6 +144,7 @@ fn prepare_scratch(
             "normal witness motion",
             "normal witness gbuffer",
             "normal witness lighting id",
+            "normal witness placement id",
         ];
         commands.entity(entity).insert(Scratch {
             depth: scratch(depth, "normal witness depth"),
@@ -209,7 +211,7 @@ fn prepare_draws<P: ReplayItem>(
                 || on.multisample != off.multisample
                 || target(on, 0).is_none()
                 || target(off, 0).is_some()
-                || (1..4).any(|slot| target(on, slot) != target(off, slot))
+                || (1..5).any(|slot| target(on, slot) != target(off, slot))
             {
                 return Ok(false);
             }
@@ -355,7 +357,7 @@ fn record_pair<P: ReplayItem, A: ReplayItem>(
         .render_device()
         .features()
         .contains(WgpuFeatures::TIMESTAMP_QUERY_INSIDE_ENCODERS)
-        || stock.color_attachments.len() > 4
+        || stock.color_attachments.len() > 5
         || stock
             .color_attachments
             .first()
@@ -428,7 +430,7 @@ fn record_pair<P: ReplayItem, A: ReplayItem>(
             &scratch.depth.texture,
             encoder,
         );
-        let color: [Option<RenderPassColorAttachment<'_>>; 4] = std::array::from_fn(|slot| {
+        let color: [Option<RenderPassColorAttachment<'_>>; 5] = std::array::from_fn(|slot| {
             let source = stock.color_attachments.get(slot)?.as_ref()?;
             if slot == 0 && arm == 1 {
                 return None;

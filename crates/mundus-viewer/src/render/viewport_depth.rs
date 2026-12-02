@@ -30,6 +30,7 @@ struct Request {
 #[derive(Clone, Copy)]
 enum Location {
     Physical(UVec2),
+    Placement(UVec2),
     Viewport {
         uv: Vec2,
         hdr_control: Option<UVec2>,
@@ -45,6 +46,8 @@ pub(crate) struct DepthResult {
     /// Receiver pipeline key captured with the submitted depth sample.
     pub raster_shadow_filter: Option<RasterShadowFilter>,
     pub depth: Option<f32>,
+    /// Canonical authored row tag from the opaque or masked fragment at this pixel.
+    pub placement_tag: Option<u32>,
     /// Reconstructed from the projection, jitter and pose of the sampled frame.
     pub world: Option<Vec3>,
 }
@@ -63,6 +66,10 @@ pub(crate) struct ViewportDepth {
 impl ViewportDepth {
     pub(crate) fn submit(&mut self, camera: Entity, pixel: UVec2) -> u64 {
         self.request(camera, Location::Physical(pixel))
+    }
+
+    pub(crate) fn submit_placement(&mut self, camera: Entity, pixel: UVec2) -> u64 {
+        self.request(camera, Location::Placement(pixel))
     }
 
     /// Project two authored world points into the same main-eye depth/HDR request.
@@ -145,6 +152,15 @@ struct RenderRequests {
     defer_for_phase: bool,
 }
 
+#[derive(Resource, Default)]
+pub(super) struct PlacementPicking;
+
+pub(crate) fn install_placement(app: &mut App) {
+    app.init_resource::<PlacementPicking>();
+    bevy::pbr::install_static_mesh_row_tags(app);
+    install(app);
+}
+
 pub(crate) fn install(app: &mut App) {
     app.init_resource::<ViewportDepth>();
     app.sub_app_mut(RenderApp)
@@ -171,6 +187,13 @@ fn exchange(mut main: ResMut<MainWorld>, mut requests: ResMut<RenderRequests>) {
     // A missing camera, skipped render pass or unusable attachment must complete the click.
     if let Some(missed) = requests.pending.take() {
         let unavailable = requests.unavailable.take();
+        if matches!(missed.location, Location::Placement(_)) {
+            debug!(
+                request_id = missed.id,
+                reason = unavailable.unwrap_or("main_view_not_rendered"),
+                "viewport placement unavailable"
+            );
+        }
         if matches!(
             missed.location,
             Location::Viewport {
@@ -188,6 +211,7 @@ fn exchange(mut main: ResMut<MainWorld>, mut requests: ResMut<RenderRequests>) {
             id: missed.id,
             submitted_render_frame: None,
             raster_shadow_filter: None,
+            placement_tag: None,
             depth: None,
             world: None,
         });
@@ -207,6 +231,7 @@ fn exchange(mut main: ResMut<MainWorld>, mut requests: ResMut<RenderRequests>) {
                 id: request.id,
                 submitted_render_frame: None,
                 raster_shadow_filter: None,
+                placement_tag: None,
                 depth: None,
                 world: None,
             });
@@ -214,12 +239,12 @@ fn exchange(mut main: ResMut<MainWorld>, mut requests: ResMut<RenderRequests>) {
     }
 }
 
-// The viewport receiver reads both depths. The editor retains its main-depth readback.
 const SHADER: &str = "
-struct Sample { pixel: vec2<u32>, depth: f32, source_depth: f32 }
+struct Sample { pixel: vec2<u32>, depth: f32, source_depth: f32, placement: u32 }
 @group(0) @binding(0) var scene_depth: texture_depth_2d;
 @group(0) @binding(1) var<storage, read_write> sample_data: Sample;
 @group(0) @binding(2) var source_depth: texture_depth_2d;
+@group(0) @binding(3) var placement_ids: texture_2d<u32>;
 @compute @workgroup_size(1)
 fn main() {
     sample_data.depth = textureLoad(scene_depth, vec2<i32>(sample_data.pixel), 0);
@@ -228,6 +253,13 @@ fn main() {
 fn receiver() {
     sample_data.depth = textureLoad(scene_depth, vec2<i32>(sample_data.pixel), 0);
     sample_data.source_depth = textureLoad(source_depth, vec2<i32>(sample_data.pixel), 0);
+}
+@compute @workgroup_size(1)
+fn placement() {
+    let pixel = vec2<i32>(sample_data.pixel);
+    sample_data.depth = textureLoad(scene_depth, pixel, 0);
+    sample_data.source_depth = textureLoad(source_depth, pixel, 0);
+    sample_data.placement = textureLoad(placement_ids, pixel, 0).x;
 }
 ";
 
@@ -241,6 +273,7 @@ struct DepthSampler {
 #[derive(Clone, Copy)]
 enum SampleKind {
     Editor,
+    Placement,
     Receiver,
     Hdr,
     DeferredHdr,
@@ -250,6 +283,7 @@ impl DepthSampler {
     fn new(device: &wgpu::Device, kind: SampleKind) -> Self {
         let (shader, entry, input, output) = match kind {
             SampleKind::Editor => (SHADER, "main", 8, 4),
+            SampleKind::Placement => (SHADER, "placement", 8, 12),
             SampleKind::Receiver => (SHADER, "receiver", 8, 8),
             SampleKind::DeferredHdr => (
                 hdr::PROBE_SHADER,
@@ -274,8 +308,8 @@ impl DepthSampler {
         let layout = pipeline.get_bind_group_layout(0);
         let sample = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("editor depth sample"),
-            // The shared editor/receiver WGSL struct also contains prepass depth.
-            size: (input + output).max(16),
+            // WGSL rounds Sample to its vec2 alignment.
+            size: (input + output).max(24),
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
@@ -310,7 +344,7 @@ fn sample(
     view: ViewQuery<SampleView>,
     hdr_inputs: HdrInputs,
     mut requests: ResMut<RenderRequests>,
-    mut samplers: Local<[Option<DepthSampler>; 4]>,
+    mut samplers: Local<[Option<DepthSampler>; 5]>,
     queue: Res<RenderQueue>,
     frame: Res<FrameCount>,
     mut context: RenderContext,
@@ -331,6 +365,12 @@ fn sample(
     }
     let pixel = match request.location {
         Location::Physical(pixel) => pixel,
+        Location::Placement(pixel) => {
+            let Some(pixel) = placement_pixel(pixel, viewport_min, view.viewport.zw(), size) else {
+                return;
+            };
+            pixel
+        }
         Location::Viewport { uv, .. } => viewport_min + (uv * size.as_vec2()).as_uvec2(),
     };
     if texture.format() != wgpu::TextureFormat::Depth32Float
@@ -351,7 +391,8 @@ fn sample(
         return;
     };
     let receiver = matches!(request.location, Location::Viewport { .. });
-    let source_view = if receiver {
+    let picking = matches!(request.location, Location::Placement(_));
+    let source_view = if receiver || picking {
         // A portal draws source-plane frag_depth and destination-room color only in
         // the main pass. The copied prepass preserves the actual source geometry.
         let Some(source) = prepass
@@ -362,6 +403,15 @@ fn sample(
             return;
         };
         Some(source)
+    } else {
+        None
+    };
+    let placement_ids = if picking {
+        let Some(ids) = prepass.and_then(ViewPrepassTextures::placement_id_view) else {
+            requests.unavailable = Some("placement_ids");
+            return;
+        };
+        Some(ids)
     } else {
         None
     };
@@ -417,6 +467,8 @@ fn sample(
         SampleKind::DeferredHdr
     } else if hdr.is_some() {
         SampleKind::Hdr
+    } else if picking {
+        SampleKind::Placement
     } else if receiver {
         SampleKind::Receiver
     } else {
@@ -438,7 +490,7 @@ fn sample(
         },
     ];
     let hdr_entries;
-    let entries = if hdr.is_some() {
+    let entries = if hdr.is_some() || picking {
         let [scene, buffer, source] = entries;
         hdr_entries = [
             scene,
@@ -446,7 +498,9 @@ fn sample(
             source,
             wgpu::BindGroupEntry {
                 binding: 3,
-                resource: wgpu::BindingResource::TextureView(target.main_texture_view()),
+                resource: wgpu::BindingResource::TextureView(
+                    placement_ids.unwrap_or_else(|| target.main_texture_view()),
+                ),
             },
         ];
         &hdr_entries[..]
@@ -524,6 +578,7 @@ fn sample(
     let render_frame = frame.0;
     let raster_shadow_filter = hdr_inputs.raster_shadow_filter(view.retained_view_entity);
     encoder.map_buffer_on_submit(&sampler.readback, wgpu::MapMode::Read, .., move |mapped| {
+        let mut tag = None;
         let depths = mapped.ok().and_then(|()| {
             let value = readback
                 .slice(..)
@@ -532,6 +587,9 @@ fn sample(
                 .and_then(|bytes| {
                     if let Some(capture) = &hdr {
                         return capture.report(request.id, &bytes, world_from_clip);
+                    }
+                    if picking {
+                        tag = Some(u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?));
                     }
                     let read = |offset| {
                         let z = f32::from_le_bytes(bytes.get(offset..offset+4)?.try_into().ok()?);
@@ -546,11 +604,19 @@ fn sample(
             warn!("viewport_hdr id={} unavailable=readback_or_invalid_depth", request.id);
         }
         let depth = depths.map(|(z, _)| z);
-        let accepted = if receiver {
+        let accepted = if receiver || picking {
             let source = depths.and_then(|(_, z)| z);
             let accepted = receiver_depth(depth, source);
-            debug!("viewport receiver depth id={} pixel={},{} main={depth:?} prepass={source:?} accepted={accepted:?}",
-                request.id, pixel.x, pixel.y);
+            if picking {
+                debug!(
+                    request_id = request.id, render_frame, pixel_x = pixel.x, pixel_y = pixel.y,
+                    main_depth = ?depth, prepass_depth = ?source, raw_tag = ?tag,
+                    "viewport placement sampled"
+                );
+            } else {
+                debug!("viewport receiver depth id={} pixel={},{} main={depth:?} prepass={source:?} accepted={accepted:?}",
+                    request.id, pixel.x, pixel.y);
+            }
             accepted
         } else {
             debug!("editor viewport depth completed id={} pixel={},{} depth={depth:?}", request.id, pixel.x, pixel.y);
@@ -561,9 +627,31 @@ fn sample(
             submitted_render_frame: depth.map(|_| render_frame),
             raster_shadow_filter: depth.and(raster_shadow_filter),
             depth,
+            placement_tag: accepted.and(tag).filter(|&id| id != 0),
             world: accepted.and_then(|z| opaque_world(world_from_clip, viewport_min, size, pixel, z)),
         });
     });
+}
+
+/// Map the displayed pixel center to the matching texel when the main pass uses
+/// a different internal resolution. Preserve the integer coordinates at native size.
+fn placement_pixel(pixel: UVec2, origin: UVec2, viewport: UVec2, rendered: UVec2) -> Option<UVec2> {
+    if !pixel.cmpge(origin).all()
+        || !(pixel - origin).cmplt(viewport).all()
+        || rendered.min_element() == 0
+    {
+        return None;
+    }
+    let p = pixel - origin;
+    let texel =
+        |p: u32, v: u32, r: u32| ((f64::from(p) + 0.5) * f64::from(r) / f64::from(v)) as u32;
+    Some(
+        origin
+            + UVec2::new(
+                texel(p.x, viewport.x, rendered.x),
+                texel(p.y, viewport.y, rendered.y),
+            ),
+    )
 }
 
 fn opaque_world(
@@ -602,6 +690,7 @@ mod tests {
         depth.finish(DepthResult {
             id: first,
             submitted_render_frame: Some(10),
+            placement_tag: Some(1),
             raster_shadow_filter: None,
             depth: Some(0.5),
             world: None,
@@ -611,6 +700,7 @@ mod tests {
         depth.finish(DepthResult {
             id: second,
             submitted_render_frame: Some(11),
+            placement_tag: Some(2),
             raster_shadow_filter: None,
             depth: Some(0.25),
             world: None,
@@ -620,6 +710,7 @@ mod tests {
         depth.finish(DepthResult {
             id: last,
             submitted_render_frame: None,
+            placement_tag: None,
             raster_shadow_filter: None,
             depth: None,
             world: None,
@@ -628,5 +719,28 @@ mod tests {
         assert_eq!(unavailable.id, last);
         assert_eq!(unavailable.depth, None);
         assert!(depth.take_result().is_none());
+    }
+
+    #[test]
+    fn placement_samples_the_displayed_pixel_center_at_main_pass_resolution() {
+        let origin = UVec2::new(60, 30);
+        let viewport = UVec2::new(100, 70);
+        let last = origin + viewport - UVec2::ONE;
+        assert_eq!(
+            placement_pixel(last, origin, viewport, viewport),
+            Some(last)
+        );
+        assert_eq!(
+            placement_pixel(last, origin, viewport, viewport / 2),
+            Some(UVec2::new(109, 64))
+        );
+        assert_eq!(
+            placement_pixel(last + UVec2::X, origin, viewport, viewport),
+            None
+        );
+        assert_eq!(
+            placement_pixel(origin - UVec2::Y, origin, viewport, viewport),
+            None
+        );
     }
 }

@@ -799,15 +799,21 @@ fn viewport_selection_shares_combo_identity_and_preserves_the_draft() {
     let draft = panel.editor.selections[space].position;
     assert_ne!(draft, panel.editor.selections[space].recorded_position);
 
-    panel.editor.select_placement(space, east);
-    panel.editor.select_placement(space, usize::MAX);
-    panel.editor.select_placement("missing space", west);
+    assert_eq!(
+        panel.editor.select_placement(space, east),
+        Some("portal-jamb-east")
+    );
+    assert_eq!(panel.editor.select_placement(space, usize::MAX), None);
+    assert_eq!(panel.editor.select_placement("missing space", west), None);
     assert_eq!(panel.editor.selections.len(), 1);
     assert_eq!(panel.editor.selections[space].id, "portal-jamb-east");
     assert_eq!(panel.editor.selections[space].ordinal, east);
     assert_eq!(panel.editor.selections[space].position, draft);
 
-    panel.editor.select_placement(space, west);
+    assert_eq!(
+        panel.editor.select_placement(space, west),
+        Some("portal-jamb-west")
+    );
     panel.frame(vec![]);
     panel.point("portal-jamb-west");
     let selection = &panel.editor.selections[space];

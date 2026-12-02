@@ -20,6 +20,9 @@ import package::meshlet::visibility_buffer_resolve::resolve_vertex_output;
 @if(BINDLESS)
 import package::render::pbr_bindings::material_indices;
 
+@if(PLACEMENT_ID_PREPASS && !MESHLET_MESH_MATERIAL_PASS)
+import package::render::mesh_functions::get_tag;
+
 @if(PREPASS_FRAGMENT)
 @fragment
 fn fragment(
@@ -55,6 +58,9 @@ fn fragment(
     pbr_prepass_functions::prepass_sample_color_and_alpha_discard(in);
 
     var out: prepass_io::FragmentOutput;
+
+@if(PLACEMENT_ID_PREPASS && !MESHLET_MESH_MATERIAL_PASS)
+    out.placement_id = get_tag(in.instance_index);
 
 @if(UNCLIPPED_DEPTH_ORTHO_EMULATION)
     out.frag_depth = in.unclipped_depth;

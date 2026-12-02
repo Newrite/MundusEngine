@@ -17,6 +17,9 @@ import bevy_render::utils::{octahedral_encode, octahedral_decode};
 @if(MOTION_VECTOR_PREPASS)
     import package::render::pbr_prepass_functions::calculate_motion_vector;
 
+@if(PLACEMENT_ID_PREPASS && !MESHLET_MESH_MATERIAL_PASS)
+import package::render::mesh_functions::get_tag;
+
 /// Creates the deferred gbuffer from a PbrInput.
 fn deferred_gbuffer_from_pbr_input(in: PbrInput) -> vec4<u32> {
     // Only monochrome occlusion supported. May not be worth including at all.
@@ -146,6 +149,8 @@ fn deferred_output(in: VertexOutput, pbr_input: PbrInput) -> FragmentOutput {
     out.deferred = deferred_gbuffer_from_pbr_input(pbr_input);
     // lighting pass id (used to determine which lighting shader to run for the fragment)
     out.deferred_lighting_pass_id = pbr_input.material.deferred_lighting_pass_id;
+    @if(PLACEMENT_ID_PREPASS && !MESHLET_MESH_MATERIAL_PASS)
+    out.placement_id = get_tag(in.instance_index);
     // normal if required
     @if(NORMAL_PREPASS)
     out.normal = vec4(in.world_normal * 0.5 + vec3(0.5), 1.0);

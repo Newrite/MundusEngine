@@ -5,6 +5,7 @@ Run from the repository root. Use a fresh output directory per run. Rebuild deri
 ## Portal Lab
 
 The checked-in authoring mount exercises two bidirectional spaces, PBR, resident texture swaps, terrain editing and user-layer persistence.
+The [native Editor picking controls](../tools/README.md#native-editor-picking) add a known packed overlap, a masked LOD and real edit, undo and portal re-entry gestures.
 
 ```powershell
 cargo run --locked --release -p mundus-cook -- data/portal-lab local-data/portal-lab

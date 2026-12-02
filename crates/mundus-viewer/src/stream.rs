@@ -36,11 +36,13 @@ use bevy::{
         directional_shadow_candidates::{DirectionalShadowView, DirectionalShadowWarmup},
     },
     material::OpaqueRendererMethod,
+    mesh::MeshTag,
     pbr::{
         DirectionalShadowPipelineWarmups, ExtractedDirectionalLight, Lightmap, PendingShadowQueues, PreparedMaterial, PreprocessBindGroups,
         PreprocessPipelines, RenderMaterialInstances, RenderMeshInstances, Shadow,
         SpecializedMaterialPipelineCache, SpecializedShadowMaterialPipelineCache, StaticColorLod,
         StaticColorLods, StaticColorRequirement, StaticMeshInstanceBuffers, StaticMeshInstances,
+        StaticMeshRowTags,
     },
     prelude::*,
     render::{
@@ -70,7 +72,7 @@ use mundus_world::{
     BaseAlpha, BaseGeometry, LoadedAuthoringScene, Placement, PlacementPageId, PlacementPages,
     Primitive, SpaceScene, Sun, TextureFormat,
 };
-use spatial::{PlacementHit, PlacementIndex, PlacementSubject};
+use spatial::{PlacementIndex, PlacementSubject};
 pub(crate) use sun::apply_sun_edits;
 
 mod authoring;
@@ -859,12 +861,17 @@ impl StartupPlacementCut {
     }
 }
 
-/// The published room and camera ownership used to interpret a pick ray.
+/// Authoring and camera ownership for a pixel sampled by the renderer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PlacementPickContext {
-    root: Entity,
+    pub(crate) root: Entity,
     revision: u64,
     camera: Entity,
+    pages: u64,
+}
+
+fn editor_pick_tag(ordinal: usize) -> Option<u32> {
+    u32::try_from(ordinal).ok()?.checked_add(1)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -1228,64 +1235,58 @@ impl Stream {
         main_camera: Entity,
     ) -> Option<PlacementPickContext> {
         let room = self.resident.get(space)?;
-        let pickable = room.placements.index.is_pickable()
+        let pickable = room.placements.index.is_authoring()
             || room.pages.as_ref().is_some_and(PageRoom::is_authoring);
-        if !self.aperture_ready || !pickable {
+        if !self.aperture_ready
+            || !pickable
+            || room.pages.as_ref().is_some_and(PageRoom::has_pending_edits)
+        {
             return None;
         }
-        (room.ready_view()?.camera == main_camera).then_some(PlacementPickContext {
+        // The sampled fragment certifies its own page's render readiness. A
+        // neighboring page can be pending without invalidating the entire eye.
+        (room.prepared_view()?.camera == main_camera).then_some(PlacementPickContext {
             root: room.root,
             revision: room.revision,
             camera: main_camera,
+            pages: room
+                .pages
+                .as_ref()
+                .map_or(0, PageRoom::publication_revision),
         })
     }
 
-    pub(crate) fn pick_placement_hit(
+    pub(crate) fn editor_pick_ordinal(
         &self,
         space: &str,
         context: PlacementPickContext,
-        ray: Ray3d,
-        max_distance: f32,
-    ) -> Option<PlacementHit> {
+        tag: u32,
+    ) -> Option<usize> {
         if self.placement_pick_context(space, context.camera)? != context {
             return None;
         }
+        let ordinal = usize::try_from(tag.checked_sub(1)?).ok()?;
         let room = self.resident.get(space)?;
-        if let Some(pages) = &room.pages {
-            pages.pick(ray, max_distance)
-        } else {
-            room.placements.index.pick_hit(ray, max_distance)
-        }
+        let contains = room.pages.as_ref().map_or_else(
+            || ordinal < room.placements.index.len(),
+            |pages| pages.contains_authored_ordinal(ordinal),
+        );
+        contains.then_some(ordinal)
     }
 
-    pub(crate) fn placement_pick_is_current(
-        &self,
-        space: &str,
-        context: PlacementPickContext,
-        ordinal: usize,
-        draw_page: Option<Entity>,
-    ) -> bool {
-        if self.placement_pick_context(space, context.camera) != Some(context) {
-            return false;
-        }
-        let room = &self.resident[space];
-        match (&room.pages, draw_page) {
-            (Some(pages), Some(owner)) => pages.owns_pick(ordinal, owner),
-            (None, None) => true,
-            _ => false,
-        }
+    pub(crate) fn editor_pick_enabled(&self, root: Entity) -> bool {
+        self.resident.values().any(|room| {
+            room.root == root && room.pages.as_ref().is_some_and(PageRoom::is_authoring)
+        })
     }
 
-    #[cfg(test)]
-    fn pick_placement(
+    pub(crate) fn editor_pick_tags_for_members<'a>(
         &self,
-        space: &str,
-        context: PlacementPickContext,
-        ray: Ray3d,
-        max_distance: f32,
-    ) -> Option<usize> {
-        self.pick_placement_hit(space, context, ray, max_distance)
-            .map(|hit| hit.ordinal)
+        root: Entity,
+        members: impl Iterator<Item = &'a str>,
+    ) -> Option<Arc<[u32]>> {
+        let room = self.resident.values().find(|room| room.root == root)?;
+        room.pages.as_ref()?.editor_pick_tags_for_members(members)
     }
 
     pub(crate) fn startup_mesh_coverage(
@@ -4806,6 +4807,7 @@ pub fn stream_spaces(
                             root,
                             &layers,
                             None,
+                            None,
                             room.placements,
                             room.static_batches,
                             &index,
@@ -5083,6 +5085,7 @@ fn spawn_placements(
     root: Entity,
     layers: &RenderLayers,
     mut packed_shadow_proofs: Option<placement_pages::PackedShadowProofs>,
+    authored_ordinals: Option<&[usize]>,
     prepared: PreparedPlacements,
     batches: batches::BatchPlan,
     index: &SceneIndex,
@@ -5129,7 +5132,13 @@ fn spawn_placements(
             })
         };
     let mut placements = Vec::new();
-    let authoring_layout = (prepared.index.is_pickable() && !batches.groups.is_empty())
+    let authoring = prepared.index.is_authoring();
+    let pick_tag = |ordinal| {
+        authoring
+            .then(|| authored_ordinals.map_or(ordinal, |ordinals| ordinals[ordinal]))
+            .and_then(editor_pick_tag)
+    };
+    let authoring_layout = (authoring && !batches.groups.is_empty())
         .then(|| Arc::new(authoring::DrawLayout::new(&batches)));
     let mut deferred_singletons = 0;
     let mut static_draws = StaticDraws {
@@ -5144,7 +5153,7 @@ fn spawn_placements(
             .id()
     });
     static_draws.start = assets.len();
-    for batch in batches.groups {
+    for (batch_index, batch) in batches.groups.into_iter().enumerate() {
         let p = &prepared.records[batch.first];
         let base_slot = index.2.bases[&p.base];
         let base = &index.0.base_objects[base_slot];
@@ -5190,6 +5199,15 @@ fn spawn_placements(
                 packed_shadow_proofs = None;
             }
         }
+        let row_tags = authoring_layout.as_ref().map(|layout| {
+            let tags = layout
+                .batch_members(batch_index)
+                .iter()
+                .map(|&ordinal| pick_tag(ordinal).unwrap_or_default())
+                .collect();
+            StaticMeshRowTags::new(&batch.instances, tags)
+                .expect("one tag per batch member")
+        });
         let mut entity = commands.spawn((
             ChildOf(root),
             Transform::IDENTITY,
@@ -5200,6 +5218,9 @@ fn spawn_placements(
             NoAutoAabb,
             NoAutomaticBatching,
         ));
+        if let Some(row_tags) = row_tags {
+            entity.insert(row_tags);
+        }
         if deferred {
             entity.insert(bevy::camera::visibility::GpuFrustumCandidate);
         }
@@ -5333,6 +5354,9 @@ fn spawn_placements(
                     record: p.clone(),
                 },
             ));
+            if let Some(tag) = pick_tag(ordinal) {
+                entity.insert(MeshTag::new(tag));
+            }
             if matches!(base.alpha, BaseAlpha::Blend { .. }) {
                 entity.insert(NotShadowCaster);
             }
@@ -6193,11 +6217,6 @@ mod tests {
                 ]
             );
             assert!(bounds.center.is_finite() && bounds.radius.is_finite());
-            let ray = Ray3d::new(Vec3::new(max[0], 0.0, z + 3.0), Dir3::NEG_Z);
-            let hit = editor.index.pick_hit(ray, 2.0).unwrap();
-            assert_eq!(hit.ordinal, ordinal);
-            assert_eq!(hit.distance, 2.0);
-            assert_eq!(runtime.index.pick(ray, 2.0), None);
         }
         assert!(runtime.index.subject(0).bounds.world_bounds()[1].x < cases[0].2[0]);
         assert!(!runtime.index.subject(1).bounds.world_bounds()[1].is_finite());

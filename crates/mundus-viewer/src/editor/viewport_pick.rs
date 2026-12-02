@@ -9,7 +9,9 @@ use bevy::{
 use bevy_egui::{EguiContext, EguiZoomFactor, egui, input::EguiWantsInput};
 
 use crate::{
-    Pilot,
+    Pilot, SceneIndex,
+    forest_view::runtime::{ForestRuntime, PlacementCutSnapshot},
+    portal,
     render::{MainEye, viewport_depth::ViewportDepth},
     stream::{PlacementPickContext, Stream},
 };
@@ -17,7 +19,6 @@ use crate::{
 use super::Editor;
 
 const CLICK_TRAVEL: f32 = 4.;
-const DEPTH_TOLERANCE_ULPS: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq)]
 struct View<C> {
@@ -30,6 +31,8 @@ struct View<C> {
     far: f32,
     scale_factor: f32,
     crossings: u32,
+    portal_open: bool,
+    portal_revision: u64,
 }
 
 struct Press<C> {
@@ -267,7 +270,9 @@ pub(crate) fn pick(
     mut main: Query<PickCamera, With<MainEye>>,
     gui: Res<EguiWantsInput>,
     pilot: Res<Pilot>,
+    index: Res<SceneIndex>,
     stream: Res<Stream>,
+    forest: Option<Res<ForestRuntime>>,
     mut editor: ResMut<Editor>,
     mut clicks: Local<ViewportClicks<PlacementPickContext>>,
     mut depth: ResMut<ViewportDepth>,
@@ -312,15 +317,16 @@ pub(crate) fn pick(
                 far: projection.far,
                 scale_factor,
                 crossings: pilot.crossings,
+                portal_open: pilot.open,
+                portal_revision: editor.portal_revision,
             },
             physical,
             target_size,
-            portal_open: pilot.open,
         })
     });
     let main = main.as_mut().map(|eye| {
         let context: &egui::Context = eye.gui.bypass_change_detection().get_mut();
-        (eye.camera, eye.transform, context, eye.zoom.zoom_factor)
+        (context, eye.zoom.zoom_factor)
     });
     let mut click = None;
     let superseded = clicks.frame(
@@ -334,7 +340,7 @@ pub(crate) fn pick(
         },
         events.read(),
         |position| {
-            main.is_some_and(|(_, _, context, zoom)| {
+            main.is_some_and(|(context, zoom)| {
                 let position = position / zoom;
                 context
                     .layer_id_at(egui::pos2(position.x, position.y))
@@ -345,10 +351,9 @@ pub(crate) fn pick(
     );
 
     if (superseded
-        || clicks
-            .pending
-            .as_ref()
-            .is_some_and(|pending| !pending.matches_view(view, &pilot.space)))
+        || clicks.pending.as_ref().is_some_and(|pending| {
+            !pending.matches_view(view, &pilot.space) || !pending.matches_forest(forest.as_deref())
+        }))
         && let Some(pending) = clicks.pending.take()
     {
         cancel_pending(&mut depth, pending);
@@ -356,59 +361,56 @@ pub(crate) fn pick(
 
     if let Some(position) = click
         && let Some(view) = view
-        && let Some((camera, transform, _, _)) = main
-        && let Some(sample) = viewport_sample(view.physical, view.view.scale_factor, position)
-        && let Ok(ray) = camera.viewport_to_world(transform, sample.logical_center)
-        && let Some(max_distance) = far_plane_distance(
-            view.view.near,
-            view.view.far,
-            ray.direction,
-            transform.forward(),
-        )
-        && let Some(hit) =
-            stream.pick_placement_hit(&pilot.space, view.view.scene, ray, max_distance)
-        && let Some(entry_depth) = projected_entry_depth(&view.view, ray, hit.distance)
+        && let Some(pixel) = viewport_sample(view.physical, view.view.scale_factor, position)
     {
-        let request_id = depth.submit(view.view.camera, sample.pixel);
+        let started = std::time::Instant::now();
+        let request_id = depth.submit_placement(view.view.camera, pixel);
         debug!(
-            request_id,
-            space = %pilot.space,
-            ordinal = hit.ordinal,
-            pixel_x = sample.pixel.x,
-            pixel_y = sample.pixel.y,
-            entry_distance = hit.distance,
-            entry_depth,
+            request_id, space = %pilot.space, pixel_x = pixel.x, pixel_y = pixel.y,
             "viewport depth submitted"
         );
         clicks.pending = Some(DepthPick {
             request_id,
             space: pilot.space.clone(),
             view,
-            ordinal: hit.ordinal,
-            draw_page: hit.draw_page,
-            entry_depth,
+            started,
+            forest: forest.as_ref().map(|forest| {
+                forest.placement_cut_snapshot(view.view.scene.root, view.view.camera)
+            }),
         });
     }
 
     if let Some(result) = depth.take_result() {
         if let Some(pending) = take_matching_pick(&mut clicks.pending, result.id) {
-            let outcome = depth_outcome(pending.entry_depth, result.depth);
+            let ordinal = result.placement_tag.and_then(|tag| {
+                let point = result.world?;
+                if let Some(aperture) = portal::candidate(&index, &pilot, portal::aspect(window))
+                    && aperture.visible
+                    && aperture_covers_surface(
+                        crate::transform(aperture.source.pose),
+                        aperture.portal.frame_half_size,
+                        pending.view.view.transform.translation(),
+                        point,
+                    )
+                {
+                    return None;
+                }
+                stream.editor_pick_ordinal(&pending.space, pending.view.view.scene, tag)
+            });
+            let placement =
+                ordinal.and_then(|ordinal| editor.select_placement(&pending.space, ordinal));
+            let outcome = match (result.depth, placement) {
+                (None, _) => "unavailable",
+                (_, Some(_)) => "accepted",
+                _ => "no_placement",
+            };
             debug!(
-                request_id = result.id,
-                sampled_depth = ?result.depth,
-                outcome = outcome.label(),
+                request_id = result.id, space = %pending.space, sampled_depth = ?result.depth,
+                render_frame = ?result.submitted_render_frame, placement_tag = ?result.placement_tag,
+                placement = ?placement, elapsed_us = pending.started.elapsed().as_micros() as u64,
+                outcome,
                 "viewport depth resolved"
             );
-            if outcome == DepthOutcome::Accepted
-                && stream.placement_pick_is_current(
-                    &pending.space,
-                    pending.view.view.scene,
-                    pending.ordinal,
-                    pending.draw_page,
-                )
-            {
-                editor.select_placement(&pending.space, pending.ordinal);
-            }
         } else {
             debug!(
                 request_id = result.id,
@@ -424,21 +426,35 @@ struct DepthView<C> {
     view: View<C>,
     physical: URect,
     target_size: UVec2,
-    portal_open: bool,
 }
 
 struct DepthPick<C> {
     request_id: u64,
     space: String,
     view: DepthView<C>,
-    ordinal: usize,
-    draw_page: Option<Entity>,
-    entry_depth: f32,
+    started: std::time::Instant,
+    forest: Option<PlacementCutSnapshot>,
 }
 
 impl<C: Copy + PartialEq> DepthPick<C> {
     fn matches_view(&self, view: Option<DepthView<C>>, space: &str) -> bool {
         view == Some(self.view) && space == self.space
+    }
+}
+
+impl DepthPick<PlacementPickContext> {
+    // Check each update while the readback is pending. A cut can change and
+    // return to its original coverage before the GPU callback is delivered.
+    fn matches_forest(&self, forest: Option<&ForestRuntime>) -> bool {
+        match (&self.forest, forest) {
+            (Some(snapshot), Some(forest)) => forest.placement_cut_snapshot_is_current(
+                self.view.view.scene.root,
+                self.view.view.camera,
+                snapshot,
+            ),
+            (None, None) => true,
+            _ => false,
+        }
     }
 }
 
@@ -459,16 +475,32 @@ fn cancel_pending<C>(depth: &mut ViewportDepth, pending: DepthPick<C>) {
     );
 }
 
-struct ViewportSample {
-    pixel: UVec2,
-    logical_center: Vec2,
+// Main-pass portal composition has no placement ID. Equal depth can mean a
+// coplanar source face, or a clamped aperture inside the camera's near plane.
+fn aperture_covers_surface(frame: Transform, half: [f32; 2], eye: Vec3, point: Vec3) -> bool {
+    let local = |p: Vec3| frame.rotation.inverse() * (p - frame.translation);
+    let eye = local(eye);
+    let surface = local(point);
+    if eye.z < 0. || surface.z >= eye.z {
+        return false;
+    }
+    // Account for f32 world unprojection and conversion back to the portal frame.
+    let tolerance = 4.
+        * f32::EPSILON
+        * frame
+            .translation
+            .abs()
+            .max(point.abs())
+            .max_element()
+            .max(1.);
+    if surface.z > tolerance {
+        return false;
+    }
+    let at = eye.lerp(surface, eye.z / (eye.z - surface.z));
+    at.truncate().abs().cmple(Vec2::from_array(half)).all()
 }
 
-fn viewport_sample(
-    viewport: URect,
-    scale_factor: f32,
-    logical_position: Vec2,
-) -> Option<ViewportSample> {
+fn viewport_sample(viewport: URect, scale_factor: f32, logical_position: Vec2) -> Option<UVec2> {
     if !scale_factor.is_finite() || scale_factor <= 0. || !logical_position.is_finite() {
         return None;
     }
@@ -484,71 +516,7 @@ fn viewport_sample(
     {
         return None;
     }
-    Some(ViewportSample {
-        pixel: physical.as_uvec2(),
-        logical_center: ((physical + 0.5) / scale).as_vec2(),
-    })
-}
-
-fn projected_entry_depth<C>(view: &View<C>, ray: Ray3d, distance: f64) -> Option<f32> {
-    // The Bevy ray starts on the near plane. Its f32 world origin can round to
-    // either side of that plane, but a zero BVH entry is exactly at depth one.
-    if distance == 0. {
-        return Some(1.);
-    }
-    let camera = view.transform.affine();
-    let camera_from_world = camera.matrix3.as_dmat3().inverse();
-    // Keep the BVH's f64 entry and subtract the camera translation before adding it.
-    // A round trip through a world-space f32 point can move the entry to another depth.
-    let offset = ray.origin.as_dvec3() - camera.translation.as_dvec3();
-    let relative_hit = offset + ray.direction.as_dvec3() * distance;
-    let clip = view.clip_from_view.as_dmat4() * (camera_from_world * relative_hit).extend(1.);
-    let depth = clip.z / clip.w;
-    (clip.w > 0. && depth.is_finite() && depth > 0.).then_some(depth.min(1.) as f32)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DepthOutcome {
-    Accepted,
-    Occluded,
-    Invalid,
-}
-
-impl DepthOutcome {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Accepted => "accepted",
-            Self::Occluded => "occluded",
-            Self::Invalid => "invalid",
-        }
-    }
-}
-
-fn depth_outcome(entry: f32, sample: Option<f32>) -> DepthOutcome {
-    let Some(sample) = sample.filter(|sample| (0.0..=1.0).contains(sample)) else {
-        return DepthOutcome::Invalid;
-    };
-    // The MainEye depth clear is zero. Greater reversed-Z depth is nearer.
-    if sample <= depth_with_tolerance(entry) {
-        DepthOutcome::Accepted
-    } else {
-        DepthOutcome::Occluded
-    }
-}
-
-fn depth_with_tolerance(depth: f32) -> f32 {
-    f32::from_bits(depth.to_bits() + DEPTH_TOLERANCE_ULPS)
-}
-
-fn far_plane_distance(near: f32, far: f32, direction: Dir3, forward: Dir3) -> Option<f32> {
-    // Bevy starts the ray on the near plane. Off-axis rays travel farther to the far plane.
-    let depth = far - near;
-    let cosine = direction.dot(*forward);
-    if depth <= 0. || cosine <= 0. {
-        return None;
-    }
-    let distance = depth / cosine;
-    (distance.is_finite() && distance > 0.).then_some(distance)
+    Some(physical.as_uvec2())
 }
 
 #[cfg(test)]
@@ -564,6 +532,24 @@ mod depth_tests {
     };
 
     const SPACE: &str = "courtyard";
+
+    #[test]
+    fn portal_ties_belong_to_the_aperture_only_inside_its_front_face() {
+        let frame = Transform::from_xyz(10., 2., 4.).with_rotation(Quat::from_rotation_y(1.));
+        let covers = |eye: Vec3, point: Vec3| {
+            aperture_covers_surface(
+                frame,
+                [1., 2.],
+                frame.transform_point(eye),
+                frame.transform_point(point),
+            )
+        };
+        assert!(covers(Vec3::Z, Vec3::ZERO));
+        assert!(covers(Vec3::Z * 0.01, Vec3::NEG_Z * 0.04));
+        assert!(!covers(Vec3::Z, Vec3::Z * 0.1));
+        assert!(!covers(Vec3::Z, Vec3::X * 1.1));
+        assert!(!covers(Vec3::NEG_Z, Vec3::ZERO));
+    }
 
     fn test_view() -> (Camera, DepthView<u32>) {
         let projection = PerspectiveProjection {
@@ -597,31 +583,23 @@ mod depth_tests {
                 far: projection.far,
                 scale_factor: camera.target_scaling_factor().unwrap(),
                 crossings: 0,
+                portal_open: true,
+                portal_revision: 0,
             },
             physical: camera.physical_viewport_rect().unwrap(),
             target_size: camera.physical_target_size().unwrap(),
-            portal_open: true,
         };
         (camera, view)
     }
 
     #[test]
     fn offset_viewport_samples_the_center_of_the_absolute_physical_pixel() {
-        let (camera, view) = test_view();
+        let (_, view) = test_view();
         let scale = view.view.scale_factor;
-        let sample = viewport_sample(view.physical, scale, Vec2::new(62., 43.) / scale).unwrap();
-        assert_eq!(sample.pixel, UVec2::new(62, 43));
-        assert_eq!(sample.logical_center, Vec2::new(62.5, 43.5) / scale);
-        let ray = camera
-            .viewport_to_world(&view.view.transform, sample.logical_center)
-            .unwrap();
-        let world_point = ray.origin + *ray.direction * 5.;
-        let ndc = camera
-            .world_to_ndc(&view.view.transform, world_point)
-            .unwrap();
-        let at = view.physical.min.as_vec2()
-            + Vec2::new(ndc.x + 1., 1. - ndc.y) * 0.5 * view.physical.size().as_vec2();
-        assert!(at.distance(Vec2::new(62.5, 43.5)) < 0.0001, "{at:?}");
+        assert_eq!(
+            viewport_sample(view.physical, scale, Vec2::new(62., 43.) / scale),
+            Some(UVec2::new(62, 43))
+        );
         assert!(viewport_sample(view.physical, scale, Vec2::new(59.9, 43.) / scale).is_none());
         assert!(viewport_sample(view.physical, scale, Vec2::new(160., 43.) / scale).is_none());
         assert!(viewport_sample(view.physical, scale, Vec2::NAN).is_none());
@@ -634,58 +612,11 @@ mod depth_tests {
         // Match Winit's DVec2 physical position to f32 logical cursor event conversion.
         let logical = (DVec2::new(117., 31.) / f64::from(scale)).as_vec2();
         let integer = viewport_sample(view.physical, scale, logical).unwrap();
-        assert_eq!(integer.pixel, UVec2::new(117, 31));
-        assert_eq!(integer.logical_center, Vec2::new(117.5, 31.5) / scale);
+        assert_eq!(integer, UVec2::new(117, 31));
 
         let logical = (DVec2::new(116.9, 31.) / f64::from(scale)).as_vec2();
         let fractional = viewport_sample(view.physical, scale, logical).unwrap();
-        assert_eq!(fractional.pixel, UVec2::new(116, 31));
-        assert_eq!(fractional.logical_center, Vec2::new(116.5, 31.5) / scale);
-    }
-
-    #[test]
-    fn reversed_depth_accepts_clear_and_farther_samples_and_rejects_opaque_foreground() {
-        let (camera, view) = test_view();
-        let ray = camera
-            .viewport_to_world(&view.view.transform, view.view.viewport.center())
-            .unwrap();
-        let entry = projected_entry_depth(&view.view, ray, 4.).unwrap();
-        let foreground = projected_entry_depth(&view.view, ray, 2.).unwrap();
-        let background = projected_entry_depth(&view.view, ray, 8.).unwrap();
-        assert!(foreground > entry && entry > background && background > 0.);
-        assert_eq!(
-            depth_outcome(entry, Some(foreground)),
-            DepthOutcome::Occluded
-        );
-        for sample in [0., background, entry, depth_with_tolerance(entry)] {
-            assert_eq!(depth_outcome(entry, Some(sample)), DepthOutcome::Accepted);
-        }
-        for invalid in [None, Some(f32::NAN), Some(-0.1), Some(1.1)] {
-            assert_eq!(depth_outcome(entry, invalid), DepthOutcome::Invalid);
-        }
-    }
-
-    #[test]
-    fn translated_camera_preserves_near_plane_intersections() {
-        let (mut camera, mut view) = test_view();
-        let projection = PerspectiveProjection {
-            near: crate::portal::MAIN_NEAR,
-            aspect_ratio: 100. / 70.,
-            ..default()
-        };
-        camera.computed.clip_from_view = projection.get_clip_from_view();
-        view.view.clip_from_view = camera.clip_from_view();
-        view.view.near = projection.near;
-        view.view.transform = GlobalTransform::from_translation(Vec3::Z * 500.);
-        let ray = camera
-            .viewport_to_world(&view.view.transform, view.view.viewport.center())
-            .unwrap();
-
-        assert_eq!(projected_entry_depth(&view.view, ray, 0.), Some(1.));
-        assert_eq!(projected_entry_depth(&view.view, ray, 0.000_001), Some(1.));
-        let farther = projected_entry_depth(&view.view, ray, 0.002).unwrap();
-        assert!(farther < 1.);
-        assert_eq!(depth_outcome(1., Some(1.)), DepthOutcome::Accepted);
+        assert_eq!(fractional, UVec2::new(116, 31));
     }
 
     #[test]
@@ -695,16 +626,18 @@ mod depth_tests {
             request_id: 8,
             space: SPACE.into(),
             view,
-            ordinal: 4,
-            draw_page: None,
-            entry_depth: 0.1,
+            started: std::time::Instant::now(),
+            forest: None,
         };
         assert!(current.matches_view(Some(view), SPACE));
         assert!(!current.matches_view(Some(view), "observatory"));
         assert!(!current.matches_view(None, SPACE));
         assert!(!current.matches_view(
             Some(DepthView {
-                portal_open: false,
+                view: View {
+                    portal_open: false,
+                    ..view.view
+                },
                 ..view
             }),
             SPACE
@@ -731,7 +664,7 @@ mod depth_tests {
         ));
         let mut pending = Some(current);
         assert!(take_matching_pick(&mut pending, 7).is_none());
-        assert_eq!(take_matching_pick(&mut pending, 8).unwrap().ordinal, 4);
+        assert_eq!(take_matching_pick(&mut pending, 8).unwrap().request_id, 8);
         assert!(take_matching_pick(&mut pending, 8).is_none());
     }
 

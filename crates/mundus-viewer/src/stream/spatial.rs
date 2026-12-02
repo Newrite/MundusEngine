@@ -1,9 +1,6 @@
 use super::MaterialTextures;
 use crate::texture::{CullingVolume, SubjectBounds};
-use bevy::{
-    math::DVec3,
-    prelude::{Entity, Ray3d, Vec3},
-};
+use bevy::{math::DVec3, prelude::Vec3};
 use std::{num::NonZeroUsize, ops::Range};
 
 #[derive(Clone, Copy)]
@@ -18,7 +15,7 @@ pub(crate) struct PlacementSubject {
 pub(crate) struct PlacementIndex {
     subjects: Vec<PlacementSubject>,
     subject_positions: Vec<usize>,
-    pick_ordinals: Option<Vec<usize>>,
+    authoring: bool,
     nodes: Vec<Node>,
     pub(super) groups: Vec<PlacementGroup>,
     pub(super) bounds: Option<[Vec3; 2]>,
@@ -41,11 +38,11 @@ struct Node {
 
 impl PlacementIndex {
     pub(crate) fn new(subjects: Vec<PlacementSubject>) -> Self {
-        Self::with_picking(subjects, false, None)
+        Self::build_index(subjects, false, None)
     }
 
     pub(super) fn authoring(subjects: Vec<PlacementSubject>) -> Self {
-        Self::with_picking(subjects, true, None)
+        Self::build_index(subjects, true, None)
     }
 
     /// Build a filtered copy using the original group's and node counts as
@@ -54,7 +51,7 @@ impl PlacementIndex {
     pub(super) fn project(&self, kept: &[usize]) -> Self {
         let mut subjects = Vec::with_capacity(kept.len());
         subjects.extend(kept.iter().map(|&ordinal| *self.subject(ordinal)));
-        Self::with_picking(subjects, false, Some(self))
+        Self::build_index(subjects, false, Some(self))
     }
 
     /// Subject payload, positions, an ordering scratch vector, and the fixed
@@ -66,9 +63,9 @@ impl PlacementIndex {
             .checked_add(self.groups.len().checked_mul(size_of::<PlacementGroup>())?)
     }
 
-    fn with_picking(
+    fn build_index(
         subjects: Vec<PlacementSubject>,
-        pickable: bool,
+        authoring: bool,
         source: Option<&Self>,
     ) -> Self {
         let indexed = (0..subjects.len())
@@ -82,7 +79,7 @@ impl PlacementIndex {
         };
         let mut index = Self {
             subject_positions: Vec::new(),
-            pick_ordinals: None,
+            authoring,
             subjects,
             nodes: source.map_or_else(Vec::new, |index| Vec::with_capacity(index.nodes.len())),
             groups: source.map_or_else(Vec::new, |index| Vec::with_capacity(index.groups.len())),
@@ -104,32 +101,23 @@ impl PlacementIndex {
             index.build(&mut ordinals[start..start + len]);
             start += len;
         }
-        if pickable && start < index.subjects.len() {
-            // Preserve the existing demand groups and index the slotless primitives last.
-            ordinals.reserve_exact(index.subjects.len() - start);
-            ordinals.extend(
-                index
-                    .subjects
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, subject)| subject.textures.is_empty() && subject.mesh.is_none())
-                    .map(|(ordinal, _)| ordinal),
-            );
-            index.groups.push(PlacementGroup {
-                textures: MaterialTextures::default(),
-                mesh: None,
-                root: index.nodes.len(),
-                subjects: start..ordinals.len(),
-            });
-            index.build(&mut ordinals[start..]);
-        }
         index.bounds = index
             .groups
             .iter()
             .map(|group| index.nodes[group.root].bounds)
             .reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])]);
+        // Slotless primitives still extend the Editor's scene envelope. They
+        // have no mesh or texture demand and don't need a runtime BVH group.
+        if authoring && start < index.subjects.len() {
+            index.bounds = index
+                .subjects
+                .iter()
+                .filter(|s| s.textures.is_empty() && s.mesh.is_none())
+                .map(|s| s.bounds.world_bounds())
+                .chain(index.bounds)
+                .reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])]);
+        }
         index.subject_positions = order_subjects(&mut index.subjects, &mut ordinals);
-        index.pick_ordinals = pickable.then_some(ordinals);
         index
     }
 
@@ -199,71 +187,12 @@ impl PlacementIndex {
     pub(super) fn retained_bytes(&self) -> usize {
         self.subjects.capacity() * size_of::<PlacementSubject>()
             + self.subject_positions.capacity() * size_of::<usize>()
-            + self
-                .pick_ordinals
-                .as_ref()
-                .map_or(0, |ordinals| ordinals.capacity() * size_of::<usize>())
             + self.nodes.capacity() * size_of::<Node>()
             + self.groups.capacity() * size_of::<PlacementGroup>()
     }
 
-    pub(super) fn is_pickable(&self) -> bool {
-        self.pick_ordinals.is_some()
-    }
-
-    pub(super) fn pick_hit(&self, ray: Ray3d, max_distance: f32) -> Option<PlacementHit> {
-        self.pick_hit_with(ray, max_distance, &mut || {})
-    }
-
-    #[cfg(test)]
-    pub(super) fn pick(&self, ray: Ray3d, max_distance: f32) -> Option<usize> {
-        self.pick_hit(ray, max_distance).map(|hit| hit.ordinal)
-    }
-
-    #[cfg(test)]
-    fn pick_with(
-        &self,
-        ray: Ray3d,
-        max_distance: f32,
-        inspect: &mut impl FnMut(),
-    ) -> Option<usize> {
-        self.pick_hit_with(ray, max_distance, inspect)
-            .map(|hit| hit.ordinal)
-    }
-
-    fn pick_hit_with(
-        &self,
-        ray: Ray3d,
-        max_distance: f32,
-        inspect: &mut impl FnMut(),
-    ) -> Option<PlacementHit> {
-        let ordinals = self.pick_ordinals.as_deref()?;
-        if max_distance.is_nan()
-            || max_distance < 0.0
-            || !ray.origin.is_finite()
-            || !ray.direction.is_finite()
-        {
-            return None;
-        }
-        let mut query = RayPick {
-            index: self,
-            ordinals,
-            origin: ray.origin.as_dvec3(),
-            direction: ray.direction.as_dvec3(),
-            distance: f64::from(max_distance),
-            ordinal: None,
-            inspect,
-        };
-        for group in &self.groups {
-            if query.node_entry(group.root).is_some() {
-                query.search(group.root, group.subjects.clone());
-            }
-        }
-        Some(PlacementHit {
-            ordinal: query.ordinal?,
-            distance: query.distance,
-            draw_page: None,
-        })
+    pub(super) fn is_authoring(&self) -> bool {
+        self.authoring
     }
 
     pub(super) fn maximum(
@@ -330,98 +259,6 @@ impl PlacementIndex {
             }
         }
     }
-}
-
-pub(crate) struct PlacementHit {
-    pub ordinal: usize,
-    pub distance: f64,
-    pub draw_page: Option<Entity>,
-}
-
-struct RayPick<'a, F> {
-    index: &'a PlacementIndex,
-    ordinals: &'a [usize],
-    origin: DVec3,
-    direction: DVec3,
-    distance: f64,
-    ordinal: Option<usize>,
-    inspect: F,
-}
-
-impl<F: FnMut()> RayPick<'_, F> {
-    fn entry(&self, [min, max]: [Vec3; 2]) -> Option<f64> {
-        let mut entry = 0.0_f64;
-        let mut exit = self.distance;
-        for axis in 0..3 {
-            let origin = self.origin[axis];
-            let direction = self.direction[axis];
-            let min = f64::from(min[axis]);
-            let max = f64::from(max[axis]);
-            if direction == 0.0 {
-                if origin < min || origin > max {
-                    return None;
-                }
-                continue;
-            }
-            let a = (min - origin) / direction;
-            let b = (max - origin) / direction;
-            entry = entry.max(a.min(b));
-            exit = exit.min(a.max(b));
-            if entry > exit {
-                return None;
-            }
-        }
-        Some(entry)
-    }
-
-    fn node_entry(&self, node: usize) -> Option<f64> {
-        let bounds = self.index.nodes[node].bounds;
-        if finite_bounds(bounds) {
-            self.entry(bounds)
-        } else {
-            // A nonfinite subject can unbound its ancestors despite finite siblings.
-            Some(0.0)
-        }
-    }
-
-    fn search(&mut self, node: usize, subjects: Range<usize>) {
-        let Some(right) = self.index.nodes[node].right else {
-            for position in subjects {
-                (self.inspect)();
-                let bounds = self.index.subjects[position].bounds.world_bounds();
-                if finite_bounds(bounds)
-                    && let Some(distance) = self.entry(bounds)
-                {
-                    let ordinal = self.ordinals[position];
-                    if distance < self.distance || self.ordinal.is_none_or(|best| ordinal < best) {
-                        self.distance = distance;
-                        self.ordinal = Some(ordinal);
-                    }
-                }
-            }
-            return;
-        };
-        let left = node + 1;
-        let right = right.get();
-        let mid = subjects.start + subjects.len() / 2;
-        let mut children = [
-            (self.node_entry(left), left, subjects.start..mid),
-            (self.node_entry(right), right, mid..subjects.end),
-        ];
-        if children[0].0.unwrap_or(f64::INFINITY) > children[1].0.unwrap_or(f64::INFINITY) {
-            children.swap(0, 1);
-        }
-        for (entry, child, members) in children {
-            // Equal distances can still improve the authored ordinal.
-            if entry.is_some_and(|entry| entry <= self.distance) {
-                self.search(child, members);
-            }
-        }
-    }
-}
-
-fn finite_bounds([min, max]: [Vec3; 2]) -> bool {
-    min.is_finite() && max.is_finite()
 }
 
 fn order_subjects(subjects: &mut [PlacementSubject], ordinals: &mut Vec<usize>) -> Vec<usize> {

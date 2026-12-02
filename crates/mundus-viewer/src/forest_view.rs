@@ -32,6 +32,7 @@ use bevy::{
     pbr::{
         PrepareStaticMeshInstances, RequestStaticMeshPrimary, StaticMeshInstanceBuffers,
         StaticMeshInstanceRange, StaticMeshInstances, StaticMeshPacketPhases,
+        StaticMeshRowTags,
         StaticMeshPrimaryIntent, StaticMeshPrimaryPacket, StaticMeshPrimarySteady,
         StaticMeshRangeFrontier, install_static_mesh_primary_steady,
     },
@@ -895,6 +896,7 @@ struct AliasSet {
     model_bytes: u64,
     index_references: u64,
     authored_lod: usize,
+    _pick_tags: Option<crate::memory::Lease>,
 }
 
 impl AliasSet {
@@ -988,22 +990,41 @@ fn install_aliases(
         index_references += u64::from(indices) * bucket.parent.rows.len() as u64;
     }
     let mut prepared = Vec::with_capacity(bindings.len());
+    let tag_lease = if stream.editor_pick_enabled(state.root) {
+        let bytes = u64::try_from(state.packet.poses().len())
+            .ok()?
+            .checked_mul(size_of::<u32>() as u64)?;
+        Some((stream.reserve_forest_host(bytes.checked_mul(2)?)?, bytes))
+    } else {
+        None
+    };
     for (bucket, poses) in state.packet.buckets().iter().zip(model_poses) {
         let bounds = bucket.parent.bounds?;
         let base = bucket.parent.rows.start;
         let count = u32::try_from(poses.len()).ok()?;
         let page = stream.reserve_forest_model_page(count)?;
         let instances = StaticMeshInstances::new(poses.clone())?.with_reserved_page(page)?;
+        let row_tags = if tag_lease.is_some() {
+            let rows = bucket.parent.rows.start as usize..bucket.parent.rows.end as usize;
+            let members = state.packet.members().get(rows)?;
+            let tags = stream.editor_pick_tags_for_members(
+                state.root,
+                members.iter().map(|member| member.id.as_str()),
+            )?;
+            Some(StaticMeshRowTags::new(&instances, tags)?)
+        } else {
+            None
+        };
         let children = bucket
             .children
             .each_ref()
             .map(|child| child.rows.start - base..child.rows.end - base);
-        prepared.push((bounds, instances, children, count));
+        prepared.push((bounds, instances, row_tags, children, count));
     }
     let mut storage_entities = Vec::with_capacity(bindings.len());
     let mut aliases = Vec::with_capacity(bindings.len());
     let mut ranges = Vec::with_capacity(bindings.len());
-    for ((bounds, instances, children, count), binding) in prepared.into_iter().zip(&bindings) {
+    for ((bounds, instances, row_tags, children, count), binding) in prepared.into_iter().zip(&bindings) {
         let storage = commands.spawn_empty().id();
         storage_entities.push(storage);
         let Some(selection) = StaticMeshInstanceRange::new(
@@ -1029,6 +1050,9 @@ fn install_aliases(
             instances,
             NotShadowCaster,
         ));
+        if let Some(row_tags) = row_tags {
+            commands.entity(storage).insert(row_tags);
+        }
         aliases.push(
             commands
                 .spawn((
@@ -1045,6 +1069,10 @@ fn install_aliases(
                 .id(),
         );
     }
+    let tag_lease = tag_lease.map(|(mut lease, bytes)| {
+        lease.confirm_upload(bytes, 0);
+        lease
+    });
     Some(AliasSet {
         aliases: aliases.into_boxed_slice(),
         storage: storage_entities.into_boxed_slice(),
@@ -1057,6 +1085,7 @@ fn install_aliases(
         } else {
             state.packet.buckets().first()?.mesh_lod
         },
+        _pick_tags: tag_lease,
     })
 }
 

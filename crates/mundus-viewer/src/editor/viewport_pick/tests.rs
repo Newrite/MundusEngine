@@ -35,6 +35,8 @@ impl Gesture {
                 far: 100.,
                 scale_factor: 1.,
                 crossings: 0,
+                portal_open: true,
+                portal_revision: 0,
             },
             view_ready: true,
             space: "courtyard",
@@ -292,17 +294,11 @@ fn changed_scene_space_camera_or_viewport_cancels_the_click() {
     gesture.view.viewport.max = Vec2::splat(450.);
     gesture.expect_no_pick(&[gesture.up()]);
     gesture.press();
+    gesture.view.portal_open = false;
+    gesture.expect_no_pick(&[gesture.up()]);
+    gesture.press();
+    gesture.view.portal_revision += 1;
+    gesture.expect_no_pick(&[gesture.up()]);
+    gesture.press();
     assert_eq!(gesture.frame(&[gesture.up()]), [(CENTER, 2)]);
-}
-
-#[test]
-fn far_plane_distance_accounts_for_near_plane_and_oblique_rays() {
-    assert_eq!(
-        far_plane_distance(1., 11., Dir3::NEG_Z, Dir3::NEG_Z),
-        Some(10.)
-    );
-    let angled = Dir3::new(Vec3::new(3., 0., -4.)).unwrap();
-    assert_eq!(far_plane_distance(1., 11., angled, Dir3::NEG_Z), Some(12.5));
-    assert_eq!(far_plane_distance(1., 11., Dir3::X, Dir3::NEG_Z), None);
-    assert_eq!(far_plane_distance(1., 11., Dir3::Z, Dir3::NEG_Z), None);
 }

@@ -194,6 +194,7 @@ fn setup(
     mut materials: ResMut<Assets<Aperture>>,
     editor: Option<Res<Editor>>,
     viewport_depth: Option<Res<viewport_depth::ViewportDepth>>,
+    placement_picking: Option<Res<viewport_depth::PlacementPicking>>,
     settings: Option<ResMut<EguiGlobalSettings>>,
     exterior: Res<ExteriorView>,
     device: Option<Res<RenderDevice>>,
@@ -262,6 +263,9 @@ fn setup(
     }
     if editor.is_some() {
         main_eye.insert(PrimaryEguiContext);
+    }
+    if placement_picking.is_some() {
+        main_eye.insert(bevy::core_pipeline::prepass::PlacementIdPrepass);
     }
     if let Some(atmosphere) = exterior.atmosphere {
         main_eye.insert((
@@ -578,6 +582,9 @@ mod tests {
         let legacy_far = PerspectiveProjection::default().far;
         for scenic in [false, true] {
             let mut world = World::new();
+            if scenic {
+                world.init_resource::<viewport_depth::ViewportDepth>();
+            }
             world.init_resource::<Assets<Mesh>>();
             world.init_resource::<Assets<Image>>();
             world.init_resource::<Assets<Aperture>>();
@@ -622,6 +629,7 @@ mod tests {
             assert!(world.get::<DepthPrepass>(portal).is_some());
             for camera in [main, portal] {
                 assert_eq!(world.get::<DeferredPrepass>(camera).is_some(), scenic);
+                assert!(world.get::<bevy::core_pipeline::prepass::PlacementIdPrepass>(camera).is_none());
                 assert!(world.get::<NoIndirectDrawing>(camera).is_some());
                 assert!(
                     world

@@ -154,6 +154,8 @@ struct FragmentOutput {
     @location(2) deferred: vec4<u32>,
     @if(DEFERRED_PREPASS)
     @location(3) deferred_lighting_pass_id: u32,
+    @if(PLACEMENT_ID_PREPASS)
+    @location(4) placement_id: u32,
 
     @if(UNCLIPPED_DEPTH_ORTHO_EMULATION)
     @builtin(frag_depth) frag_depth: f32,

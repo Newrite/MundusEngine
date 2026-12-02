@@ -1220,7 +1220,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 && capture_spawn.is_none()
                 && local_shadow_motion_evidence.is_none()
             {
-                render::viewport_depth::install(&mut app);
+                render::viewport_depth::install_placement(&mut app);
                 app.add_systems(
                     PostUpdate,
                     editor::viewport_pick::pick

@@ -184,7 +184,12 @@ impl SpecializedRenderPipeline for GrassPrepassPipeline {
         let motion = key.contains(MeshPipelineKey::MOTION_VECTOR_PREPASS);
         let deferred = key.contains(MeshPipelineKey::DEFERRED_PREPASS);
         let mut defs = prepass_shader_defs(key, features);
-        let mut targets = prepass_target_descriptors(normals, motion, deferred);
+        let mut targets = prepass_target_descriptors(
+            normals,
+            motion,
+            deferred,
+            key.contains(MeshPipelineKey::PLACEMENT_ID_PREPASS),
+        );
         if targets.iter().all(Option::is_none) {
             // Depth only: no fragment shader at all.
             targets.clear();
@@ -277,6 +282,10 @@ fn prepass_shader_defs(key: MeshPipelineKey, features: LookFeatures) -> Vec<Shad
         (normals, "NORMAL_PREPASS"),
         (motion, "MOTION_VECTOR_PREPASS"),
         (deferred, "DEFERRED_PREPASS"),
+        (
+            key.contains(MeshPipelineKey::PLACEMENT_ID_PREPASS),
+            "PLACEMENT_ID_PREPASS",
+        ),
         (normals || deferred, "NORMAL_PREPASS_OR_DEFERRED_PREPASS"),
         (
             motion || deferred,

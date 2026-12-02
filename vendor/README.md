@@ -14,6 +14,14 @@ asset admission or submission.
 The mesh and deferred lighting specializers share the mapping from view key
 bits to tone mapping, debanding, and shadow-filter shader definitions. Each
 pass assembles its own descriptor and retains its attachment and feature gates.
+
+The Editor main eye opts into a single-sample integer placement attachment
+shared by the forward and deferred prepasses. PBR writes the current model
+row's tag after material discard. An Editor-only cache extracts tag changes
+from the sparse components on existing static draw owners. Generated grass
+writes zero and the background motion-vector draw preserves existing IDs.
+Other views use their ordinary attachments and shaders.
+
 Wilderness shares biplanar weights, projection axes, and normal blending
 between the clipmap composite and near overlay. Each shader owns its sampling
 and derivatives.

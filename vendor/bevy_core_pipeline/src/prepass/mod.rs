@@ -76,6 +76,15 @@ use bevy_render::{
 
 pub const NORMAL_PREPASS_FORMAT: TextureFormat = TextureFormat::Rgb10a2Unorm;
 pub const MOTION_VECTOR_PREPASS_FORMAT: TextureFormat = TextureFormat::Rg16Float;
+pub const PLACEMENT_ID_PREPASS_FORMAT: TextureFormat = TextureFormat::R32Uint;
+
+/// Writes the owning mesh row's tag alongside opaque and alpha-masked depth.
+/// Zero is the background and the default tag of unowned geometry.
+/// This attachment is available on single-sample views when the device can
+/// bind it alongside the other prepass targets.
+#[derive(Component, Default, Clone)]
+#[require(DepthPrepass)]
+pub struct PlacementIdPrepass;
 
 /// If added to a [`bevy_camera::Camera3d`] then depth values will be copied to a separate texture available to the main pass.
 #[derive(Component, Default, Reflect, Clone)]
@@ -157,11 +166,17 @@ pub struct ViewPrepassTextures {
     /// A texture that specifies the deferred lighting pass id for a material.
     /// Exists only if [`DeferredPrepass`] is added to the `ViewTarget`
     pub deferred_lighting_pass_id: Option<ColorAttachment>,
+    /// Opaque placement identity in the sampled view, if enabled.
+    pub placement_id: Option<ColorAttachment>,
     /// The size of the textures.
     pub size: Extent3d,
 }
 
 impl ViewPrepassTextures {
+    pub fn placement_id_view(&self) -> Option<&TextureView> {
+        self.placement_id.as_ref().map(|t| &t.texture.default_view)
+    }
+
     pub fn depth_only_view(&self) -> Option<&TextureView> {
         self.depth
             .as_ref()
@@ -411,8 +426,9 @@ pub fn prepass_target_descriptors(
     normal_prepass: bool,
     motion_vector_prepass: bool,
     deferred_prepass: bool,
+    placement_id_prepass: bool,
 ) -> Vec<Option<ColorTargetState>> {
-    vec![
+    let mut targets = vec![
         normal_prepass.then_some(ColorTargetState {
             format: NORMAL_PREPASS_FORMAT,
             blend: None,
@@ -433,5 +449,13 @@ pub fn prepass_target_descriptors(
             blend: None,
             write_mask: ColorWrites::ALL,
         }),
-    ]
+    ];
+    if placement_id_prepass {
+        targets.push(Some(ColorTargetState {
+            format: PLACEMENT_ID_PREPASS_FORMAT,
+            blend: None,
+            write_mask: ColorWrites::ALL,
+        }));
+    }
+    targets
 }

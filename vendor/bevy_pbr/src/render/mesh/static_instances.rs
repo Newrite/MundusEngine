@@ -29,11 +29,12 @@ pub(super) use ranges::{extract_ranges, prepare_ranges};
 
 use super::*;
 use bevy_camera::visibility::{GpuFrustumCandidate, NoAutoAabb, NoFrustumCulling};
+use bevy_ecs::{lifecycle::HookContext, world::DeferredWorld};
 use bevy_math::Affine3A;
 use bevy_render::dedicated_memory::{DedicatedGpuBudget, DedicatedGpuReservation};
 use bevy_render::erased_render_asset::ErasedRenderAssets;
 use bevy_render::material_bind_groups::{MaterialBindGroupIndex, MaterialBindGroupSlot};
-use bevy_render::sync_world::RenderEntity;
+use bevy_render::{MainWorld, sync_world::RenderEntity};
 use std::sync::{Mutex, OnceLock, Weak, atomic::AtomicU64};
 
 /// Immutable transforms in the entity's local coordinates for a direct, storage-backed draw.
@@ -46,6 +47,41 @@ use std::sync::{Mutex, OnceLock, Weak, atomic::AtomicU64};
 pub struct StaticMeshInstances {
     poses: Arc<[Affine3A]>,
     page: Option<PageAssignment>,
+}
+
+/// One mesh tag per transform, in the order of its static draw.
+#[derive(Component)]
+#[component(
+    immutable,
+    storage = "SparseSet",
+    on_insert = mark_row_tags,
+    on_remove = mark_row_tags,
+)]
+pub struct StaticMeshRowTags(Arc<[u32]>);
+
+impl StaticMeshRowTags {
+    pub fn new(instances: &StaticMeshInstances, tags: Arc<[u32]>) -> Option<Self> {
+        (tags.len() == instances.poses.len()).then_some(Self(tags))
+    }
+}
+
+/// Enable row-specific mesh tags for views that need rendered placement identity.
+pub fn install_static_mesh_row_tags(app: &mut App) {
+    if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+        render_app
+            .init_resource::<RenderStaticMeshRowTags>()
+            .add_systems(ExtractSchedule, extract_row_tags.after(extract));
+        app.init_resource::<PendingStaticMeshRowTags>();
+    }
+}
+
+#[derive(Resource, Default)]
+struct PendingStaticMeshRowTags(MainEntityHashSet);
+
+fn mark_row_tags(mut world: DeferredWorld, context: HookContext) {
+    if let Some(mut pending) = world.get_resource_mut::<PendingStaticMeshRowTags>() {
+        pending.0.insert(context.entity.into());
+    }
 }
 
 /// Suspend an existing [`StaticMeshInstances`] storage owner while retaining its
@@ -258,7 +294,8 @@ impl StaticMeshInstances {
     }
 
     /// Replace the validated transforms without reallocating the group's range
-    /// in its model buffer. Returns false if the instance count changed.
+    /// in its model buffer. The same ordered members retain their tags.
+    /// Returns false if the instance count changed.
     #[must_use]
     pub fn replace_transforms(&mut self, replacement: Self) -> bool {
         if self.poses.len() != replacement.poses.len() {
@@ -1200,6 +1237,54 @@ pub(super) fn extract(
     });
 }
 
+#[derive(Resource, Default)]
+pub(super) struct RenderStaticMeshRowTags(MainEntityHashMap<Arc<[u32]>>);
+
+impl RenderStaticMeshRowTags {
+    fn set(&mut self, entity: MainEntity, tags: Option<&StaticMeshRowTags>) -> bool {
+        match tags {
+            Some(StaticMeshRowTags(tags)) => {
+                if self.0.get(&entity).is_some_and(|old| Arc::ptr_eq(old, tags)) {
+                    return false;
+                }
+                self.0.insert(entity, tags.clone());
+                true
+            }
+            None => self.0.remove(&entity).is_some(),
+        }
+    }
+}
+
+fn extract_row_tags(
+    mut main: ResMut<MainWorld>,
+    mut cache: ResMut<RenderStaticMeshRowTags>,
+    mut instances: ResMut<StaticMeshInstanceBuffers>,
+) {
+    let StaticMeshInstanceBuffers {
+        groups,
+        dormant_groups,
+        stock_changes,
+        ..
+    } = &mut *instances;
+    let mut pending = std::mem::take(&mut main.resource_mut::<PendingStaticMeshRowTags>().0);
+    // Stock extraction already tracks group replacement and retirement. The
+    // component hooks add tag-only edits so idle frames need no group scan.
+    pending.extend(stock_changes.iter().copied());
+    for entity in pending.drain() {
+        let tags = main.get::<StaticMeshRowTags>(entity.id()).filter(|tags| {
+            main.get::<StaticMeshInstances>(entity.id())
+                .is_some_and(|instances| instances.poses.len() == tags.0.len())
+        });
+        if cache.set(entity, tags)
+            && let Some(group) = groups.get_mut(&entity).or_else(|| dormant_groups.get_mut(&entity))
+        {
+            group.resident_rows = None;
+            group.invalidate(UploadReason::OtherSource);
+        }
+    }
+    main.resource_mut::<PendingStaticMeshRowTags>().0 = pending;
+}
+
 pub(super) struct ResolvedBinding {
     key: Binding,
     metadata: Buffer,
@@ -1249,29 +1334,56 @@ impl UniformEncoding {
     }
 
     fn append(&mut self, poses: &[Affine3A], model: &ModelProperties, binding: RowBinding) {
-        self.uniforms.extend(poses.iter().map(|pose| {
-            let world = model.transform * *pose;
-            let mut flags = MeshFlags::from_bits_retain(model.flags);
-            flags.set(
-                MeshFlags::SIGN_DETERMINANT_MODEL_3X3,
-                world.matrix3.determinant().is_sign_positive(),
-            );
-            let transforms = MeshTransforms {
-                world_from_local: world.into(),
-                previous_world_from_local: world.into(),
-                flags: flags.bits(),
-            };
-            MeshUniform::new(
-                &transforms,
-                0,
-                binding.material_slot,
-                None,
-                None,
-                None,
-                model.tag,
-                Some(binding.metadata_index),
-            )
-        }));
+        self.uniforms.extend(
+            poses
+                .iter()
+                .map(|pose| Self::row(pose, model, binding, model.tag)),
+        );
+    }
+
+    fn append_tagged(
+        &mut self,
+        poses: &[Affine3A],
+        model: &ModelProperties,
+        binding: RowBinding,
+        tags: &[u32],
+    ) {
+        assert_eq!(poses.len(), tags.len());
+        self.uniforms.extend(
+            poses
+                .iter()
+                .zip(tags)
+                .map(|(pose, &tag)| Self::row(pose, model, binding, Some(tag))),
+        );
+    }
+
+    fn row(
+        pose: &Affine3A,
+        model: &ModelProperties,
+        binding: RowBinding,
+        tag: Option<u32>,
+    ) -> MeshUniform {
+        let world = model.transform * *pose;
+        let mut flags = MeshFlags::from_bits_retain(model.flags);
+        flags.set(
+            MeshFlags::SIGN_DETERMINANT_MODEL_3X3,
+            world.matrix3.determinant().is_sign_positive(),
+        );
+        let transforms = MeshTransforms {
+            world_from_local: world.into(),
+            previous_world_from_local: world.into(),
+            flags: flags.bits(),
+        };
+        MeshUniform::new(
+            &transforms,
+            0,
+            binding.material_slot,
+            None,
+            None,
+            None,
+            tag,
+            Some(binding.metadata_index),
+        )
     }
 
     fn encode(&mut self, count: usize, stride: u64) -> &[u8] {
@@ -1309,6 +1421,7 @@ impl UploadScratch {
         buffers: &mut StaticMeshInstanceBuffers,
         queue: &RenderQueue,
         stride: u64,
+        row_tags: Option<&RenderStaticMeshRowTags>,
         mut measurement: Option<&mut PrepareMeasurement<'_>>,
     ) {
         let max_instances = (MAX_UPLOAD_BYTES / stride) as u32;
@@ -1347,9 +1460,22 @@ impl UploadScratch {
                 &mut *encoding
             };
             encoder.begin(range.len());
-            for upload in run {
-                let group = &groups[&upload.entity];
-                encoder.append(&group.poses, &group.source.model, upload.prepared.key.rows);
+            if let Some(tags) = row_tags {
+                for upload in run {
+                    let group = &groups[&upload.entity];
+                    let model = &group.source.model;
+                    let key = upload.prepared.key.rows;
+                    if let Some(tags) = tags.0.get(&upload.entity) {
+                        encoder.append_tagged(&group.poses, model, key, tags);
+                    } else {
+                        encoder.append(&group.poses, model, key);
+                    }
+                }
+            } else {
+                for upload in run {
+                    let group = &groups[&upload.entity];
+                    encoder.append(&group.poses, &group.source.model, upload.prepared.key.rows);
+                }
             }
             let storage = pages[&first.page]
                 .buffer
@@ -1399,6 +1525,7 @@ impl UploadScratch {
 pub(super) fn prepare(
     mut buffers: ResMut<StaticMeshInstanceBuffers>,
     mut stats: Option<ResMut<StaticMeshUploadStats>>,
+    row_tags: Option<Res<RenderStaticMeshRowTags>>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     meshes: Res<RenderAssets<RenderMesh>>,
@@ -1591,7 +1718,7 @@ pub(super) fn prepare(
             pending.extend(binding_updates.drain(..).map(|patch| patch.upload));
         }
     }
-    scratch.flush(&mut buffers, &queue, stride, measurement.as_mut());
+    scratch.flush(&mut buffers, &queue, stride, row_tags.as_deref(), measurement.as_mut());
     buffers.model_bind_groups.retain(|_, binding| Arc::strong_count(binding) > 1);
     bindings.clear();
 }
@@ -1599,6 +1726,26 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_row_tags_queue_inserts_replacements_and_removals() {
+        let mut world = World::new();
+        world.init_resource::<PendingStaticMeshRowTags>();
+        let instances = StaticMeshInstances::new(Arc::from([Affine3A::IDENTITY])).unwrap();
+        let tags = |value| StaticMeshRowTags::new(&instances, Arc::from([value])).unwrap();
+        let entity = world.spawn(tags(1)).id();
+        let render_key = MainEntity::from(entity);
+        let expect_change = |world: &mut World| {
+            let mut changes = world.resource_mut::<PendingStaticMeshRowTags>();
+            assert_eq!(changes.0.len(), 1);
+            assert!(changes.0.remove(&render_key));
+        };
+        expect_change(&mut world);
+        world.entity_mut(entity).insert(tags(2));
+        expect_change(&mut world);
+        world.entity_mut(entity).remove::<StaticMeshRowTags>();
+        expect_change(&mut world);
+    }
 
     #[test]
     fn source_extraction_reports_dormancy_changes_once() {
@@ -2147,5 +2294,25 @@ mod tests {
         encoder.begin(1);
         encoder.append(&reflected, &moved, other);
         assert_eq!(encoder.encode(1, stride), &expected[2 * stride as usize..]);
+
+        let mut group = StaticMeshInstances::new(Arc::from(poses)).unwrap();
+        assert!(StaticMeshRowTags::new(&group, Arc::from([19])).is_none());
+        let tags = StaticMeshRowTags::new(&group, Arc::from([19, 3])).unwrap();
+        let mut cache = RenderStaticMeshRowTags::default();
+        let entity = MainEntity::from(Entity::PLACEHOLDER);
+        assert!(cache.set(entity, Some(&tags)));
+        assert!(!cache.set(entity, Some(&tags)));
+        let replacement = StaticMeshInstances::new(Arc::from([
+            Affine3A::from_translation(Vec3::Y),
+            Affine3A::from_translation(Vec3::Z),
+        ]))
+        .unwrap();
+        assert!(group.replace_transforms(replacement));
+        encoder.begin(2);
+        encoder.append_tagged(group.transforms(), &moved, key, &cache.0[&entity]);
+        assert!(encoder.uniforms.iter().map(|row| row.tag).eq([19, 3]));
+        assert!(cache.set(entity, None));
+        assert!(!cache.set(entity, None));
+        assert!(cache.0.is_empty());
     }
 }

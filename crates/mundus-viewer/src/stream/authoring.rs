@@ -50,6 +50,10 @@ impl DrawLayout {
         }
         Self { direct, groups }
     }
+
+    pub(super) fn batch_members(&self, batch: usize) -> &[usize] {
+        &self.groups[batch].1
+    }
 }
 
 pub(super) struct DrawSnapshot {

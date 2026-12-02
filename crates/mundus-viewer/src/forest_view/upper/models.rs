@@ -22,6 +22,7 @@ use bevy::{
         ForestDirectionalAlpha, ForestDirectionalModel, OpaqueShadowSource,
         PrepareStaticMeshInstances, StaticMeshCanonicalRows, StaticMeshInstanceBuffers,
         StaticMeshInstanceRange, StaticMeshInstances, StaticMeshRegionalBinding,
+        StaticMeshRowTags,
     },
     prelude::*,
     render::{
@@ -602,6 +603,13 @@ pub(in crate::forest_view) fn stage_allocation(
         identity.material,
     )
         .hash(&mut hash);
+    let members = stream.editor_pick_enabled(room).then(|| {
+        draw.runs.values().flat_map(|run| {
+            layout.slabs[run.slab].packet().members()[run.rows.clone()]
+                .iter()
+                .map(|member| member.id.as_str())
+        })
+    });
     stage_model(
         ModelSetup {
             room,
@@ -620,6 +628,7 @@ pub(in crate::forest_view) fn stage_allocation(
         stream,
         device,
         commands,
+        members,
         |packed| {
             for run in draw.runs.values() {
                 if run.binding_rows.start as usize != packed.len() {
@@ -674,6 +683,7 @@ pub(in crate::forest_view) fn stage_regional_allocation(
         stream,
         device,
         commands,
+        None::<std::iter::Empty<&str>>,
         |packed| {
             packed.push(Affine3A::from_translation(Vec3::from_array(origin)));
             Some(())
@@ -696,11 +706,12 @@ struct ModelSetup {
     canonical: Option<StaticMeshCanonicalRows>,
 }
 
-fn stage_model(
+fn stage_model<'a>(
     setup: ModelSetup,
     stream: &mut Stream,
     device: &RenderDevice,
     commands: &mut Commands,
+    members: Option<impl Iterator<Item = &'a str>>,
     pack: impl FnOnce(&mut Vec<Affine3A>) -> Option<()>,
 ) -> Result<Arc<ModelAllocation>, ModelStageError> {
     let ModelSetup {
@@ -722,7 +733,13 @@ fn stage_model(
     }
     let pose_bytes = u64::from(rows) * size_of::<Affine3A>() as u64;
     let gpu_bytes = u64::from(rows) * StaticMeshInstances::instance_stride();
-    let host_peak = pose_bytes.checked_mul(2).ok_or(ModelStageError::Invalid)?;
+    let tag_bytes = if members.is_some() {
+        u64::from(rows) * size_of::<u32>() as u64
+    } else {
+        0
+    };
+    let host_bytes = pose_bytes + tag_bytes;
+    let host_peak = host_bytes.checked_mul(2).ok_or(ModelStageError::Invalid)?;
     let denied = || ModelStageError::Admission {
         gpu: gpu_bytes,
         host: host_peak,
@@ -738,7 +755,15 @@ fn stage_model(
     let instances = StaticMeshInstances::new(packed.into())
         .and_then(|instances| instances.with_reserved_page(page))
         .ok_or(ModelStageError::Invalid)?;
-    reservation.confirm_upload(pose_bytes, 0);
+    let row_tags = if let Some(members) = members {
+        let tags = stream
+            .editor_pick_tags_for_members(room, members)
+            .ok_or(ModelStageError::Invalid)?;
+        Some(StaticMeshRowTags::new(&instances, tags).ok_or(ModelStageError::Invalid)?)
+    } else {
+        None
+    };
+    reservation.confirm_upload(host_bytes, 0);
     let storage = commands.spawn_empty().id();
     let Some(range) = StaticMeshInstanceRange::new(
         storage,
@@ -770,6 +795,9 @@ fn stage_model(
         instances,
         NotShadowCaster,
     ));
+    if let Some(row_tags) = row_tags {
+        commands.entity(storage).insert(row_tags);
+    }
     Ok(Arc::new(ModelAllocation {
         storage,
         room,

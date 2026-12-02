@@ -1576,7 +1576,7 @@ fn failed_and_abandoned_portal_reads_leave_main_intact_and_retry_on_new_demand()
 }
 
 #[test]
-fn placement_ray_uses_ready_authoring_admission_and_refresh_for_owned_view() {
+fn placement_tag_requires_current_authoring_revision_and_owning_camera() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let layer = tempfile::tempdir().unwrap();
     let index = mundus_world::WorldIndex::from_bytes(
@@ -1601,7 +1601,7 @@ fn placement_ray_uses_ready_authoring_admission_and_refresh_for_owned_view() {
     };
     let camera = Entity::PLACEHOLDER;
     let wrong_camera = app.world_mut().spawn_empty().id();
-    let original_ray = Ray3d::new(pose.translation.into(), Dir3::Z);
+    let tag = editor_pick_tag(ordinal).unwrap();
     assert!(
         app.world()
             .resource::<Stream>()
@@ -1616,7 +1616,7 @@ fn placement_ray_uses_ready_authoring_admission_and_refresh_for_owned_view() {
         assert!(stream.placement_pick_context(main, wrong_camera).is_none());
         let context = stream.placement_pick_context(main, camera).unwrap();
         assert_eq!(
-            stream.pick_placement(main, context, original_ray, 0.0),
+            stream.editor_pick_ordinal(main, context, tag),
             Some(ordinal)
         );
         context
@@ -1635,31 +1635,23 @@ fn placement_ray_uses_ready_authoring_admission_and_refresh_for_owned_view() {
         .placement_changed(main);
     let stream = app.world().resource::<Stream>();
     assert!(stream.placement_pick_context(main, camera).is_none());
-    assert_eq!(
-        stream.pick_placement(main, context, original_ray, 0.0),
-        None
-    );
+    assert_eq!(stream.editor_pick_ordinal(main, context, tag), None);
 
     until(&mut app, &|s| {
         s.placement_pick_context(main, camera).is_some()
     });
     let stream = app.world().resource::<Stream>();
     let refreshed = stream.placement_pick_context(main, camera).unwrap();
-    let moved_ray = Ray3d::new(pose.translation.into(), Dir3::Z);
     assert_ne!(context, refreshed);
-    assert_eq!(stream.pick_placement(main, context, moved_ray, 0.0), None);
+    assert_eq!(stream.editor_pick_ordinal(main, context, tag), None);
     assert_eq!(
-        stream.pick_placement(main, refreshed, original_ray, 0.0),
-        None
-    );
-    assert_eq!(
-        stream.pick_placement(main, refreshed, moved_ray, 0.0),
+        stream.editor_pick_ordinal(main, refreshed, tag),
         Some(ordinal)
     );
 
     let mut stream = app.world_mut().resource_mut::<Stream>();
     stream.resident.get_mut(main).unwrap().root = wrong_camera;
-    assert_eq!(stream.pick_placement(main, refreshed, moved_ray, 0.0), None);
+    assert_eq!(stream.editor_pick_ordinal(main, refreshed, tag), None);
     let room = stream.resident.get_mut(main).unwrap();
     room.placements.index = PlacementIndex::new(Vec::new());
     assert!(stream.placement_pick_context(main, camera).is_none());

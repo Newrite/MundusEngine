@@ -43,6 +43,7 @@ pub use static_instances::{
     LocalShadowGroup,
     StaticMeshPromotionStatus, RequestStaticMeshPrimary,
     StaticMeshInstanceBuffers, StaticMeshInstanceRange, StaticMeshInstances, StaticMeshPacketPhases,
+    StaticMeshRowTags, install_static_mesh_row_tags,
     StaticMeshBacking, StaticMeshPagePool, StaticMeshPageRef,
     StaticMeshPrimaryIntent, StaticMeshPrimaryPacket,
     StaticMeshCutScope, StaticMeshPrimaryCut, StaticMeshRegionalDonor,
@@ -3450,11 +3451,13 @@ bitflags::bitflags! {
         // An independent flag above the packed view fields.
         const STATIC_SUN_TILES                   = 1 << 50;
         const DIRECT_SUN_SEGMENTS                = 1 << 51;
+        const PLACEMENT_ID_PREPASS              = 1 << 52;
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
                                                 | Self::DEFERRED_PREPASS.bits()
                                                 | Self::MOTION_VECTOR_PREPASS.bits()
+                                                | Self::PLACEMENT_ID_PREPASS.bits()
                                                 | Self::MAY_DISCARD.bits()
                                                 | Self::PREPASS_READS_MATERIAL.bits();
 
@@ -3666,7 +3669,9 @@ impl MeshPipelineKey {
 }
 
 const_assert_eq!(
-    (MeshPipelineKey::STATIC_SUN_TILES.bits() | MeshPipelineKey::DIRECT_SUN_SEGMENTS.bits())
+    (MeshPipelineKey::STATIC_SUN_TILES.bits()
+        | MeshPipelineKey::DIRECT_SUN_SEGMENTS.bits()
+        | MeshPipelineKey::PLACEMENT_ID_PREPASS.bits())
         & (MeshPipelineKey::ALL_RESERVED_BITS.bits() | BaseMeshPipelineKey::all().bits()),
     0
 );

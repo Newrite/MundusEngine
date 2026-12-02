@@ -161,6 +161,7 @@ pub struct Editor {
     #[cfg(test)]
     placement_rows_submitted: usize,
     portal: Option<String>,
+    portal_revision: u64,
     portal_draft: Option<PortalDraft>,
     sun_draft: Option<SunDraft>,
     brush_space: String,
@@ -224,6 +225,7 @@ impl Editor {
             #[cfg(test)]
             placement_rows_submitted: 0,
             portal: None,
+            portal_revision: 0,
             portal_draft: None,
             sun_draft: None,
             brush_space: String::new(),
@@ -349,14 +351,10 @@ impl Editor {
         })
     }
 
-    fn select_placement(&mut self, space: &str, ordinal: usize) {
-        if let Some(placement) = self
-            .world
-            .scene(space)
-            .and_then(|scene| scene.placements.get(ordinal))
-        {
-            set_placement_selection(&mut self.selections, space, placement, ordinal);
-        }
+    fn select_placement(&mut self, space: &str, ordinal: usize) -> Option<&str> {
+        let placement = self.world.scene(space)?.placements.get(ordinal)?;
+        set_placement_selection(&mut self.selections, space, placement, ordinal);
+        Some(&placement.id)
     }
 
     fn placement(&mut self, ui: &mut egui::Ui, space: &str) -> Result<bool, WorldError> {
@@ -642,6 +640,7 @@ impl Editor {
                     .expect("successful editor command")
                 {
                     EditorChange::Portal => {
+                        self.portal_revision = self.portal_revision.wrapping_add(1);
                         self.portal_draft = None;
                         *index = SceneIndex::new(Arc::new(self.world.index().clone()));
                     }
@@ -791,7 +790,7 @@ fn show_panel(
                 ui.label("Loading authoring scene");
             }
             ui.label("WASD move · Q/E lift · right drag look · O open/close");
-            ui.label("Alt + left click selects a placement by its bounds.");
+            ui.label("Alt + left click selects a visible placement.");
             ui.separator();
             let result = editor.placement(ui, space);
             editor.feedback(result, index, stream);

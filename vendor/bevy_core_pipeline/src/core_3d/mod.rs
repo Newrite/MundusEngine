@@ -87,9 +87,10 @@ use crate::{
     },
     prepass::{
         AlphaMask3dPrepass, DeferredPrepass, DeferredPrepassDoubleBuffer, DepthPrepass,
-        DepthPrepassDoubleBuffer, MotionVectorPrepass, NormalPrepass, Opaque3dPrepass,
-        OpaqueNoLightmap3dBatchSetKey, OpaqueNoLightmap3dBinKey, ViewPrepassTextures,
-        MOTION_VECTOR_PREPASS_FORMAT, NORMAL_PREPASS_FORMAT,
+        DepthPrepassDoubleBuffer, MOTION_VECTOR_PREPASS_FORMAT, MotionVectorPrepass,
+        NORMAL_PREPASS_FORMAT, NormalPrepass, Opaque3dPrepass, OpaqueNoLightmap3dBatchSetKey,
+        OpaqueNoLightmap3dBinKey, PLACEMENT_ID_PREPASS_FORMAT, PlacementIdPrepass,
+        ViewPrepassTextures,
     },
     schedule::Core3d,
     skybox::SkyboxPlugin,
@@ -561,10 +562,15 @@ pub fn extract_camera_prepass_phase(
             With<Camera3d>,
         >,
     >,
+    placement_requests: Extract<Query<&Msaa, (With<Camera3d>, With<PlacementIdPrepass>)>>,
+    placement_views: Query<(), With<PlacementIdPrepass>>,
     mut live_entities: Local<HashSet<RetainedViewEntity>>,
     gpu_preprocessing_support: Res<GpuPreprocessingSupport>,
+    render_device: Res<RenderDevice>,
 ) {
     live_entities.clear();
+    let has_placement_requests = !placement_requests.is_empty();
+    let has_placement_views = !placement_views.is_empty();
 
     for (
         main_entity,
@@ -645,6 +651,28 @@ pub fn extract_camera_prepass_phase(
             camera_commands.remove::<DeferredPrepass>();
         }
 
+        if has_placement_requests || has_placement_views {
+            let current = placement_views.contains(entity);
+            let requested = placement_requests.get(main_entity).is_ok_and(|msaa| {
+                msaa.samples() == 1
+                    && supports_placement_id(
+                        &render_device,
+                        normal_prepass,
+                        motion_vector_prepass,
+                        deferred_prepass,
+                    )
+            });
+            match (current, requested) {
+                (false, true) => {
+                    camera_commands.insert(PlacementIdPrepass);
+                }
+                (true, false) => {
+                    camera_commands.remove::<PlacementIdPrepass>();
+                }
+                _ => {}
+            }
+        }
+
         if depth_prepass_double_buffer {
             camera_commands.insert(DepthPrepassDoubleBuffer);
         } else {
@@ -662,6 +690,29 @@ pub fn extract_camera_prepass_phase(
     alpha_mask_3d_prepass_phases.retain(|view_entity, _| live_entities.contains(view_entity));
     opaque_3d_deferred_phases.retain(|view_entity, _| live_entities.contains(view_entity));
     alpha_mask_3d_deferred_phases.retain(|view_entity, _| live_entities.contains(view_entity));
+}
+
+fn supports_placement_id(
+    device: &RenderDevice,
+    normal: bool,
+    motion: bool,
+    deferred: bool,
+) -> bool {
+    let limits = device.limits();
+    // Slot 4 follows the normal, motion and two deferred targets.
+    let formats = [
+        normal.then_some(NORMAL_PREPASS_FORMAT),
+        motion.then_some(MOTION_VECTOR_PREPASS_FORMAT),
+        deferred.then_some(DEFERRED_PREPASS_FORMAT),
+        deferred.then_some(DEFERRED_LIGHTING_PASS_ID_FORMAT),
+        Some(PLACEMENT_ID_PREPASS_FORMAT),
+    ];
+    let bytes = formats.into_iter().flatten().fold(0u32, |bytes, format| {
+        bytes.next_multiple_of(format.target_component_alignment().unwrap())
+            + format.target_pixel_byte_cost().unwrap()
+    });
+    limits.max_color_attachments >= formats.len() as u32
+        && limits.max_color_attachment_bytes_per_sample >= bytes
 }
 
 pub fn prepare_core_3d_depth_textures(
@@ -787,6 +838,7 @@ pub fn prepare_prepass_textures(
         Has<DeferredPrepass>,
         Has<DepthPrepassDoubleBuffer>,
         Has<DeferredPrepassDoubleBuffer>,
+        Has<PlacementIdPrepass>,
     )>,
 ) {
     let motion_vector_storage_binding = render_adapter
@@ -812,6 +864,7 @@ pub fn prepare_prepass_textures(
         deferred_prepass,
         depth_prepass_double_buffer,
         deferred_prepass_double_buffer,
+        placement_id,
     ) in &views_3d
     {
         if !opaque_3d_prepass_phases.contains_key(&view.retained_view_entity)
@@ -994,6 +1047,22 @@ pub fn prepare_prepass_textures(
                 .clone()
         });
 
+        let cached_placement_id = placement_id.then(|| {
+            texture_cache.get(
+                &render_device,
+                TextureDescriptor {
+                    label: Some("placement_id_prepass_texture"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: PLACEMENT_ID_PREPASS_FORMAT,
+                    usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+            )
+        });
+
         commands.entity(entity).insert(ViewPrepassTextures {
             depth: package_double_buffered_depth_texture(
                 cached_depth_texture1,
@@ -1013,6 +1082,8 @@ pub fn prepare_prepass_textures(
                 frame_count.0,
             ),
             deferred_lighting_pass_id: cached_deferred_lighting_pass_id_texture
+                .map(|t| ColorAttachment::new(t, None, None, Some(LinearRgba::BLACK.into()))),
+            placement_id: cached_placement_id
                 .map(|t| ColorAttachment::new(t, None, None, Some(LinearRgba::BLACK.into()))),
             size,
         });

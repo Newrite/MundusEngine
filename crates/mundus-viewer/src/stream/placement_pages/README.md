@@ -44,6 +44,10 @@ a forest placement across a 128 m leaf boundary rebuilds the affected authored
 page's render batches so each stock draw fits one canonical leaf. Publication
 checks both the current page revision and the incumbent draw root before
 replacing that page's draw set.
+Editor draw tags use scene ordinals even when the draw contains page-local
+members. Admission, retirement, and pose publication advance the room's
+authored page epoch so an earlier viewport readback cannot select a stale
+placement.
 
 - [authored.rs](authored.rs) builds the page catalog from effective authored
   placement records.

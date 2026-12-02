@@ -210,6 +210,9 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
 fn fragment(in: VertexOutput) -> FragmentOutput {
     var out: FragmentOutput;
 
+@if(PLACEMENT_ID_PREPASS)
+    out.placement_id = mesh_functions::get_tag(in.instance_index);
+
 @if(NORMAL_PREPASS)
     out.normal = vec4(in.world_normal * 0.5 + vec3(0.5), 1.0);
 

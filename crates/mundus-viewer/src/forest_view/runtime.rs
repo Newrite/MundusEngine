@@ -29,7 +29,7 @@ use bevy::{
 };
 use mundus_world::{
     PlacementPageId, PlacementPages,
-    hlod::{HlodNode, HlodRequest},
+    hlod::{HlodLevel, HlodNode, HlodRequest},
 };
 
 use crate::{
@@ -188,6 +188,22 @@ pub(crate) struct ActiveForestCut {
     stock_cells: BTreeSet<HlodNode>,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlacementCutSnapshot(Box<[PlacementCut]>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlacementCut {
+    root: HlodNode,
+    generation: NonZeroU64,
+    coverage: Option<PlacementCutCoverage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlacementCutCoverage {
+    PerTree(StaticMeshRangeFrontier),
+    Regional,
+}
+
 impl ActiveForestCut {
     pub(crate) fn cut(&self) -> &PreparedCut {
         &self.cut
@@ -266,6 +282,66 @@ impl ForestRuntime {
 
     pub(crate) fn active_cuts(&self) -> impl Iterator<Item = &ActiveForestCut> {
         self.active.values()
+    }
+
+    /// Capture the active color ownership for an Editor click. Packet generations
+    /// and coverage changes invalidate a pending result, while advancing frame
+    /// receipts of the same cut do not.
+    pub(crate) fn placement_cut_snapshot(
+        &self,
+        room: Entity,
+        camera: Entity,
+    ) -> PlacementCutSnapshot {
+        PlacementCutSnapshot(self.placement_cuts(room, camera).collect())
+    }
+
+    pub(crate) fn placement_cut_snapshot_is_current(
+        &self,
+        room: Entity,
+        camera: Entity,
+        snapshot: &PlacementCutSnapshot,
+    ) -> bool {
+        self.placement_cuts(room, camera)
+            .eq(snapshot.0.iter().copied())
+    }
+
+    fn placement_cuts(&self, room: Entity, camera: Entity) -> impl Iterator<Item = PlacementCut> {
+        // Address is ordered by camera first. Secondary color views and the
+        // independent directional caster roster cannot affect this snapshot.
+        let first = HlodNode::new(HlodLevel::Cell128, [i128::MIN; 2])
+            .expect("the leaf grid spans all i128 coordinates");
+        self.active
+            .range(
+                Address {
+                    eye: camera,
+                    root: first,
+                }..,
+            )
+            .take_while(move |(address, _)| address.eye == camera)
+            .filter_map(move |(address, active)| {
+                if active.cut.scope().tier.room != room {
+                    return None;
+                }
+                let packet = &active.packet;
+                let coverage = if packet.is_authoritative_regional() {
+                    packet
+                        .coverage_frame()
+                        .map(|_| PlacementCutCoverage::Regional)
+                } else {
+                    packet.completed_frontier().map(|(_, tier)| {
+                        if packet.regional_product(tier).is_some() {
+                            PlacementCutCoverage::Regional
+                        } else {
+                            PlacementCutCoverage::PerTree(tier)
+                        }
+                    })
+                };
+                Some(PlacementCut {
+                    root: address.root,
+                    generation: packet.generation(),
+                    coverage,
+                })
+            })
     }
 
     /// Exact main-eye donor membership independently of current physical placement draws.

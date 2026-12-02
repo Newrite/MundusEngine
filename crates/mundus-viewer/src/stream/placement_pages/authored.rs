@@ -3,8 +3,8 @@ use crate::ModelSlots;
 use mundus_world::hlod::{HlodLevel, HlodNode, donors::geometry::GroupPlacementBases};
 use mundus_world::{Bounds, Placement, PlacementPageId, Space, WorldIndex};
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
-    hash::{DefaultHasher, Hash, Hasher},
     mem::size_of,
     sync::Arc,
 };
@@ -12,23 +12,24 @@ use std::{
 pub(super) struct Catalog {
     pub(super) pages: Vec<Page>,
     by_ordinal: Vec<usize>,
-    by_id_hash: Vec<(u64, usize)>,
+    forest_ids: String,
+    forest_ordinals: Box<[ForestOrdinal]>,
     forest_bases: Option<Arc<GroupPlacementBases>>,
     pub(super) root_revision: u64,
+    pub(super) publication_revision: u64,
     changed: BTreeSet<usize>,
     pub(super) refresh_resident: BTreeSet<PlacementPageId>,
+}
+
+struct ForestOrdinal {
+    id_offset: usize,
+    ordinal: usize,
 }
 
 pub(super) struct Page {
     pub(super) descriptor: PageDescriptor,
     pub(super) ordinals: Arc<[usize]>,
     root_bounds: Vec<(HlodNode, Bounds)>,
-}
-
-fn placement_id_hash(id: &str) -> u64 {
-    let mut hash = DefaultHasher::new();
-    id.hash(&mut hash);
-    hash.finish()
 }
 
 fn include_root(roots: &mut BTreeMap<HlodNode, Bounds>, root: HlodNode, bounds: Bounds) {
@@ -51,10 +52,21 @@ impl Catalog {
         forest_bases: Option<Arc<GroupPlacementBases>>,
     ) -> Result<Self, String> {
         let mut cells = BTreeMap::<_, Vec<(PageDescriptor, Vec<usize>, Option<Bounds>)>>::new();
+        let mut forest_ordinals = Vec::new();
+        let mut forest_id_bytes = 0usize;
         for (ordinal, placement) in placements.iter().enumerate() {
             let cell = PlacementPageId::cell_for_pose(placement.pose);
             let bounds = bounds(placement, space, world, slots)?;
             let forest = includes_forest(forest_bases.as_deref(), placement);
+            if forest {
+                forest_ordinals.push(ForestOrdinal {
+                    id_offset: 0,
+                    ordinal,
+                });
+                forest_id_bytes = forest_id_bytes
+                    .checked_add(placement.id.len())
+                    .ok_or("authored forest IDs exceed addressable memory")?;
+            }
             let input_bytes = (size_of::<Placement>()
                 + placement.id.len()
                 + placement.base.len()
@@ -112,20 +124,24 @@ impl Catalog {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let mut by_id_hash: Vec<_> = placements
-            .iter()
-            .zip(&by_ordinal)
-            .filter(|(placement, _)| includes_forest(forest_bases.as_deref(), placement))
-            .map(|(placement, &page)| (placement_id_hash(&placement.id), page))
-            .collect();
-        by_id_hash.sort_unstable();
-        by_id_hash.dedup();
+        forest_ordinals
+            .sort_unstable_by(|a, b| placements[a.ordinal].id.cmp(&placements[b.ordinal].id));
+        let mut forest_ids = String::new();
+        forest_ids
+            .try_reserve_exact(forest_id_bytes)
+            .map_err(|error| error.to_string())?;
+        for row in &mut forest_ordinals {
+            row.id_offset = forest_ids.len();
+            forest_ids.push_str(&placements[row.ordinal].id);
+        }
         Ok(Self {
             pages,
             by_ordinal,
-            by_id_hash,
+            forest_ids,
+            forest_ordinals: forest_ordinals.into_boxed_slice(),
             forest_bases,
             root_revision: 0,
+            publication_revision: 0,
             changed: BTreeSet::new(),
             refresh_resident: BTreeSet::new(),
         })
@@ -187,21 +203,36 @@ impl Catalog {
         self.pages.get(*self.by_ordinal.get(ordinal)?)
     }
 
-    /// Hashed IDs only narrow the page search. Exact ID/base/pose verification
-    /// happens against each published draw's authoritative record.
+    /// Resolve authenticated packet members to ordinals in the retained authored scene.
+    pub(super) fn forest_ordinal(&self, id: &str) -> Option<usize> {
+        let rows = &self.forest_ordinals;
+        let mut start = 0;
+        let mut end = rows.len();
+        while start < end {
+            let middle = start + (end - start) / 2;
+            let row = &rows[middle];
+            // Sorted IDs are UTF-8 slices delimited by consecutive offsets.
+            let next_offset = rows
+                .get(middle + 1)
+                .map_or(self.forest_ids.len(), |next| next.id_offset);
+            match self.forest_ids[row.id_offset..next_offset].cmp(id) {
+                Ordering::Less => start = middle + 1,
+                Ordering::Equal => return Some(row.ordinal),
+                Ordering::Greater => end = middle,
+            }
+        }
+        None
+    }
+
+    /// Locate the pages for a donor roster. The caller still verifies the
+    /// canonical base and pose against the currently published draw.
     pub(super) fn pages_matching_ids<'a>(
         &self,
         ids: impl IntoIterator<Item = &'a str>,
     ) -> Option<Vec<(PlacementPageId, usize)>> {
         let mut candidates = BTreeSet::new();
         for id in ids {
-            let hash = placement_id_hash(id);
-            let start = self.by_id_hash.partition_point(|&(key, _)| key < hash);
-            let end = self.by_id_hash.partition_point(|&(key, _)| key <= hash);
-            if start == end {
-                return None;
-            }
-            candidates.extend(self.by_id_hash[start..end].iter().map(|&(_, page)| page));
+            candidates.insert(self.by_ordinal[self.forest_ordinal(id)?]);
         }
         Some(
             candidates

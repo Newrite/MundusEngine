@@ -29,7 +29,7 @@ confirmed near coverage and the current render bindings.
   also preserve per-base spatial recipe ownership. Forest distance bands can
   select a replacement whose value comes from reduced fragment work.
   [Static GPU scene](../render/README.md#static-gpu-scene)
-- [spatial.rs](spatial.rs) indexes placements for culling and picking.
+- [spatial.rs](spatial.rs) indexes placements for spatial resource demand.
   [Spatial index tests](spatial/README.md)
   [demand.rs](demand.rs) projects main, portal, and reflection demand into
   shared mesh and texture requests, with the current forest coverage cut.

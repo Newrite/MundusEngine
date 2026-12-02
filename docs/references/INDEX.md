@@ -6,6 +6,8 @@ For Windows packed I/O, the local comparison follows MPQ readers in the Benilla 
 
 For renderer resource delivery, the [GPU upload source comparison](../../materials/geometry-and-terrain/client-forks/renderer-resource-delivery.md) follows batching, mapped staging ownership, queue submission and retirement in the local client forks and rendering engines.
 
+The [Editor picking comparison](../../materials/geometry-and-terrain/client-forks/editor-packed-picking.md) traces the source identities returned by CPU queries in the WoW clients, Mudcrab, Flax and Godot, and the on-demand GPU readback in Stride.
+
 For distant world streaming, Roblox SLIM illustrates how lightweight visual stand-ins preserve coverage when full model instances stream out. The [local streaming collection](../../materials/world-streaming-hlod/README.md#roblox-slim) includes both the engineering article and the creator guide. [Roblox engineering](https://about.roblox.com/newsroom/2025/12/introducing-roblox-slim-scalable-lightweight-interactive-models) · [Creator documentation](https://github.com/Roblox/creator-docs/blob/main/content/en-us/workspace/streaming/slim.md)
 
 For resident static geometry, Sucker Punch describes shared instance records across LODs and materials, compute and indirect submission, and previous-depth occlusion. Haar and Aaltonen describe per-view filtering, counted batches and a current-depth recovery pass for temporal occlusion. [Zen of Streaming, rendering section](https://archive.thedatadungeon.com/ghost_of_tsushima_2020/documents/gdc_2021/ghost_streaming_gdc2021.pdf) · [Samurai Landscapes](https://gdcvault.com/play/1027352/Samurai-Landscapes-Building-and-Rendering) · [GPU-Driven Rendering Pipelines](../../materials/geometry-and-terrain/README.md)

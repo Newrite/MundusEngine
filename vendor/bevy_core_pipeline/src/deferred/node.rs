@@ -198,6 +198,9 @@ fn run_deferred_prepass_system(
             .as_ref()
             .map(|deferred_lighting_pass_id| deferred_lighting_pass_id.get_attachment()),
     );
+    if let Some(placement_id) = &view_prepass_textures.placement_id {
+        color_attachments.push(Some(placement_id.get_attachment()));
+    }
 
     // If all color attachments are none: clear the color attachment list so that no fragment shader is required
     if color_attachments.iter().all(Option::is_none) {

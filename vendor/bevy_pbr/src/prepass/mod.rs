@@ -408,8 +408,12 @@ impl SpecializedMeshPipeline for PrepassPipelineSpecializer {
 }
 
 fn is_depth_only_opaque_prepass(mesh_key: MeshPipelineKey) -> bool {
-    !mesh_key.intersects(MeshPipelineKey::MAY_DISCARD | MeshPipelineKey::PREPASS_READS_MATERIAL)
-        && mesh_key.intersection(MeshPipelineKey::ALL_PREPASS_BITS)
+    let material_free_id = !mesh_key
+        .contains(MeshPipelineKey::PLACEMENT_ID_PREPASS | MeshPipelineKey::VISIBILITY_RANGE_DITHER);
+    material_free_id
+        && mesh_key
+            .intersection(MeshPipelineKey::ALL_PREPASS_BITS)
+            .difference(MeshPipelineKey::PLACEMENT_ID_PREPASS)
             == MeshPipelineKey::DEPTH_PREPASS
 }
 
@@ -445,12 +449,11 @@ impl PrepassPipeline {
         // or emulated by setting depth in the fragment shader for GPUs that don't support it natively.
         let emulate_unclipped_depth = mesh_key.contains(MeshPipelineKey::UNCLIPPED_DEPTH_ORTHO)
             && !self.depth_clip_control_supported;
-        if is_depth_only_opaque_prepass(mesh_key)
+        let material_free = is_depth_only_opaque_prepass(mesh_key)
             && !emulate_unclipped_depth
-            && !material_properties.prepass_reads_material()
-        {
-            // The shaders for depth only opaque prepass doesn't need material's bind group.
-            // We set an empty layout and batch them by setting `material_bind_group_index` to `None` in batch set key.
+            && !material_properties.prepass_reads_material();
+        if material_free {
+            // Depth and placement identity can use the model binding alone for opaque draws.
             bind_group_layouts.push(self.empty_layout.clone());
         } else {
             bind_group_layouts.push(
@@ -573,6 +576,9 @@ impl PrepassPipeline {
         if mesh_key.contains(MeshPipelineKey::DEFERRED_PREPASS) {
             shader_defs.push("DEFERRED_PREPASS".into());
         }
+        if mesh_key.contains(MeshPipelineKey::PLACEMENT_ID_PREPASS) {
+            shader_defs.push("PLACEMENT_ID_PREPASS".into());
+        }
         if mesh_key.contains(MeshPipelineKey::LIGHTMAPPED) {
             shader_defs.push("LIGHTMAP".into());
         }
@@ -601,7 +607,8 @@ impl PrepassPipeline {
         if mesh_key.intersects(
             MeshPipelineKey::NORMAL_PREPASS
                 | MeshPipelineKey::MOTION_VECTOR_PREPASS
-                | MeshPipelineKey::DEFERRED_PREPASS,
+                | MeshPipelineKey::DEFERRED_PREPASS
+                | MeshPipelineKey::PLACEMENT_ID_PREPASS,
         ) {
             shader_defs.push("PREPASS_FRAGMENT".into());
         }
@@ -624,6 +631,7 @@ impl PrepassPipeline {
             mesh_key.contains(MeshPipelineKey::NORMAL_PREPASS),
             mesh_key.contains(MeshPipelineKey::MOTION_VECTOR_PREPASS),
             mesh_key.contains(MeshPipelineKey::DEFERRED_PREPASS),
+            mesh_key.contains(MeshPipelineKey::PLACEMENT_ID_PREPASS),
         );
 
         if targets.iter().all(Option::is_none) {
@@ -632,9 +640,7 @@ impl PrepassPipeline {
             targets.clear();
         }
 
-        // The fragment shader is only used when the normal prepass or motion vectors prepass
-        // is enabled, the material uses alpha cutoff values and doesn't rely on the standard
-        // prepass shader, or we are emulating unclipped depth in the fragment shader.
+        // Color outputs, material discard and emulated depth clamping need a fragment stage.
         let fragment_required = !targets.is_empty()
             || emulate_unclipped_depth
             || (mesh_key.contains(MeshPipelineKey::MAY_DISCARD)
@@ -644,7 +650,9 @@ impl PrepassPipeline {
 
         let fragment = fragment_required.then(|| {
             // Use the fragment shader from the material
-            let frag_shader_handle = if mesh_key.contains(MeshPipelineKey::DEFERRED_PREPASS) {
+            let frag_shader_handle = if material_free {
+                self.default_prepass_shader.clone()
+            } else if mesh_key.contains(MeshPipelineKey::DEFERRED_PREPASS) {
                 match material_properties.get_shader(DeferredFragmentShader) {
                     Some(frag_shader_handle) => frag_shader_handle,
                     None => self.default_prepass_shader.clone(),
@@ -977,9 +985,12 @@ pub fn check_prepass_views_need_specialization(
         Option<&DepthPrepass>,
         Option<&NormalPrepass>,
         Option<&MotionVectorPrepass>,
+        Has<PlacementIdPrepass>,
     )>,
 ) {
-    for (view, msaa, depth_prepass, normal_prepass, motion_vector_prepass) in views.iter_mut() {
+    for (view, msaa, depth_prepass, normal_prepass, motion_vector_prepass, placement_id) in
+        views.iter_mut()
+    {
         let mut view_key = MeshPipelineKey::from_msaa_samples(msaa.samples());
         if depth_prepass.is_some() {
             view_key |= MeshPipelineKey::DEPTH_PREPASS;
@@ -989,6 +1000,9 @@ pub fn check_prepass_views_need_specialization(
         }
         if motion_vector_prepass.is_some() {
             view_key |= MeshPipelineKey::MOTION_VECTOR_PREPASS;
+        }
+        if placement_id {
+            view_key |= MeshPipelineKey::PLACEMENT_ID_PREPASS;
         }
 
         if let Some(current_key) = view_key_cache.get_mut(&view.retained_view_entity) {

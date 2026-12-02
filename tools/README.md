@@ -7,6 +7,7 @@ Run Python tools from the repository root. Use Python 3.11 or later. Install Pil
 | Reproducible scene assets | [Coastal props generator](build_coastal_highlands_assets.py) writes original props, textures and DCC metadata. |
 | Traversal and residency | [Terrain flight](verify_terrain_flight.py) checks motion and coverage under the explicit terrain coverage control. [Frame timeline](verify_frame_timeline.py) joins CPU and GPU observations to original flight rows. [Terrain holds](analyze_terrain_holds.py) replays observed coverage and control holds against coarse publication. [Mesh pipeline](summarize_mesh_pipeline.py) summarizes worker concurrency and publication. |
 | Terrain and editor | [Terrain overview](verify_terrain_overview.py) compares bounded overview against its disabled control. [Large terrain edit](verify_large_terrain_edit.py) checks projected edits, GPU lifecycle and atomic coverage changes. [Authoring residency](verify_authoring_residency.py) checks live, reopened and cooked editor content. |
+| Editor viewport picking | [Native click capture](capture_editor_picking.py) drives focused Vulkan Editor input and preserves screenshots, input timestamps and renderer receipts. [Picking verifier](verify_editor_picking.py) checks the Portal Lab packed overlap against analytically known depths and intersects selected Coastal tree IDs against their authored mesh levels. |
 | Portal Lab | Run the `verify_portal_lab_*.py` checks on the corresponding viewer route. The [texture verifier](verify_portal_lab_textures.py) takes the generated `textures.csv` and checks mip ranges, shared GPU reservations, and exact image bindings. Pass `--limited` for the constrained texture route. |
 | Memory pressure | [Adaptive memory](verify_adaptive_memory.py) checks matched game and editor pressure or standalone spawn captures. [Lighting memory](lighting_memory_ledger.py) joins post-submit allocator snapshots to route rows. Collect memory snapshots separately from timing runs. |
 | Confirmed GPU work | [Lighting pass rows](verify_lighting_gpu_rows.py) checks RTGI and environment unions against one confirmed submit. [Lighting package ledger](lighting_package_ledger.py) joins route, timeline and view telemetry and reports observed per-component lower bounds. Its SQLite scan unions ordered intervals without holding the full trace in memory. [Shadow atlas attribution](verify_shadow_atlas_attribution.py) and [atomic overlay](verify_atomic_shadow_overlay.py) check physical command, camera and generation receipts on these captures. |
@@ -17,3 +18,27 @@ Run Python tools from the repository root. Use Python 3.11 or later. Install Pil
 Use each verifier's CLI arguments or module docstring for its inputs. Launchers with `-CheckOnly` validate fixture inputs without starting the renderer. Native results must identify the binary, source, inputs, configuration and environment. Compare queue timestamps only within the same queue clock. The [benchmark recipes](../docs/benchmarks.md) define representative workloads. [Lighting fixtures](../docs/lighting/README.md)
 
 Run the CPU verifier tests with `python -B -m unittest discover -s tools`. The suite exercises synthetic telemetry and image controls. Representative optical checks still need native readbacks.
+
+## Native Editor picking
+
+Build the viewer with `cargo build --locked --release -j 2 -p mundus-viewer` and finish compilation before capturing. Use a display that fits the 3440×1440 client and keep the viewer in the foreground. The Portal capture copies the checked-in authoring data into its output directory and inserts a two-instance overlap with known geometry. The Portal verifier checks both identities, direct opaque geometry and the source-plane portal depth. Use `--baseline` with the original bounds picker to verify the reproduced false selection.
+
+```powershell
+$viewer = 'target/release/mundus-viewer.exe'
+$revision = git rev-parse HEAD
+python -B tools/capture_editor_picking.py portal artifacts/picking-portal --exe $viewer --revision $revision --config config/viewer.json --repeat 3 --settle 8
+python -B tools/verify_editor_picking.py artifacts/picking-portal
+```
+
+For Coastal Highlands, use the authored mount and corresponding cooked Editor base with the Continental profile. Match quality settings, spawn, cache state and click schedule in both arms. Use `--presentmon` with PresentMon 2.6.0 to record a stationary interval before the first click. Use `--repeat 0` with PresentMon to capture only that interval. The verifier retains per-click outcomes and independently intersects mesh triangles for resolved forest IDs. Pass `--snapshot-effective-meshes` to preserve the temporary generated vegetation mesh levels when the Editor mounts them. Use `--compare` with a verified baseline to report timings for clicks that resolved in both arms. The Windows capture requires `psutil` and Pillow. Coastal geometry checks also use NumPy.
+
+```powershell
+python -B tools/capture_editor_picking.py coastal artifacts/picking-coastal --exe $viewer --revision $revision --config config/viewer-coastal-continental.json --source local-data/fixtures/coastal/authoring --pack local-data/fixtures/coastal/world-pack --repeat 2 --settle 18
+python -B tools/verify_editor_picking.py artifacts/picking-coastal
+```
+
+The [picking lifecycle fixture](capture_editor_pick_lifecycle.py) checks known depths for an alpha-masked batch at two mesh LODs. It moves the selected packed instance through the Editor panel, verifies the saved placement and Undo/Redo, then crosses the portal in both directions and checks the pick in the reloaded room. Each click joins the rendered pixel, frame, depth and tag to the expected authoring row. A separate portal toggle verifies cancellation before a submitted GPU sample returns. The UI coordinates default to the 3440×1440 Editor at 100% scaling. Use `--calibrate` to capture the panel if the layout moves.
+
+```powershell
+python -B tools/capture_editor_pick_lifecycle.py artifacts/picking-lifecycle --exe $viewer --revision $revision
+```

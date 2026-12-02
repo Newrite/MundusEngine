@@ -695,7 +695,6 @@ pub(super) struct PageDraws {
     pub preparation: Preparation,
     pub(super) donor: Option<DonorSection>,
     pub(super) omission: Option<PackedForestCoverage>,
-    authored_ordinals: Option<Arc<[usize]>>,
     revision: u64,
     shadow_lease: OnceLock<Arc<CookedShadowLease>>,
     // The complete source follows authored page ownership, independently of
@@ -979,44 +978,40 @@ impl PageRoom {
         matches!(self.source, PageSource::Authoring(_))
     }
 
+    pub(super) fn publication_revision(&self) -> u64 {
+        match &self.source {
+            PageSource::Authoring(catalog) => catalog.publication_revision,
+            PageSource::Packed(_) => 0,
+        }
+    }
+
+    pub(super) fn contains_authored_ordinal(&self, ordinal: usize) -> bool {
+        matches!(&self.source, PageSource::Authoring(catalog) if catalog.page_of(ordinal).is_some())
+    }
+
+    pub(super) fn editor_pick_tags_for_members<'a>(
+        &self,
+        members: impl Iterator<Item = &'a str>,
+    ) -> Option<Arc<[u32]>> {
+        let PageSource::Authoring(catalog) = &self.source else {
+            return None;
+        };
+        Some(
+            members
+                .map(|id| {
+                    catalog
+                        .forest_ordinal(id)
+                        .and_then(super::editor_pick_tag)
+                        .unwrap_or_default()
+                })
+                .collect(),
+        )
+    }
+
     pub(super) fn mark_editor_change(&mut self, ordinal: usize) {
         if let PageSource::Authoring(catalog) = &mut self.source {
             catalog.mark_changed(ordinal);
         }
-    }
-
-    pub(super) fn pick(&self, ray: Ray3d, max_distance: f32) -> Option<PlacementHit> {
-        self.resident
-            .values()
-            .filter_map(|page| {
-                if !page.preparation.ready() {
-                    return None;
-                }
-                let ordinals = page.authored_ordinals.as_ref()?;
-                let mut hit = page.draws.index.pick_hit(ray, max_distance)?;
-                hit.ordinal = ordinals[hit.ordinal];
-                hit.draw_page = Some(page.draws.root);
-                Some(hit)
-            })
-            .min_by(|a, b| {
-                a.distance
-                    .total_cmp(&b.distance)
-                    .then_with(|| a.ordinal.cmp(&b.ordinal))
-            })
-    }
-
-    pub(super) fn owns_pick(&self, ordinal: usize, draw_page: Entity) -> bool {
-        let PageSource::Authoring(catalog) = &self.source else {
-            return false;
-        };
-        let Some(page) = catalog.page_of(ordinal) else {
-            return false;
-        };
-        self.resident.get(&page.descriptor.id).is_some_and(|draws| {
-            draws.draws.root == draw_page
-                && draws.revision == page.descriptor.revision
-                && draws.preparation.ready()
-        })
     }
 
     pub(super) fn update_authoring(
@@ -1570,7 +1565,7 @@ impl PageRoom {
             })
     }
 
-    fn has_pending_edits(&self) -> bool {
+    pub(super) fn has_pending_edits(&self) -> bool {
         matches!(&self.source, PageSource::Authoring(catalog) if !catalog.refresh_resident.is_empty())
     }
 
@@ -2097,6 +2092,7 @@ fn detach_model_page(
     pages.spatial.changed(id);
     if let PageSource::Authoring(catalog) = &mut pages.source {
         catalog.refresh_resident.remove(&id);
+        catalog.publication_revision += 1;
     }
     pages.advance_shadow_revision();
     receipts::record_release(space, generation, id, &page, "shared_model_pressure");
@@ -3032,6 +3028,7 @@ fn publish_page(
         layer_root,
         &layers,
         proof,
+        authored_ordinals.as_deref(),
         placements,
         batches,
         &index,
@@ -3061,6 +3058,7 @@ fn publish_page(
     pages.spatial.changed(id);
     if let PageSource::Authoring(catalog) = &mut pages.source {
         catalog.refresh_resident.remove(&id);
+        catalog.publication_revision += 1;
         if let Some(cut) = &mut pages.receipts {
             cut.editor_refresh_completed(&space, generation, id);
         }
@@ -3139,7 +3137,6 @@ fn publish_page(
             preparation: Preparation::default(),
             donor: None,
             omission,
-            authored_ordinals,
             revision,
             shadow_lease: OnceLock::new(),
             _shadow_owner: shadow_owner,
@@ -3227,6 +3224,7 @@ fn refresh_authoring_page(
     }
     page.revision = request.revision;
     catalog.refresh_resident.remove(&request.id);
+    catalog.publication_revision += 1;
     if let Some(cut) = &mut pages.receipts {
         cut.editor_refresh_completed(&request.space, request.generation, request.id);
     }
@@ -3816,7 +3814,7 @@ mod tests {
                 .len()
                 == 3
         });
-        let (root, group, old_context, old_pick) = {
+        let (root, group, old_context) = {
             let mut stream = app.world_mut().resource_mut::<Stream>();
             assert!(stream.placement_page_source(&space).is_none());
             stream.mark_test_view_ready(&space);
@@ -3834,15 +3832,21 @@ mod tests {
             let context = stream
                 .placement_pick_context(&space, Entity::PLACEHOLDER)
                 .unwrap();
-            let ray = Ray3d::new(
-                Vec3::from_array(scene.placements[2].pose.translation),
-                Dir3::Z,
+            assert_eq!(stream.editor_pick_ordinal(&space, context, 3), Some(2));
+            assert_eq!(stream.editor_pick_ordinal(&space, context, 0), None);
+            assert_eq!(stream.editor_pick_ordinal(&space, context, u32::MAX), None);
+            let room_root = stream.resident[&space].root;
+            assert_eq!(
+                &*stream
+                    .editor_pick_tags_for_members(
+                        room_root,
+                        ["near-second", "unknown", "near-first"].into_iter(),
+                    )
+                    .unwrap(),
+                &[3, 0, 2],
             );
-            let pick = stream.pick_placement_hit(&space, context, ray, 0.).unwrap();
-            assert_eq!(pick.ordinal, 2);
-            assert_eq!(pick.draw_page, Some(root));
             pages_shadow_ready(&mut stream, &space, near);
-            (root, group, context, pick)
+            (root, group, context)
         };
         app.world_mut().run_schedule(PostUpdate);
         assert_eq!(app.world().get::<ShadowCasterPage>(group).unwrap().0, root);
@@ -3871,6 +3875,14 @@ mod tests {
                 .resident
                 .contains_key(&far)
         });
+        // Even a page publication in the same room and authored revision
+        // invalidates a request still waiting for its GPU readback.
+        assert!(
+            app.world()
+                .resource::<Stream>()
+                .editor_pick_ordinal(&space, old_context, 3)
+                .is_none()
+        );
         // Run the ordinary worker and publisher with a deterministic capacity
         // for the edited page. The headless app has no render device.
         app.world_mut().resource_mut::<Stream>().placement_page_jobs = 0;
@@ -3940,12 +3952,7 @@ mod tests {
                 assert_ne!(root, previous_root);
                 assert!(app.world().get_entity(previous_root).is_err());
             }
-            assert!(!stream.placement_pick_is_current(
-                &space,
-                old_context,
-                old_pick.ordinal,
-                old_pick.draw_page
-            ));
+            assert_eq!(stream.editor_pick_ordinal(&space, old_context, 3), None);
             let descriptor = pages
                 .source
                 .descriptor(pages.source.index_of(near).unwrap());
@@ -4284,7 +4291,6 @@ mod tests {
             preparation: Preparation::default(),
             donor: None,
             omission: None,
-            authored_ordinals: None,
             revision: 0,
             shadow_lease: OnceLock::new(),
             _shadow_owner: None,
@@ -4318,7 +4324,6 @@ mod tests {
             preparation: Preparation::Ready(view),
             donor: None,
             omission: None,
-            authored_ordinals: None,
             revision: 0,
             shadow_lease: OnceLock::new(),
             _shadow_owner: None,
