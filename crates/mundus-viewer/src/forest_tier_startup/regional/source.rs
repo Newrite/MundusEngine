@@ -166,7 +166,7 @@ fn load(
     let Some(lease) = account.reserve_staged(0, peak, 0) else {
         return Ok(None);
     };
-    let (vfs, world) = pages.source();
+    let (vfs, world) = pages.derived_source();
     let resolver = DonorResolver::new(vfs, world);
     let source = NodePacketSource {
         pages: &pages,

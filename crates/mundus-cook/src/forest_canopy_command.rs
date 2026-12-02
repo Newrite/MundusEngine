@@ -64,6 +64,9 @@ pub(super) fn run(mut args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
         authored.budget.per_room(),
         || true,
     )?;
+    let (assets, canonical) = effective.pages.source();
+    let projected = mundus_cook::records::cooked_world_view(assets, canonical)?;
+    effective.pages.set_surface_world(canonical, &projected)?;
     println!(
         "Forest effective placement resolution {:?} reads={:?}",
         resolution.elapsed(),

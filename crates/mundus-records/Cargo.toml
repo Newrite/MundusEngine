@@ -1,0 +1,11 @@
+[package]
+name = "mundus-records"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+blake3 = "1.8.7"
+mundus-vfs = { path = "../mundus-vfs" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tempfile = "3"

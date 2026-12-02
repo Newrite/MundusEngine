@@ -11,5 +11,7 @@ commands, and the separate writable user layer. [World editor model](../../../mu
   profile used by the texture owner.
 - [Viewport picking](viewport_pick/README.md) resolves an Alt-click to an
   authored placement in the current room, including a member of an instanced draw.
+- [Records](records/README.md) edits native and game definitions in the mounted
+  records profile. Its writable package and history belong to the content editor.
 - [tests.rs](tests.rs) exercises widgets, placement identity, saved layers, and
   edit propagation.

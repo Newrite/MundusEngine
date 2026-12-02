@@ -80,7 +80,7 @@ impl EditorWindows {
             return None;
         }
         let geometry = self.geometry.as_ref()?;
-        let (_, world) = pages.source();
+        let (_, world) = pages.derived_source();
         Some((
             &self.roots,
             CurrentForestTiers {

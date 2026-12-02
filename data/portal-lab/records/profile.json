@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "required": [
+    "records-v1"
+  ],
+  "packages": [
+    "mundus.base"
+  ]
+}

@@ -4019,11 +4019,35 @@ dependencies = [
  "glam",
  "image",
  "meshopt",
+ "mundus-game",
+ "mundus-records",
  "mundus-vfs",
  "mundus-world",
  "serde",
  "serde_json",
  "sysinfo",
+ "tempfile",
+]
+
+[[package]]
+name = "mundus-game"
+version = "0.1.0"
+dependencies = [
+ "mundus-records",
+ "mundus-vfs",
+ "mundus-world",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "mundus-records"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "mundus-vfs",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 
@@ -4050,6 +4074,8 @@ dependencies = [
  "image",
  "mimalloc",
  "mundus-cook",
+ "mundus-game",
+ "mundus-records",
  "mundus-vfs",
  "mundus-world",
  "serde",
@@ -4067,6 +4093,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "glam",
+ "mundus-records",
  "mundus-vfs",
  "serde",
  "serde_json",

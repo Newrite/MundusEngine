@@ -38,11 +38,11 @@ use bevy::{
     material::OpaqueRendererMethod,
     mesh::MeshTag,
     pbr::{
-        DirectionalShadowPipelineWarmups, ExtractedDirectionalLight, Lightmap, PendingShadowQueues, PreparedMaterial, PreprocessBindGroups,
-        PreprocessPipelines, RenderMaterialInstances, RenderMeshInstances, Shadow,
-        SpecializedMaterialPipelineCache, SpecializedShadowMaterialPipelineCache, StaticColorLod,
-        StaticColorLods, StaticColorRequirement, StaticMeshInstanceBuffers, StaticMeshInstances,
-        StaticMeshRowTags,
+        DirectionalShadowPipelineWarmups, ExtractedDirectionalLight, Lightmap, PendingShadowQueues,
+        PreparedMaterial, PreprocessBindGroups, PreprocessPipelines, RenderMaterialInstances,
+        RenderMeshInstances, Shadow, SpecializedMaterialPipelineCache,
+        SpecializedShadowMaterialPipelineCache, StaticColorLod, StaticColorLods,
+        StaticColorRequirement, StaticMeshInstanceBuffers, StaticMeshInstances, StaticMeshRowTags,
     },
     prelude::*,
     render::{
@@ -68,6 +68,7 @@ use forest_projection::ForestProjectionVisits;
 use forest_source::ForestPageResidual;
 use mundus_vfs::Vfs;
 use mundus_world::hlod::{HlodNode, donors::geometry::GroupPlacementBases};
+use mundus_world::records_native::SurfaceTable;
 use mundus_world::{
     BaseAlpha, BaseGeometry, LoadedAuthoringScene, Placement, PlacementPageId, PlacementPages,
     Primitive, SpaceScene, Sun, TextureFormat,
@@ -90,6 +91,8 @@ pub(crate) use lod_materials::lod_material_profile_ids;
 use lod_materials::{MaterialLodDraw, MaterialProfile};
 pub(crate) mod material_textures;
 use material_textures::MaterialTextures;
+mod records_materials;
+pub(crate) use records_materials::apply_record_surfaces;
 pub(crate) mod forest_projection;
 pub(crate) mod forest_source;
 #[cfg(test)]
@@ -325,6 +328,7 @@ struct Resident {
     preparation: Preparation,
     placements: PlacementDraws,
     pages: Option<PageRoom>,
+    direct_surface_bases: records_materials::DirectSurfaceBases,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -656,12 +660,15 @@ struct Load {
     author_revision: u64,
     source: &'static str,
     cancelled: bool,
+    changed_surface_bases: BTreeSet<usize>,
     task: Task<LoadResult>,
 }
 
 struct LoadResult {
     raw_bytes: usize,
     result: Result<LoadedRoom, String>,
+    direct_surface_bases: records_materials::DirectSurfaceBases,
+    track_record_surfaces: bool,
 }
 
 #[expect(
@@ -722,6 +729,7 @@ pub struct Stream {
     placement_demand_additions: Vec<(String, mundus_world::PlacementPageId)>,
     placement_demand_changes: demand::PageChanges,
     failed: HashMap<String, u64>,
+    rebuild_record_rooms: BTreeSet<String>,
     edit_epoch: u64,
     pub(crate) terrain_changes: BTreeMap<String, TerrainChanges>,
     pub revision: u64,
@@ -774,6 +782,16 @@ pub(crate) struct StartupPlacementReceipt {
 }
 
 impl StartupPlacementCut {
+    pub(crate) fn set_surface_world(
+        &self,
+        effective: &Arc<mundus_world::WorldIndex>,
+    ) -> Result<(), mundus_world::WorldError> {
+        for room in self.rooms.values() {
+            room.pages.set_surface_world(&self.world, effective)?;
+        }
+        Ok(())
+    }
+
     /// The caller chooses every selected room before startup. Both ordinary world inputs
     /// and the effective override directory resolve against the same immutable mount stack.
     #[cfg(test)]
@@ -1032,6 +1050,7 @@ impl Stream {
             placement_demand_additions: Vec::new(),
             placement_demand_changes: default(),
             failed: HashMap::new(),
+            rebuild_record_rooms: BTreeSet::new(),
             edit_epoch: 0,
             terrain_changes: BTreeMap::new(),
             revision: 0,
@@ -1469,7 +1488,8 @@ impl Stream {
                     let was_ready = section.preparation.ready();
                     let assigned = section.preparation.assign(view, reactivated);
                     if was_ready != section.preparation.ready() {
-                        self.placement_demand_changes.section_changed(room.root, *id);
+                        self.placement_demand_changes
+                            .section_changed(room.root, *id);
                     }
                     assigned.then_some(&section.draws)
                 });
@@ -1622,9 +1642,18 @@ impl Stream {
         commands.entity(draws.root).despawn();
     }
 
-    pub(crate) fn can_avoid_forest_stock(&self, space: &str, room: Entity, cell: [i128; 2]) -> bool {
+    pub(crate) fn can_avoid_forest_stock(
+        &self,
+        space: &str,
+        room: Entity,
+        cell: [i128; 2],
+    ) -> bool {
         self.resident.get(space).is_some_and(|current| {
-            current.root == room && current.pages.as_ref().is_some_and(|pages| pages.can_avoid_forest_stock(cell))
+            current.root == room
+                && current
+                    .pages
+                    .as_ref()
+                    .is_some_and(|pages| pages.can_avoid_forest_stock(cell))
         })
     }
 
@@ -1643,7 +1672,10 @@ impl Stream {
             return;
         };
         for (id, root) in roots {
-            if let Some(donor) = pages.resident.get_mut(&id).and_then(|page| page.donor.as_mut())
+            if let Some(donor) = pages
+                .resident
+                .get_mut(&id)
+                .and_then(|page| page.donor.as_mut())
                 && donor.draws.root == root
                 && donor.protected_by == Some(incumbent)
             {
@@ -1654,7 +1686,8 @@ impl Stream {
 
     fn release_draw_set(&mut self, name: &str, page: &PlacementDraws, commands: &mut Commands) {
         self.binding_pages.release(page);
-        self.retired_detail_offers.extend_from_slice(&page.detail_offers);
+        self.retired_detail_offers
+            .extend_from_slice(&page.detail_offers);
         if let Some(trace) = &mut self.draw_lod_trace
             && !page.static_draws.lods.is_empty()
         {
@@ -1728,6 +1761,22 @@ impl Stream {
             .into_iter()
             .flat_map(Resident::draw_sets)
             .flat_map(PlacementDraws::draws)
+    }
+
+    /// Optional capture evidence. Primitive geometry is shared by base slot;
+    /// use its existing mesh handle to find a resident draw without adding a
+    /// placement identity or a per-primitive runtime index.
+    pub(crate) fn primitive_material_draw(
+        &self,
+        space: &str,
+        base: usize,
+    ) -> Option<(Entity, AssetId<Mesh>, AssetId<StandardMaterial>)> {
+        let geometry =
+            Handle::<Mesh>::Strong(self.placement_assets.primitives.get(&base)?.upgrade()?);
+        self.placement_draws(space)
+            .find_map(|(entity, mesh, material)| {
+                (mesh == Some(geometry.id())).then(|| (entity, geometry.id(), material.typed()))
+            })
     }
 
     pub(crate) fn forest_texture_bindings(
@@ -1879,7 +1928,9 @@ impl Stream {
         let _zone = info_span!("streaming.geometry.bind").entered();
         self.withdraw_retired_detail_offers(geometry);
         let mut budget = crate::frame_budget::FrameBudget::new(
-            phase.allowance(Duration::from_micros(self.skin_settings.install_budget_us.get())),
+            phase.allowance(Duration::from_micros(
+                self.skin_settings.install_budget_us.get(),
+            )),
             clock,
         );
         self.skin_installs.run(&mut budget, |name, page, slot| {
@@ -2467,6 +2518,7 @@ impl Stream {
                 preparation: Preparation::default(),
                 placements: PlacementDraws::empty(root),
                 pages: None,
+                direct_surface_bases: default(),
             },
         );
     }
@@ -3295,9 +3347,9 @@ fn bind_draw_geometry(
                 || color_ownership_changed
             {
                 #[cfg(feature = "tracy")]
-                let _zone = work.trace_spatial_groups.then(|| {
-                    info_span!("streaming.geometry.spatial_draw_lod").entered()
-                });
+                let _zone = work
+                    .trace_spatial_groups
+                    .then(|| info_span!("streaming.geometry.spatial_draw_lod").entered());
                 let mut savings = 0u64;
                 let originals = &group.draws[..group.spatial_count];
                 let remaining = remaining.map_or(&[][..], |group| group.spatial());
@@ -4449,21 +4501,22 @@ pub fn stream_spaces(
     let attempt = stream.placement_step.take();
     let shadow_override = controls.as_ref().and_then(|c| c.shadow_override);
     let all = stream.require_all_placement_pages;
-    let regional_coverage = forest
-        .as_deref()
-        .zip(surface.as_deref())
-        .and_then(|(forest, surface)| {
-            let room = stream.resident.get(&pilot.space)?;
-            if all
-                || editor.is_some()
-                || room.pages.as_ref()?.packed_source().is_none()
-                || stream.ray_environment.is_some()
-                || target == Some(pilot.space.as_str())
-            {
-                return None;
-            }
-            Some(forest.regional_donor_cells(surface.main_camera, room.root, &stream))
-        });
+    let regional_coverage =
+        forest
+            .as_deref()
+            .zip(surface.as_deref())
+            .and_then(|(forest, surface)| {
+                let room = stream.resident.get(&pilot.space)?;
+                if all
+                    || editor.is_some()
+                    || room.pages.as_ref()?.packed_source().is_none()
+                    || stream.ray_environment.is_some()
+                    || target == Some(pilot.space.as_str())
+                {
+                    return None;
+                }
+                Some(forest.regional_donor_cells(surface.main_camera, room.root, &stream))
+            });
     let (shadow_map, cascades, canopies) = shadows;
     // The renderer can clamp the authored shadow map size to the device limit.
     let shadow_map_size = shadow_map
@@ -4479,7 +4532,9 @@ pub fn stream_spaces(
         .iter()
         .filter_map(|(&cell, grant)| (grant.complete && !grant.stock_needed).then_some(cell))
         .collect();
-    let can_use_canopy = !all && editor.is_none() && stream.ray_environment.is_none()
+    let can_use_canopy = !all
+        && editor.is_none()
+        && stream.ray_environment.is_none()
         && target != Some(pilot.space.as_str());
     let mut refreshed_catalogs = 0;
     for (name, room) in &mut stream.resident {
@@ -4561,26 +4616,34 @@ pub fn stream_spaces(
         } else {
             BTreeMap::new()
         });
-        let primary_canopy = (main && can_use_canopy).then(|| {
-            let light = sun.and(room.sun)?;
-            let [_, _, before_c3_far, c3_far] = cascades.get(light).ok()?.bounds.as_slice() else {
-                return None;
-            };
-            if !before_c3_far.is_finite() || *before_c3_far <= 0. || !c3_far.is_finite()
-                || c3_far <= before_c3_far
-            {
-                return None;
-            }
-            let coverage = canopies.as_deref()?.stock_coverage(
-                room.root,
-                pages.packed_source()?,
-                surface.as_deref()?.main_camera,
-                light,
-                eye,
-                room.sun_revision,
-            );
-            Some(placement_pages::PrimaryCanopyDemand { before_c3_far: *before_c3_far, coverage })
-        }).flatten();
+        let primary_canopy = (main && can_use_canopy)
+            .then(|| {
+                let light = sun.and(room.sun)?;
+                let [_, _, before_c3_far, c3_far] = cascades.get(light).ok()?.bounds.as_slice()
+                else {
+                    return None;
+                };
+                if !before_c3_far.is_finite()
+                    || *before_c3_far <= 0.
+                    || !c3_far.is_finite()
+                    || c3_far <= before_c3_far
+                {
+                    return None;
+                }
+                let coverage = canopies.as_deref()?.stock_coverage(
+                    room.root,
+                    pages.packed_source()?,
+                    surface.as_deref()?.main_camera,
+                    light,
+                    eye,
+                    room.sun_revision,
+                );
+                Some(placement_pages::PrimaryCanopyDemand {
+                    before_c3_far: *before_c3_far,
+                    coverage,
+                })
+            })
+            .flatten();
         let demand_changed = pages.demand_with_canopy(
             name,
             eye,
@@ -4644,7 +4707,7 @@ pub fn stream_spaces(
                     }),
             );
             let mut event = "discard";
-            if load.cancelled {
+            if load.cancelled || result.invalidated_surfaces(&load.changed_surface_bases) {
                 stream.discarded += 1;
                 info!("discard {}", load.space);
             } else {
@@ -4662,6 +4725,7 @@ pub fn stream_spaces(
                             &mut commands,
                         );
                         room.revision = load.revision;
+                        room.direct_surface_bases = result.direct_surface_bases;
                         stream.placement_revision += 1;
                         event = "refresh";
                     }
@@ -4854,10 +4918,12 @@ pub fn stream_spaces(
                             preparation: Preparation::default(),
                             placements,
                             pages: room.page_source.map(PageRoom::new),
+                            direct_surface_bases: result.direct_surface_bases,
                         };
                         if let Some(previous) = stream.resident.insert(load.space.clone(), room) {
                             stream.release_room(&load.space, previous, &mut commands);
                         }
+                        stream.rebuild_record_rooms.remove(&load.space);
                         if let Some(placement_epoch) =
                             stream.mounted_placement_authority(&load.space)
                             && let Some((_, pages)) = stream.placement_page_source(&load.space)
@@ -4939,7 +5005,10 @@ pub fn stream_spaces(
             && forest.is_some()
             && surface.is_some()
             && stream.resident.get(&pilot.space).is_some_and(|room| {
-                room.pages.as_ref().and_then(PageRoom::packed_source).is_some()
+                room.pages
+                    .as_ref()
+                    .and_then(PageRoom::packed_source)
+                    .is_some()
             });
         if plan_before_stock {
             stream.packed_page_admission = Some(pilot.space.clone());
@@ -4970,7 +5039,9 @@ pub fn stream_spaces(
     let space = space.clone();
     let author_revision = editor.as_ref().map_or(0, |e| e.world.scene_revision(name));
     let input = if let Some(e) = &editor {
-        if let Some(scene) = e.world.scene(name) {
+        if let Some(scene) = e.world.scene(name)
+            && !stream.rebuild_record_rooms.contains(name)
+        {
             Some(authoring::EditorInput::Resident(
                 scene.placements.clone(),
                 stream
@@ -4996,6 +5067,8 @@ pub fn stream_spaces(
     };
     let vfs = Arc::clone(&stream.vfs);
     let slots = Arc::clone(&index.2);
+    let track_record_surfaces = input.is_some() && slots.track_record_surfaces;
+    let canonical = Arc::clone(&index.3);
     let index = Arc::clone(&index.0);
     let capacity =
         if input.is_some() || index.representation == mundus_world::WorldRepresentation::Cooked {
@@ -5025,6 +5098,7 @@ pub fn stream_spaces(
         source: input.as_ref().map_or("runtime", |i| i.source()),
         author_revision,
         cancelled: false,
+        changed_surface_bases: BTreeSet::new(),
         task: IoTaskPool::get().spawn(async move {
             if !delay.is_zero() {
                 std::thread::sleep(delay);
@@ -5043,6 +5117,7 @@ pub fn stream_spaces(
                 placement_pages::read_room(
                     &vfs,
                     &space,
+                    &canonical,
                     &index,
                     &slots,
                     ray_environment.as_ref(),
@@ -5075,7 +5150,26 @@ pub fn stream_spaces(
                 }
                 Ok(loaded)
             });
-            LoadResult { raw_bytes, result }
+            let direct_surface_bases = if track_record_surfaces {
+                match &result {
+                    Ok(LoadedRoom::Admission(room, _)) if room.page_source.is_none() => {
+                        records_materials::DirectSurfaceBases::collect(
+                            &room.placements.records,
+                            &slots,
+                        )
+                    }
+                    Ok(LoadedRoom::Refresh(poses)) => poses.direct_surface_bases(&slots),
+                    _ => default(),
+                }
+            } else {
+                default()
+            };
+            LoadResult {
+                raw_bytes,
+                result,
+                direct_surface_bases,
+                track_record_surfaces,
+            }
         }),
     };
     stream.note_authoring(
@@ -5218,8 +5312,7 @@ fn spawn_placements(
                 .iter()
                 .map(|&ordinal| pick_tag(ordinal).unwrap_or_default())
                 .collect();
-            StaticMeshRowTags::new(&batch.instances, tags)
-                .expect("one tag per batch member")
+            StaticMeshRowTags::new(&batch.instances, tags).expect("one tag per batch member")
         });
         let mut entity = commands.spawn((
             ChildOf(root),
@@ -6508,6 +6601,7 @@ mod tests {
             preparation: Preparation::default(),
             placements: PlacementDraws::empty(root),
             pages: None,
+            direct_surface_bases: default(),
         }
     }
 

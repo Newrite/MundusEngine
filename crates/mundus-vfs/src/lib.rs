@@ -358,6 +358,14 @@ impl Vfs {
         }
     }
 
+    /// Read each authored layer independently while retaining its open catalog.
+    /// Logical declarations may need to inspect suppliers hidden by VFS precedence.
+    pub fn authored_layers(&self) -> impl Iterator<Item = Self> + '_ {
+        self.mounts[..self.authored_mounts]
+            .iter()
+            .map(|mount| Self::new(vec![mount.clone()]))
+    }
+
     /// Match the exact snapshots originally used to construct this VFS in the
     /// same precedence order, including when it holds private derived data.
     pub fn matches_authored_mounts(&self, mounts: &[Mount]) -> bool {

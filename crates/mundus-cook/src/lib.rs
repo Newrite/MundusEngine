@@ -6,6 +6,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 pub mod cache;
 pub mod hlod;
 pub mod mesh;
+pub mod records;
 pub mod source_provenance;
 pub mod texture;
 

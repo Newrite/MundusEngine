@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use mundus_vfs::{FingerprintRead, ResourceFingerprint, Vfs};
 use serde::{Deserialize, Serialize};
@@ -108,6 +108,7 @@ pub struct PlacementPages {
     bodies: Vfs,
     private_environment: bool,
     world: Arc<WorldIndex>,
+    surface_world: OnceLock<Arc<WorldIndex>>,
     geometry: Arc<GeometryLookup>,
     space_slot: usize,
     prefix: String,
@@ -225,6 +226,7 @@ impl PlacementPages {
             bodies: bodies.clone(),
             private_environment: false,
             world,
+            surface_world: OnceLock::new(),
             geometry: Arc::new(geometry),
             space_slot,
             prefix,
@@ -352,6 +354,40 @@ impl PlacementPages {
     /// The resources used to validate this cooked placement snapshot.
     pub fn source(&self) -> (&Vfs, &Arc<WorldIndex>) {
         (&self.assets, &self.world)
+    }
+
+    /// Binds the checked native projection before preparing material-dependent
+    /// products. Placement validation, source stamps and entity lookup continue
+    /// to use the canonical world supplied when this page snapshot was opened.
+    pub fn set_surface_world(
+        &self,
+        canonical: &Arc<WorldIndex>,
+        effective: &Arc<WorldIndex>,
+    ) -> Result<(), WorldError> {
+        if !Arc::ptr_eq(canonical, &self.world) {
+            return Err(invalid(
+                "surface projection belongs to a different placement snapshot",
+            ));
+        }
+        if Arc::ptr_eq(canonical, effective) && self.surface_world.get().is_none() {
+            return Ok(());
+        }
+        let current = self.surface_world.get_or_init(|| Arc::clone(effective));
+        if Arc::ptr_eq(current, effective) {
+            Ok(())
+        } else {
+            Err(invalid(
+                "placement product inputs already have a surface projection",
+            ))
+        }
+    }
+
+    /// Asset and effective material inputs for native product owners.
+    pub fn derived_source(&self) -> (&Vfs, &Arc<WorldIndex>) {
+        (
+            &self.assets,
+            self.surface_world.get().unwrap_or(&self.world),
+        )
     }
 
     pub fn space(&self) -> &Space {

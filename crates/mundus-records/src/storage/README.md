@@ -1,0 +1,12 @@
+# Record package storage
+
+`storage.rs` opens authored VFS layers individually, prepares the immutable record source and resolves the accepted metadata with the caller's registry. A private derived VFS mount never becomes an authoring layer. A packed layer retains its original VFS catalog and can finish an old read against those bytes. Publication authority stays with the caller's current request and snapshot.
+
+- `records/package.json` is one v1 authoring document. Keys and typed link fields use `package.name:0x123`. `requires` pins the direct suppliers' releases. The ledger, declarations and optional EditorID live together. A local author allocating an ID publishes the updated ledger in the same transaction as the definition.
+- `records/profile.json` declares required capabilities and packages for a world. A supported host rejects an absent required package and an unsupported capability. Old V8 readers may ignore the companion.
+- `format.rs` owns the packed v1 catalog and one addressable blob per provider. The catalog interns package names and registered schema descriptors. A key is the numeric pair `[package_slot, local]` scoped to that catalog. Link fields in packed bodies use the same pairs. The runtime snapshot has its own symbol table and resolves compact keys against its accepted profile.
+- The packed catalog verifies schemas, row extents and expected blob fingerprints when opened. Readers verify the VFS blocks and exact chosen body range. A canonical-body fingerprint lets consumers compare effective inputs across authoring and packing. Reads confirm that the body's canonical digest and typed edges agree with the catalog.
+- Record bodies parse decimal literals locally for exact finite numeric round trips. The decoder retains serde_json's limit of 127 nested containers per body and uses its JSON syntax checks. Other subsystem decoders keep their existing numeric parsing.
+- `writable.rs` saves one sparse package. An independent lock serializes saves and the open document's fingerprint guards its predecessor. The caller can recheck the read-only profile before commit. The updated document and ledger publish at the same atomic replacement.
+
+`RecordStore::catalog_bytes` counts bytes opened for profile metadata, including inline authoring bodies on loose layers. `layout_stats` counts active package names and serialized body bytes, excluding allocator overhead. `read_measured` separates body length from VFS payload bytes touched. Point reads and pack staging belong on worker or loading paths.

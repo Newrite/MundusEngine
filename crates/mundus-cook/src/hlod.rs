@@ -611,7 +611,10 @@ pub fn prepare(
             "HLOD placement index exceeds the source metadata grant",
         ));
     }
-    let pages = PlacementPages::read(source, world, &recipe.space)?;
+    let effective = crate::records::cooked_world_view(source, &world)
+        .map_err(|error| io("native records", error))?;
+    let pages = PlacementPages::read(source, world.clone(), &recipe.space)?;
+    pages.set_surface_world(&world, &effective)?;
     let mut prepared = prepare_pages(&pages, recipe, store, request, previous)?;
     prepared.source_metadata_bytes = world_len + pages_len;
     Ok(prepared)
@@ -626,7 +629,7 @@ pub fn prepare_pages(
     request: HlodRequest,
     previous: Option<&HlodPlacementIndex>,
 ) -> Result<PreparedHlodCook, WorldError> {
-    let (source, world) = pages.source();
+    let (source, world) = pages.derived_source();
     if !source.is_packed_snapshot()
         || &recipe.target()? != store.target()
         || world.id != recipe.world

@@ -19,6 +19,7 @@ use mundus_world::{
 mod hlod;
 pub(crate) use hlod::RegionalCanopySource;
 pub(crate) mod lighting;
+pub(crate) mod records;
 pub(crate) mod texture_retention;
 pub(crate) mod viewport_pick;
 
@@ -357,6 +358,15 @@ impl Editor {
         Some(&placement.id)
     }
 
+    fn selected_base(&self, space: &str) -> Option<&str> {
+        let selection = self.selections.get(space)?;
+        let placements = &self.world.scene(space)?.placements;
+        placements
+            .get(selection.ordinal)
+            .filter(|placement| placement.id == selection.id)
+            .map(|placement| placement.base.as_str())
+    }
+
     fn placement(&mut self, ui: &mut egui::Ui, space: &str) -> Result<bool, WorldError> {
         #[cfg(test)]
         {
@@ -642,7 +652,10 @@ impl Editor {
                     EditorChange::Portal => {
                         self.portal_revision = self.portal_revision.wrapping_add(1);
                         self.portal_draft = None;
-                        *index = SceneIndex::new(Arc::new(self.world.index().clone()));
+                        *index = SceneIndex::with_surfaces(
+                            Arc::new(self.world.index().clone()),
+                            index.4.clone(),
+                        );
                     }
                     EditorChange::Placement { space, ordinal } => {
                         if let Some(hlod) = self.hlod.as_mut().filter(|hlod| hlod.space() == space)
@@ -682,9 +695,14 @@ impl Editor {
     }
 }
 
-pub(crate) fn poll_hlod(mut editor: ResMut<Editor>) {
+pub(crate) fn poll_hlod(mut editor: ResMut<Editor>, index: Option<Res<SceneIndex>>) {
     let editor = &mut *editor;
     if let Some(hlod) = &mut editor.hlod {
+        // Headless authoring and standalone HLOD fixtures already own their
+        // canonical source. The viewer can additionally supply record surfaces.
+        if let Some(index) = index {
+            hlod.set_surfaces(index.4.clone(), &editor.world);
+        }
         hlod.poll(&editor.world);
     }
 }

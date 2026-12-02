@@ -516,8 +516,9 @@ fn boundary_edits_rebuild_only_dependent_pages() {
         stdout.contains("Terrain page products built=4 reused=8."),
         "{stdout}"
     );
+    let unchanged = original.keys().unwrap().len() - 4;
     assert!(
-        stdout.contains("reused_entries: 15, written_entries: 4,"),
+        stdout.contains(&format!("reused_entries: {unchanged}, written_entries: 4,")),
         "{stdout}"
     );
     let edited = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
@@ -848,7 +849,9 @@ fn warmed_scene_cache_keeps_valid_textures_and_rejects_invalid_payloads_or_refer
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().join("source");
     let pack = scratch.path().join("pack");
-    let authoring = copy_fixture(&source);
+    // Exercise the standalone V8 scene cache. A bound record validates its own
+    // required texture during the earlier native-surface preparation stage.
+    let authoring = copy_fixture_matching(&source, |key| !key.starts_with("records/"));
     let index_path = source.join(WORLD_INDEX_KEY);
     let mut index = read_index(&authoring);
     let texture_key = index.textures[0].key.clone();
@@ -956,9 +959,18 @@ fn warmed_scene_cache_rechecks_only_scenes_using_changed_mesh_bounds() {
 }
 
 fn copy_fixture(destination: &Path) -> Vfs {
+    copy_fixture_matching(destination, |_| true)
+}
+
+fn copy_fixture_matching(destination: &Path, include: impl Fn(&str) -> bool) -> Vfs {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let authoring = Vfs::new(vec![Mount::loose(&fixture).unwrap()]);
-    for key in authoring.keys().unwrap() {
+    for key in authoring
+        .keys()
+        .unwrap()
+        .into_iter()
+        .filter(|key| include(key))
+    {
         let path = destination.join(&key);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, authoring.read(&key).unwrap()).unwrap();

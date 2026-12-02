@@ -14,6 +14,16 @@ Run a named example from the workspace root with `cargo run --locked -p mundus-w
 
 ## Stable placement ID lookup
 
+To replay the accepted Game probe against a newly built Viewer, use
+[check_placement_lookup.py](../../../tools/bench/check_placement_lookup.py).
+It compares the archived Coastal stock, modified, withdrawn, denied and
+unindexed cases with the current binary while checking that lookups request
+no room residency. Use a fresh output directory.
+
+```powershell
+python -B tools/bench/check_placement_lookup.py --viewer target/release/mundus-viewer.exe --output artifacts/placement-lookup-regression
+```
+
 Build the probe and finish compilation before collecting samples.
 
 ```powershell

@@ -460,6 +460,7 @@ mod tests {
             owner(super::super::Consumer::Shadow, 0),
             owner(super::super::Consumer::Vegetation, 0),
             owner(super::super::Consumer::StaticModel, 0),
+            owner(super::super::Consumer::Records, 0),
         ],
     };
 

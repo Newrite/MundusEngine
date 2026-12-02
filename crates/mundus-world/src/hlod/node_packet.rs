@@ -102,7 +102,7 @@ pub struct NodePacket {
 
 impl NodePacket {
     /// Read every current shard of this parent before issuing any child receipt.
-    /// Construct the resolver from `pages.source()` and reuse it across packets.
+    /// Construct the resolver from `pages.derived_source()` and reuse it across packets.
     pub fn build(
         pages: &PlacementPages,
         resolver: &DonorResolver<'_>,

@@ -2,8 +2,18 @@
 
 Run Python tools from the repository root. Use Python 3.11 or later. Install Pillow for image checks and NumPy for atmosphere and VBAO checks. Use the Python bundled with Blender for asset generation. The PowerShell capture launchers use Windows native viewer binaries and their declared fixture inputs. Keep raw captures and locally cooked data under the ignored `artifacts/` and `local-data/` directories.
 
+For Records, build the release hosts and the allocation probe before launching the native window checks. The first command below uses the repository toolchain. Each proof needs a fresh output directory and uses the same packs in both phases. The separate placement replay consumes the previously accepted Coastal fixture. [Placement fixture inputs](../crates/mundus-world/examples/README.md)
+
+```powershell
+cargo build --locked --release --workspace --bins --example record_cost -j 2
+python -B tools/verify_records_slice.py prepare artifacts/records-proof
+python -B tools/verify_records_slice.py native artifacts/records-proof
+python -B tools/bench/check_placement_lookup.py --viewer target/release/mundus-viewer.exe --output artifacts/records-placement-check
+```
+
 | Work | Entry points |
 | --- | --- |
+| Records | [Records acceptance](verify_records_slice.py) prepares matched Portal Lab packs, then runs the packed Game and the Editor transaction using release binaries. Run `prepare` and `native` against the same fresh output directory. |
 | Reproducible scene assets | [Coastal props generator](build_coastal_highlands_assets.py) writes original props, textures and DCC metadata. |
 | Traversal and residency | [Terrain flight](verify_terrain_flight.py) checks motion and coverage under the explicit terrain coverage control. [Frame timeline](verify_frame_timeline.py) joins CPU and GPU observations to original flight rows. [Terrain holds](analyze_terrain_holds.py) replays observed coverage and control holds against coarse publication. [Mesh pipeline](summarize_mesh_pipeline.py) summarizes worker concurrency and publication. |
 | Terrain and editor | [Terrain overview](verify_terrain_overview.py) compares bounded overview against its disabled control. [Large terrain edit](verify_large_terrain_edit.py) checks projected edits, GPU lifecycle and atomic coverage changes. [Authoring residency](verify_authoring_residency.py) checks live, reopened and cooked editor content. |

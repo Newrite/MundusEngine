@@ -12,6 +12,7 @@ use std::{
 pub(super) struct Catalog {
     pub(super) pages: Vec<Page>,
     by_ordinal: Vec<usize>,
+    by_base: BTreeMap<usize, Vec<usize>>,
     forest_ids: String,
     forest_ordinals: Box<[ForestOrdinal]>,
     forest_bases: Option<Arc<GroupPlacementBases>>,
@@ -19,6 +20,7 @@ pub(super) struct Catalog {
     pub(super) publication_revision: u64,
     changed: BTreeSet<usize>,
     pub(super) refresh_resident: BTreeSet<PlacementPageId>,
+    pub(super) rebuild_surfaces: BTreeSet<PlacementPageId>,
 }
 
 struct ForestOrdinal {
@@ -99,6 +101,7 @@ impl Catalog {
             }
         }
         let mut by_ordinal = vec![0; placements.len()];
+        let mut by_base = BTreeMap::<_, Vec<_>>::new();
         let pages = cells
             .into_values()
             .flatten()
@@ -106,6 +109,14 @@ impl Catalog {
             .map(|(index, (descriptor, ordinals, forest_bounds))| {
                 for &ordinal in &ordinals {
                     by_ordinal[ordinal] = index;
+                    if slots.track_record_surfaces
+                        && let Some(&base) = slots.bases.get(&placements[ordinal].base)
+                    {
+                        let pages = by_base.entry(base).or_default();
+                        if pages.last() != Some(&index) {
+                            pages.push(index);
+                        }
+                    }
                 }
                 let root_bounds = if let Some(bounds) = forest_bounds {
                     let root = HlodNode::new(
@@ -137,6 +148,7 @@ impl Catalog {
         Ok(Self {
             pages,
             by_ordinal,
+            by_base,
             forest_ids,
             forest_ordinals: forest_ordinals.into_boxed_slice(),
             forest_bases,
@@ -144,11 +156,25 @@ impl Catalog {
             publication_revision: 0,
             changed: BTreeSet::new(),
             refresh_resident: BTreeSet::new(),
+            rebuild_surfaces: BTreeSet::new(),
         })
     }
 
     pub(super) fn mark_changed(&mut self, ordinal: usize) {
         self.changed.insert(self.by_ordinal[ordinal]);
+    }
+
+    pub(super) fn surface_pages(&self, bases: &BTreeSet<usize>) -> BTreeSet<usize> {
+        bases
+            .iter()
+            .filter_map(|base| self.by_base.get(base))
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    pub(super) fn uses_record_surfaces(&self, bases: &BTreeSet<usize>) -> bool {
+        bases.iter().any(|base| self.by_base.contains_key(base))
     }
 
     /// Keep the authored ordinals and batch membership stable on a pose edit.

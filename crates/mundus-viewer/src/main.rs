@@ -9,6 +9,7 @@ mod forest_startup;
 mod forest_tier_startup;
 mod forest_view;
 mod frame_budget;
+mod game_definitions;
 mod geometry;
 mod grass;
 mod launch;
@@ -16,6 +17,7 @@ mod local_shadow_motion;
 mod memory;
 mod placement_startup;
 mod portal;
+mod records_host;
 mod render;
 mod residency;
 mod route;
@@ -31,6 +33,7 @@ mod texture;
 use bevy::{app::AppExit, camera::CameraUpdateSystems, prelude::*, transform::TransformSystems};
 use bevy_egui::{EguiPlugin, EguiPostUpdateSet, EguiPrimaryContextPass};
 use launch::{DEFAULT_PACK, LaunchOptions, Source};
+use mundus_world::records_native::SurfaceTable;
 use mundus_world::{Portal, Pose, Space, WorldIndex};
 use std::{
     collections::HashMap,
@@ -51,6 +54,8 @@ struct SceneIndex(
     Arc<WorldIndex>,
     HashMap<String, IndexedSpace>,
     Arc<ModelSlots>,
+    Arc<WorldIndex>,
+    Arc<SurfaceTable>,
 );
 
 struct ModelSlots {
@@ -58,6 +63,7 @@ struct ModelSlots {
     bases: HashMap<String, usize>,
     meshes: HashMap<String, usize>,
     lod_material_profiles: HashMap<usize, usize>,
+    track_record_surfaces: bool,
 }
 
 struct IndexedSpace {
@@ -67,6 +73,19 @@ struct IndexedSpace {
 
 impl SceneIndex {
     fn new(index: Arc<WorldIndex>) -> Self {
+        Self::with_surfaces(index, Arc::default())
+    }
+
+    fn with_surfaces(canonical: Arc<WorldIndex>, surfaces: Arc<SurfaceTable>) -> Self {
+        let index = surfaces.project_world(&canonical);
+        Self::from_world_views(canonical, index, surfaces)
+    }
+
+    fn from_world_views(
+        canonical: Arc<WorldIndex>,
+        index: Arc<WorldIndex>,
+        surfaces: Arc<SurfaceTable>,
+    ) -> Self {
         let mut spaces = HashMap::with_capacity(index.spaces.len());
         for (position, space) in index.spaces.iter().enumerate() {
             spaces.insert(
@@ -107,9 +126,10 @@ impl SceneIndex {
                 .map(|(i, m)| (m.id.clone(), i))
                 .collect(),
             lod_material_profiles: HashMap::new(),
+            track_record_surfaces: surfaces.has_base_exports(),
         };
         slots.lod_material_profiles = stream::lod_material_profile_ids(&index.base_objects, &slots);
-        Self(index, spaces, Arc::new(slots))
+        Self(index, spaces, Arc::new(slots), canonical, surfaces)
     }
 
     fn space(&self, id: &str) -> Option<&Space> {
@@ -155,6 +175,10 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     let Some(LaunchOptions {
         sources,
         placement_lookups,
+        records_overlays,
+        weapon_lookups,
+        records_editor_proof,
+        records_cache,
         user_dir,
         evidence,
         capture_spawn,
@@ -204,6 +228,15 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         return Ok(AppExit::Success);
     };
     let lookup_only = !placement_lookups.is_empty();
+    if records_editor_proof.is_some() && user_dir.is_none() {
+        return Err("--records-editor-proof requires --editor".into());
+    }
+    if records_cache.is_some() && user_dir.is_some() {
+        return Err("--records-cache is for packed or loose Game startup".into());
+    }
+    if !weapon_lookups.is_empty() && (user_dir.is_some() || lookup_only) {
+        return Err("--lookup-weapon requires Game startup".into());
+    }
     let flight_startup_turn = flight_profile == Some(route::FlightProfile::StartupTurn);
     let timeline = startup::Timeline::new(started, flight_startup_turn);
     if hlod_editor_base.is_some() && (user_dir.is_none() || hlod_cache.is_none()) {
@@ -288,7 +321,51 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         );
     }
     timeline.enter(startup::Stage::EffectiveContent);
-    let restored_vegetation = launch::restore_packed_vegetation(&sources, &vfs)?;
+    let records_editor_index = author
+        .as_ref()
+        .map(|editor| editor.world.index())
+        .zip(user_dir.as_deref());
+    let records_input_paths: Vec<_> = sources
+        .iter()
+        .map(Source::path)
+        .chain(sources.is_empty().then_some(Path::new(DEFAULT_PACK)))
+        .chain(records_overlays.iter().map(PathBuf::as_path))
+        .chain(user_dir.as_deref())
+        .collect();
+    let prepare_records = |alive: &std::sync::atomic::AtomicBool| {
+        records_host::open(
+            records_host::Inputs {
+                assets: &vfs,
+                base_mounts: &authored_mounts,
+                overlay_paths: &records_overlays,
+                author: records_editor_index,
+                weapon_queries: &weapon_lookups,
+                input_paths: &records_input_paths,
+                cache_override: records_cache.as_deref(),
+            },
+            || startup::host_budget(settings.memory),
+            || alive.load(std::sync::atomic::Ordering::Acquire),
+        )
+    };
+    let mut prepared_records = if !lookup_only
+        && (mundus_records::storage::advertised(&vfs)? || !records_overlays.is_empty())
+    {
+        startup::prepare(&timeline, prepare_records)?
+    } else {
+        prepare_records(&std::sync::atomic::AtomicBool::new(true))?
+    };
+    if records_editor_proof.is_some()
+        && prepared_records
+            .as_ref()
+            .and_then(|records| records.editor.as_ref())
+            .is_none()
+    {
+        return Err("--records-editor-proof requires an active records profile".into());
+    }
+    let active_surfaces = prepared_records
+        .as_ref()
+        .map(|records| records.surfaces.as_ref());
+    let restored_vegetation = launch::restore_packed_vegetation(&sources, &vfs, active_surfaces)?;
     if let Some(products) = &restored_vegetation {
         authored_mounts.push(products.mount.clone());
         vfs = Arc::new(mundus_vfs::Vfs::new(authored_mounts.clone()));
@@ -302,10 +379,19 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             hlod_editor_base.as_deref(),
             &vfs,
             editor.world.index(),
+            active_surfaces,
         )?
     } else {
         None
     };
+    if let Some(records) = &mut prepared_records {
+        if restored_vegetation.is_some() {
+            let canonical = WorldIndex::from_bytes(&vfs.read(mundus_world::WORLD_INDEX_KEY)?)?;
+            records.reconcile(&canonical, &vfs)?;
+        } else if let Some(products) = &editor_vegetation {
+            records.reconcile(&products.index, &products.vfs)?;
+        }
+    }
     let texture_retention = config::texture_retention::TextureRetention::open(
         &vfs,
         user_dir.as_deref(),
@@ -374,7 +460,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             .chain(&hlod_recipe_root)
             .cloned(),
     );
-    let (index, placements, donor, forest, forest_tiers, prepared_forest_casters) =
+    let (index, effective_index, placements, donor, forest, forest_tiers, prepared_forest_casters) =
         if let Some(editor) = &mut author {
             if let (Some(pack), Some(cache)) = (hlod_editor_base.as_deref(), hlod_cache.as_deref())
             {
@@ -424,6 +510,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                     || Arc::new(editor.world.index().clone()),
                     |products| products.index.clone(),
                 ),
+                None,
                 None,
                 None,
                 None,
@@ -487,6 +574,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                         scope: (target.world.as_str(), target.space.as_str()),
                         tiers: forest_tiers.as_ref(),
                         mounts: &authored_mounts,
+                        surfaces: prepared_records
+                            .as_ref()
+                            .map(|records| records.surfaces.as_ref()),
                     }
                 });
                 let placements = placement_startup::Startup::prepare_game(
@@ -504,12 +594,22 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 if lookup_only {
                     return Ok((
                         placements.world.clone(),
+                        None,
                         Some(placements),
                         None,
                         None,
                         None,
                         None,
                     ));
+                }
+                let effective_world = prepared_records.as_ref().map_or_else(
+                    || placements.world.clone(),
+                    |records| records.surfaces.project_world(&placements.world),
+                );
+                if prepared_records.is_some()
+                    && let Some(cut) = &placements.cut
+                {
+                    cut.set_surface_world(&effective_world)?;
                 }
                 if hlod_cache.is_some() && placements.cut.is_none() {
                     return Err(
@@ -606,7 +706,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                         render::shadow_lod::products::prewarm_forest(
                             &compact_paths,
                             &placements.vfs,
-                            &placements.world,
+                            &effective_world,
                             policy.placement_bases(),
                             startup::host_budget(settings.memory),
                             &current,
@@ -659,6 +759,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 };
                 Ok((
                     placements.world.clone(),
+                    Some(effective_world),
                     Some(placements),
                     donor,
                     legacy,
@@ -843,7 +944,16 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         enable_tracy: settings.tracy,
         ..default()
     });
-    let scene_index = SceneIndex::new(index.clone());
+    let scene_index = if let Some(records) = &prepared_records {
+        match effective_index {
+            Some(effective) => {
+                SceneIndex::from_world_views(index.clone(), effective, records.surfaces.clone())
+            }
+            None => SceneIndex::with_surfaces(index.clone(), records.surfaces.clone()),
+        }
+    } else {
+        SceneIndex::new(index.clone())
+    };
     let mut app = App::new();
     let (texture_memory, mesh_memory) = memory::install(&mut app, settings.memory);
     let terrain_memory = app
@@ -1034,7 +1144,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     }
     render::scene_probe::install(&mut app, &vfs)?;
     if let Some(placements) = placements {
-        placements.install(&mut app, &index)?;
+        let canonical = app.world().resource::<SceneIndex>().3.clone();
+        placements.install(&mut app, &canonical)?;
     }
     if let Some((policy, report)) = forest {
         forest_startup::install(&mut app, &vfs, policy, report)?;
@@ -1221,6 +1332,18 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 .before(portal::advance),
         );
     }
+    if let Some(records) = prepared_records {
+        if let Some(workspace) = records.editor {
+            app.insert_resource(workspace)
+                .add_systems(Update, editor::records::poll.before(stream::stream_spaces));
+        }
+        if let Some(panel) = records.game {
+            app.insert_resource(panel)
+                .add_plugins(EguiPlugin::default())
+                .add_systems(Update, game_definitions::poll)
+                .add_systems(EguiPrimaryContextPass, game_definitions::draw);
+        }
+    }
     if let Some(editor) = author {
         app.insert_resource(editor);
         if hlod_editor_base.is_some() {
@@ -1236,6 +1359,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 EguiPrimaryContextPass,
                 (
                     editor::panel,
+                    editor::records::panel,
                     editor::lighting::panel,
                     editor::texture_retention::panel,
                 )
@@ -1255,6 +1379,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 );
             }
         }
+    }
+    if let Some(output) = records_editor_proof {
+        editor::records::proof::install(&mut app, output)?;
     }
     if let Some(ray) = settings.ray_irradiance {
         rtgi::install(&mut app, vfs.clone(), ray);

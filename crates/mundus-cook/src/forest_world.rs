@@ -107,7 +107,9 @@ fn verify(vfs: &Vfs) -> Result<(), Box<dyn Error>> {
     let grants = PackedPlacementStartup::from_bytes(&PackedPlacementStartup::read_bytes(vfs)?)?;
     let source = PackedPlacementSource::load(vfs, grants.budget.world_bytes.get())?;
     let pages = PlacementPages::read(vfs, source.world().clone(), space)?;
-    let (assets, index) = pages.source();
+    let effective = mundus_cook::records::cooked_world_view(vfs, source.world())?;
+    pages.set_surface_world(source.world(), &effective)?;
+    let (assets, index) = pages.derived_source();
     let resolver = DonorResolver::new(assets, index);
     let source = NodePacketSource {
         pages: &pages,

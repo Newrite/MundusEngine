@@ -181,7 +181,7 @@ fn plan_from<'a>(
 ) -> Result<Option<ReferencePlan<'a>>, WorldError> {
     validate_id(recipe.name)?;
     validate_id(recipe.profile)?;
-    let (vfs, world) = pages.source();
+    let (vfs, world) = pages.derived_source();
     if recipe.version == 0
         || !vfs.is_packed_snapshot()
         || !pages.space().bounds.contains(scope.min)

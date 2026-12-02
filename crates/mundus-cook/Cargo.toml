@@ -9,6 +9,8 @@ blake3 = "=1.8.7"
 glam = "0.33.12"
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 meshopt = "=0.6.2"
+mundus-game = { path = "../mundus-game" }
+mundus-records = { path = "../mundus-records" }
 mundus-vfs = { path = "../mundus-vfs" }
 mundus-world = { path = "../mundus-world" }
 serde = { version = "1", features = ["derive"] }

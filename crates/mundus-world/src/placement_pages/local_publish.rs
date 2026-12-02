@@ -396,6 +396,7 @@ impl Store {
                     assets: pages.assets.clone(),
                     bodies,
                     world: pages.world.clone(),
+                    surface_world: pages.surface_world.clone(),
                     space_slot: pages.space_slot,
                     prefix: pages.prefix.clone(),
                     geometry: pages.geometry.clone(),

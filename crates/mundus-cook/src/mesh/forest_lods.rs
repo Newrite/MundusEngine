@@ -5,13 +5,14 @@ mod silhouette;
 #[cfg(test)]
 mod tests;
 
-pub use reconcile::{ForestGeometryRepair, reconcile};
+pub use reconcile::{ForestGeometryRepair, reconcile, reconcile_with_surfaces};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::{fs, io};
 
 use mundus_vfs::{DeltaPublication, Mount, ResourceFingerprint, Vfs};
@@ -72,7 +73,8 @@ pub fn cook(source: &Vfs, recipe_key: &str, destination: &Path) -> Result<(), Bo
         .map(|selection| (selection.base.as_str(), selection))
         .collect();
     let world_bytes = bounded_record(source, WORLD_INDEX_KEY, recipe.limits.world_bytes.get())?;
-    let world = WorldIndex::from_bytes(&world_bytes)?;
+    let canonical = Arc::new(WorldIndex::from_bytes(&world_bytes)?);
+    let world = crate::records::cooked_world_view(source, &canonical)?;
     if world.id != recipe.world || world.representation != WorldRepresentation::Cooked {
         return Err("forest LOD recipe requires the exact cooked world".into());
     }

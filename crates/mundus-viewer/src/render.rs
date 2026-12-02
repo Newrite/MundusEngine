@@ -35,7 +35,6 @@ use bevy_egui::{EguiGlobalSettings, PrimaryEguiContext};
 use crate::{
     Pilot, SceneIndex,
     config::ExteriorView,
-    editor::Editor,
     portal::{self, MAIN_NEAR},
     stream::{self, Stream},
     transform,
@@ -192,7 +191,6 @@ fn setup(
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<Aperture>>,
-    editor: Option<Res<Editor>>,
     viewport_depth: Option<Res<viewport_depth::ViewportDepth>>,
     placement_picking: Option<Res<viewport_depth::PlacementPicking>>,
     settings: Option<ResMut<EguiGlobalSettings>>,
@@ -260,8 +258,6 @@ fn setup(
     }
     if let Some(mut settings) = settings {
         settings.auto_create_primary_context = false;
-    }
-    if editor.is_some() {
         main_eye.insert(PrimaryEguiContext);
     }
     if placement_picking.is_some() {
@@ -584,6 +580,7 @@ mod tests {
             let mut world = World::new();
             if scenic {
                 world.init_resource::<viewport_depth::ViewportDepth>();
+                world.init_resource::<EguiGlobalSettings>();
             }
             world.init_resource::<Assets<Mesh>>();
             world.init_resource::<Assets<Image>>();
@@ -625,11 +622,17 @@ mod tests {
             };
             assert_eq!(far(main), if scenic { 4500.0 } else { legacy_far });
             assert_eq!(far(portal), legacy_far);
+            assert_eq!(world.get::<PrimaryEguiContext>(main).is_some(), scenic);
+            assert!(world.get::<PrimaryEguiContext>(portal).is_none());
             assert!(world.get::<DepthPrepass>(main).is_some());
             assert!(world.get::<DepthPrepass>(portal).is_some());
             for camera in [main, portal] {
                 assert_eq!(world.get::<DeferredPrepass>(camera).is_some(), scenic);
-                assert!(world.get::<bevy::core_pipeline::prepass::PlacementIdPrepass>(camera).is_none());
+                assert!(
+                    world
+                        .get::<bevy::core_pipeline::prepass::PlacementIdPrepass>(camera)
+                        .is_none()
+                );
                 assert!(world.get::<NoIndirectDrawing>(camera).is_some());
                 assert!(
                     world

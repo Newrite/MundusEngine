@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "id": "mundus.base",
+  "release": 1,
+  "ledger": {
+    "next": "0x22",
+    "retired": []
+  },
+  "records": [
+    {
+      "key": "mundus.base:0x1",
+      "schema": "mundus.native.material",
+      "version": 1,
+      "op": "put",
+      "value": {
+        "color": [
+          0.8,
+          0.6,
+          0.4
+        ],
+        "alpha": {
+          "mode": "opaque"
+        },
+        "baseColorTexture": "mundus.base:0x20"
+      }
+    },
+    {
+      "key": "mundus.base:0x2",
+      "schema": "mundus.game.weapon-definition",
+      "version": 1,
+      "op": "put",
+      "value": {
+        "visualBase": "mundus.base:0x10",
+        "damage": 10,
+        "massGrams": 800
+      }
+    },
+    {
+      "key": "mundus.base:0x10",
+      "schema": "mundus.native.base-object",
+      "version": 1,
+      "op": "put",
+      "value": {
+        "world": "portal-lab",
+        "legacyId": "sculpture",
+        "material": "mundus.base:0x1"
+      }
+    },
+    {
+      "key": "mundus.base:0x11",
+      "schema": "mundus.native.base-object",
+      "version": 1,
+      "op": "put",
+      "value": {
+        "world": "portal-lab",
+        "legacyId": "obelisk",
+        "material": "mundus.base:0x1"
+      }
+    },
+    {
+      "key": "mundus.base:0x20",
+      "schema": "mundus.native.texture",
+      "version": 1,
+      "op": "put",
+      "value": {
+        "world": "portal-lab",
+        "legacyId": "mosaic"
+      }
+    },
+    {
+      "key": "mundus.base:0x21",
+      "schema": "mundus.native.texture",
+      "version": 1,
+      "op": "put",
+      "value": {
+        "world": "portal-lab",
+        "legacyId": "solar"
+      }
+    }
+  ]
+}

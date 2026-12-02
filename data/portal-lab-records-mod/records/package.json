@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "id": "newrite.weapons",
+  "release": 1,
+  "requires": {
+    "mundus.base": 1
+  },
+  "ledger": {
+    "next": "0x1",
+    "retired": []
+  },
+  "records": [
+    {
+      "key": "mundus.base:0x1",
+      "schema": "mundus.native.material",
+      "version": 1,
+      "op": "put",
+      "value": {
+        "color": [
+          0.2,
+          0.7,
+          0.9
+        ],
+        "alpha": {
+          "mode": "opaque"
+        },
+        "baseColorTexture": "mundus.base:0x21"
+      }
+    },
+    {
+      "key": "mundus.base:0x2",
+      "schema": "mundus.game.weapon-definition",
+      "version": 1,
+      "op": "put",
+      "value": {
+        "visualBase": "mundus.base:0x10",
+        "damage": 12,
+        "massGrams": 800
+      }
+    }
+  ]
+}

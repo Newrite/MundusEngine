@@ -1,5 +1,7 @@
 # Current capabilities and limits
 
+The optional Records v1 companion adds independently overridable definitions to a World V8 mount. Portal Lab's two mesh bases consume one Material, and its game module resolves WeaponDefinition and the linked visual base before room admission. The Editor reads schema descriptors and saves writable overrides for the ordinary cooker. Packed metadata opens separately from record bodies. Loose authoring packages parse their inline bodies on open. The first slice covers explicitly registered Rust modules. Prefabs, rule evaluation, save deltas and conversion of placement IDs remain future work. [Records](../crates/mundus-records/README.md) · [Editor](../crates/mundus-viewer/src/editor/records/README.md)
+
 The cooker publishes indexed worlds from authored records. The viewer streams terrain, placement pages, mesh LODs and texture mips for the main and portal views under shared residency budgets. Portal Lab supports editing, undo/redo, saving a user layer and cooking it for play. Coastal Highlands and Expanded provide generated worlds for traversal and pressure workloads. [Architecture](architecture.md) В· [Workloads](benchmarks.md)
 
 - **World import and scale.** The full Tamriel exterior import, independent coverage reconciliation, and target-world startup and traversal acceptance are deferred. [World milestone and budgets](requirements.md)

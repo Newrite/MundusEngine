@@ -330,7 +330,7 @@ impl Route {
                 self.base.read(key)
             }
         })?;
-        *s.index = SceneIndex::new(Arc::new(reopened.index().clone()));
+        *s.index = SceneIndex::with_surfaces(Arc::new(reopened.index().clone()), s.index.4.clone());
         *s.editor = Editor::new(reopened, self.user.clone());
         s.pilot.space = WALL.into();
         if s.cut.is_some() {

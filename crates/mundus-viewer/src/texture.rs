@@ -794,8 +794,13 @@ impl TextureStream {
     /// account. A visible mesh requests its alternative textures before a draw
     /// can switch to a material using them.
     pub(crate) fn with_lod_materials(mut self, index: &crate::SceneIndex) -> Self {
+        self.set_lod_materials(index);
+        self
+    }
+
+    pub(crate) fn set_lod_materials(&mut self, index: &crate::SceneIndex) {
         use mundus_world::BaseGeometry;
-        let all_slots = Arc::make_mut(&mut self.lod_material_slots);
+        let mut all_slots = BTreeMap::<_, BTreeSet<_>>::new();
         for base in &index.0.base_objects {
             let BaseGeometry::Mesh { mesh } = &base.geometry else {
                 continue;
@@ -814,9 +819,10 @@ impl TextureStream {
                 mesh_slots.extend(textures.iter().map(|(_, slot)| slot));
             }
         }
-        self.lod_texture_sources = index_lod_texture_sources(all_slots);
+        self.lod_texture_sources = index_lod_texture_sources(&all_slots);
+        self.lod_material_slots = Arc::new(all_slots);
+        self.lod_texture_revision += 1;
         self.applied_placement_demand = None;
-        self
     }
 
     pub(crate) fn refinement_sources(&self) -> TextureRefinementSources {
@@ -1725,8 +1731,7 @@ impl TextureStream {
                 break;
             }
             if self.standby.bytes != 0 {
-                if !phase.is_initial_loading()
-                    && retired_standby == STANDBY_RETIREMENTS_PER_UPDATE
+                if !phase.is_initial_loading() && retired_standby == STANDBY_RETIREMENTS_PER_UPDATE
                 {
                     break;
                 }

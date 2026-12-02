@@ -1,6 +1,6 @@
 //! Forest products on the editor's verified placement owner.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -479,8 +479,45 @@ impl DiffInput {
     ) -> Result<Changes, String> {
         let empty = BTreeSet::new();
         let prior = self.previous.as_ref().map_or(&empty, |cut| &cut.footprint);
+        let next_world = pages.derived_source().1;
+        let before_world = self
+            .previous
+            .as_ref()
+            .map_or(pages.source().1, |cut| cut.pages.derived_source().1);
+        let changed_bases: BTreeSet<_> = if Arc::ptr_eq(before_world, next_world) {
+            BTreeSet::new()
+        } else {
+            let before: BTreeMap<_, _> = before_world
+                .base_objects
+                .iter()
+                .map(|base| (base.id.as_str(), base))
+                .collect();
+            next_world
+                .base_objects
+                .iter()
+                .filter(|base| self.policy.includes_base(&base.id))
+                .filter(|base| before.get(base.id.as_str()).copied() != Some(*base))
+                .map(|base| base.id.as_str())
+                .collect()
+        };
+        let changed_surfaces: BTreeSet<_> = if changed_bases.is_empty() {
+            BTreeSet::new()
+        } else {
+            pages
+                .pages()
+                .iter()
+                .filter(|page| {
+                    page.bases
+                        .iter()
+                        .any(|base| changed_bases.contains(base.as_str()))
+                })
+                .map(|page| page.id.cell)
+                .collect()
+        };
+        let mut affected: BTreeSet<_> = prior.union(&footprint.cells).copied().collect();
+        affected.extend(changed_surfaces.iter().copied());
         let mut paths = Vec::new();
-        for &cell in prior.union(&footprint.cells) {
+        for cell in affected {
             if !current() {
                 return Err("editor forest source request was withdrawn".into());
             }
@@ -489,15 +526,19 @@ impl DiffInput {
                 .previous
                 .as_ref()
                 .map(|cut| cell_pages(&cut.pages, cell));
-            if before.is_some_and(|before| {
-                before
-                    .iter()
-                    .map(page_identity)
-                    .eq(after.iter().map(page_identity))
-            }) {
+            let surface_changed = changed_surfaces.contains(&cell);
+            if !surface_changed
+                && before.is_some_and(|before| {
+                    before
+                        .iter()
+                        .map(page_identity)
+                        .eq(after.iter().map(page_identity))
+                })
+            {
                 continue;
             }
-            let forest = footprint.forest_cells.contains(&cell)
+            let forest = surface_changed
+                || footprint.forest_cells.contains(&cell)
                 || before.unwrap_or_default().iter().chain(after).any(|page| {
                     page.bases
                         .iter()

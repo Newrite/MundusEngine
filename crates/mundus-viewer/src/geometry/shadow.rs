@@ -96,6 +96,7 @@ pub(super) struct Prefetch {
     pub(super) failed: BTreeMap<usize, usize>,
     pub(super) admit: bool,
     materials: HashMap<usize, Vec<TierShadowMaterial>>,
+    categories: Option<mundus_world::LodCategories>,
     far_vegetation: BTreeSet<usize>,
 }
 
@@ -115,13 +116,21 @@ impl TierShadowMaterial {
 impl MeshStream {
     pub(crate) fn install_shadow_materials(&mut self) {
         match mundus_world::LodCategories::read(&self.index, |key| self.vfs.read(key)) {
-            Ok(Some(categories)) => {
-                self.shadow.far_vegetation =
-                    mundus_world::shadow_geometry::far_vegetation_slots(&self.index, &categories);
-            }
-            Ok(None) => {}
+            Ok(categories) => self.shadow.categories = categories,
             Err(error) => warn!(%error, "forests were unavailable for compact C3 casters"),
         }
+        self.update_shadow_materials();
+    }
+
+    pub(super) fn update_shadow_materials(&mut self) {
+        self.shadow.far_vegetation =
+            self.shadow
+                .categories
+                .as_ref()
+                .map_or_else(BTreeSet::new, |categories| {
+                    mundus_world::shadow_geometry::far_vegetation_slots(&self.index, categories)
+                });
+        self.shadow.materials.clear();
         let slot_of = |base: &mundus_world::BaseObject| match &base.geometry {
             BaseGeometry::Mesh { mesh } => self.slots.get(mesh).copied(),
             BaseGeometry::Primitive { .. } => None,

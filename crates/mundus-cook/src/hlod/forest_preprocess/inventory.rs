@@ -279,7 +279,7 @@ impl ForestPreprocess<'_> {
         if !inventory.covers(&self.roots)? {
             return Ok(None);
         }
-        let (assets, world) = self.pages.source();
+        let (assets, world) = self.pages.derived_source();
         let resolver = DonorResolver::new(assets, world);
         let source = NodePacketSource {
             pages: self.pages,

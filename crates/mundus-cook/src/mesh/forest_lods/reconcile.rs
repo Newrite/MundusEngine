@@ -16,6 +16,7 @@ use mundus_world::hlod::forest_geometry::{
     ForestGeometryFingerprint, ForestGeometryManifest, ForestGeometryRecipe,
     ForestGeometrySelection, forest_distance_bands,
 };
+use mundus_world::records_native::SurfaceTable;
 use mundus_world::{WORLD_INDEX_KEY, WorldError, WorldIndex, WorldRepresentation};
 
 use super::{RemainingBytes, build_asset, write_staged};
@@ -43,6 +44,19 @@ pub fn reconcile(
     max_record_bytes: u64,
     current: impl Fn() -> bool,
 ) -> Result<ForestGeometryRepair, WorldError> {
+    reconcile_with_surfaces(mounts, recipe_key, output, max_record_bytes, None, current)
+}
+
+/// Use the host's effective surface table when records and world payloads
+/// were mounted separately. The placement authority still owns the V8 index.
+pub fn reconcile_with_surfaces(
+    mounts: &[Mount],
+    recipe_key: &str,
+    output: &Path,
+    max_record_bytes: u64,
+    surfaces: Option<&SurfaceTable>,
+    current: impl Fn() -> bool,
+) -> Result<ForestGeometryRepair, WorldError> {
     require_current(&current)?;
     let source = Arc::new(Vfs::new(mounts.to_vec()));
     if !source.is_packed_snapshot() {
@@ -60,7 +74,12 @@ pub fn reconcile(
     let manifest_grant = max_record_bytes - recipe_body.len;
     let (_, world_bytes) =
         required_record(&source, WORLD_INDEX_KEY, recipe.limits.world_bytes.get())?;
-    let world = Arc::new(WorldIndex::from_bytes(&world_bytes)?);
+    let canonical = Arc::new(WorldIndex::from_bytes(&world_bytes)?);
+    let world = match surfaces {
+        Some(surfaces) => surfaces.project_world(&canonical),
+        None => crate::records::cooked_world_view(&source, &canonical)
+            .map_err(|error| io_error(WORLD_INDEX_KEY, error))?,
+    };
     if recipe.world != world.id || world.representation != WorldRepresentation::Cooked {
         return Err(invalid(
             "forest geometry repair requires the exact cooked world",
@@ -267,7 +286,10 @@ pub fn reconcile(
     {
         return Err(io_error(
             &marker,
-            io::Error::new(io::ErrorKind::WouldBlock, "forest geometry repair superseded before verification"),
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "forest geometry repair superseded before verification",
+            ),
         ));
     }
     private_mesh_keys(&private, &manifest.assets, &namespace, &marker)?;

@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use mundus_vfs::{ResourceFingerprint, Vfs};
+use mundus_world::records_native::SurfaceTable;
 use mundus_world::{
     BaseAlpha, BaseGeometry, LodCategories, LodMaterial, MeshAsset, MeshGeometry, TextureAsset,
     TextureFormat, WORLD_INDEX_KEY, WorldError, WorldIndex,
@@ -19,7 +20,7 @@ use super::vegetation_geometry::{self, FoliageTexture, OpaqueCrown};
 use super::{lod, write_geometry};
 
 mod sources;
-pub use sources::restore_stale;
+pub use sources::{restore_stale, restore_stale_with_surfaces};
 
 const CATEGORY: &str = "forest-tree";
 const PRODUCT_NAMESPACE: &str = "vegetation-lods";
@@ -40,7 +41,19 @@ pub fn prepare(
     source: &Vfs,
     world: &mut WorldIndex,
     output: &Path,
+    cache: Option<&mut ProductCache>,
+) -> Result<Prepared, Box<dyn Error>> {
+    prepare_with_surfaces(source, world, output, cache, None)
+}
+
+/// Use resolved surface inputs when selecting and fingerprinting foliage
+/// variants. The cooked index retains its original inline LOD0 values.
+pub fn prepare_with_surfaces(
+    source: &Vfs,
+    world: &mut WorldIndex,
+    output: &Path,
     mut cache: Option<&mut ProductCache>,
+    surfaces: Option<&SurfaceTable>,
 ) -> Result<Prepared, Box<dyn Error>> {
     let category_key = LodCategories::key(&world.id);
     let category_bytes = match source.read(&category_key) {
@@ -56,7 +69,7 @@ pub fn prepare(
     let mut variants: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut source_bindings = Vec::new();
     for ((mesh_slot, texture_slot, cutoff, allow_opaque), bases) in
-        source_groups(world, category.mesh_slots())
+        source_groups(world, category.mesh_slots(), surfaces)
     {
         let mesh = &world.meshes[mesh_slot];
         let input = Inputs {
@@ -87,28 +100,30 @@ pub fn prepare(
             .or_default()
             .push(mesh_id.clone());
         for slot in bases {
+            let projected = surfaces.map(|table| table.base(slot, world));
+            let effective = projected.as_deref().unwrap_or(&world.base_objects[slot]);
+            source_bindings.push(sources::Binding::new(effective, &source_mesh_id, &mesh_id)?);
+            let surface = effective.material_at(0);
+            let trimmed = header.trimmed.then(|| LodMaterial {
+                color: surface.color,
+                alpha: surface.alpha,
+                base_color_texture: surface.base_color_texture.map(str::to_owned),
+                normal_texture: surface.normal_texture.map(str::to_owned),
+                metallic_roughness_texture: surface.metallic_roughness_texture.map(str::to_owned),
+            });
+            let color = surface.color;
             let base = &mut world.base_objects[slot];
-            source_bindings.push(sources::Binding::new(base, &source_mesh_id, &mesh_id)?);
             base.geometry = BaseGeometry::Mesh {
                 mesh: mesh_id.clone(),
             };
-            if header.trimmed {
-                base.lod_materials.insert(
-                    1,
-                    LodMaterial {
-                        color: base.color,
-                        alpha: base.alpha,
-                        base_color_texture: base.base_color_texture.clone(),
-                        normal_texture: base.normal_texture.clone(),
-                        metallic_roughness_texture: base.metallic_roughness_texture.clone(),
-                    },
-                );
+            if let Some(trimmed) = trimmed {
+                base.lod_materials.insert(1, trimmed);
             }
             if let Some((level, texture)) = &header.opaque {
                 base.lod_materials.insert(
                     *level,
                     LodMaterial {
-                        color: base.color,
+                        color,
                         alpha: BaseAlpha::Opaque {},
                         base_color_texture: Some(texture.id.clone()),
                         normal_texture: None,
@@ -141,7 +156,11 @@ pub fn prepare(
 // geometry, while aliases of the same clipping inputs need only one payload.
 type SourceGroups = BTreeMap<(usize, usize, u32, bool), Vec<usize>>;
 
-fn source_groups(world: &WorldIndex, forest_slots: &[usize]) -> SourceGroups {
+fn source_groups(
+    world: &WorldIndex,
+    forest_slots: &[usize],
+    surfaces: Option<&SurfaceTable>,
+) -> SourceGroups {
     let meshes: HashMap<_, _> = forest_slots
         .iter()
         .copied()
@@ -155,7 +174,9 @@ fn source_groups(world: &WorldIndex, forest_slots: &[usize]) -> SourceGroups {
         .map(|(slot, texture)| (texture.id.as_str(), slot))
         .collect();
     let mut groups = BTreeMap::<_, Vec<_>>::new();
-    for (slot, base) in world.base_objects.iter().enumerate() {
+    for (slot, canonical) in world.base_objects.iter().enumerate() {
+        let projected = surfaces.map(|table| table.base(slot, world));
+        let base = projected.as_deref().unwrap_or(canonical);
         if !base.lod_materials.is_empty() {
             continue;
         }

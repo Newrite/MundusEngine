@@ -396,7 +396,7 @@ pub fn reconcile_in_store(
         ));
     }
     require_current(&current)?;
-    let (assets, world) = pages.source();
+    let (assets, world) = pages.derived_source();
     let resolver = DonorResolver::new(assets, world);
     let source = NodePacketSource {
         pages,
@@ -756,7 +756,7 @@ pub(super) mod tests {
             codec::identity(retained.slab.packet()),
             warm.nodes[0].identity
         );
-        let (assets, world) = pages.source();
+        let (assets, world) = pages.derived_source();
         let resolver = DonorResolver::new(assets, world);
         let source = NodePacketSource {
             pages: &pages,

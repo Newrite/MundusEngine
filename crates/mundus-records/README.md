@@ -1,0 +1,11 @@
+# Records
+
+The headless records layer gives native subsystems and game modules one package resolver. Hosts register schemas, choose a profile, and keep the accepted snapshot for as long as its metadata and verified source are used. Consumer code owns typed projections, I/O admission, and readiness. [Source map](src/README.md)
+
+A package declares its stable name in its manifest. Each dot-separated segment starts with a lowercase ASCII letter, uses lowercase letters or digits, and may contain hyphen-separated alphanumeric groups. The name is compared literally. A record key is written as `package.name:0x800`. The number belongs to the origin and uses nonzero lowercase hex without padding. A persisted high-water ledger issues numbers in one namespace for all schemas in the package. Published retirements remain reserved. A rename of the manifest or its directory preserves these keys.
+
+The supplied profile order breaks ties among packages whose requirements are satisfied. `requires` names an exact release in v1, while `before` and `after` constrain packages already present in the profile. A record override or link to a foreign origin requires its own direct dependency. Each package contributes at most one action for a key. The last full `Put` supplies the whole body. A winning `Remove` reports a tombstone; a later valid `Put` restores the same identity. The record's original schema remains fixed.
+
+The resolver verifies current schema versions, package dependencies, and links declared by winners before publishing metadata. A body read verifies its schema, domain checks, and exact reference agreement before returning data. Each link present in v1 is strong. An optional field can omit its link. A caller can distinguish `Found`, `Removed`, and `Missing` independently of source or format errors. Prepared data stays separate from authored inputs, and a handle from a withdrawn snapshot cannot apply to the current snapshot.
+
+Editor may show an unsupported record from a read-only loose authoring document as an opaque diagnostic. Independent supported records can still be edited in a separate writable package. A key with competing known and opaque declarations or a known winner with a required link to an opaque record blocks preview. The source document stays byte-for-byte in its mount. Cook and Game require complete schemas and links.

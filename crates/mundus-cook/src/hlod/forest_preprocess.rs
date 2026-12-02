@@ -353,7 +353,7 @@ impl<'a> ForestPreprocess<'a> {
         current: &(impl Fn() -> bool + Sync),
     ) -> Result<Self, WorldError> {
         let started = Instant::now();
-        let (assets, world) = pages.source();
+        let (assets, world) = pages.derived_source();
         tiers.validate_source(pages, lower.node_packet_recipe())?;
         let geometry = Arc::new(
             tiers
@@ -520,7 +520,7 @@ impl<'a> ForestPreprocess<'a> {
             });
         }
 
-        let (assets, world) = self.pages.source();
+        let (assets, world) = self.pages.derived_source();
         let resolver = DonorResolver::new(assets, world);
         let source = NodePacketSource {
             pages: self.pages,

@@ -21,19 +21,24 @@ pub(super) struct MainDetail {
 
 impl MainDetail {
     pub(super) fn new(index: &mundus_world::WorldIndex, slots: &HashMap<String, usize>) -> Self {
-        Self {
-            material_slots: index
-                .base_objects
-                .iter()
-                .filter_map(|base| {
-                    let BaseGeometry::Mesh { mesh } = &base.geometry else {
-                        return None;
-                    };
-                    (!base.lod_materials.is_empty()).then(|| slots[mesh])
-                })
-                .collect(),
-            ..Self::default()
-        }
+        let mut detail = Self::default();
+        detail.update_material_slots(index, slots);
+        detail
+    }
+
+    pub(super) fn update_material_slots(
+        &mut self,
+        index: &mundus_world::WorldIndex,
+        slots: &HashMap<String, usize>,
+    ) {
+        self.material_slots.clear();
+        self.material_slots
+            .extend(index.base_objects.iter().filter_map(|base| {
+                let BaseGeometry::Mesh { mesh } = &base.geometry else {
+                    return None;
+                };
+                (!base.lod_materials.is_empty()).then(|| slots[mesh])
+            }));
     }
 }
 

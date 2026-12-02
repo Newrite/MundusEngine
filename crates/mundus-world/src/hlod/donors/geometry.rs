@@ -308,7 +308,7 @@ fn build_from(
             "compact donor geometry scope is outside its source space",
         ));
     }
-    let (vfs, world) = pages.source();
+    let (vfs, world) = pages.derived_source();
     if !vfs.is_packed_snapshot() {
         return Err(invalid(
             "compact donor geometry requires a current cooked pack snapshot",

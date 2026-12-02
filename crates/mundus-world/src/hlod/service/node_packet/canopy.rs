@@ -193,7 +193,7 @@ impl NodePacketReader {
         source: NodePacketSource<'_>,
         geometry: &ForestGeometry,
     ) -> Result<Option<ResourceFingerprint>, WorldError> {
-        let (vfs, world) = source.pages.source();
+        let (vfs, world) = source.pages.derived_source();
         let Some(recipe) = self.canopy_recipe_fingerprint(source)? else {
             return Ok(None);
         };

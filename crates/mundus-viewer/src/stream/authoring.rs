@@ -211,6 +211,13 @@ impl EditorInput {
 }
 
 impl PoseRefresh {
+    pub(super) fn direct_surface_bases(
+        &self,
+        slots: &ModelSlots,
+    ) -> super::records_materials::DirectSurfaceBases {
+        super::records_materials::DirectSurfaceBases::collect(&self.placements.records, slots)
+    }
+
     pub(super) fn new(
         mut placements: PreparedPlacements,
         previous: Option<DrawSnapshot>,

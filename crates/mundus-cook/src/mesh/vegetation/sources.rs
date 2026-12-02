@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use mundus_vfs::Vfs;
+use mundus_world::records_native::SurfaceTable;
 use mundus_world::{BaseAlpha, BaseGeometry, BaseObject, WORLD_INDEX_KEY, WorldIndex};
 use serde::{Deserialize, Serialize};
 
@@ -61,6 +62,13 @@ pub(super) fn stage(
 /// Check catalog fingerprints when the game mounts additional packed inputs.
 /// A stale derived binding falls back to the effective authored mesh until recook.
 pub fn restore_stale(source: &Vfs) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
+    restore_stale_with_surfaces(source, None)
+}
+
+pub fn restore_stale_with_surfaces(
+    source: &Vfs,
+    surfaces: Option<&SurfaceTable>,
+) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
     if !source.is_packed_snapshot() {
         return Ok(None);
     }
@@ -97,7 +105,8 @@ pub fn restore_stale(source: &Vfs) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
         .map(|binding| (binding.base.clone(), binding))
         .collect();
     let mut changed = false;
-    for base in &mut world.base_objects {
+    for slot in 0..world.base_objects.len() {
+        let base = &world.base_objects[slot];
         let Some(binding) = by_base.remove(&base.id) else {
             continue;
         };
@@ -110,9 +119,12 @@ pub fn restore_stale(source: &Vfs) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
         let donor = meshes
             .get(binding.source_mesh.as_str())
             .ok_or("vegetation source mesh is absent from the cooked catalog")?;
+        let projected = surfaces.map(|table| table.base(slot, &world));
+        let effective = projected.as_deref().unwrap_or(base);
         let current_recipe = match (
-            base.alpha,
-            base.base_color_texture
+            effective.alpha,
+            effective
+                .base_color_texture
                 .as_deref()
                 .and_then(|id| textures.get(id)),
         ) {
@@ -121,8 +133,8 @@ pub fn restore_stale(source: &Vfs) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
                     mesh: donor,
                     texture,
                     cutoff,
-                    allow_opaque: base.normal_texture.is_none()
-                        && base.metallic_roughness_texture.is_none(),
+                    allow_opaque: effective.normal_texture.is_none()
+                        && effective.metallic_roughness_texture.is_none(),
                 };
                 Some(input.fingerprints(source)?.key(&input)?)
             }
@@ -132,7 +144,8 @@ pub fn restore_stale(source: &Vfs) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
             binding.product_mesh.strip_prefix("veg-")
                 == Some(blake3::Hash::from_bytes(hash).to_hex().as_str())
         });
-        if !product_current || material_stamp(base)? != binding.base_material {
+        if !product_current || material_stamp(effective)? != binding.base_material {
+            let base = &mut world.base_objects[slot];
             base.geometry = BaseGeometry::Mesh {
                 mesh: binding.source_mesh,
             };

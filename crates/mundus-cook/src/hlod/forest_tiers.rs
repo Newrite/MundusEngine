@@ -161,7 +161,7 @@ impl ForestTierPolicy {
         pages: &PlacementPages,
         recipe: NodePacketRecipe<'_>,
     ) -> Result<(), WorldError> {
-        let (vfs, world) = pages.source();
+        let (vfs, world) = pages.derived_source();
         if self.world != world.id || self.space != pages.space().id {
             return Err(invalid(
                 "forest tier policy belongs to another world or space",
@@ -307,7 +307,7 @@ impl<'source> ForestTierWork<'source> {
         request: HlodRequest,
     ) -> Result<Option<Self>, WorldError> {
         policy.validate_source(source.pages, source.recipe)?;
-        let (vfs, world) = source.pages.source();
+        let (vfs, world) = source.pages.derived_source();
         let Some(geometry) = policy.open_geometry(Arc::new(vfs.clone()), world.clone())? else {
             return Ok(None);
         };

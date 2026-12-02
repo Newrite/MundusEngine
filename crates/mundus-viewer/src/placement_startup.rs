@@ -15,6 +15,7 @@ use mundus_world::{
     WORLD_INDEX_KEY, WorldError, WorldIndex,
     hlod::forest_geometry::{FOREST_GEOMETRY_VERSION, FOREST_RECIPE_BYTES, ForestGeometryRecipe},
     placement_overrides,
+    records_native::SurfaceTable,
 };
 use std::{
     error::Error,
@@ -39,6 +40,7 @@ pub(crate) struct ForestStartupInputs<'a> {
     pub(crate) scope: (&'a str, &'a str),
     pub(crate) tiers: Option<&'a ForestTierPolicy>,
     pub(crate) mounts: &'a [Mount],
+    pub(crate) surfaces: Option<&'a SurfaceTable>,
 }
 
 struct ForestGeometryReceipt {
@@ -99,6 +101,7 @@ impl Startup {
                 scope,
                 tiers: None,
                 mounts: &[],
+                surfaces: None,
             }),
             None,
             || true,
@@ -164,9 +167,12 @@ impl Startup {
         if let Some(timeline) = timeline {
             timeline.enter(Stage::FarGeometryPreparation);
         }
-        let (vfs, forest_geometry) = if let Some((policy, mounts)) =
-            forest.and_then(|forest| forest.tiers.map(|policy| (policy, forest.mounts)))
-        {
+        let (vfs, forest_geometry) = if let Some((policy, mounts, surfaces)) =
+            forest.and_then(|forest| {
+                forest
+                    .tiers
+                    .map(|policy| (policy, forest.mounts, forest.surfaces))
+            }) {
             let (effective, state) = prepare_forest_geometry(
                 &vfs,
                 policy,
@@ -174,6 +180,7 @@ impl Startup {
                 &namespace,
                 authored,
                 budget.world_bytes.get(),
+                surfaces,
                 &current,
             )
             .unwrap_or_else(|error| (vfs, ForestGeometryState::Unavailable(error.to_string())));
@@ -247,14 +254,19 @@ fn prepare_forest_geometry(
     namespace: &Path,
     authored: &[&Path],
     world_bytes: u64,
+    surfaces: Option<&SurfaceTable>,
     current: impl Fn() -> bool,
 ) -> Result<(Arc<Vfs>, ForestGeometryState), Box<dyn Error>> {
     if !source.matches_authored_mounts(mounts) {
         return Err("forest geometry repair requires the exact authored startup mounts".into());
     }
-    let world = PackedPlacementSource::load(source, world_bytes)?
+    let canonical = PackedPlacementSource::load(source, world_bytes)?
         .world()
         .clone();
+    let world = surfaces.map_or_else(
+        || canonical.clone(),
+        |table| table.project_world(&canonical),
+    );
     let (expected_world, room) = policy.scope();
     if world.id != expected_world || world.space(room).is_none() {
         return Err("forest geometry policy names a different world or an unknown room".into());
@@ -298,7 +310,14 @@ fn prepare_forest_geometry(
         mundus_cook::hlod::dedicated_output(&world_cache.join(profile), authored.iter().copied())?;
     let started = Instant::now();
     let repair = crate::startup::retry_cache_publication(|| {
-        mundus_cook::mesh::forest_lods::reconcile(mounts, recipe_key, &output, record_bytes, &current)
+        mundus_cook::mesh::forest_lods::reconcile_with_surfaces(
+            mounts,
+            recipe_key,
+            &output,
+            record_bytes,
+            surfaces,
+            &current,
+        )
     })?;
     if policy
         .open_geometry(repair.vfs.clone(), world)?
@@ -521,6 +540,7 @@ mod tests {
                     scope,
                     tiers: Some(&tiers),
                     mounts,
+                    surfaces: None,
                 }),
                 None,
                 || true,
@@ -621,6 +641,7 @@ mod tests {
                 scope,
                 tiers: Some(&denied),
                 mounts: &mounts,
+                surfaces: None,
             }),
             None,
             || true,

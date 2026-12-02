@@ -6,6 +6,7 @@ use std::{
     fs,
     io::{self, BufWriter, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use mundus_vfs::{DeltaPublication, Mount, Vfs, publish_delta_if_current};
@@ -113,7 +114,7 @@ pub struct ShadowBuild {
 
 pub struct ShadowCompiler {
     source: Vfs,
-    world: WorldIndex,
+    world: Arc<WorldIndex>,
     meshes: BTreeMap<String, usize>,
     forest: BTreeSet<usize>,
 }
@@ -127,11 +128,12 @@ impl ShadowCompiler {
         if len > world_grant {
             return Err("shadow world metadata exceeds read grant".into());
         }
-        let world = WorldIndex::from_bytes(
+        let canonical = Arc::new(WorldIndex::from_bytes(
             &source
                 .read_range_exact_measured(WORLD_INDEX_KEY, 0..len, len)?
                 .bytes,
-        )?;
+        )?);
+        let world = crate::records::cooked_world_view(&source, &canonical)?;
         if world.representation != WorldRepresentation::Cooked {
             return Err("shadow compiler requires a cooked world".into());
         }

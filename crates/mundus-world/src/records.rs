@@ -217,7 +217,7 @@ impl BaseAlpha {
         matches!(self, Self::Opaque {})
     }
 
-    fn is_valid(self) -> bool {
+    pub(crate) fn is_valid(self) -> bool {
         match self {
             Self::Opaque {} => true,
             Self::Mask { cutoff: value } | Self::Blend { opacity: value } => {
@@ -415,21 +415,7 @@ impl WorldIndex {
                         .ok_or_else(|| unknown_mesh(base, mesh))?,
                 ),
             };
-            for &level in base.lod_materials.keys() {
-                if level == 0
-                    || mesh.is_none_or(|mesh| mesh.skin.is_some() || level >= mesh.lods.len())
-                    || matches!(base.alpha, BaseAlpha::Blend { .. })
-                    || matches!(base.lod_materials[&level].alpha, BaseAlpha::Blend { .. })
-                {
-                    return Err(invalid(format!(
-                        "invalid material LOD {level} for base object {}",
-                        base.id
-                    )));
-                }
-            }
-            for level in std::iter::once(0).chain(base.lod_materials.keys().copied()) {
-                validate_material(base, level, mesh, &texture_ids)?;
-            }
+            validate_base_materials(base, mesh, &texture_ids)?;
         }
         for key in &resource_keys {
             if key.starts_with(crate::LOCAL_LIGHTS_PREFIX) {
@@ -466,6 +452,29 @@ impl WorldIndex {
         }
         Ok(())
     }
+}
+
+pub(crate) fn validate_base_materials(
+    base: &BaseObject,
+    mesh: Option<&MeshAsset>,
+    textures: &BTreeMap<&str, TextureFormat>,
+) -> Result<(), WorldError> {
+    for (&level, material) in &base.lod_materials {
+        if level == 0
+            || mesh.is_none_or(|mesh| mesh.skin.is_some() || level >= mesh.lods.len())
+            || matches!(base.alpha, BaseAlpha::Blend { .. })
+            || matches!(material.alpha, BaseAlpha::Blend { .. })
+        {
+            return Err(invalid(format!(
+                "invalid material LOD {level} for base object {}",
+                base.id
+            )));
+        }
+    }
+    for level in std::iter::once(0).chain(base.lod_materials.keys().copied()) {
+        validate_material(base, level, mesh, textures)?;
+    }
+    Ok(())
 }
 
 fn validate_material(

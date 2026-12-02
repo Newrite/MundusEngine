@@ -81,6 +81,7 @@ impl Worker {
 
 pub(super) struct Rebuild {
     recipe: Option<Arc<HlodCookRecipe>>,
+    surfaces: Arc<mundus_world::records_native::SurfaceTable>,
     forest: Option<forest::Rebuild>,
     target: HlodProductTarget,
     output: PathBuf,
@@ -126,6 +127,7 @@ impl Rebuild {
     ) -> Self {
         Self {
             recipe: recipe.map(Arc::new),
+            surfaces: Arc::default(),
             forest: forest.map(|(policy, store)| forest::Rebuild::new(policy, store)),
             target,
             output,
@@ -311,6 +313,21 @@ impl Rebuild {
         };
     }
 
+    pub(super) fn set_surfaces(
+        &mut self,
+        surfaces: Arc<mundus_world::records_native::SurfaceTable>,
+        world: &WorldEditor,
+    ) {
+        if Arc::ptr_eq(&self.surfaces, &surfaces) {
+            return;
+        }
+        let changed = self.surfaces.changed_base_slots(&surfaces, world.index());
+        self.surfaces = surfaces;
+        if !changed.is_empty() {
+            self.invalidate(world.scene_revision(self.space()));
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn published(&self, world: &WorldEditor) -> Option<&HlodPublished> {
         if world.scene(self.space()).is_none()
@@ -478,6 +495,7 @@ impl Rebuild {
         let output = self.output.clone();
         let sequence = self.sequence.clone();
         let verified = self.verified.clone();
+        let surfaces = Arc::clone(&self.surfaces);
         let forest = self.forest.as_ref().map(forest::Rebuild::diff_input);
         self.source_issued = true;
         self.status = "Resolving current editor HLOD placement pages".into();
@@ -488,6 +506,12 @@ impl Rebuild {
                 let current = || sequence.load(Ordering::Acquire) == request.sequence;
                 let (resolved, proof) =
                     source.resolve(verified, &target, &output, snapshot, current)?;
+                let (_, canonical) = resolved.pages.source();
+                let effective = surfaces.project_world(canonical);
+                resolved
+                    .pages
+                    .set_surface_world(canonical, &effective)
+                    .map_err(|error| error.to_string())?;
                 let forest = forest
                     .zip(footprint)
                     .map(|(input, footprint)| input.changes(&resolved.pages, footprint, current))

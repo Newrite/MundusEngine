@@ -313,6 +313,12 @@ pub struct MeshStream {
 }
 
 impl MeshStream {
+    pub(crate) fn set_surface_index(&mut self, index: Arc<WorldIndex>) {
+        self.main_detail.update_material_slots(&index, &self.slots);
+        self.index = index;
+        self.update_shadow_materials();
+    }
+
     pub fn new(
         vfs: Arc<Vfs>,
         index: Arc<WorldIndex>,

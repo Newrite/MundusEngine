@@ -1,6 +1,7 @@
 mod gpu_timing;
 use gpu_timing::gpu_pass_ms;
 mod fixture;
+mod material_witness;
 pub(crate) use fixture::Fixture;
 
 use std::{
@@ -122,7 +123,7 @@ pub(crate) fn install(
 }
 
 #[derive(SystemParam)]
-struct CaptureStreams<'w> {
+struct CaptureStreams<'w, 's> {
     environment: Res<'w, EnvironmentControls>,
     stream: Res<'w, Stream>,
     textures: Res<'w, TextureStream>,
@@ -134,6 +135,7 @@ struct CaptureStreams<'w> {
     diagnostics: Option<Res<'w, DiagnosticsStore>>,
     fixture: Option<ResMut<'w, fixture::Run>>,
     viewport: Option<ResMut<'w, crate::render::viewport_depth::ViewportDepth>>,
+    material_witness: material_witness::Sources<'w, 's>,
 }
 
 fn request_capture(
@@ -199,6 +201,7 @@ fn request_capture(
         diagnostics,
         mut fixture,
         mut viewport,
+        material_witness,
     } = streams;
     let wait_for_terrain = capture.wait_for_terrain;
     let ray_ready = capture.ray_ready(ray.as_deref())
@@ -276,6 +279,22 @@ fn request_capture(
                 exit.write(AppExit::error());
                 return;
             }
+        }
+        let requested = fixture.material_placements();
+        if !requested.is_empty() {
+            let Some(bindings) = material_witness::bindings(
+                requested,
+                &pilot.space,
+                &stream,
+                &textures,
+                &material_witness,
+            ) else {
+                return;
+            };
+            println!(
+                "RECORDS_MATERIAL_RECEIPT {}",
+                serde_json::json!({"space": pilot.space, "mesh_frame": frame, "bindings": bindings}),
+            );
         }
         info!(
             mesh_frame = frame, settled_ms = settled.as_millis() as u64,

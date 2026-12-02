@@ -11,6 +11,8 @@ use serde::Deserialize;
 
 use crate::{Pilot, Pose, portal::Motion, render::viewport_depth::ViewportDepth};
 
+use super::material_witness::Target;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Fixture {
@@ -21,6 +23,8 @@ pub(crate) struct Fixture {
     motion: Vec<Leg>,
     #[serde(default)]
     hdr_pairs: Vec<[[f32; 3]; 2]>,
+    #[serde(default)]
+    material_placements: Vec<Target>,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +70,13 @@ impl Fixture {
             })
         {
             return Err("capture fixture contains an invalid pose or HDR pair".into());
+        }
+        if fixture
+            .material_placements
+            .iter()
+            .any(|target| target.id().is_empty())
+        {
+            return Err("capture fixture contains an empty material witness target".into());
         }
         let motion_time = fixture.motion.iter().map(Leg::duration).sum::<Duration>();
         let settle = fixture.settle() * if fixture.motion.is_empty() { 1 } else { 2 };
@@ -114,6 +125,10 @@ impl Run {
 
     pub(super) fn reset_settling(&mut self) {
         self.settled_since = None;
+    }
+
+    pub(super) fn material_placements(&self) -> &[Target] {
+        &self.fixture.material_placements
     }
 
     pub(super) fn settled(&mut self, pilot: &Pilot) -> Option<Duration> {

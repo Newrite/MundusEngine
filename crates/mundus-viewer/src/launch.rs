@@ -1,6 +1,8 @@
 use crate::{config, editor, route, spawn_capture};
 use mundus_vfs::{Mount, Vfs};
-use mundus_world::{LodCategories, USER_LAYER_KEY, WorldEditor, WorldIndex};
+use mundus_world::{
+    LodCategories, USER_LAYER_KEY, WorldEditor, WorldIndex, records_native::SurfaceTable,
+};
 use std::{
     error::Error,
     ffi::OsString,
@@ -31,6 +33,10 @@ Use --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget
 Use --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.
 Use --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.
 Use --lookup-placement SPACE/ID with packed inputs to print one JSON result per occurrence before loading any room.
+Use --records-overlay DIR to add an ordered loose or packed records-only package. The editor keeps one --loose world baseline.
+Use --records-cache DIR to choose a private surface preparation cache outside the authored inputs.
+Use --lookup-weapon PACKAGE:0xID to print a RECORDS_RECEIPT before loading a room, then continue normal startup.
+Press F10 in Game to open the weapon definitions panel when a records profile is active.
 All modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-read-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.
 CLI settings override individual fields in the JSON config.
 WASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal."#;
@@ -65,7 +71,8 @@ pub(super) fn open_inputs(
                 "editor requires exactly one --loose AUTHORING_DIR as its original baseline".into(),
             );
         };
-        let base = Arc::new(Vfs::new(vec![Mount::loose(source)?]));
+        let mount = Mount::loose(source)?;
+        let base = Arc::new(Vfs::new(vec![mount.clone()]));
         match base.read(USER_LAYER_KEY) {
             Err(e) if e.kind()==io::ErrorKind::NotFound => {}
             Err(e)=>return Err(e.into()),
@@ -86,7 +93,7 @@ pub(super) fn open_inputs(
             }
         })?;
         let editor = editor::Editor::new(world, directory.to_owned());
-        return Ok((base, Some(editor), Vec::new()));
+        return Ok((base, Some(editor), vec![mount]));
     }
     let mut mounts = sources
         .iter()
@@ -112,11 +119,13 @@ pub(super) struct RestoredVegetation {
 pub(super) fn restore_packed_vegetation(
     sources: &[Source],
     vfs: &Vfs,
+    surfaces: Option<&SurfaceTable>,
 ) -> Result<Option<RestoredVegetation>, Box<dyn Error>> {
-    if sources.len() < 2 {
+    if sources.len() < 2 && surfaces.is_none() {
         return Ok(None);
     }
-    let Some(index) = mundus_cook::mesh::vegetation::restore_stale(vfs)? else {
+    let Some(index) = mundus_cook::mesh::vegetation::restore_stale_with_surfaces(vfs, surfaces)?
+    else {
         return Ok(None);
     };
     let authored: Vec<_> = sources.iter().map(Source::path).collect();
@@ -143,6 +152,7 @@ pub(super) fn prepare_editor_vegetation(
     seed_pack: Option<&Path>,
     vfs: &Vfs,
     index: &WorldIndex,
+    surfaces: Option<&SurfaceTable>,
 ) -> Result<Option<EditorVegetation>, Box<dyn Error>> {
     match vfs.resource_len(&LodCategories::key(&index.id)) {
         Ok(_) => {}
@@ -159,8 +169,13 @@ pub(super) fn prepare_editor_vegetation(
         cache = cache.with_seed(seed_pack.join(".cook-cache"));
     }
     let mut index = index.clone();
-    let prepared =
-        mundus_cook::mesh::vegetation::prepare(vfs, &mut index, products.path(), Some(&mut cache))?;
+    let prepared = mundus_cook::mesh::vegetation::prepare_with_surfaces(
+        vfs,
+        &mut index,
+        products.path(),
+        Some(&mut cache),
+        surfaces,
+    )?;
     if prepared.bases == 0 {
         return Ok(None);
     }
@@ -176,6 +191,10 @@ pub(super) fn prepare_editor_vegetation(
 pub(super) struct LaunchOptions {
     pub(super) sources: Vec<Source>,
     pub(super) placement_lookups: Vec<(String, String)>,
+    pub(super) records_overlays: Vec<PathBuf>,
+    pub(super) weapon_lookups: Vec<mundus_records::RecordKey>,
+    pub(super) records_editor_proof: Option<PathBuf>,
+    pub(super) records_cache: Option<PathBuf>,
     pub(super) user_dir: Option<PathBuf>,
     pub(super) evidence: Option<PathBuf>,
     pub(super) capture_spawn: Option<PathBuf>,
@@ -283,6 +302,10 @@ pub(super) fn parse_args(
             "--loose" => options.sources.push(Source::Loose(PathBuf::from(value))),
             "--pack" => options.sources.push(Source::Packed(PathBuf::from(value))),
             "--editor" => options.user_dir = Some(PathBuf::from(value)),
+            "--records-overlay" => options.records_overlays.push(PathBuf::from(value)),
+            "--records-cache" => options.records_cache = Some(PathBuf::from(value)),
+            "--lookup-weapon" => options.weapon_lookups.push(text()?.parse()?),
+            "--records-editor-proof" => options.records_editor_proof = Some(PathBuf::from(value)),
             "--route" => options.evidence = Some(PathBuf::from(value)),
             "--capture-spawn-fixture" => options.capture_spawn_fixture = Some(PathBuf::from(value)),
             "--capture-spawn" | "--capture-spawn-ao" => {
@@ -533,6 +556,32 @@ Set MUNDUS_MEMORY_PRESSURE_SCRIPT to apply staged memory limits during ordinary 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_overlays_preserve_profile_order_without_becoming_world_mounts() {
+        let parse = |args: &[&str]| parse_args(args.iter().copied().map(OsString::from));
+        let launch = parse(&[
+            "--loose",
+            "world",
+            "--records-overlay",
+            "first",
+            "--records-overlay",
+            "second",
+            "--lookup-weapon",
+            "author.weapons:0x800",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(
+            matches!(launch.sources.as_slice(), [Source::Loose(path)] if path == Path::new("world"))
+        );
+        assert_eq!(
+            launch.records_overlays,
+            [PathBuf::from("first"), PathBuf::from("second")]
+        );
+        assert_eq!(launch.weapon_lookups[0].to_string(), "author.weapons:0x800");
+        assert!(parse(&["--lookup-weapon", "Author.Weapons:0x800"]).is_err());
+    }
 
     #[test]
     fn managed_streams_reject_local_gpu_budget_flags() {

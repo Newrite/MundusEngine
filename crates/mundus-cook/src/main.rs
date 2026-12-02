@@ -9,12 +9,16 @@ use std::time::Instant;
 
 use mundus_cook::cache::ProductCache;
 use mundus_cook::mesh;
+use mundus_cook::records;
 use mundus_cook::source_provenance::{self, AuthoringProvenance};
 use mundus_cook::staged_file;
 use mundus_vfs::{Mount, ResourceFingerprint, Vfs, publish};
 use mundus_world::hlod::HlodNode;
 use mundus_world::hlod::forest_geometry::far_forest_level;
-use mundus_world::{CookOptions, PackedPlacementStartup, USER_LAYER_KEY};
+use mundus_world::records_native::SurfaceTable;
+use mundus_world::{
+    CookOptions, PackedPlacementStartup, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldIndex,
+};
 
 mod forest_canopy_command;
 mod forest_visual_command;
@@ -37,6 +41,14 @@ fn main() -> ExitCode {
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<PathBuf> = env::args_os().skip(1).map(PathBuf::from).collect();
     if let [command, rest @ ..] = args.as_slice() {
+        if command == Path::new("records-pack") {
+            let [source, destination] = rest else {
+                return Err(
+                    "usage: mundus-cook records-pack <manifest-file | source-dir> <destination-pack>".into(),
+                );
+            };
+            return pack_records_overlay(source, destination);
+        }
         if command == Path::new("shadow-geometry") {
             let [output, source, overlays @ ..] = rest else {
                 return Err("usage: mundus-cook shadow-geometry <private-pack> <source-pack> [overlay-pack ...]".into());
@@ -96,11 +108,13 @@ fn run() -> Result<(), Box<dyn Error>> {
             options.placement_pages = true;
         } else if flag == Path::new("--authoring-provenance") {
             capture_source = true;
-        } else if flag == Path::new("--overlay") {
+        } else if flag == Path::new("--overlay") || flag == Path::new("--records-overlay") {
             let [path, rest @ ..] = rest else {
-                return Err("--overlay requires a source directory or pack".into());
+                return Err(
+                    format!("{} requires a source directory or pack", flag.display()).into(),
+                );
             };
-            overlays.push(path);
+            overlays.push((path, flag == Path::new("--overlay")));
             cook_args = rest;
             continue;
         } else {
@@ -113,16 +127,18 @@ fn run() -> Result<(), Box<dyn Error>> {
         [source, destination, user_layer] => (source, destination, Some(user_layer)),
         _ => {
             return Err(concat!(
-                "usage: mundus-cook [--placement-pages] [--overlay source]... <source-loose> <destination-pack> [user-layer]\n",
+                "usage: mundus-cook [--placement-pages] [--overlay source]... [--records-overlay source]... <source-loose> <destination-pack> [user-layer]\n",
                 "       mundus-cook --placement-pages --authoring-provenance <source-loose> <editor-base-pack>\n",
                 "       mundus-cook --loose [--placement-pages] <source-loose> <fresh-loose-destination> [user-layer]\n",
+                "       mundus-cook records-pack <manifest-file | source-dir> <destination-pack>\n",
                 "       mundus-cook texture [base_color_srgb|normal_xy|metallic_roughness] <source.png> <destination>\n",
                 "       mundus-cook mesh <source.json> <new-output-directory>\n",
                 "       mundus-cook shadow-geometry <private-pack> <source-pack> [overlay-pack ...]\n",
                 "       mundus-cook forest-lods <new-pack> <recipe-key> <source-pack> [overlay-pack ...]\n",
                 "       mundus-cook forest-canopy [--node <width> <x> <z>] [--hlod-cache] <output> <source-pack> [overlay-pack ...]\n",
                 "       mundus-cook forest-visual [--catalogue-only] [--node <width> <x> <z>] <output-pack> <source-pack> [overlay-pack ...]\n",
-                "       mundus-cook hlod [--recipe-root <loose-dir>] <derived-pack> <recipe-key> <source-pack> [overlay-pack ...]",
+                "       mundus-cook hlod [--recipe-root <loose-dir>] <derived-pack> <recipe-key> <source-pack> [overlay-pack ...]\n",
+                "Records precedence before dependency ordering: world and --overlay mounts, then --records-overlay mounts, then the writable package. Each group preserves its argument order.",
             )
             .into());
         }
@@ -136,13 +152,19 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
 
     let mut mounts = vec![Mount::loose(source)?];
-    for path in &overlays {
-        mounts.push(match Mount::packed(path) {
-            Ok(mount) => mount,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Mount::loose(path)?,
-            Err(error) => return Err(error.into()),
-        });
+    let mut records_only = Vec::new();
+    for (path, mounts_world) in &overlays {
+        let mount = open_overlay(path)?;
+        if *mounts_world {
+            mounts.push(mount);
+        } else {
+            records_only.push(mount);
+        }
     }
+    // Match the Viewer profile: world mounts first, then records-only mounts,
+    // regardless of the positions of the two flags relative to each other.
+    let mut record_mounts = mounts.clone();
+    record_mounts.extend(records_only);
     let base = Vfs::new(mounts);
     match base.read(USER_LAYER_KEY) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -152,7 +174,11 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
     let user = user_layer
-        .map(|layer| Mount::loose(layer).map(|mount| Vfs::new(vec![mount])))
+        .map(|layer| {
+            let mount = Mount::loose(layer)?;
+            record_mounts.push(mount.clone());
+            Ok::<_, io::Error>(Vfs::new(vec![mount]))
+        })
         .transpose()?;
     let stage_parent = if loose {
         require_fresh_destination(destination)?;
@@ -202,9 +228,22 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     };
     let start = Instant::now();
+    let records_vfs = Vfs::new(record_mounts);
+    let catalog = records::open_catalog(&records_vfs)?;
+    let surface_cache = (!loose).then(|| destination.join(".cook-cache/records-surfaces-v1"));
+    let prepared = catalog
+        .as_ref()
+        .map(|(registry, store)| {
+            let world =
+                WorldIndex::from_bytes(&base.read(WORLD_INDEX_KEY)?).map_err(io::Error::other)?;
+            records::prepare_surfaces(&base, &world, store, registry, surface_cache.as_deref())
+        })
+        .transpose()?;
+    let surfaces = prepared.as_ref().map(|prepared| &prepared.table);
     if loose {
         options.cook_to(read, write, copy)?;
-        stage_vegetation(stage.path(), None)?;
+        stage_vegetation(stage.path(), None, surfaces)?;
+        stage_records(stage.path(), catalog, prepared, surface_cache.as_deref())?;
         require_fresh_destination(destination)?;
         fs::rename(stage.path(), destination)?;
         println!(
@@ -218,7 +257,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         options.cook_cached_to(read, write, copy, |product, key, compile| {
             cache.product(product, key, compile)
         })?;
-        let vegetation = stage_vegetation(stage.path(), Some(&mut cache))?;
+        let vegetation = stage_vegetation(stage.path(), Some(&mut cache), surfaces)?;
+        stage_records(stage.path(), catalog, prepared, surface_cache.as_deref())?;
         if let Some(provenance) = provenance {
             let mut provenance = provenance.into_inner();
             for (key, fingerprint) in vegetation.assets {
@@ -257,7 +297,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         let shadow = mesh::shadow::ShadowCache::beside(destination).and_then(|output| {
             let authoring_inputs = std::iter::once(source.as_path())
                 .chain(user_layer.map(PathBuf::as_path))
-                .chain(overlays.iter().map(|path| path.as_path()));
+                .chain(overlays.iter().map(|(path, _)| path.as_path()));
             let output = mundus_cook::hlod::dedicated_output(&output, authoring_inputs)?;
             mesh::shadow::prewarm(&output, std::slice::from_ref(destination), || true)
         });
@@ -271,9 +311,77 @@ fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn stage_records(
+    stage: &Path,
+    catalog: Option<(
+        mundus_records::Registry,
+        mundus_records::storage::RecordStore,
+    )>,
+    prepared: Option<records::PreparedSurfaces>,
+    cache: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
+    let Some((registry, store)) = catalog else {
+        return Ok(());
+    };
+    let staged = Vfs::new(vec![Mount::loose(stage)?]);
+    let world = WorldIndex::from_bytes(&staged.read(WORLD_INDEX_KEY)?)?;
+    let prepared = match prepared {
+        Some(prepared) if prepared.matches(&staged, &world, &store, &registry)? => prepared,
+        _ => records::prepare_surfaces(&staged, &world, &store, &registry, cache)?,
+    };
+    println!(
+        "Native surface product {:?}, {} texture inputs, {} product bytes.",
+        prepared.status,
+        prepared.texture_count,
+        prepared.product_bytes(),
+    );
+    store.stage(&registry, stage)?;
+    prepared.stage(stage)?;
+    Ok(())
+}
+
+fn open_overlay(path: &Path) -> io::Result<Mount> {
+    match Mount::packed(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Mount::loose(path),
+        result => result,
+    }
+}
+
+fn pack_records_overlay(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
+    let output = mundus_cook::hlod::resolve_output_path(destination)?;
+    mundus_cook::hlod::check_disjoint_authored_roots(&output, [source], "records overlay")?;
+    let stage = tempfile::Builder::new()
+        .prefix(".records-overlay-")
+        .tempdir_in(
+            output
+                .parent()
+                .ok_or("records overlay needs an output parent")?,
+        )?;
+    let registry = records::registry()?;
+    if source.metadata()?.is_file() {
+        let parent = source
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("records manifest filename must be UTF-8")?;
+        let vfs = Vfs::new(vec![Mount::loose(parent)?]);
+        mundus_records::storage::stage_overlay_document(&vfs, name, &registry, stage.path())?;
+    } else {
+        let vfs = Vfs::new(vec![Mount::loose(source)?]);
+        mundus_records::storage::stage_overlay(&vfs, &registry, stage.path())?;
+    }
+    let stats = publish(&Vfs::new(vec![Mount::loose(stage.path())?]), &output)?;
+    println!("Published records overlay. {stats:?}");
+    Ok(())
+}
+
 fn stage_vegetation(
     stage: &Path,
     cache: Option<&mut ProductCache>,
+    surfaces: Option<&SurfaceTable>,
 ) -> Result<mesh::vegetation::Prepared, Box<dyn Error>> {
     let source = Vfs::new(vec![Mount::loose(stage)?]);
     let authored_index = source.read(mundus_world::WORLD_INDEX_KEY)?;
@@ -281,7 +389,13 @@ fn stage_vegetation(
     let output = tempfile::Builder::new()
         .prefix(".vegetation-")
         .tempdir_in(stage.parent().ok_or("expected a cook staging parent")?)?;
-    let prepared = mesh::vegetation::prepare(&source, &mut world, output.path(), cache)?;
+    let prepared = mesh::vegetation::prepare_with_surfaces(
+        &source,
+        &mut world,
+        output.path(),
+        cache,
+        surfaces,
+    )?;
     if let Some(index) = prepared.index {
         fit_cooked_world_grants(stage, authored_index.len() as u64, index.len)?;
         let products = Vfs::new(vec![Mount::loose(output.path())?]);

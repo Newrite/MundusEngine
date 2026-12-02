@@ -655,10 +655,13 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
             author_revision: 0,
             source: "runtime",
             cancelled: false,
+            changed_surface_bases: default(),
             task: IoTaskPool::get().spawn(async move {
                 LoadResult {
                     raw_bytes: 0,
                     result: Ok(LoadedRoom::Admission(prepared, None)),
+                    direct_surface_bases: default(),
+                    track_record_surfaces: false,
                 }
             }),
         });

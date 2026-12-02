@@ -78,7 +78,11 @@ fn cook(
             || true,
         )?
         .pages;
-    let (assets, world) = pages.source();
+    let (_, canonical) = pages.source();
+    let effective = crate::records::cooked_world_view(vfs, canonical)
+        .map_err(|error| io("native records", error))?;
+    pages.set_surface_world(canonical, &effective)?;
+    let (assets, world) = pages.derived_source();
     let resolver = DonorResolver::new(assets, world);
     let source = NodePacketSource {
         pages: &pages,

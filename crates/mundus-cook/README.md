@@ -14,6 +14,17 @@ Pass a separate user-layer directory as the optional final argument. `--authorin
 
 Repeat `--overlay <directory-or-pack>` to add source overrides to an ordinary cook in precedence order. The winning mesh and texture payloads are the inputs to [vegetation LOD generation](src/mesh/vegetation_geometry/README.md).
 
+Use `--records-overlay` for packages that should participate only in record resolution. Cooker and Viewer use the same profile order. World mounts come first, records-only mounts follow, and the optional writable package comes last. Each group preserves its argument order even when flag types are interleaved. Declared package dependencies take precedence over this ordering. The writable directory can also carry existing placement edits. For distribution, `records-pack` publishes a standalone compact records overlay. Its required packages and references are resolved when the overlay is mounted with a world.
+
+```powershell
+mundus-cook records-pack data/portal-lab-records-mod local-data/portal-lab-mod-pack
+mundus-cook --records-overlay local-data/portal-lab-mod-pack data/portal-lab local-data/portal-lab-with-mod
+```
+
+Pass a standalone manifest file to `records-pack` when the overlay consists of one package. The filename follows the usual VFS key rules. Renaming the file leaves the manifest's PackageId and every RecordKey intact.
+
+The cook reports whether it built or reused the native surface product. A gameplay definition change leaves the verified surface product reusable. A change to a shared material or its referenced texture content invalidates its previous receipt.
+
 ```powershell
 cargo run --locked -p mundus-cook -- texture base_color_srgb data/portal-lab-texture-sources/mosaic.png data/portal-lab/world/portal-lab/textures/mosaic.rgba8
 cargo run --locked -p mundus-cook -- texture base_color_srgb data/portal-lab-texture-sources/solar.png data/portal-lab/world/portal-lab/textures/solar.rgba8

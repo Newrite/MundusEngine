@@ -38,6 +38,14 @@ confirmed near coverage and the current render bindings.
   also preserve per-base spatial recipe ownership. Forest distance bands can
   select a replacement whose value comes from reduced fragment work.
   [Static GPU scene](../render/README.md#static-gpu-scene)
+- [records_materials.rs](records_materials.rs) replaces effective surface inputs
+  after Editor validation. Authored pages use their reverse base-slot index and
+  full rooms use a distinct-base summary from their preparation worker. A
+  changed surface supersedes dependent work. A room job checks the changed
+  slots since dispatch against its result before publication, and retries when
+  the source cannot prove independence. Ordinary draw owners prepare and
+  retire the replacements. The canonical packed placement snapshot remains
+  the authority for placement reads.
 - [spatial.rs](spatial.rs) indexes placements for spatial resource demand.
   [Spatial index tests](spatial/README.md)
   [demand.rs](demand.rs) projects main, portal, and reflection demand into

@@ -19,6 +19,13 @@ cargo run --locked -p mundus-viewer -- --loose data/portal-lab --editor local-da
 cargo run --locked -p mundus-cook -- data/portal-lab local-data/portal-lab local-data/portal-lab-edits
 ```
 
+Portal Lab also publishes a shared Material and a game-owned WeaponDefinition. Open the **Records** panel in the Editor to inspect their fields, follow a reference or save a full override. In Game, F10 opens the definition card. To mount the example mod over a cooked world and print the weapon lookup before the first room request, run:
+
+```powershell
+cargo run --locked -p mundus-cook -- records-pack data/portal-lab-records-mod local-data/records-mod
+cargo run --locked -p mundus-viewer -- --config config/viewer.json --pack local-data/portal-lab --records-overlay local-data/records-mod --lookup-weapon mundus.base:0x2
+```
+
 ## Find your subsystem
 
 | Start here | What it covers |
@@ -35,7 +42,7 @@ cargo run --locked -p mundus-cook -- data/portal-lab local-data/portal-lab local
 Choose checks for the affected crates and tools. The commands below cover the workspace. For full-world acceptance, use the [milestone targets and workloads](docs/requirements.md#world-milestone-acceptance).
 
 ```powershell
-cargo fmt -p mundus-vfs -p mundus-world -p mundus-cook -p mundus-viewer -- --check
+cargo fmt -p mundus-vfs -p mundus-records -p mundus-world -p mundus-game -p mundus-cook -p mundus-viewer -- --check
 cargo check --locked --workspace --all-targets
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets

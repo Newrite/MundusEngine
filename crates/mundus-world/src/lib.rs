@@ -16,6 +16,7 @@ pub mod placement_overrides;
 mod placement_pages;
 mod portal;
 mod records;
+pub mod records_native;
 pub mod shadow_atlas;
 pub mod shadow_geometry;
 mod skin;
