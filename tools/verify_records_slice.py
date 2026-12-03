@@ -67,11 +67,12 @@ def game_witness(log, run, variant):
         {"placement": "sculpture-west"},
         {"placement": "obelisk"},
         {"primitive_base": "courtyard-portal-wall-west"},
+        {"primitive_base": "courtyard-floor"},
     ]
     assert [binding["target"] for binding in capture[0]["bindings"]] == targets, capture
-    sculpture, obelisk, control = capture[0]["bindings"]
-    assert (sculpture["base"], obelisk["base"], control["base"]) == (
-        "sculpture", "obelisk", "courtyard-portal-wall-west"), capture
+    sculpture, obelisk, control, floor = capture[0]["bindings"]
+    assert (sculpture["base"], obelisk["base"], control["base"], floor["base"]) == (
+        "sculpture", "obelisk", "courtyard-portal-wall-west", "courtyard-floor"), capture
     assert sculpture["entity"] != obelisk["entity"], capture
     assert sculpture["mesh_handle"] != obelisk["mesh_handle"], capture
     for field in ("material_handle", "texture_image_handle", "texture_gpu_id"):
@@ -79,6 +80,9 @@ def game_witness(log, run, variant):
     assert control["material_handle"] and control["material_handle"] != sculpture["material_handle"]
     assert control["base_color_texture"] is None and control["texture_gpu_id"] is None, control
     assert_color(control["base_color_srgb"], [0.54, 0.66, 0.68, 1.0])
+    assert floor["mesh_handle"] and floor["material_handle"], floor
+    assert floor["base_color_texture"] is None and floor["texture_gpu_id"] is None, floor
+    assert_color(floor["base_color_srgb"], [0.26, 0.38, 0.45, 1.0])
 
     changed = variant in {"mounted", "cooked"}
     color = [0.2, 0.7, 0.9, 1.0] if changed or variant == "edited" else [0.8, 0.6, 0.4, 1.0]
@@ -92,6 +96,7 @@ def game_witness(log, run, variant):
     expected_alpha = "Mask(0.25)" if changed else "Opaque"
     assert all(row["alpha_mode"] == expected_alpha for row in (sculpture, obelisk)), capture
     assert control["alpha_mode"] == "Opaque", capture
+    assert floor["alpha_mode"] == "Opaque", floor
     weapons = receipts(text, "RECORDS_RECEIPT")
     assert len(weapons) == 1, (log, weapons)
     weapon, = weapons
@@ -167,6 +172,9 @@ def check_editor_receipt(directory, reopen):
         control = bindings["courtyard-portal-wall-west"]
         assert control["record"] is None and control["texture"] is None, control
         assert_color(control["color"], [0.54, 0.66, 0.68])
+        floor = bindings["courtyard-floor"]
+        assert floor["record"] and floor["record"] != MATERIAL and floor["texture"] is None, floor
+        assert_color(floor["color"], [0.26, 0.38, 0.45])
         draws = {binding["base"]: binding for binding in frame["renderer_bindings"]}
         for base, expected in bindings.items():
             draw = draws[base]
@@ -344,7 +352,8 @@ class Check:
         captures = {"version": 1, "settle_ms": 1300,
                     "material_placements": [{"placement": "sculpture-west"},
                                             {"placement": "obelisk"},
-                                            {"primitive_base": "courtyard-portal-wall-west"}]}
+                                            {"primitive_base": "courtyard-portal-wall-west"},
+                                            {"primitive_base": "courtyard-floor"}]}
         for installation in (root, packed):
             dump(installation / "Logs/capture.json", captures)
             (installation / "Screenshots").mkdir(exist_ok=True)
@@ -384,20 +393,22 @@ class Check:
             "space": "courtyard", "placement": "sculpture-west", "material": MATERIAL,
             "edits": [{"key": MATERIAL, "field": "color", "before": [0.8, 0.6, 0.4], "value": [0.2, 0.7, 0.9]},
                       {"key": WEAPON, "field": "damage", "before": 10, "value": 20}],
-            "observe_bases": ["sculpture", "obelisk", "courtyard-portal-wall-west"],
+            "observe_bases": ["sculpture", "obelisk", "courtyard-portal-wall-west", "courtyard-floor"],
         }
         editor = {}
+        assert not list(packed.rglob("*.kdl")) and not (packed / "Projects").exists()
         for label, reopen in [("edit", False), ("reopen", True)]:
             route = Path("Logs") / label
-            dump(root / route / "recipe.json", dict(recipe, reopen=reopen))
-            self.run(label + "-editor", [root / "Game.exe", "--profile", "Base",
+            dump(packed / route / "recipe.json", dict(recipe, reopen=reopen))
+            self.run(label + "-editor", [packed / "Game.exe", "--profile", "Base",
                      "--resolution", "3440x1440", "--editor", "Data/Mods/Editor",
                      "--records-editor-proof", route], window=True)
             editor[label] = {
                 "focus": focused_samples(read(self.out / (label + "-editor.json"))),
-                "proof": check_editor_receipt(root / route, reopen),
+                "proof": check_editor_receipt(packed / route, reopen),
             }
         dump(self.out / "editor-acceptance.json", editor)
+        shutil.copytree(packed / "Data/Mods/Editor", root / "Data/Mods/Editor")
         base = read(root / "Profiles/Base/Profile.json")
         dump(root / "Profiles/Default/Profile.json", dict(base, packages=[*base["packages"], "Data/Mods/Editor"]))
         self.run("editor-cook", [self.cook, "records-cook", root, self.out / "source", "Data/Mods/Editor"])

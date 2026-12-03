@@ -40,7 +40,8 @@ fn full_forest_reseals_after_competing_source(after_commit: bool) {
     let tiers = ForestTierPolicy::read_optional(&assets).unwrap().unwrap();
     let lower = ForestPacketPolicy::read_optional(&assets).unwrap().unwrap();
     let (world, space) = tiers.scope();
-    let world_index = WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap();
+    let world_index =
+        Arc::new(WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap());
     let scene = SpaceScene::from_bytes(
         &fs::read(raw.join(&world_index.space(space).unwrap().scene)).unwrap(),
     )
@@ -66,6 +67,7 @@ fn full_forest_reseals_after_competing_source(after_commit: bool) {
     let start = |mounts: &[Mount], paths: &[&Path]| {
         Startup::prepare_game(
             Arc::new(Vfs::new(mounts.to_vec())),
+            world_index.clone(),
             &baseline,
             paths,
             Some(&cache),
@@ -188,8 +190,10 @@ fn packed_startup_recovers_a_damaged_private_tier_body() {
     let tiers = ForestTierPolicy::read_optional(&assets).unwrap().unwrap();
     let lower = ForestPacketPolicy::read_optional(&assets).unwrap().unwrap();
     let scope = tiers.scope();
+    let world = Arc::new(WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap());
     let game = Startup::prepare_game(
         assets,
+        world,
         &baseline,
         &[&baseline],
         Some(&temp.path().join("cache")),
@@ -303,9 +307,11 @@ fn seedless_editor_moves_and_restores_current_upper_tiers_in_the_game_store() {
     let new_path = ForestTierPolicy::affected_tiers([2, 0]).unwrap();
     let affected: BTreeSet<_> = old_path.into_iter().chain(new_path).collect();
     assert_eq!(affected.len(), 5);
+    let world = Arc::new(WorldIndex::from_bytes(&packed.read(WORLD_INDEX_KEY).unwrap()).unwrap());
     let start = || {
         Startup::prepare_game(
             packed.clone(),
+            world.clone(),
             &baseline,
             &[&baseline],
             Some(&output),
