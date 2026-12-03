@@ -22,6 +22,10 @@ pub fn schema_access_count() -> u64 {
     SCHEMA_ACCESSES.load(Ordering::Relaxed)
 }
 
+pub(crate) fn count_schema_access() {
+    SCHEMA_ACCESSES.fetch_add(1, Ordering::Relaxed);
+}
+
 /// The structural contract exported by a package. Its owner is part of its identity.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Schema {
@@ -139,8 +143,76 @@ impl FieldKind {
 }
 
 impl Schema {
+    pub(crate) fn check_binding_owner<T: RecordType>(&self) -> Result<(), Error> {
+        if let Some(owner) = T::OWNER
+            && self.owner.as_str() != owner
+        {
+            return Err(Error::new(format!(
+                "binding for {} version {} expects owner {owner}, found {}",
+                T::SCHEMA,
+                T::VERSION,
+                self.owner
+            )));
+        }
+        if !matches!(self.kind, SchemaKind::Record { .. }) {
+            return Err(Error::new(format!(
+                "binding {} requires a record schema",
+                T::SCHEMA
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_component(&self, component: &Schema) -> Result<(), Error> {
+        let SchemaKind::Record {
+            extensions,
+            components,
+        } = &self.kind
+        else {
+            return Err(Error::new(format!(
+                "component schema {} cannot define a record",
+                self.id
+            )));
+        };
+        let SchemaKind::Component { applies_to } = &component.kind else {
+            return Err(Error::new(format!(
+                "schema {} describes a record, expected a component",
+                component.id
+            )));
+        };
+        if !applies_to.is_empty() && !applies_to.contains(&self.id) {
+            return Err(Error::new(format!(
+                "component {} does not apply to record schema {}",
+                component.id, self.id
+            )));
+        }
+        if !extensions && !components.contains_key(&component.id) {
+            return Err(Error::new(format!(
+                "schema {} does not admit {}",
+                self.id, component.id
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn required_components(&self) -> Result<impl Iterator<Item = &SchemaId>, Error> {
+        let SchemaKind::Record { components, .. } = &self.kind else {
+            return Err(Error::new(format!(
+                "component schema {} cannot define a record",
+                self.id
+            )));
+        };
+        Ok(components
+            .iter()
+            .filter_map(|(id, required)| required.then_some(id)))
+    }
+
+    pub(crate) fn missing_required_component(&self, id: &SchemaId) -> Error {
+        Error::new(format!("schema {} requires component {id}", self.id))
+    }
+
     pub fn field(&self, id: u16) -> Option<&Field> {
-        SCHEMA_ACCESSES.fetch_add(1, Ordering::Relaxed);
+        count_schema_access();
         self.fields.iter().find(|field| field.id == id)
     }
 
@@ -319,13 +391,17 @@ impl Registry {
     }
 
     pub fn get(&self, id: &str) -> Option<&Schema> {
-        SCHEMA_ACCESSES.fetch_add(1, Ordering::Relaxed);
+        count_schema_access();
         // Borrowing the canonical wire name avoids allocating a new SchemaId for a lookup.
         self.schemas.get(id).map(Arc::as_ref)
     }
 
     pub fn descriptors(&self) -> impl Iterator<Item = &Schema> {
         self.schemas.values().map(Arc::as_ref)
+    }
+
+    pub(crate) fn shared_descriptors(&self) -> impl ExactSizeIterator<Item = &Arc<Schema>> {
+        self.schemas.values()
     }
 
     pub fn fingerprint(&self) -> [u8; 32] {
@@ -352,22 +428,7 @@ impl Registry {
     /// Resolve a consumer binding against this snapshot's accepted descriptors.
     pub fn require_binding<T: RecordType>(&self) -> Result<&Schema, Error> {
         let (_, schema) = self.require(T::SCHEMA, T::VERSION)?;
-        if let Some(owner) = T::OWNER
-            && schema.owner.as_str() != owner
-        {
-            return Err(Error::new(format!(
-                "binding for {} version {} expects owner {owner}, found {}",
-                T::SCHEMA,
-                T::VERSION,
-                schema.owner,
-            )));
-        }
-        if !matches!(schema.kind, SchemaKind::Record { .. }) {
-            return Err(Error::new(format!(
-                "binding {} requires a record schema",
-                T::SCHEMA
-            )));
-        }
+        schema.check_binding_owner::<T>()?;
         Ok(schema)
     }
     pub fn validate_import(&self, import: &SchemaImport) -> Result<&Schema, Error> {
@@ -449,17 +510,7 @@ impl Registry {
                 record.id
             ))
         })?;
-        let SchemaKind::Component { applies_to } = &component.kind else {
-            return Err(Error::new(format!(
-                "schema {id} describes a record, expected a component"
-            )));
-        };
-        if !applies_to.is_empty() && !applies_to.contains(&record.id) {
-            return Err(Error::new(format!(
-                "component {id} does not apply to record schema {}",
-                record.id,
-            )));
-        }
+        record.check_component(component)?;
         Ok(component)
     }
 
@@ -492,15 +543,6 @@ impl Registry {
         value: &Value,
     ) -> Result<Vec<DeclaredReference>, Error> {
         let (_, schema) = self.require(id, version)?;
-        let SchemaKind::Record {
-            extensions,
-            components,
-        } = &schema.kind
-        else {
-            return Err(Error::new(format!(
-                "component schema {id} cannot define a record"
-            )));
-        };
         let mut edges = Vec::new();
         let body = validate_object(&schema.fields, value, &id, true, &mut edges)?;
         let included = body
@@ -511,21 +553,13 @@ impl Registry {
                     .ok_or_else(|| Error::new(format!("schema {id} requires a component object")))
             })
             .transpose()?;
-        for (component, required) in components {
-            if *required && !included.is_some_and(|values| values.contains_key(component.as_str()))
-            {
-                return Err(Error::new(format!(
-                    "schema {id} requires component {component}"
-                )));
-            }
+        if let Some(missing) = schema.required_components()?.find(|component| {
+            !included.is_some_and(|values| values.contains_key(component.as_str()))
+        }) {
+            return Err(schema.missing_required_component(missing));
         }
         for (component_id, value) in included.into_iter().flatten() {
             let component = self.component(schema, component_id)?;
-            if !extensions && !components.contains_key(&component.id) {
-                return Err(Error::new(format!(
-                    "schema {id} does not admit {component_id}"
-                )));
-            }
 
             validate_object(
                 &component.fields,

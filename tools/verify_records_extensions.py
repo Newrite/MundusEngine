@@ -213,6 +213,12 @@ class Proof:
         saved = self.run("inspect-editor", [installed_tool, "records-inspect", self.root, workspace])
         assert 'field "threshold" 55' in saved and LOOKUP in saved
         assert 'component "example.extension.note"' not in saved
+        # A scalar edit materializes the complete record from the resident views.
+        # Check that unrelated nested values and typed cross-package links survive it.
+        assert 'field "shared" "example.extension:0x1"' in saved
+        assert 'field "target" "example.extension:0x1"' in saved
+        assert 'list "steps"' in saved and 'field "kind" "unlock"' in saved
+        assert 'field "enabled" #false' in saved and 'field "enabled" #true' not in saved
         assert sha256(game) == hashes["Game and Editor host"]
         assert sha256(installed_tool) == hashes["Tools"]
         dump(self.output / "result.json", {

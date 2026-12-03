@@ -2,6 +2,7 @@ use serde_json::json;
 
 use super::*;
 use crate::parse_schemas;
+use crate::storage::OperationDocument;
 
 const BASE: &str = r#"
 record "sample.base.item" 1 extensions=#true {
@@ -171,6 +172,35 @@ fn rejects_malformed_index_and_values_even_with_matching_integrity() {
             .unwrap_err()
             .to_string()
             .contains("item count")
+    );
+}
+
+#[test]
+fn rejected_wire_value_cannot_hide_behind_a_winning_override() {
+    let (base, schemas, registry) = fixture();
+    let mut invalid_base = encode(&base, &schemas, &[], &registry).unwrap();
+    let mut overlay = PackageDocument::empty("sample.overlay".parse().unwrap());
+    overlay.requires.insert(base.id.clone(), 1);
+    overlay.records.push(OperationDocument {
+        value: Some(json!({ "label": "winning override", "enabled": true })),
+        ..base.records[0].clone()
+    });
+    let overlay_bytes = encode(&overlay, &[], &[schemas[0].import()], &registry).unwrap();
+
+    // Break the string slot of the first Put while preserving the MREC digest.
+    let slot = section_offset(&invalid_base, 5) + 6;
+    invalid_base[slot..slot + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    resign(&mut invalid_base);
+    let err = crate::storage::RecordStore::from_packed(vec![
+        ("base.mrec".to_owned(), invalid_base),
+        ("overlay.mrec".to_owned(), overlay_bytes),
+    ])
+    .err()
+    .expect("the losing origin is still structurally validated")
+    .to_string();
+    assert!(
+        err.contains("sample.base:0x1") && err.contains("invalid string slot"),
+        "{err}"
     );
 }
 

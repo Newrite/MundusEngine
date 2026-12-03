@@ -11,14 +11,78 @@ use mundus_vfs::{Mount, Vfs};
 use mundus_world::{WORLD_INDEX_KEY, WorldIndex, records_native::SurfaceTable};
 use serde_json::{Value, json};
 
-fn string_bytes(value: &Value) -> usize {
-    match value {
-        Value::String(s) => s.len(),
-        Value::Array(a) => a.iter().map(string_bytes).sum(),
-        Value::Object(o) => o.iter().map(|(k, v)| k.len() + string_bytes(v)).sum(),
-        _ => 0,
+const READS: usize = 100_000;
+
+fn measure_reads<T>(keys: &[RecordKey], mut read: impl FnMut(&RecordKey) -> T) -> heap_meter::Cost {
+    let (_, cost) = measure(|| {
+        for key in keys.iter().cycle().take(READS) {
+            black_box(read(black_box(key)));
+        }
+    });
+    cost
+}
+
+// Use a fixed shuffle so both binaries touch the same keys in the same order.
+// The setup happens outside the measured lookup loops.
+fn shuffle(keys: &mut [RecordKey]) {
+    let mut state = 0x94d0_49bb_1331_11ebu64;
+    for i in (1..keys.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        keys.swap(i, (state % (i as u64 + 1)) as usize);
     }
 }
+
+// BEGIN STORE ADAPTER
+fn borrow_base_id<'a>(store: &'a RecordStore, key: &RecordKey) -> Option<&'a str> {
+    store.view(key)?.fields().get("legacyId")?.as_str()
+}
+
+fn borrowed_record<'a>(store: &'a RecordStore, key: &RecordKey) -> impl Sized + use<'a> {
+    store.view(key).unwrap()
+}
+
+fn borrowed_damage(store: &RecordStore) -> impl Fn(&RecordKey) -> u16 + '_ {
+    let prepared = store
+        .snapshot()
+        .entries()
+        .find(|winner| {
+            winner.op == Operation::Put && winner.schema.as_str() == mundus_game::WEAPON_SCHEMA
+        })
+        .and_then(|winner| store.view_winner(winner).ok())
+        .and_then(|view| view.fields().field_handle("damage"))
+        .expect("weapon schema declares damage");
+    move |key| {
+        store
+            .view(key)
+            .unwrap()
+            .fields()
+            .field(&prepared)
+            .unwrap()
+            .unwrap()
+            .as_u16()
+            .unwrap()
+    }
+}
+
+fn owned_weapon(store: &RecordStore, key: &RecordKey) -> impl Sized + use<> {
+    store.view(key).unwrap().to_document()
+}
+
+fn resident_representation_stats(store: &RecordStore) -> Value {
+    let layout = store.layout_stats();
+    let stats = layout.resident;
+    json!({
+        "field_cells": stats.field_cells,
+        "list_cells": stats.list_cells,
+        "component_values": stats.component_values,
+        "unique_authored_text_values": stats.text_values,
+        "authored_utf8_bytes": stats.text_bytes,
+        "arena_data_bytes_excluding_roots": stats.value_bytes,
+    })
+}
+// END STORE ADAPTER
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
@@ -61,31 +125,40 @@ fn main() -> Result<(), Box<dyn Error>> {
     let WeaponLookup::Found(card, metrics) = typed? else {
         return Err("missing weapon".into());
     };
-    let base = store
-        .value(&card.visual_base)
-        .ok_or("missing visual base")?;
-    let base_id = base["legacyId"]
-        .as_str()
+    let base_id = borrow_base_id(&store, &card.visual_base)
         .ok_or("missing legacyId")?
         .to_owned();
-    let count = 100_000;
-    let ((), repeated) = measure(|| {
-        for _ in 0..count {
-            black_box(store.value(black_box(&key)).unwrap());
-        }
-    });
-    let mut logical_strings = 0;
-    let mut inline_components = 0;
-    let mut references = 0;
+    let mut keys = Vec::new();
+    let mut weapon_keys = Vec::new();
     for winner in snapshot.entries().filter(|w| w.op == Operation::Put) {
-        let value = store.body(winner)?;
-        logical_strings += string_bytes(value);
-        inline_components += value
-            .get("$components")
-            .and_then(Value::as_object)
-            .map_or(0, |c| c.len());
-        references += winner.references.len();
+        let key = snapshot.key(winner.key).ok_or("invalid winner key")?;
+        if winner.schema.as_str() == mundus_game::WEAPON_SCHEMA {
+            weapon_keys.push(key.clone());
+        }
+        keys.push(key);
     }
+    shuffle(&mut keys);
+    shuffle(&mut weapon_keys);
+    let repeated = measure_reads(&keys, |key| borrowed_record(&store, key));
+    let (damage_total, scalar) = {
+        let read = borrowed_damage(&store);
+        measure(|| {
+            weapon_keys
+                .iter()
+                .cycle()
+                .take(READS)
+                .map(|key| u64::from(black_box(read(black_box(key)))))
+                .sum::<u64>()
+        })
+    };
+    let typed_weapons = measure_reads(&weapon_keys, |key| {
+        let WeaponLookup::Found(weapon, _) = read_weapon(&store, &registry, key).unwrap() else {
+            panic!("expected a weapon definition");
+        };
+        weapon
+    });
+    let owned_weapons = measure_reads(&weapon_keys, |key| owned_weapon(&store, key));
+    let layout_details = resident_representation_stats(&store);
     let native_cost = if let Some(path) = assets {
         let vfs = Vfs::new(vec![Mount::packed(&path)?]);
         let world = WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?;
@@ -109,15 +182,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         serde_json::to_string_pretty(&json!({
             "key": card.key, "damage": card.damage, "visual_base": card.visual_base, "legacy_id": base_id,
             "package_count": paths.len(), "mrec_bytes": checked,
-            "schemas": schemas, "component_types": component_types, "inline_components": inline_components,
-            "references": references, "records": layout.records, "logical_body_bytes": layout.body_bytes,
-            "logical_field_and_string_bytes_in_winners": logical_strings,
+            "schemas": schemas, "component_types": component_types, "inline_components": layout.component_values,
+            "references": layout.record_references, "records": layout.records, "logical_body_bytes": layout.body_bytes,
+            "runtime_layout": layout_details,
             "open": open, "file_io_ns": io_ns,
             "decode_ns": timings.open_and_decode.as_nanos() as u64,
             "resolve_validate_ns": timings.resolve_and_validate.as_nanos() as u64,
             "prepare_resident_ns": timings.prepare_resident_store.as_nanos() as u64,
             "request": request, "request_payload_bytes": metrics.payload_bytes_read,
-            "repeated_borrowed_reads": count, "repeated": repeated, "native_projection": native_cost,
+            "repeated_borrowed_reads": READS, "repeated": repeated, "native_projection": native_cost,
+            "distinct_keys": keys.len(), "distinct_weapon_keys": weapon_keys.len(),
+            "borrowed_scalar": scalar, "damage_total": damage_total,
+            "typed_weapons": typed_weapons, "owned_weapons": owned_weapons,
             "store_released_bytes": bodies_drop.live_before - bodies_drop.live_after,
             "snapshot_released_bytes": snapshot_drop.live_before - snapshot_drop.live_after,
             "descriptors_released_bytes": schema_drop.live_before - schema_drop.live_after,

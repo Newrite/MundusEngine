@@ -52,6 +52,35 @@ fn source_root() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab")
 }
 
+#[test]
+fn alpha_projection_rejects_an_extra_field_admitted_by_its_descriptor() {
+    let world = WorldIndex::from_bytes(INDEX).unwrap();
+    let mut source = native_only(BASE);
+    source["records"][0]["value"]["alpha"] = json!({"mode": "opaque", "extra": true});
+    let root = tempfile::tempdir().unwrap();
+    let records = Vfs::new(vec![mount(root.path(), &source)]);
+    let assets = Vfs::new(vec![Mount::loose(&source_root()).unwrap()]);
+
+    let source_schema = include_str!("../../../data/portal-lab/schemas/core.kdl").replace(
+        "field 3 \"opacity\" \"f32\" min=0.0 max=1.0 optional=#true",
+        "field 3 \"opacity\" \"f32\" min=0.0 max=1.0 optional=#true\n        field 4 \"extra\" \"bool\" optional=#true",
+    );
+    let mut registry = Registry::new();
+    let owner = "mundus.core".parse().unwrap();
+    for descriptor in mundus_records::parse_schemas(&owner, &source_schema).unwrap() {
+        registry.register(descriptor).unwrap();
+    }
+
+    let store = RecordStore::open_for_cooking(&records, &registry)
+        .unwrap()
+        .unwrap();
+    let error = SurfaceTable::build(&world, &store, store.registry(), &assets, None).unwrap_err();
+    assert!(
+        error.contains("unexpected field extra for material alpha mode opaque"),
+        "{error}"
+    );
+}
+
 fn project_using(
     world: &WorldIndex,
     source: &Value,

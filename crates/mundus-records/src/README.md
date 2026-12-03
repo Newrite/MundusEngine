@@ -6,3 +6,4 @@
 - [Binary format](mrec.rs) reads the section directory and typed values and writes deterministic packages. [Wire specification](../../../docs/records-binary.md)
 - [Resolution](resolution.rs) applies package ordering and whole-operation precedence and checks the winning reference graph. Handles carry a weak generation association and a packed key.
 - [Storage](storage.rs) assembles a complete resident generation, exposes borrowed values and stages an Editor publication. An old generation remains accessible to its readers during a replacement.
+- [Resident values](resident.md) describes the value slabs, text pool, checked field handles and borrowed views. [Implementation](resident.rs)

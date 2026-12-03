@@ -47,9 +47,9 @@ impl PreparedSurfaces {
         assets: &Vfs,
         world: &WorldIndex,
         store: &RecordStore,
-        registry: &Registry,
+        _registry: &Registry,
     ) -> io::Result<bool> {
-        if self.body[4..36] != input_proof(world, store, registry)? {
+        if self.body[4..36] != input_proof(world, store)? {
             return Ok(false);
         }
         Ok(texture_inputs_current(assets, world, &self.table)?
@@ -66,7 +66,7 @@ pub fn prepare_surfaces(
     registry: &Registry,
     cache: Option<&Path>,
 ) -> io::Result<PreparedSurfaces> {
-    let input = input_proof(world, store, registry)?;
+    let input = input_proof(world, store)?;
     if let Some(bytes) = optional(assets.read(KEY))?
         && let Some(prepared) =
             open_product(bytes, input, assets, world, SurfaceCacheStatus::Shipped)?
@@ -132,11 +132,8 @@ fn build_product(
     })
 }
 
-fn input_proof(
-    world: &WorldIndex,
-    store: &RecordStore,
-    registry: &Registry,
-) -> io::Result<[u8; 32]> {
+fn input_proof(world: &WorldIndex, store: &RecordStore) -> io::Result<[u8; 32]> {
+    let registry = store.registry();
     let mut hash = blake3::Hasher::new_derive_key("mundus.records/native-surfaces/v2");
     serde_json::to_writer(
         &mut hash,

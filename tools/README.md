@@ -9,13 +9,15 @@ cargo build --locked --release --workspace --bins --example record_cost -j 2
 python -B tools/verify_records_slice.py prepare artifacts/records-proof
 python -B tools/verify_records_slice.py native artifacts/records-proof
 python -B tools/verify_records_extensions.py artifacts/records-extensions
-python -B tools/bench/measure_records.py artifacts/records-proof/install artifacts/records-cost
+python -B tools/bench/measure_records.py artifacts/records-proof/install artifacts/records-cost --baseline
 python -B tools/bench/check_placement_lookup.py --viewer target/release/mundus-viewer.exe --output artifacts/records-placement-check
 ```
 
+Run the Records cost probe outside builds and native captures. The comparison builds `c2dbba28` from a Git archive under the output directory with the same heap meter and lookup loops. Alternating subprocesses share the exact same input files. Load timing starts before MREC reads. Steady-state loops measure distinct-key borrowed access, a prepared scalar lookup, a game DTO and an owned authoring value separately. Each result includes allocation counts and SHA-256 for the probes and inputs.
+
 | Work | Entry points |
 | --- | --- |
-| Records | [Portal Lab](verify_records_slice.py) captures focused Game frames with material, GPU, alpha-mode and schema-access receipts, plus the Editor save/reopen transaction. [Extension packages](verify_records_extensions.py) exercise new data types and components using fixed release binaries. [Independent reader](read_mrec.py) interprets MREC in Python. [Definition measurements](bench/measure_records.py) compare the installed six-record profile and a generated workload. |
+| Records | [Portal Lab](verify_records_slice.py) captures focused Game frames with material, GPU, alpha-mode and schema-access receipts, plus the Editor save/reopen transaction. [Extension packages](verify_records_extensions.py) exercise new data types and components using fixed release binaries. [Independent reader](read_mrec.py) interprets MREC in Python. [Definition measurements](bench/measure_records.py) use identical MREC inputs and allocator boundaries to compare the resident store with revision `c2dbba28` on Portal Lab and a synthetic workload. |
 | Reproducible scene assets | [Coastal props generator](build_coastal_highlands_assets.py) writes original props, textures and DCC metadata. |
 | Traversal and residency | [Terrain flight](verify_terrain_flight.py) checks motion and coverage under the explicit terrain coverage control. [Frame timeline](verify_frame_timeline.py) joins CPU and GPU observations to original flight rows. [Terrain holds](analyze_terrain_holds.py) replays observed coverage and control holds against coarse publication. [Mesh pipeline](summarize_mesh_pipeline.py) summarizes worker concurrency and publication. |
 | Terrain and editor | [Terrain overview](verify_terrain_overview.py) compares bounded overview against its disabled control. [Large terrain edit](verify_large_terrain_edit.py) checks projected edits, GPU lifecycle and atomic coverage changes. [Authoring residency](verify_authoring_residency.py) checks live, reopened and cooked editor content. |

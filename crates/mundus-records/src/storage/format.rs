@@ -9,8 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::{COMPONENTS_FIELD, Registry, SchemaId, mrec};
 
 use super::{
-    Layer, OperationDocument, PROFILE_KEY, PackageDocument, Profile, StorageError, VERSION,
-    invalid, optional_resource,
+    Layer, PROFILE_KEY, PackageDocument, Profile, StorageError, VERSION, invalid, optional_resource,
 };
 
 pub(super) const CATALOG_KEY: &str = "records/packed/manifest.json";
@@ -105,37 +104,9 @@ pub(super) fn encode_document(
     mrec::encode(doc, &schemas, &imports, registry).map_err(Into::into)
 }
 
-fn document(layer: &Layer) -> PackageDocument {
-    let package = &layer.package;
-    let records = package
-        .records
-        .iter()
-        .zip(&layer.bodies)
-        .map(|(row, body)| OperationDocument {
-            key: row.key.clone(),
-            schema: row.schema.clone(),
-            version: row.version,
-            editor_id: row.editor_id.clone(),
-            op: row.op,
-            value: body.as_ref().map(|body| body.value.clone()),
-        })
-        .collect();
-    PackageDocument {
-        version: VERSION,
-        id: package.id.clone(),
-        release: package.release,
-        requires: package.requires.clone(),
-        before: package.before.clone(),
-        after: package.after.clone(),
-        ledger: package.ledger.clone(),
-        records,
-    }
-}
-
 pub(super) fn stage(
     layers: &[Arc<Layer>],
     profile: &Profile,
-    registry: &Registry,
     stage: &Path,
 ) -> Result<(), StorageError> {
     if layers.is_empty() {
@@ -147,8 +118,8 @@ pub(super) fn stage(
     for (index, layer) in layers.iter().enumerate() {
         let index = u32::try_from(index).map_err(|_| invalid("too many records packages"))?;
         let key = format!("records/packed/{index:08x}.mrec");
-        let bytes = encode_document(&document(layer), registry)?;
-        fs::write(stage.join(&key), bytes).map_err(|error| StorageError::io(&key, error))?;
+        fs::write(stage.join(&key), layer.records.bytes())
+            .map_err(|error| StorageError::io(&key, error))?;
         files.push(key);
     }
     write_json(

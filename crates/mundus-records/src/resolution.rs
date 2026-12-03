@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::identity::PackageTable;
 use crate::{
     DeclaredReference, Error, IdLedger, PackageId, PackedKey, RecordKey, RecordRef, RecordType,
-    Registry, SchemaId, SymbolId,
+    Registry, Schema, SchemaId, SymbolId,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -81,6 +81,7 @@ pub struct Snapshot(Arc<SnapshotData>);
 #[derive(Debug)]
 struct SnapshotData {
     packages: PackageTable,
+    schemas: Box<[Arc<Schema>]>,
     load_order: Vec<SymbolId>,
     releases: Vec<u32>,
     candidates: Vec<Candidate>,
@@ -137,6 +138,7 @@ impl Snapshot {
         let order = order_packages(&packages)?;
         let mut snapshot = SnapshotData {
             packages: table,
+            schemas: registry.shared_descriptors().cloned().collect(),
             load_order: Vec::with_capacity(order.len()),
             releases: by_name.iter().map(|package| package.release).collect(),
             candidates: Vec::with_capacity(
@@ -167,6 +169,23 @@ impl Snapshot {
 
     pub fn package(&self, symbol: SymbolId) -> Option<&PackageId> {
         self.0.packages.package(symbol)
+    }
+
+    pub(crate) fn package_symbol(&self, id: &PackageId) -> Option<SymbolId> {
+        self.0.packages.symbol(id)
+    }
+
+    pub(crate) fn schema_at(&self, slot: u32) -> &Schema {
+        &self.0.schemas[slot as usize]
+    }
+
+    pub(crate) fn schema_slot(&self, id: &SchemaId) -> Option<u32> {
+        let index = self
+            .0
+            .schemas
+            .binary_search_by(|schema| schema.id.cmp(id))
+            .ok()?;
+        u32::try_from(index).ok()
     }
 
     pub fn package_release(&self, provider: SymbolId) -> Option<u32> {
@@ -212,6 +231,10 @@ impl Snapshot {
             Lookup::Found(winner)
                 if winner.schema.as_str() == T::SCHEMA && winner.version == T::VERSION =>
             {
+                let slot = self
+                    .schema_slot(&winner.schema)
+                    .expect("accepted winner has a descriptor");
+                self.schema_at(slot).check_binding_owner::<T>()?;
                 Ok(RecordHandle {
                     snapshot: Arc::downgrade(&self.0),
                     key: winner.key,
@@ -237,15 +260,15 @@ impl Snapshot {
         self.0.winner(handle.key)
     }
 
-    /// Validate the requested body against the accepted metadata before exposing it
-    /// to a consumer. The source remains responsible for verified bytes and I/O.
+    /// Validate an owned authoring document against this generation's winner and links.
     pub fn validate_body(
         &self,
         winner: &Winner,
         body: &Value,
         registry: &Registry,
     ) -> Result<(), Error> {
-        if winner.op != Operation::Put || self.0.winner(winner.key) != Some(winner) {
+        if !matches!(self.outcome_packed(winner.key), Lookup::Found(current) if std::ptr::eq(winner, current))
+        {
             return Err(Error::new(
                 "body requires a live winner from the accepted catalog",
             ));
@@ -416,20 +439,21 @@ impl SnapshotData {
     fn validate_targets(&self) -> Result<(), Error> {
         for entry in self.entries() {
             for edge in &entry.references {
-                let target_key = self
-                    .packages
-                    .unpack(edge.target)
-                    .expect("reference package was checked");
+                let target_key = || {
+                    self.packages
+                        .unpack(edge.target)
+                        .expect("reference package was checked")
+                };
                 let target = self.winner(edge.target).ok_or_else(|| {
                     self.winner_error(
                         entry,
-                        format!("field {} targets missing {target_key}", edge.path),
+                        format!("field {} targets missing {}", edge.path, target_key()),
                     )
                 })?;
                 if target.op != Operation::Put {
                     return Err(self.winner_error(
                         entry,
-                        format!("field {} targets removed {target_key}", edge.path),
+                        format!("field {} targets removed {}", edge.path, target_key()),
                     ));
                 }
                 if edge.target_schema != target.schema {
@@ -437,7 +461,9 @@ impl SnapshotData {
                         entry,
                         format!(
                             "field {} targets {} with incompatible schema {}",
-                            edge.path, target_key, target.schema
+                            edge.path,
+                            target_key(),
+                            target.schema
                         ),
                     ));
                 }

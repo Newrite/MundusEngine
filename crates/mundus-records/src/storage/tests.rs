@@ -1,7 +1,6 @@
 use std::path::Path;
 
 use mundus_vfs::{Mount, Vfs, publish};
-use serde::Deserialize;
 use serde_json::json;
 use tempfile::tempdir;
 
@@ -86,9 +85,7 @@ fn winner<'a>(store: &'a RecordStore, key: &RecordKey) -> &'a Winner {
     }
 }
 
-#[derive(Deserialize)]
 struct Unrelated {
-    #[serde(rename = "number")]
     _number: u16,
 }
 
@@ -135,29 +132,32 @@ fn cooked_bundle_opens_embedded_descriptors_after_pack_rename() {
     let cooked = RecordStore::open(&vfs, &Registry::default())
         .unwrap()
         .unwrap();
-    let (loaded, metrics) = cooked.read_measured(&link, &registry).unwrap().unwrap();
+    let loaded = cooked.view(&link).unwrap().to_document();
     assert_eq!(loaded, json!({ "target": number }));
-    assert_eq!(metrics.payload_bytes_read, 0);
     assert_eq!(
         cooked.body_fingerprint(winner(&cooked, &link)).unwrap(),
         authored.body_fingerprint(winner(&authored, &link)).unwrap(),
     );
     let error = cooked
-        .read_typed::<Unrelated>(&number, &registry)
+        .view_typed::<Unrelated>(&number)
         .err()
         .unwrap()
         .to_string();
     assert!(error.contains("expected test.other"), "{error}");
-    assert!(cooked.body(winner(&authored, &link)).is_err());
+    assert!(cooked.view_winner(winner(&authored, &link)).is_err());
 
     drop(vfs);
     drop(root);
     for _ in 0..3 {
-        assert_eq!(cooked.value(&number), Some(&json!({"number": 41})));
-        assert!(std::ptr::eq(
-            cooked.value(&number).unwrap(),
-            cooked.body(winner(&cooked, &number)).unwrap(),
-        ));
+        let view = cooked.view(&number).unwrap();
+        assert_eq!(view.to_document(), json!({"number": 41}));
+        assert_eq!(
+            view.to_document(),
+            cooked
+                .view_winner(winner(&cooked, &number))
+                .unwrap()
+                .to_document(),
+        );
     }
 }
 
@@ -177,7 +177,10 @@ fn failed_reload_does_not_change_live_definitions() {
     let last = corrupt.1.last_mut().unwrap();
     *last ^= 1;
     assert!(RecordStore::from_packed(vec![corrupt]).is_err());
-    assert_eq!(original.value(&number), Some(&json!({"number": 41})));
+    assert_eq!(
+        original.view(&number).unwrap().to_document(),
+        json!({"number": 41}),
+    );
 }
 
 #[test]
@@ -198,7 +201,10 @@ fn authoring_and_packed_body_fingerprints_use_the_same_float_semantics() {
         .unwrap();
     let bytes = format::encode_document(&base, &registry).unwrap();
     let packed = RecordStore::from_packed(vec![("factor.mrec".to_owned(), bytes)]).unwrap();
-    assert_eq!(packed.value(&factor), authored.value(&factor));
+    assert_eq!(
+        packed.view(&factor).unwrap().to_document(),
+        authored.view(&factor).unwrap().to_document(),
+    );
     assert_eq!(
         packed.body_fingerprint(winner(&packed, &factor)).unwrap(),
         authored
@@ -241,8 +247,14 @@ fn tombstone_rejects_live_inbound_reference_and_later_put_restores() {
             .is_err()
     );
     let resolved = RecordStore::from_packed(vec![before, tombstone, replacement]).unwrap();
-    assert_eq!(original.value(&number), Some(&json!({"number": 41})));
-    assert_eq!(resolved.value(&number), Some(&json!({"number": 99})));
+    assert_eq!(
+        original.view(&number).unwrap().to_document(),
+        json!({"number": 41}),
+    );
+    assert_eq!(
+        resolved.view(&number).unwrap().to_document(),
+        json!({"number": 99}),
+    );
     assert_eq!(
         resolved.snapshot().key(winner(&resolved, &number).key),
         Some(number)
@@ -266,7 +278,10 @@ fn json_authoring_is_only_available_through_explicit_migration() {
     let migrated = RecordStore::import_legacy_json(&vfs, &registry)
         .unwrap()
         .unwrap();
-    assert_eq!(migrated.value(&number), Some(&json!({"number": 41})));
+    assert_eq!(
+        migrated.view(&number).unwrap().to_document(),
+        json!({"number": 41}),
+    );
     let dup = legacy.replace(r#""number":41"#, r#""number":42,"number":41"#);
     write(source.path(), PACKAGE_KEY, dup.as_bytes());
     let message = RecordStore::import_legacy_json(&vfs, &registry)

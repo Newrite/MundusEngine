@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Error, Field, FieldKind, PackageId, Schema, SchemaId, SchemaImport, SchemaKind};
 
-use super::values::{Decoder, Encoder, check_depth};
+use super::values::{Encoder, check_depth, decode_default};
 use super::wire::{Reader, StringWriter, Strings, Writer, err};
 
 pub(super) enum Descriptor<'a> {
@@ -297,13 +297,7 @@ fn read_fields(
         let kind = read_kind(input, strings, depth + 1)?;
         let default = if input.bool()? {
             scalar_default(&kind, optional)?;
-            Some(
-                Decoder {
-                    strings,
-                    packages: &[],
-                }
-                .value(input, &kind, depth + 1)?,
-            )
+            Some(decode_default(input, &kind, strings, depth + 1)?)
         } else {
             None
         };

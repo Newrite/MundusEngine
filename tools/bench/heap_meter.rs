@@ -7,6 +7,7 @@ struct Meter;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATION_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 // SAFETY: Each operation forwards its original pointer and layout to System.
 // The meter tracks requested sizes. It never uses the pointers itself.
@@ -39,8 +40,9 @@ unsafe impl GlobalAlloc for Meter {
         // SAFETY: The caller owns the old allocation and supplies a valid new size.
         let ptr = unsafe { System.realloc(ptr, old, new_size) };
         if !ptr.is_null() {
+            ALLOCATION_CALLS.fetch_add(1, Relaxed);
             if new_size >= old.size() {
-                allocated(new_size - old.size());
+                grow_live(new_size - old.size());
             } else {
                 LIVE.fetch_sub(old.size() - new_size, Relaxed);
             }
@@ -53,6 +55,11 @@ unsafe impl GlobalAlloc for Meter {
 static ALLOCATOR: Meter = Meter;
 
 fn allocated(bytes: usize) {
+    ALLOCATION_CALLS.fetch_add(1, Relaxed);
+    grow_live(bytes);
+}
+
+fn grow_live(bytes: usize) {
     PEAK.fetch_max(LIVE.fetch_add(bytes, Relaxed) + bytes, Relaxed);
 }
 
@@ -62,10 +69,12 @@ pub struct Cost {
     pub live_before: usize,
     pub live_after: usize,
     pub peak: usize,
+    pub allocation_calls: usize,
 }
 
 pub fn measure<T>(op: impl FnOnce() -> T) -> (T, Cost) {
     let live_before = LIVE.load(Relaxed);
+    let calls_before = ALLOCATION_CALLS.load(Relaxed);
     PEAK.store(live_before, Relaxed);
     let start = Instant::now();
     let result = op();
@@ -79,6 +88,7 @@ pub fn measure<T>(op: impl FnOnce() -> T) -> (T, Cost) {
             live_before,
             live_after,
             peak,
+            allocation_calls: ALLOCATION_CALLS.load(Relaxed) - calls_before,
         },
     )
 }

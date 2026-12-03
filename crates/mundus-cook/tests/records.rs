@@ -4,8 +4,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use mundus_cook::records::{SurfaceCacheStatus, open_catalog, prepare_surfaces};
-use mundus_game::WeaponDefinition;
-use mundus_records::{RecordKey, storage::AUTHORING_KEY};
+use mundus_game::{WeaponLookup, read_weapon};
+use mundus_records::{
+    RecordKey, ValueView,
+    storage::{AUTHORING_KEY, RecordStore},
+};
 use mundus_vfs::{Mount, Vfs, publish};
 use mundus_world::{WORLD_INDEX_KEY, WorldIndex};
 use serde_json::{Value, json};
@@ -32,7 +35,7 @@ fn records_pack_preserves_identity_when_the_manifest_file_is_renamed() {
     let mut bodies = Vec::new();
     for path in [first, second] {
         let profile = Vfs::new(vec![base.clone(), Mount::packed(&path).unwrap()]);
-        let (registry, store) = open_catalog(&profile).unwrap().unwrap();
+        let (_, store) = open_catalog(&profile).unwrap().unwrap();
         let mundus_records::Lookup::Found(winner) = store.snapshot().outcome(&key) else {
             panic!("expected the original weapon key");
         };
@@ -40,7 +43,7 @@ fn records_pack_preserves_identity_when_the_manifest_file_is_renamed() {
             store.snapshot().package(winner.provider).unwrap().as_str(),
             "newrite.weapons"
         );
-        bodies.push(store.read(&key, &registry).unwrap().unwrap());
+        bodies.push(store.view(&key).unwrap().to_document());
     }
     assert_eq!(bodies[0]["damage"], 12);
     assert_eq!(bodies[0], bodies[1]);
@@ -73,10 +76,9 @@ fn interleaved_overlay_flags_follow_the_viewer_profile_order() {
     let pack = Vfs::new(vec![Mount::packed(&destination).unwrap()]);
     let (registry, store) = open_catalog(&pack).unwrap().unwrap();
     let key = "mundus.base:0x2".parse::<RecordKey>().unwrap();
-    let weapon = store
-        .read_typed::<WeaponDefinition>(&key, &registry)
-        .unwrap()
-        .unwrap();
+    let WeaponLookup::Found(weapon, _) = read_weapon(&store, &registry, &key).unwrap() else {
+        panic!("expected weapon from the last overlay");
+    };
     assert_eq!(weapon.damage, 12);
 }
 
@@ -120,12 +122,11 @@ fn ordinary_cook_reuses_native_preparation_after_gameplay_only_edit() {
     );
     let (registry, store) = open_catalog(&current).unwrap().unwrap();
     let key = "mundus.base:0x2".parse::<RecordKey>().unwrap();
-    let weapon = store
-        .read_typed::<WeaponDefinition>(&key, &registry)
-        .unwrap()
-        .unwrap();
+    let WeaponLookup::Found(weapon, _) = read_weapon(&store, &registry, &key).unwrap() else {
+        panic!("expected the edited weapon");
+    };
     assert_eq!(weapon.damage, 37);
-    assert_eq!(weapon.visual_base.key().to_string(), "mundus.base:0x10");
+    assert_eq!(weapon.visual_base.to_string(), "mundus.base:0x10");
 
     let published_index = fs::read(destination.join("active.idx")).unwrap();
     write_package(
@@ -203,8 +204,8 @@ fn packed_overlay_and_replaced_texture_invalidate_only_the_surface_product() {
     assert_eq!(prepared.table, cooked.table);
     let key = "mundus.base:0x2".parse::<RecordKey>().unwrap();
     assert_eq!(
-        store.read(&key, &registry).unwrap(),
-        cooked_store.read(&key, &cooked_registry).unwrap()
+        store.view(&key).unwrap().to_document(),
+        cooked_store.view(&key).unwrap().to_document(),
     );
 
     let texture = world
@@ -321,8 +322,10 @@ fn corrupt_mrec_rejects_reopen_without_changing_the_accepted_snapshot() {
         .expect("damaged MREC must reject profile opening");
     assert!(error.to_string().contains(".mrec"), "{error}");
     let key = "mundus.base:0x2".parse::<RecordKey>().unwrap();
-    let value = store.read(&key, &registry).unwrap().unwrap();
-    assert_eq!(value["damage"], 10);
+    let WeaponLookup::Found(weapon, _) = read_weapon(&store, &registry, &key).unwrap() else {
+        panic!("expected previous weapon after failed reopen");
+    };
+    assert_eq!(weapon.damage, 10);
 }
 
 fn fixture(name: &str) -> PathBuf {
@@ -466,8 +469,7 @@ package "acceptance.mod" version=1 release=1 next="0x2" {
     let prepared = root.read_profile("Default").unwrap().open(None).unwrap();
     let key = "acceptance.mod:0x1".parse::<RecordKey>().unwrap();
     let store = prepared.records;
-    let value = store.read(&key, store.registry()).unwrap().unwrap();
-    assert_eq!(value["cost"], 11);
+    assert_eq!(cost(&store, &key), 11);
 }
 
 #[test]
@@ -578,8 +580,8 @@ record "test.game.entry" 1 {
             .unwrap()
     };
     let initial = open_editor();
-    assert_eq!(initial.records.value(&key).unwrap()["cost"], 30);
-    assert_eq!(initial.records.value(&writer_key).unwrap()["cost"], 21);
+    assert_eq!(cost(&initial.records, &key), 30);
+    assert_eq!(cost(&initial.records, &writer_key), 21);
     assert_eq!(
         initial.asset_paths,
         [
@@ -603,8 +605,8 @@ record "test.game.entry" 1 {
         .unwrap()
         .value = Some(json!({"cost": 22}));
     let preview = initial.records.with_writable(&edit, &registry).unwrap();
-    assert_eq!(preview.value(&key).unwrap()["cost"], 30);
-    assert_eq!(preview.value(&writer_key).unwrap()["cost"], 22);
+    assert_eq!(cost(&preview, &key), 30);
+    assert_eq!(cost(&preview, &writer_key), 22);
     writable.save(&edit, &registry).unwrap();
     let reopened = open_editor();
     assert_eq!(
@@ -614,15 +616,17 @@ record "test.game.entry" 1 {
             .unwrap(),
         stamp
     );
-    assert_eq!(reopened.records.value(&writer_key).unwrap()["cost"], 22);
+    assert_eq!(cost(&reopened.records, &writer_key), 22);
     assert_eq!(
-        root.read_profile("Default")
-            .unwrap()
-            .open(None)
-            .unwrap()
-            .records
-            .value(&key)
-            .unwrap()["cost"],
+        cost(
+            &root
+                .read_profile("Default")
+                .unwrap()
+                .open(None)
+                .unwrap()
+                .records,
+            &key
+        ),
         30
     );
 
@@ -635,4 +639,14 @@ record "test.game.entry" 1 {
             .unwrap(),
         stamp
     );
+}
+
+fn cost(store: &RecordStore, key: &RecordKey) -> u32 {
+    store
+        .view(key)
+        .unwrap()
+        .fields()
+        .field_by_id(1)
+        .and_then(ValueView::as_u32)
+        .unwrap()
 }

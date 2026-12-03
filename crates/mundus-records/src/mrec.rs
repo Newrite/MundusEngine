@@ -1,5 +1,6 @@
 //! Portable MREC package encoding. Publication and profile resolution belong to storage.
 
+mod admission;
 mod descriptors;
 #[cfg(test)]
 mod tests;
@@ -8,12 +9,14 @@ mod wire;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) use admission::PackedRecords;
+
 use mundus_vfs::ResourceFingerprint;
 
-use crate::storage::{OperationDocument, PackageDocument, VERSION as DOCUMENT_VERSION};
+use crate::storage::{PackageDocument, VERSION as DOCUMENT_VERSION};
 use crate::{
-    DeclaredReference, Error, IdLedger, LocalId, Operation, PackageId, RecordKey, Registry, Schema,
-    SchemaId, SchemaImport, SchemaKind,
+    Error, IdLedger, LocalId, Operation, PackageId, RecordKey, Registry, Schema, SchemaId,
+    SchemaImport, SchemaKind,
 };
 
 use descriptors::Descriptor;
@@ -45,6 +48,7 @@ pub struct Metadata<'a> {
     package_slots: Vec<PackageId>,
     strings: Strings,
     rows: Vec<Row>,
+    index: &'a [u8],
     bodies: &'a [u8],
     payload_fingerprint: ResourceFingerprint,
 }
@@ -172,6 +176,7 @@ pub fn inspect(bytes: &[u8]) -> Result<Metadata<'_>, Error> {
         schema_slots: table.slots,
         strings,
         rows,
+        index,
         bodies,
         payload_fingerprint: ResourceFingerprint {
             len: (bytes.len() - wire::HEADER_BYTES) as u64,
@@ -181,93 +186,8 @@ pub fn inspect(bytes: &[u8]) -> Result<Metadata<'_>, Error> {
 }
 
 impl Metadata<'_> {
-    /// Validate the accepted descriptor closure and decode records without further file IO.
-    pub fn decode(&self, registry: &Registry) -> Result<PackageDocument, Error> {
-        self.decode_collect(registry, |_| {})
-    }
-
-    pub(crate) fn decode_with_references(
-        &self,
-        registry: &Registry,
-    ) -> Result<(PackageDocument, Vec<Vec<DeclaredReference>>), Error> {
-        let mut references = Vec::with_capacity(self.rows.len());
-        let package = self.decode_collect(registry, |edges| references.push(edges))?;
-        Ok((package, references))
-    }
-
     pub(crate) fn payload_fingerprint(&self) -> ResourceFingerprint {
         self.payload_fingerprint
-    }
-
-    fn decode_collect(
-        &self,
-        registry: &Registry,
-        mut collect_references: impl FnMut(Vec<DeclaredReference>),
-    ) -> Result<PackageDocument, Error> {
-        validate_descriptors(
-            &self.id,
-            &self.requires,
-            &self.schemas,
-            &self.imports,
-            registry,
-        )?;
-        let available: Vec<_> = self
-            .schema_slots
-            .iter()
-            .map(|(id, version)| require_schema(registry, id, *version))
-            .collect::<Result<_, _>>()?;
-        let values = values::Decoder {
-            packages: &self.package_slots,
-            strings: &self.strings,
-        };
-        let mut records = Vec::with_capacity(self.rows.len());
-        for row in &self.rows {
-            check_declaration(&self.id, &self.requires, &self.ledger, &row.key, row.op)?;
-            let schema = available[row.schema as usize];
-            check_record_schema(schema, &row.key)?;
-            let value = match row.op {
-                Operation::Put => {
-                    let body = checked_slice(self.bodies, row.offset, row.len)?;
-                    let value = values
-                        .record(body, schema, &available)
-                        .map_err(|error| err(format!("{} {}: {error}", self.id, row.key)))?;
-                    let references = registry
-                        .references(schema.id.as_str(), schema.version, &value)
-                        .map_err(|error| err(format!("{} {}: {error}", self.id, row.key)))?;
-                    for reference in &references {
-                        check_origin(&self.id, &self.requires, &reference.target)?;
-                    }
-                    collect_references(references);
-                    Some(value)
-                }
-                Operation::Remove => {
-                    collect_references(Vec::new());
-                    None
-                }
-            };
-            records.push(OperationDocument {
-                key: row.key.clone(),
-                schema: schema.id.clone(),
-                version: schema.version,
-                editor_id: if row.editor_id == MISSING {
-                    None
-                } else {
-                    Some(self.strings.get(row.editor_id)?.to_string())
-                },
-                op: row.op,
-                value,
-            });
-        }
-        Ok(PackageDocument {
-            version: DOCUMENT_VERSION,
-            id: self.id.clone(),
-            release: self.release,
-            requires: self.requires.clone(),
-            before: self.before.clone(),
-            after: self.after.clone(),
-            ledger: self.ledger.clone(),
-            records,
-        })
     }
 
     pub fn record_count(&self) -> usize {

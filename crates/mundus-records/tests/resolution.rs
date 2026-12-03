@@ -211,6 +211,11 @@ fn body_must_match_declared_edges_and_handle_belongs_to_snapshot() {
 
     let equivalent = Snapshot::resolve(&input, &registry).unwrap();
     assert!(equivalent.get(&handle).is_none());
+    assert!(
+        equivalent
+            .validate_body(winner, &json!({"amount": 4}), &registry)
+            .is_err()
+    );
     assert!(snapshot.get(&handle).is_some());
 }
 

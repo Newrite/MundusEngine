@@ -302,7 +302,8 @@ mod tests {
             .base_slot(&"mundus.base:0x10".parse().unwrap())
             .unwrap();
         assert_eq!(observed_weapon(&panel), (&key, 10, 800, native));
-        let original = accepted.value(&key).unwrap();
+        let original = accepted.view(&key).unwrap().fields();
+        let damage = original.field_handle("damage").unwrap();
         app.insert_resource(panel);
 
         wait_for_editor_stream(&mut app, &|stream| {
@@ -316,6 +317,7 @@ mod tests {
         let mut panel = app.world_mut().resource_mut::<Panel>();
         panel.request(&accepted).unwrap();
         assert_eq!(observed_weapon(&panel), (&key, 10, 800, native));
-        assert!(std::ptr::eq(original, accepted.value(&key).unwrap()));
+        let reopened = accepted.view(&key).unwrap().fields();
+        assert_eq!(reopened.field(&damage).unwrap().unwrap().as_u16(), Some(10));
     }
 }

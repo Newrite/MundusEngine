@@ -317,15 +317,25 @@ record "test.session.definition" 1 {
         drop(prepared);
 
         let previous = app.world().resource::<SessionRecords>().current();
-        assert_eq!(previous.value(&key).unwrap()["amount"], 10);
+        let old_fields = previous.view(&key).unwrap().fields();
+        let amount = old_fields.field_handle("amount").unwrap();
+        assert_eq!(
+            old_fields.field(&amount).unwrap().unwrap().as_u32(),
+            Some(10)
+        );
         let (updated, same_key) = data_only_store(20, false);
         assert_eq!(key, same_key);
         app.world_mut()
             .resource_mut::<SessionRecords>()
             .publish(Arc::new(updated));
         let current = app.world().resource::<SessionRecords>().current();
-        assert_eq!(current.value(&key).unwrap()["amount"], 20);
-        assert_eq!(previous.value(&key).unwrap()["amount"], 10);
+        let new_fields = current.view(&key).unwrap().fields();
+        assert_eq!(new_fields.get("amount").unwrap().as_u32(), Some(20));
+        assert!(new_fields.field(&amount).is_err());
+        assert_eq!(
+            old_fields.field(&amount).unwrap().unwrap().as_u32(),
+            Some(10)
+        );
     }
     #[test]
     fn packed_world_opens_records_workspace_independently_of_world_authoring() {

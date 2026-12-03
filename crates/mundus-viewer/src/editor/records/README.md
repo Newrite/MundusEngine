@@ -1,5 +1,7 @@
 # Records in the Editor
 
+Opening a record borrows its compact field and component views. The selected fields acquire owned editable values for the draft, including unknown game and mod components. Link navigation uses the accepted snapshot's numeric targets and their persistent keys.
+
 The **Records** panel opens a definition by its stable key or from the mounted
 catalogue. After Alt-click selects a placed object, **Inspect selected placement
 material** follows its base's LOD0 binding. The panel shows the origin in the

@@ -2,6 +2,7 @@ use bevy_egui::egui;
 use mundus_records::{
     COMPONENTS_FIELD, DeclaredReference, Field, FieldKind, Lookup, Operation, RecordKey, Registry,
     Schema, SchemaId, SchemaKind,
+    resident::StructView,
     storage::{OperationDocument, RecordStore, parse_field_value},
 };
 use serde_json::{Map, Value};
@@ -27,7 +28,6 @@ pub(super) struct RecordDetail {
 impl RecordDetail {
     pub(super) fn open(store: &RecordStore, key: &RecordKey) -> Result<Self, String> {
         let snapshot = store.snapshot();
-        let registry = store.registry();
         let mut detail = Self {
             contributors: Vec::new(),
             op: None,
@@ -60,26 +60,27 @@ impl RecordDetail {
         detail.version = winner.version;
         detail.editor_id = winner.editor_id.clone();
         if winner.op == Operation::Put {
-            let (_, schema) = registry
-                .require(winner.schema.as_ref(), winner.version)
+            let record = store
+                .view_winner(winner)
                 .map_err(|error| error.to_string())?;
-            let body = store.body(winner).map_err(|error| error.to_string())?;
-            detail.fields = Some(drafts(schema, body));
-            if let Some(components) = body.get(COMPONENTS_FIELD).and_then(Value::as_object) {
-                for (id, value) in components {
-                    let schema = registry
-                        .get(id)
-                        .ok_or_else(|| format!("Unknown component {id}"))?;
-                    detail.components.push(ComponentDraft {
-                        id: schema.id.clone(),
-                        version: schema.version,
-                        fields: drafts(schema, value),
-                    });
-                }
+            detail.fields = Some(drafts(record.fields()));
+            for (schema, component) in record.components() {
+                detail.components.push(ComponentDraft {
+                    id: schema.id.clone(),
+                    version: schema.version,
+                    fields: drafts(component),
+                });
             }
-            detail.references = registry
-                .references(winner.schema.as_ref(), winner.version, body)
-                .map_err(|error| error.to_string())?;
+            for link in &winner.references {
+                detail.references.push(DeclaredReference {
+                    field: link.field,
+                    target: snapshot
+                        .key(link.target)
+                        .expect("accepted reference origin"),
+                    target_schema: link.target_schema.clone(),
+                    path: link.path.clone(),
+                });
+            }
         }
         Ok(detail)
     }
@@ -141,11 +142,16 @@ impl ComponentDraft {
     }
 }
 
-fn drafts(schema: &Schema, value: &Value) -> Vec<FieldDraft> {
-    schema
-        .fields
+fn drafts(fields: StructView<'_>) -> Vec<FieldDraft> {
+    fields
+        .descriptors()
         .iter()
-        .map(|field| FieldDraft::new(field.clone(), value.get(field.name.as_ref())))
+        .map(|field| {
+            let value = fields
+                .field_by_id(field.id)
+                .map(|value| value.to_document());
+            FieldDraft::new(field.clone(), value)
+        })
         .collect()
 }
 
@@ -167,8 +173,8 @@ pub(super) struct FieldDraft {
 }
 
 impl FieldDraft {
-    fn new(field: Field, current: Option<&Value>) -> Self {
-        let text = match current.or(field.default.as_ref()) {
+    fn new(field: Field, current: Option<Value>) -> Self {
+        let text = match current.as_ref().or(field.default.as_ref()) {
             Some(Value::String(value)) if field_is_text(&field.kind) => value.clone(),
             Some(value) => value.to_string(),
             None => String::new(),
@@ -176,7 +182,7 @@ impl FieldDraft {
         let included = current.is_some() || !field.optional;
         Self {
             field,
-            before: current.cloned(),
+            before: current,
             text,
             included,
         }
@@ -336,7 +342,7 @@ mod tests {
             default: None,
         };
         let value = Value::from(10);
-        let mut draft = FieldDraft::new(field, Some(&value));
+        let mut draft = FieldDraft::new(field, Some(value.clone()));
         draft.text = "invalid".into();
         assert!(draft.value().unwrap_err().starts_with("damage"));
         assert!(draft.changed());

@@ -3,11 +3,16 @@
 pub mod authoring;
 mod identity;
 pub mod mrec;
+pub mod resident;
 mod resolution;
 mod schema;
 pub mod storage;
 
 pub use identity::{IdLedger, LocalId, PackageId, PackedKey, RecordKey, SchemaId, SymbolId};
+pub use resident::{
+    FieldAccessError, FieldHandle, ListView, RecordView, ReferenceView, ResidentStats, StructView,
+    ValueView,
+};
 pub use resolution::{
     Candidate, Declaration, Lookup, Operation, Package, PackedReference, RecordHandle, Snapshot,
     Winner,

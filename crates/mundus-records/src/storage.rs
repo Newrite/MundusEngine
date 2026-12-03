@@ -1,5 +1,6 @@
 //! Package documents, authored mount discovery, and readers for cooked record bodies.
 
+mod fingerprint;
 mod format;
 #[cfg(test)]
 mod tests;
@@ -22,10 +23,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::IdLedger;
 use crate::{
-    Declaration, DeclaredReference, Lookup, Operation, Package, PackageId, PackedKey, RecordKey,
+    IdLedger, Lookup, Operation, Package, PackageId, PackedKey, RecordHandle, RecordKey,
     RecordType, Registry, SchemaId, Snapshot, Winner, mrec,
+    resident::{Arena, ArenaBuilder, RecordView, ReferenceView, ResidentStats, Root},
 };
 
 pub const PACKAGE_KEY: &str = "records/package.json";
@@ -178,149 +179,6 @@ impl PackageDocument {
         self.records.remove(index);
         Ok(())
     }
-
-    fn layer(
-        self,
-        registry: &Registry,
-        stamp: ResourceFingerprint,
-        source: Arc<str>,
-        checked_references: Option<Vec<Vec<DeclaredReference>>>,
-    ) -> Result<Layer, StorageError> {
-        if self.version != VERSION {
-            return Err(invalid(format!(
-                "{} uses records document version {}, expected {VERSION}",
-                self.id, self.version
-            )));
-        }
-        let mut rows = Vec::with_capacity(self.records.len());
-        let mut reference_paths = BTreeSet::new();
-        let mut declarations = Vec::with_capacity(self.records.len());
-        let mut operations = self.records;
-        let mut checked_references = checked_references.map(Vec::into_iter);
-        if checked_references.is_none() {
-            operations.sort_by(|a, b| a.key.cmp(&b.key));
-        }
-        for mut operation in operations {
-            let at = || format!("{} {source} for {}", self.id, operation.key);
-            let (schema, _) = registry
-                .require(operation.schema.as_str(), operation.version)
-                .map_err(|error| invalid(format!("{}: {error}", at())))?;
-            let mut references = match (operation.op, &mut operation.value) {
-                (Operation::Put, Some(value)) => {
-                    value.sort_all_objects();
-                    if let Some(references) = checked_references.as_mut() {
-                        references
-                            .next()
-                            .expect("decoded references accompany every operation")
-                    } else {
-                        registry
-                            .normalize_body(operation.schema.as_str(), operation.version, value)
-                            .map_err(|error| invalid(format!("{}: {error}", at())))?
-                    }
-                }
-                (Operation::Remove, None) => checked_references
-                    .as_mut()
-                    .and_then(Iterator::next)
-                    .unwrap_or_default(),
-                _ => return Err(invalid(format!("{}: invalid operation payload", at()))),
-            };
-            for reference in &mut references {
-                crate::identity::intern_name(&mut reference.path, &mut reference_paths);
-                reference.target =
-                    intern_origin(reference.target.clone(), &self.id, &self.requires)?;
-            }
-            declarations.push(Declaration {
-                key: intern_origin(operation.key, &self.id, &self.requires)?,
-                schema: schema.clone(),
-                version: operation.version,
-                editor_id: operation.editor_id,
-                op: operation.op,
-                source: Arc::clone(&source),
-                references,
-            });
-            rows.push(operation.value.map(ResidentBody::from_value).map(Arc::new));
-        }
-        let package = Package {
-            id: self.id,
-            release: self.release,
-            requires: self.requires,
-            before: self.before,
-            after: self.after,
-            ledger: self.ledger,
-            records: declarations,
-        };
-        validate_isolated(&package)?;
-        Ok(Layer {
-            package,
-            bodies: rows,
-            stamp,
-        })
-    }
-}
-
-fn intern_origin(
-    key: RecordKey,
-    owner: &PackageId,
-    requirements: &BTreeMap<PackageId, u32>,
-) -> Result<RecordKey, StorageError> {
-    let origin = if key.origin() == owner {
-        owner
-    } else {
-        requirements
-            .get_key_value(key.origin())
-            .map(|(id, _)| id)
-            .ok_or_else(|| {
-                invalid(format!(
-                    "package {owner} target {key} requires a direct dependency on {}",
-                    key.origin()
-                ))
-            })?
-    };
-    Ok(RecordKey::new(origin.clone(), key.local()))
-}
-
-fn validate_isolated(package: &Package) -> Result<(), StorageError> {
-    if package.release == 0 {
-        return Err(invalid(format!("{} release must be positive", package.id)));
-    }
-    package.ledger.validate()?;
-    if package.requires.contains_key(&package.id)
-        || package.requires.values().any(|release| *release == 0)
-    {
-        return Err(invalid(format!(
-            "{} declares an invalid package requirement",
-            package.id
-        )));
-    }
-    for pair in package.records.windows(2) {
-        if pair[0].key >= pair[1].key {
-            return Err(invalid(format!(
-                "{} has duplicate or unordered key {}",
-                package.id, pair[1].key
-            )));
-        }
-    }
-    for row in &package.records {
-        for origin in std::iter::once(row.key.origin()).chain(
-            row.references
-                .iter()
-                .map(|reference| reference.target.origin()),
-        ) {
-            if origin != &package.id && !package.requires.contains_key(origin) {
-                return Err(invalid(format!(
-                    "{} {} for {} requires a direct dependency on {origin}",
-                    package.id, row.source, row.key
-                )));
-            }
-        }
-        if row.key.origin() == &package.id && row.op == Operation::Put {
-            package
-                .ledger
-                .validate_live(row.key.local())
-                .map_err(|error| invalid(format!("{} {}: {error}", package.id, row.source)))?;
-        }
-    }
-    Ok(())
 }
 
 /// Detect a records namespace without reading a catalog or any record bodies.
@@ -373,85 +231,53 @@ impl Profile {
 
 struct Layer {
     package: Package,
-    bodies: Vec<Option<Arc<ResidentBody>>>,
+    records: mrec::PackedRecords,
     stamp: ResourceFingerprint,
 }
 
-struct ResidentBody {
-    value: Value,
-    fingerprint: ResourceFingerprint,
+impl Layer {
+    fn from_packed(
+        metadata: mrec::Metadata<'_>,
+        bytes: Arc<Vec<u8>>,
+        source: Arc<str>,
+        registry: &Registry,
+    ) -> Result<Self, StorageError> {
+        let stamp = metadata.payload_fingerprint();
+        let package = metadata
+            .package(registry, Arc::clone(&source))
+            .map_err(|error| invalid(format!("{source}: {error}")))?;
+        Ok(Self {
+            package,
+            records: metadata.into_source(bytes),
+            stamp,
+        })
+    }
+
+    fn from_document(
+        document: &PackageDocument,
+        source: Arc<str>,
+        registry: &Registry,
+        stamp: ResourceFingerprint,
+    ) -> Result<Self, StorageError> {
+        // Authoring documents are transient. Use the same binary compiler as
+        // Save and Cook, then use the installed path for validation and views.
+        let bytes = Arc::new(
+            format::encode_document(document, registry)
+                .map_err(|error| invalid(format!("{source}: {error}")))?,
+        );
+        let metadata = mrec::inspect(&bytes)?;
+        let mut layer = Self::from_packed(metadata, Arc::clone(&bytes), source, registry)?;
+        layer.stamp = stamp;
+        Ok(layer)
+    }
 }
 
-impl ResidentBody {
-    fn from_value(value: Value) -> Self {
-        let mut hash = blake3::Hasher::new_derive_key("mundus.records/resident-value/v1");
-        let len = fingerprint_value(&mut hash, &value);
-        Self {
-            value,
-            fingerprint: ResourceFingerprint {
-                len,
-                digest: *hash.finalize().as_bytes(),
-            },
-        }
-    }
-}
-
-fn fingerprint_value(hash: &mut blake3::Hasher, value: &Value) -> u64 {
-    fn text(hash: &mut blake3::Hasher, string: &str) -> u64 {
-        let len = string.len() as u64;
-        hash.update(&len.to_le_bytes());
-        hash.update(string.as_bytes());
-        8 + len
-    }
-    match value {
-        Value::Null => {
-            hash.update(&[0]);
-            1
-        }
-        Value::Bool(value) => {
-            hash.update(&[1, u8::from(*value)]);
-            2
-        }
-        Value::Number(number) => {
-            let (tag, bits) = if let Some(value) = number.as_u64() {
-                (2, value.to_le_bytes())
-            } else if let Some(value) = number.as_i64() {
-                (3, value.to_le_bytes())
-            } else {
-                (
-                    4,
-                    number
-                        .as_f64()
-                        .expect("validated finite number")
-                        .to_bits()
-                        .to_le_bytes(),
-                )
-            };
-            hash.update(&[tag]);
-            hash.update(&bits);
-            9
-        }
-        Value::String(value) => {
-            hash.update(&[5]);
-            1 + text(hash, value)
-        }
-        Value::Array(values) => {
-            hash.update(&[6]);
-            hash.update(&(values.len() as u64).to_le_bytes());
-            9 + values
-                .iter()
-                .map(|value| fingerprint_value(hash, value))
-                .sum::<u64>()
-        }
-        Value::Object(fields) => {
-            hash.update(&[7]);
-            hash.update(&(fields.len() as u64).to_le_bytes());
-            9 + fields
-                .iter()
-                .map(|(key, value)| text(hash, key) + fingerprint_value(hash, value))
-                .sum::<u64>()
-        }
-    }
+/// Binary search touches only packed keys. Arena roots and cached content
+/// digests use the position of the matching key.
+struct ResidentIndex {
+    keys: Box<[PackedKey]>,
+    roots: Box<[Root]>,
+    fingerprints: Box<[ResourceFingerprint]>,
 }
 
 #[derive(Default)]
@@ -464,7 +290,7 @@ struct Inputs {
 }
 
 enum Source {
-    Packed(String, Vec<u8>),
+    Packed(String, Arc<Vec<u8>>),
     Authored(String, Vec<u8>),
     Legacy(usize, Vec<u8>),
 }
@@ -507,15 +333,13 @@ impl Inputs {
                 }
                 metadata_bytes += bytes.len() as u64;
                 let files = format::read_bundle(&vfs, &bytes)?;
-                inputs.extend(
-                    files
-                        .into_iter()
-                        .map(|(key, bytes)| Source::Packed(format!("mount {mount}/{key}"), bytes)),
-                );
+                inputs.extend(files.into_iter().map(|(key, bytes)| {
+                    Source::Packed(format!("mount {mount}/{key}"), Arc::new(bytes))
+                }));
             } else if let Some(bytes) = writable {
                 inputs.push(Source::Packed(
                     format!("mount {mount}/{VFS_WRITABLE_KEY}"),
-                    bytes,
+                    Arc::new(bytes),
                 ));
             } else if mode == OpenMode::LegacyImport {
                 if let Some(bytes) = optional_resource(&vfs, PACKAGE_KEY)? {
@@ -591,33 +415,32 @@ impl Inputs {
         let core: PackageId = "mundus.core".parse()?;
         let has_core = packed.iter().flatten().any(|metadata| metadata.id == core);
         for (input, packed) in sources.iter().zip(packed) {
-            let (document, source, stamp, len, references) = match (input, packed) {
-                (Source::Packed(name, bytes), Some(metadata)) => {
-                    let (document, references) = metadata
-                        .decode_with_references(&registry)
-                        .map_err(|error| invalid(format!("{name}: {error}")))?;
-                    (
-                        document,
-                        Arc::<str>::from(name.as_str()),
-                        metadata.payload_fingerprint(),
-                        bytes.len(),
-                        Some(references),
-                    )
-                }
+            let (layer, len) = match (input, packed) {
+                (Source::Packed(name, bytes), Some(metadata)) => (
+                    Layer::from_packed(
+                        metadata,
+                        Arc::clone(bytes),
+                        Arc::from(name.as_str()),
+                        &registry,
+                    )?,
+                    bytes.len(),
+                ),
                 (Source::Authored(name, bytes), None) => {
                     let document = decode_authoring(name, bytes)?;
-                    // This adapter brings the schema-only Core package into the old
-                    // World V8 cooker. The installed layout lists Core explicitly.
+                    // Supply the native descriptor package to detached World V8
+                    // authoring. Installed profiles list Core explicitly.
                     synthetic_core |= !has_core
                         && document.id.as_str() == "mundus.base"
                         && document.requires.contains_key(&core)
                         && registry.descriptors().any(|schema| schema.owner == core);
                     (
-                        document,
-                        Arc::<str>::from(name.as_str()),
-                        ResourceFingerprint::from_bytes(bytes),
+                        Layer::from_document(
+                            &document,
+                            Arc::from(name.as_str()),
+                            &registry,
+                            ResourceFingerprint::from_bytes(bytes),
+                        )?,
                         bytes.len(),
-                        None,
                     )
                 }
                 (Source::Legacy(mount, bytes), None) => {
@@ -627,19 +450,19 @@ impl Inputs {
                         && document.requires.contains_key(&core)
                         && registry.descriptors().any(|schema| schema.owner == core);
                     (
-                        document,
-                        format!("mount {mount}/{PACKAGE_KEY}").into(),
-                        ResourceFingerprint::from_bytes(bytes),
+                        Layer::from_document(
+                            &document,
+                            format!("mount {mount}/{PACKAGE_KEY}").into(),
+                            &registry,
+                            ResourceFingerprint::from_bytes(bytes),
+                        )?,
                         bytes.len(),
-                        None,
                     )
                 }
                 _ => unreachable!("input metadata was constructed from the input variant"),
             };
             result.catalog_bytes += len as u64;
-            result.layers.push(Arc::new(
-                document.layer(&registry, stamp, source, references)?,
-            ));
+            result.layers.push(Arc::new(layer));
         }
         if synthetic_core {
             let doc = PackageDocument::empty(core);
@@ -758,6 +581,7 @@ pub struct LayoutStats {
     pub schemas: usize,
     pub component_values: usize,
     pub record_references: usize,
+    pub resident: ResidentStats,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -771,7 +595,8 @@ pub struct OpenTimings {
 pub struct RecordStore {
     source_layers: Option<Arc<[Arc<Layer>]>>,
     snapshot: Snapshot,
-    bodies: Arc<[(PackedKey, Arc<ResidentBody>)]>,
+    arena: Arc<Arena>,
+    index: Arc<ResidentIndex>,
     registry: Arc<Registry>,
     profile: Arc<Profile>,
     stamp: [u8; 32],
@@ -803,7 +628,7 @@ impl RecordStore {
         let mut inputs = Inputs::decode_checked(
             sources
                 .into_iter()
-                .map(|(name, bytes)| Source::Packed(name, bytes))
+                .map(|(name, bytes)| Source::Packed(name, Arc::new(bytes)))
                 .collect(),
             &Registry::default(),
             check,
@@ -864,36 +689,54 @@ impl RecordStore {
         )?;
         let resolve_and_validate = resolve_start.elapsed();
         let residency_start = Instant::now();
-        let by_provider: BTreeMap<_, _> = inputs
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(i, layer)| (layer.package.id.clone(), i))
-            .collect();
-        let mut bodies = Vec::with_capacity(snapshot.entries().len());
-        for winner in snapshot
-            .entries()
-            .filter(|winner| winner.op == Operation::Put)
+        let mut builder = ArenaBuilder::default();
+        let winners = snapshot.entries();
+        let mut keys = Vec::with_capacity(winners.len());
+        let mut roots = Vec::with_capacity(winners.len());
         {
-            let provider = snapshot.package(winner.provider).expect("indexed provider");
-            let layer = &inputs.layers[by_provider[provider]];
-            let key = snapshot.key(winner.key).expect("indexed origin");
-            let row = layer
-                .package
-                .records
-                .binary_search_by(|row| row.key.cmp(&key))
-                .expect("winner metadata came from this layer");
-            let body = layer.bodies[row]
-                .as_ref()
-                .expect("validated Put has a body");
-            bodies.push((winner.key, Arc::clone(body)));
+            let providers = inputs
+                .layers
+                .iter()
+                .map(|layer| {
+                    let reader = layer.records.reader(&snapshot)?;
+                    Ok((&layer.package.id, (&layer.package, reader)))
+                })
+                .collect::<Result<BTreeMap<_, _>, StorageError>>()?;
+            for winner in winners.filter(|winner| winner.op == Operation::Put) {
+                let provider = snapshot.package(winner.provider).expect("indexed provider");
+                let (package, reader) = &providers[provider];
+                let key = snapshot.key(winner.key).expect("indexed origin");
+                let row = package
+                    .records
+                    .binary_search_by(|row| row.key.cmp(&key))
+                    .expect("winner metadata came from this layer");
+                let root = reader.record(row, &mut builder).map_err(|error| {
+                    invalid(format!("{provider} {} for {key}: {error}", winner.source))
+                })?;
+                keys.push(winner.key);
+                roots.push(root);
+            }
         }
+        let arena = Arc::new(builder.finish());
+        let mut fingerprint = fingerprint::Scratch::default();
+        let fingerprints = keys
+            .iter()
+            .zip(&roots)
+            .map(|(&key, root)| fingerprint.hash(RecordView::new(&arena, &snapshot, key, root)))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let index = Arc::new(ResidentIndex {
+            keys: keys.into_boxed_slice(),
+            roots: roots.into_boxed_slice(),
+            fingerprints,
+        });
         let stamp = profile_stamp(&inputs.registry, &inputs.profile, &inputs.layers, None)?;
         let source_layers = (mode != OpenMode::Runtime).then(|| inputs.layers.into());
         Ok(Self {
             source_layers,
             snapshot,
-            bodies: bodies.into(),
+            arena,
+            index,
             registry: Arc::new(inputs.registry),
             profile: Arc::new(inputs.profile),
             stamp,
@@ -947,6 +790,7 @@ impl RecordStore {
     }
 
     pub fn layout_stats(&self) -> LayoutStats {
+        let resident = self.arena.stats();
         LayoutStats {
             package_names: self.snapshot.load_order().len(),
             package_name_bytes: self
@@ -956,28 +800,16 @@ impl RecordStore {
                 .filter_map(|&symbol| self.snapshot.package(symbol))
                 .map(|id| id.as_str().len())
                 .sum(),
-            records: self.bodies.len(),
-            body_bytes: self
-                .bodies
-                .iter()
-                .map(|(_, body)| body.fingerprint.len)
-                .sum(),
+            records: self.index.keys.len(),
+            body_bytes: self.index.fingerprints.iter().map(|body| body.len).sum(),
             schemas: self.registry.descriptors().count(),
-            component_values: self
-                .bodies
-                .iter()
-                .map(|(_, body)| {
-                    body.value
-                        .get(crate::COMPONENTS_FIELD)
-                        .and_then(Value::as_object)
-                        .map_or(0, serde_json::Map::len)
-                })
-                .sum(),
+            component_values: resident.component_values,
             record_references: self
                 .snapshot
                 .entries()
                 .map(|winner| winner.references.len())
                 .sum(),
+            resident,
         }
     }
 
@@ -1023,105 +855,79 @@ impl RecordStore {
         Self::resolve(inputs, Some(slot), OpenMode::Editor)
     }
 
-    /// Read one accepted definition. Use the snapshot outcome to distinguish
-    /// tombstones from absence.
-    pub fn read(
-        &self,
-        key: &RecordKey,
-        registry: &Registry,
-    ) -> Result<Option<Value>, StorageError> {
-        Ok(self.read_measured(key, registry)?.map(|(body, _)| body))
+    /// Borrow an effective definition by its persistent key without I/O or parsing.
+    pub fn view(&self, key: &RecordKey) -> Option<RecordView<'_>> {
+        self.view_packed(self.snapshot.packed_key(key)?)
     }
 
-    pub fn read_measured(
+    /// Check the type, version and owner of a native or game binding.
+    pub fn view_typed<T: RecordType>(
         &self,
         key: &RecordKey,
-        registry: &Registry,
-    ) -> Result<Option<(Value, ReadMetrics)>, StorageError> {
-        match self.snapshot.outcome(key) {
-            Lookup::Found(winner) => self.read_winner_measured(winner, registry).map(Some),
-            Lookup::Removed(_) | Lookup::Missing => Ok(None),
-        }
-    }
-
-    pub fn read_typed<T: RecordType + DeserializeOwned>(
-        &self,
-        key: &RecordKey,
-        _registry: &Registry,
-    ) -> Result<Option<T>, StorageError> {
-        let Lookup::Found(winner) = self.snapshot.outcome(key) else {
+    ) -> Result<Option<RecordView<'_>>, StorageError> {
+        let Some(view) = self.view(key) else {
             return Ok(None);
         };
-        if winner.schema.as_str() != T::SCHEMA || winner.version != T::VERSION {
-            return Err(invalid(format!(
-                "{key} has schema {} v{}, expected {} v{}",
-                winner.schema,
-                winner.version,
-                T::SCHEMA,
-                T::VERSION
-            )));
-        }
-        self.registry.require_binding::<T>()?;
-        T::deserialize(self.body(winner)?)
-            .map(Some)
-            .map_err(|e| StorageError::json(key.to_string(), e))
+        view.require_binding::<T>()?;
+        Ok(Some(view))
     }
 
-    pub fn read_winner(
+    /// Reject a winner obtained from any other accepted snapshot.
+    pub fn view_winner(&self, winner: &Winner) -> Result<RecordView<'_>, StorageError> {
+        let index = self.locate(winner)?;
+        Ok(self.view_entry(index, winner.key))
+    }
+
+    /// Obtain the checked view and its content receipt with the same lookup.
+    pub fn view_winner_with_fingerprint(
         &self,
         winner: &Winner,
-        _registry: &Registry,
-    ) -> Result<Value, StorageError> {
-        self.body(winner).cloned()
-    }
-
-    /// Immutable view valid while the accepted store is alive.
-    pub fn body(&self, winner: &Winner) -> Result<&Value, StorageError> {
-        Ok(&self.locate(winner)?.value)
-    }
-
-    /// Borrow an effective definition by its persistent key without I/O or parsing.
-    pub fn value(&self, key: &RecordKey) -> Option<&Value> {
-        let packed = self.snapshot.packed_key(key)?;
-        self.resident_body(packed).map(|body| &body.value)
-    }
-
-    fn read_winner_measured(
-        &self,
-        winner: &Winner,
-        _registry: &Registry,
-    ) -> Result<(Value, ReadMetrics), StorageError> {
-        let body = self.locate(winner)?;
+    ) -> Result<(RecordView<'_>, ResourceFingerprint), StorageError> {
+        let index = self.locate(winner)?;
         Ok((
-            body.value.clone(),
-            ReadMetrics {
-                body_bytes: body.fingerprint.len,
-                payload_bytes_read: 0,
-            },
+            self.view_entry(index, winner.key),
+            self.index.fingerprints[index],
         ))
+    }
+
+    /// Borrow the definition behind a handle in the generation that created it.
+    pub fn view_handle<T: RecordType>(&self, handle: &RecordHandle<T>) -> Option<RecordView<'_>> {
+        let winner = self.snapshot.get(handle)?;
+        self.view_packed(winner.key)
+    }
+
+    /// Follow a checked numeric reference within its accepted snapshot.
+    pub fn view_reference(&self, reference: ReferenceView<'_>) -> Option<RecordView<'_>> {
+        if !reference.belongs_to(&self.snapshot) {
+            return None;
+        }
+        self.view_packed(reference.packed_key())
     }
 
     /// Identity of the canonical typed body, independent of the packed address
     /// tables and the current author/provider. Computed on admission of the snapshot.
     pub fn body_fingerprint(&self, winner: &Winner) -> Result<ResourceFingerprint, StorageError> {
-        Ok(self.locate(winner)?.fingerprint)
+        Ok(self.index.fingerprints[self.locate(winner)?])
     }
 
-    fn locate(&self, winner: &Winner) -> Result<&ResidentBody, StorageError> {
+    fn locate(&self, winner: &Winner) -> Result<usize, StorageError> {
         if !matches!(self.snapshot.outcome_packed(winner.key), Lookup::Found(active) if std::ptr::eq(active, winner))
         {
             return Err(invalid("winner belongs to a different snapshot"));
         }
-        self.resident_body(winner.key)
-            .ok_or_else(|| invalid("winner has no resident body"))
+        self.index
+            .keys
+            .binary_search(&winner.key)
+            .map_err(|_| invalid("winner has no resident body"))
     }
 
-    fn resident_body(&self, key: PackedKey) -> Option<&ResidentBody> {
-        let index = self
-            .bodies
-            .binary_search_by_key(&key, |(packed, _)| *packed)
-            .ok()?;
-        Some(&self.bodies[index].1)
+    fn view_packed(&self, key: PackedKey) -> Option<RecordView<'_>> {
+        let index = self.index.keys.binary_search(&key).ok()?;
+        Some(self.view_entry(index, key))
+    }
+
+    fn view_entry(&self, index: usize, key: PackedKey) -> RecordView<'_> {
+        RecordView::new(&self.arena, &self.snapshot, key, &self.index.roots[index])
     }
 
     pub fn stage(&self, _registry: &Registry, stage: &Path) -> Result<(), StorageError> {
@@ -1129,7 +935,7 @@ impl RecordStore {
             .source_layers
             .as_ref()
             .ok_or_else(|| invalid("open the source for cooking before staging"))?;
-        format::stage(layers, &self.profile, &self.registry, stage)
+        format::stage(layers, &self.profile, stage)
     }
 }
 
@@ -1160,12 +966,14 @@ fn profile_stamp(
 }
 
 fn writable_layer(doc: &PackageDocument, registry: &Registry) -> Result<Arc<Layer>, StorageError> {
-    let bytes = serde_json::to_vec(doc).map_err(|e| StorageError::json(PACKAGE_KEY, e))?;
-    Ok(Arc::new(doc.clone().layer(
+    let source = Arc::from(WRITABLE_KEY);
+    let bytes = Arc::new(format::encode_document(doc, registry)?);
+    let metadata = mrec::inspect(&bytes)?;
+    Ok(Arc::new(Layer::from_packed(
+        metadata,
+        Arc::clone(&bytes),
+        source,
         registry,
-        ResourceFingerprint::from_bytes(&bytes),
-        WRITABLE_KEY.into(),
-        None,
     )?))
 }
 
@@ -1207,5 +1015,5 @@ fn stage_overlay_inputs(inputs: Inputs, stage: &Path) -> Result<(), StorageError
             return Err(invalid(format!("duplicate PackageId {}", layer.package.id)));
         }
     }
-    format::stage(&inputs.layers, &inputs.profile, &inputs.registry, stage)
+    format::stage(&inputs.layers, &inputs.profile, stage)
 }

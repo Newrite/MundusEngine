@@ -7,87 +7,26 @@ use std::{
 };
 
 use mundus_records::{
-    Lookup, RecordKey, RecordRef, RecordType, Registry, parse_schemas, storage::RecordStore,
+    Operation, RecordKey, ReferenceView, Registry, parse_schemas, storage::RecordStore,
 };
 use mundus_vfs::Vfs;
-use serde::Deserialize;
 
 use crate::{
-    BaseAlpha, BaseGeometry, BaseObject, LodMaterial, TextureFormat, WorldIndex,
+    BaseGeometry, BaseObject, LodMaterial, TextureFormat, WorldIndex,
     records::validate_base_materials, valid_color, validate_id,
 };
 
 mod interning;
 mod prepared;
+mod projections;
 
 use interning::MaterialInterner;
 pub use interning::{PreparedMaterial, TextureVersion};
+pub use projections::{BaseObjectExport, Material, TextureExport};
 
 pub const MATERIAL_SCHEMA: &str = "mundus.native.material";
 pub const BASE_OBJECT_SCHEMA: &str = "mundus.native.base-object";
 pub const TEXTURE_SCHEMA: &str = "mundus.native.texture";
-
-/// The renderer-owned schema for a complete surface in the V8 material model.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Material {
-    pub color: [f32; 3],
-    #[serde(default)]
-    pub alpha: BaseAlpha,
-    pub base_color_texture: Option<RecordRef<TextureExport>>,
-    pub normal_texture: Option<RecordRef<TextureExport>>,
-    pub metallic_roughness_texture: Option<RecordRef<TextureExport>>,
-}
-
-impl RecordType for Material {
-    const SCHEMA: &'static str = MATERIAL_SCHEMA;
-    const OWNER: Option<&'static str> = Some("mundus.core");
-}
-
-/// Stable companion address of a native V8 base and its authored bindings.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BaseObjectExport {
-    pub world: String,
-    pub legacy_id: String,
-    material: Option<RecordRef<Material>>,
-    #[serde(default)]
-    tier_numbers: Vec<usize>,
-    #[serde(default)]
-    tier_materials: Vec<RecordRef<Material>>,
-}
-
-impl RecordType for BaseObjectExport {
-    const SCHEMA: &'static str = BASE_OBJECT_SCHEMA;
-    const OWNER: Option<&'static str> = Some("mundus.core");
-}
-
-impl BaseObjectExport {
-    fn bindings(&self) -> impl Iterator<Item = (usize, &RecordKey)> + '_ {
-        self.material
-            .iter()
-            .map(|material| (0, material.key()))
-            .chain(
-                self.tier_numbers
-                    .iter()
-                    .copied()
-                    .zip(self.tier_materials.iter().map(RecordRef::key)),
-            )
-    }
-}
-
-/// Stable companion address of a native V8 texture descriptor.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TextureExport {
-    pub world: String,
-    pub legacy_id: String,
-}
-
-impl RecordType for TextureExport {
-    const SCHEMA: &'static str = TEXTURE_SCHEMA;
-    const OWNER: Option<&'static str> = Some("mundus.core");
-}
 
 pub fn is_native_schema(id: &str) -> bool {
     matches!(id, MATERIAL_SCHEMA | BASE_OBJECT_SCHEMA | TEXTURE_SCHEMA)
@@ -110,20 +49,6 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
     }
     Ok(())
-}
-
-impl BaseObjectExport {
-    fn validate(&self) -> Result<(), String> {
-        validate_export_ids(&self.world, &self.legacy_id)?;
-        if self.tier_numbers.len() != self.tier_materials.len() {
-            return Err("tierNumbers and tierMaterials must have equal lengths".into());
-        }
-        let tiers: BTreeSet<_> = self.tier_numbers.iter().copied().collect();
-        if tiers.len() != self.tier_numbers.len() || tiers.contains(&0) {
-            return Err("tierNumbers must contain distinct nonzero tier numbers".into());
-        }
-        Ok(())
-    }
 }
 
 fn validate_export_ids(world: &str, legacy_id: &str) -> Result<(), String> {
@@ -164,7 +89,7 @@ impl SurfaceTable {
     pub fn build(
         world: &WorldIndex,
         store: &RecordStore,
-        registry: &Registry,
+        _registry: &Registry,
         assets: &Vfs,
         previous: Option<&Self>,
     ) -> Result<Self, String> {
@@ -194,30 +119,25 @@ impl SurfaceTable {
         let mut claimed = BTreeSet::new();
         let mut materials = BTreeMap::new();
         for winner in store.snapshot().entries() {
-            if winner.schema.as_str() != BASE_OBJECT_SCHEMA {
+            if winner.schema.as_str() != BASE_OBJECT_SCHEMA || winner.op != Operation::Put {
                 continue;
             }
             let key = store
                 .snapshot()
                 .key(winner.key)
                 .ok_or("invalid package slot for base export")?;
-            if !matches!(store.snapshot().outcome(&key), Lookup::Found(_)) {
-                continue;
-            }
-            let export: BaseObjectExport = store
-                .read_typed(&key, registry)
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| format!("{key}: base export went missing"))?;
-            export
-                .validate()
-                .map_err(|error| format!("{key}: {error}"))?;
+            let view = store
+                .view_winner(winner)
+                .map_err(|error| error.to_string())?;
+            let export =
+                BaseObjectExport::project(view).map_err(|error| format!("{key}: {error}"))?;
             if export.world != world.id {
                 return Err(format!(
                     "{key}: base export targets unknown world {}",
                     export.world
                 ));
             }
-            let slot = *base_slots.get(export.legacy_id.as_str()).ok_or_else(|| {
+            let slot = *base_slots.get(export.legacy_id).ok_or_else(|| {
                 format!(
                     "{key}: unknown base {} in {}",
                     export.legacy_id, export.world
@@ -230,12 +150,11 @@ impl SurfaceTable {
                 ));
             }
             let mut bindings = BTreeMap::new();
-            for (tier, material_key) in export.bindings() {
-                let surface = match materials.entry(material_key.clone()) {
+            for (tier, reference) in export.bindings {
+                let surface = match materials.entry(reference.packed_key()) {
                     std::collections::btree_map::Entry::Occupied(entry) => Arc::clone(entry.get()),
                     std::collections::btree_map::Entry::Vacant(entry) => {
-                        let surface =
-                            resolve_material(world, &textures, store, registry, material_key)?;
+                        let surface = resolve_material(world, &textures, store, reference)?;
                         let versions = surface_texture_versions(&surface, |name| {
                             let slot = texture_slots[name];
                             match table.texture_versions.entry(slot) {
@@ -256,7 +175,7 @@ impl SurfaceTable {
                 bindings.insert(
                     tier,
                     BoundMaterial {
-                        key: material_key.clone(),
+                        key: reference.key(),
                         recipe: surface,
                     },
                 );
@@ -480,34 +399,32 @@ fn resolve_material(
     world: &WorldIndex,
     textures: &BTreeMap<&str, TextureFormat>,
     store: &RecordStore,
-    registry: &Registry,
-    key: &RecordKey,
+    reference: ReferenceView<'_>,
 ) -> Result<LodMaterial, String> {
-    let material: Material = store
-        .read_typed(key, registry)
-        .map_err(|error| error.to_string())?
+    let key = reference.key();
+    let view = store
+        .view_reference(reference)
         .ok_or_else(|| format!("{key}: required material is missing"))?;
+    let material = Material::project(view).map_err(|error| format!("{key}: {error}"))?;
     if !valid_color(material.color) || !material.alpha.is_valid() {
         return Err(format!("{key}: invalid material color or alpha"));
     }
-    let texture = |link: Option<RecordRef<TextureExport>>, role: TextureFormat| {
+    let texture = |link: Option<ReferenceView<'_>>, role: TextureFormat| {
         let Some(link) = link else {
             return Ok::<_, String>(None);
         };
         let target = link.key();
-        let asset: TextureExport = store
-            .read_typed(target, registry)
-            .map_err(|error| error.to_string())?
+        let view = store
+            .view_reference(link)
             .ok_or_else(|| format!("{key}: required texture {target} is missing"))?;
-        validate_export_ids(&asset.world, &asset.legacy_id)
-            .map_err(|error| format!("{target}: {error}"))?;
-        if asset.world != world.id || textures.get(asset.legacy_id.as_str()) != Some(&role) {
+        let asset = TextureExport::project(view).map_err(|error| format!("{target}: {error}"))?;
+        if asset.world != world.id || textures.get(asset.legacy_id) != Some(&role) {
             return Err(format!(
                 "{key}: {target} ({} in {}) is not a {role:?} texture in {}",
                 asset.legacy_id, asset.world, world.id
             ));
         }
-        Ok(Some(asset.legacy_id))
+        Ok(Some(asset.legacy_id.to_owned()))
     };
     Ok(LodMaterial {
         color: material.color,
