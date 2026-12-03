@@ -243,7 +243,7 @@ def verify(check):
     out.mkdir()
     verify_empty_bindings_and_old_header(check, out)
     _, unindexed = run_placements(check, check.out / "packed-only", "ordinary-packed", "Base",
-                                  out / "private-unused", [(COURTYARD, "sculpture-west")],
+                                  Path("Cache/PlacementUnused"), [(COURTYARD, "sculpture-west")],
                                   statuses=["index_unavailable"])
     assert not unindexed, unindexed
     log = check.run("object-loose-lookup", [check.viewer, "--loose", SOURCE, "--lookup-placement",
@@ -304,7 +304,7 @@ def verify(check):
 
     control = (CONTROL, "witness")
     query = (*SCULPTURE_PLACEMENTS, *CONTROLS, control)
-    cache = out / "private"
+    cache = Path("Cache/PlacementProof")
     seed_rows, seed = run_placements(check, root, "control-cold", "Control", cache,
                                     [control, (COURTYARD, "sculpture-west"), (OBSERVATORY, "sculpture")],
                                     statuses=["found", "index_unavailable", "index_unavailable"])
@@ -328,7 +328,7 @@ def verify(check):
 
     per_id_queries = (*SCULPTURE_PLACEMENTS, *CONTROLS,
                       (OBSERVATORY, "far-globe-south"), (OBSERVATORY, "not-authored"))
-    stock_rows, per_id = run_placements(check, root, "per-id-control", "PerId", out / "private-per-id",
+    stock_rows, per_id = run_placements(check, root, "per-id-control", "PerId", Path("Cache/PlacementPerId"),
                                         per_id_queries, statuses=["found"] * len(query[:-1]) +
                                         ["removed", "missing"])
     assert set(per_id) == {COURTYARD, OBSERVATORY}, per_id

@@ -501,6 +501,15 @@ pub fn mesh_version(
     let mesh = world.meshes.get(slot).ok_or("unknown mesh slot")?;
     mesh.validate().map_err(|error| error.to_string())?;
     let len = mesh.byte_len().ok_or("invalid mesh layout")?;
+    let payload_len = assets
+        .resource_len(&mesh.key)
+        .map_err(|error| format!("{}: {error}", mesh.key))?;
+    if payload_len != len {
+        return Err(format!(
+            "{}: expected {len} mesh payload bytes, found {payload_len}",
+            mesh.key
+        ));
+    }
     let version = assets
         .resource_fingerprint(&mesh.key, len)
         .map_err(|error| format!("{}: {error}", mesh.key))?

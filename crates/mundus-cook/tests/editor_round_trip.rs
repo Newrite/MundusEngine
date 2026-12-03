@@ -175,10 +175,6 @@ fn authored_sun_undo_and_redo_round_trip_through_packed_and_loose_cook() {
     let mut expected = [
         scene_key,
         PlacementPages::index_key("portal-lab", "courtyard"),
-        format!(
-            "{}/environment.json",
-            PlacementPages::directory_key("portal-lab", "courtyard")
-        ),
     ];
     expected.sort_unstable();
     assert_eq!(changed, expected);
@@ -950,11 +946,11 @@ fn warmed_scene_cache_rechecks_only_scenes_using_changed_mesh_bounds() {
         let failure = cook(&source, &pack, None);
         assert!(!failure.status.success());
         let error = String::from_utf8_lossy(&failure.stderr);
-        assert!(
-            error.contains(&key)
-                && (error.contains("payload bytes") || error.contains("mesh payload")),
-            "{error}"
+        let expected = format!(
+            "{key}: expected {} mesh payload bytes, found {invalid_length}",
+            payload.len()
         );
+        assert!(error.contains(&expected), "{error}");
         assert_eq!(fs::read(pack.join("active.idx")).unwrap(), catalog);
     }
     fs::write(&path, &payload).unwrap();

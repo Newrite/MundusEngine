@@ -275,7 +275,10 @@ fn open_product(
     let Ok(table) = SurfaceTable::decode(body, world) else {
         return Ok(None);
     };
-    if head[36..68] != asset_proof(world, &table)? || !asset_inputs_current(assets, world, &table)?
+    // Revalidate a failed cached dependency from its winning record so the
+    // diagnostic identifies the object, provider and offending asset.
+    if head[36..68] != asset_proof(world, &table)?
+        || !asset_inputs_current(assets, world, &table).unwrap_or(false)
     {
         return Ok(None);
     }

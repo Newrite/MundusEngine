@@ -512,7 +512,12 @@ fn mesh_backing_fingerprint_changes_geometry_without_changing_definition() {
     fs::write(&path, &bytes[1..]).unwrap();
     let error = project_using(&world, &source, None, &assets, None).unwrap_err();
     assert!(
-        error.contains(&mesh.key) && error.contains("incorrect mesh payload length"),
+        error.contains(&format!(
+            "{}: expected {} mesh payload bytes, found {}",
+            mesh.key,
+            bytes.len(),
+            bytes.len() - 1
+        )),
         "{error}"
     );
 }

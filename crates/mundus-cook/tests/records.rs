@@ -284,7 +284,13 @@ fn packed_overlay_and_replaced_texture_invalidate_only_the_surface_product() {
         .iter()
         .map(|&slot| projected.base_objects[slot].id.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(names, ["sculpture", "obelisk"]);
+    assert_eq!(names, ["observatory-orrery-sun", "sculpture", "obelisk"]);
+    assert!(
+        changed
+            .table
+            .changed_geometry_base_slots(&prepared.table)
+            .is_empty()
+    );
     for slot in affected {
         assert_eq!(
             changed.table.base(slot, &world),
