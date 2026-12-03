@@ -15,6 +15,8 @@ python -B tools/bench/check_placement_lookup.py --viewer target/release/mundus-v
 
 Run the Records cost probe outside builds and native captures. The comparison builds `c2dbba28` from a Git archive under the output directory with the same heap meter and lookup loops. Alternating subprocesses share the exact same input files. Load timing starts before MREC reads. Steady-state loops measure distinct-key borrowed access, a prepared scalar lookup, a game DTO and an owned authoring value separately. Each result includes allocation counts and SHA-256 for the probes and inputs.
 
+To replay archived inputs, use `--probe` and `--baseline-probe` to select the original executables and `--inputs` to select their shared MREC input directory. It must contain both `portal` and `synthetic` subdirectories, each with `Data/Core/Core.mrec` and `Data/Game/Game.mrec`. Keep the original installation asset pack for the native surface projection measurement.
+
 | Work | Entry points |
 | --- | --- |
 | Records | [Portal Lab](verify_records_slice.py) captures focused Game frames with material, GPU, alpha-mode and schema-access receipts, plus the Editor save/reopen transaction. [Extension packages](verify_records_extensions.py) exercise new data types and components using fixed release binaries. [Independent reader](read_mrec.py) interprets MREC in Python. [Definition measurements](bench/measure_records.py) use identical MREC inputs and allocator boundaries to compare the resident store with revision `c2dbba28` on Portal Lab and a synthetic workload. |

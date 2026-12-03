@@ -12,7 +12,7 @@ target/release/mundus-cook records-install $root $source $mod
 & "$root/Game.exe" --editor Data/Mods/Editor
 ```
 
-The example installation on Windows has the following paths. Raw shard names depend on the cooked content. The installer generates the profile and copies the compiled host and tool.
+The installer generates the profile and copies the compiled host and tool. The example uses these paths relative to GameRoot. Raw shard names depend on the cooked content.
 
 ```text
 Game.exe
@@ -28,15 +28,15 @@ Data/Game/Schemas/game.kdl
 Data/Game/Assets/active.idx
 Data/Game/Assets/catalog.lock
 Data/Game/Assets/publish.lock
-Data/Game/Assets/47fd0a0c6eed654a40e8d8ffdcd5170ea1b7757432a73ca51b78e0ceda002334.raw
+Data/Game/Assets/<content-hash>.raw
 Data/Mods/ExampleWeapons/Manifest.json
 Data/Mods/ExampleWeapons/ExampleWeapons.mrec
 Cache/Cook/
 ```
 
-The example mod overrides Core and Game types and publishes no schema of its own. A mod with its own schemas lists KDL files under its `Schemas/` directory. Mod asset mounts use the same VFS index and shard format as the Game asset mount. The names of schema sidecars and `.mrec` files are paths selected by the manifest. The package ID comes from the manifest and must match the embedded package ID.
+The example mod overrides Core and Game types. Mods that export their own types list their KDL descriptors under `Schemas/` in their package manifest. Game and the installed Editor read the accepted descriptors from MREC and can open the same profile without the KDL sidecars or authoring projects. Mod asset mounts use the same VFS index and shard format as the Game asset mount. Each manifest selects package-relative paths for its own MREC, schema sidecars and asset mounts. Its package ID must match the embedded package ID.
 
-`Profiles/Default/Profile.json` selects package folders in proposed order. Core and Game are required. The same dependency-adjusted order resolves Records and mounts assets. Each asset mount belongs to the package whose manifest lists it. Later successfully mounted candidates win a VFS resource key. An override may retain a reference to a resource from an earlier package. Record provenance reports the provider of the complete operation, while the VFS resolves the provider of the referenced asset independently.
+`Profiles/Default/Profile.json` lists the required `Data/Core` and `Data/Game` packages and any enabled `Data/Mods/<Package>` folders in proposed order. The same dependency-adjusted order resolves Records and mounts assets. Each asset mount belongs to the package whose manifest lists it. Later successfully mounted candidates win a VFS resource key. An override may retain a reference to a resource from an earlier package. Record provenance reports the provider of the complete operation, while the VFS resolves the provider of the referenced asset independently.
 
 The executable directory is the default GameRoot, even when the working directory is somewhere else. Use `--game-root C:\path\to\install` to select an installation explicitly and `--profile Name` to select `Profiles/Name/Profile.json`. Its optional config is a GameRoot-relative path. Cache products are derived under `Cache/`. Explicit output paths in installed mode, including captures under `Screenshots/` and receipts under `Logs/`, are resolved inside GameRoot. Tools take a GameRoot argument. Authoring inputs can live under `Projects/<Project>/`. Saves will be owned by the save subsystem when it is implemented.
 
@@ -52,9 +52,9 @@ A package manifest may omit `requires` and `imports` when the `.mrec` supplies d
 & "$root/Tools/mundus-cook.exe" records-export $root Data/Mods/Example Projects/Example/Exported.kdl
 ```
 
-Keep comments and formatting in the author's source files. Export reconstructs schema and operation semantics from compiled descriptors and values, including optional fields, component bodies and qualified references. Runtime uses the compiled descriptors only. Compile, verification and inspection diagnose bad dependency and schema constraints. Compile validates the candidate package in the installed profile before replacing its `.mrec` in a single-file publication.
+Keep comments and formatting in the author's source files. `records-verify` compares the manifest's KDL sidecars and inferred or explicit imports with the packed descriptors. `records-inspect` and `records-export` read the packed data using the compiled dependencies from the `Default` profile. `records-schemas` exports the compiled descriptors and import pins. Export preserves authored field presence, component bodies and qualified references. Compile validates the candidate package in the installed profile before replacing its `.mrec` in a single-file publication.
 
-The same Game host opens a packed Records workspace with the normal scene streamer. To follow an admitted mesh to its Material, enter its placement ID in the Records panel. Save publishes `Data/Mods/Editor/Records.mrec` under the identity `mundus.editor`. The workspace can edit an external record by writing a full override into this package. To use the result in Game, add its folder to the profile. When the writable package is already selected, Editor preserves its profile position, its asset mounts and the precedence of later overrides. Otherwise the workspace adds the writable layer for that editing session.
+The same Game host opens a packed Records workspace with the normal scene streamer. To inspect an admitted mesh's Material, enter its ID in the Records panel's **Visible placement ID** field. In the authored-world Editor, Alt-click a placement and use **Inspect selected placement material**. With the example workspace path, Save publishes `Data/Mods/Editor/Records.mrec` under the identity `mundus.editor`. Editing an external record writes a full override into this package. To use the result in Game, add its folder to the profile. When the writable package is already selected, Editor preserves its profile position, its asset mounts and the precedence of later overrides. Otherwise the workspace adds the writable layer for that editing session.
 
 Open the separate authored-world workflow to edit placement, pose or terrain data and save the world layer. An optional authoring world layer can be supplied separately when rebuilding cooked assets.
 

@@ -65,7 +65,7 @@ A field block is a count and field descriptors in ascending order of nonzero sta
 | 7, structure | Field descriptor block as above | Object block as below |
 | 8, list | Inclusive minimum and maximum count `u32`, then one recursive item kind descriptor | Count followed by item values |
 
-Kind and value readers limit recursive calls to depth 64. Entering a field's kind or value, a structure's field block, or a list's item adds one level. A top-level field block starts at depth zero. For descriptor links, the target scheme meaning is supplied by the owning package or an explicit namespace-preserving import.
+Kind and value readers limit recursive calls to depth 64. Entering a field's kind or value, a structure's field block, or a list's item adds one level. A top-level field block starts at depth zero. For descriptor links, the target schema is supplied by the owning package or an exact import.
 
 ## Index, keys, and values
 
@@ -88,3 +88,5 @@ An object block stores a count of explicitly present fields, then entries in asc
 Schema-driven values reuse the string, package, and descriptor tables and avoid repeated names, per-value kind tags and per-field lengths. Readers must understand the exact descriptors and format version before traversing a body. This leaves unknown type data inspectable through embedded descriptors while keeping targeting and decoding off the frame path. Packing rounds binary32 values to the declared precision and writes zero with positive sign. Readers reject negative zero and nonfinite binary32 representations.
 
 The independent [Python fixture reader](../tools/read_mrec.py) interprets the directory, package slots, descriptors, and values from this specification. It uses standard Python and skips digest and resolver checks. Runtime and authoring use the Rust reader.
+
+The admitted profile remaps file-local slots into a compact snapshot with numeric fields and references. The wire encoding and the snapshot layout have separate contracts. [Resident layout and borrowed API](../crates/mundus-records/src/resident.md)

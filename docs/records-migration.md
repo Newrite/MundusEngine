@@ -2,6 +2,8 @@
 
 The first production slice at `ae8bc032` bundled all bodies from a provider in one VFS blob and indexed them with a JSON catalogue. The blob held JSON values. The package's keys, operation order, tombstones, typed record links, EditorIDs and allocation ledger describe authored content. The old catalogue, byte offsets and body hashes were products of that encoding.
 
+Packages already published as MREC v1, including those used at `c2dbba28`, open directly in the current store. That revision materialized each winning body as a JSON value in memory. The current reader decodes the same bytes into schema-indexed cells and numeric links. [Resident layout and API](../crates/mundus-records/src/resident.md)
+
 Portal Lab now supplies its operations as [Game KDL](../data/portal-lab/records/package.kdl), its [mod operations](../data/portal-lab-records-mod/records/package.kdl) and its [Core](../data/portal-lab/schemas/core.kdl) and [Game](../data/portal-lab/schemas/game.kdl) schema sources. The manifest ties the package ID to an MREC and its asset mounts. Installing the example produces a packed profile. Game reads compiled descriptors even when the schema sources have been removed. [Installation and commands](records-installation.md)
 
 To convert a first-slice authored JSON package, export its single package document from your source or writable mount. Use the migration tool to write KDL under the chosen installation, inspect the package ID, ledger and direct dependencies, then compile it into the target package with the installed descriptor suppliers present.

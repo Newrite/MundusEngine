@@ -6,6 +6,7 @@ A mount root contains logical VFS keys such as `world/portal-lab/index.json` and
 | --- | --- |
 | `portal-lab` and `portal-lab-{mesh,texture}-sources` | Two-room traversal and editing fixture. Adjacent JSON and PNG sources produce the shipped mesh and mip payloads. |
 | `portal-lab/records` and `portal-lab-records-mod` | The base package exports sculpture, obelisk and their shared material. The mod supplies complete overrides for the surface and a game-owned weapon definition. [Base package](portal-lab/records/package.kdl) · [Mod](portal-lab-records-mod/records/package.kdl) |
+| `records-extensions` | Three mods exercise external KDL schemas, exact imports, typed references and a whole-record override that omits an inline component. [Cross-package example](../docs/records-authoring.md#cross-package-example) |
 | `alpha-lab`, `alpha-lab-texture-sources` | Masked lattice and blended panels at different depths. A spawn capture shows holes, ordering and blending. |
 | `rtgi-wall`, `scene-probe`, `volumetric-fog-lab`, `volumetric-spot-lab` | Witness scenes for indirect lighting, reflection, fog and local spotlights. [Lighting verification](../docs/lighting/README.md) |
 | `exterior-stress-mesh-sources` | Source for the animated branch in the exterior stress corpus. |

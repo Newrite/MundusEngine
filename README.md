@@ -19,13 +19,14 @@ cargo run --locked -p mundus-viewer -- --loose data/portal-lab --editor local-da
 cargo run --locked -p mundus-cook -- data/portal-lab local-data/portal-lab local-data/portal-lab-edits
 ```
 
-Portal Lab ships Core's Material schema and a game-owned WeaponDefinition. The installer uses a built viewer and cooker, writes the installation to GameRoot and produces one Records file per package. Game and the Records Editor open those packages with their embedded schemas. F10 opens the weapon card. [Installed files and profiles](docs/records-installation.md) · [Records authoring](docs/records-authoring.md)
+Portal Lab ships Core's Material schema and a game-owned WeaponDefinition. The installed profile selects `Data/Core`, `Data/Game` and enabled packages under `Data/Mods`, relative to the game executable. Game and the Records Editor read the compiled MREC packages. Mods can publish their own KDL schemas and use components exported by other packages. F10 opens the weapon card. [Installation and profiles](docs/records-installation.md) · [Cross-package authoring example](docs/records-authoring.md#cross-package-example) · [Records API](crates/mundus-records/src/resident.md)
 
 ```powershell
 cargo build --release --locked -j 2 -p mundus-cook -p mundus-viewer
-target/release/mundus-cook records-install F:/Games/PortalLab data/portal-lab data/portal-lab-records-mod
-F:/Games/PortalLab/Game.exe --lookup-weapon mundus.base:0x2
-F:/Games/PortalLab/Game.exe --editor Data/Mods/Editor
+$gameRoot = Join-Path (Get-Location) 'local-data/portal-records'
+target/release/mundus-cook records-install $gameRoot data/portal-lab data/portal-lab-records-mod
+& "$gameRoot/Game.exe" --lookup-weapon mundus.base:0x2
+& "$gameRoot/Game.exe" --editor Data/Mods/Editor
 ```
 
 ## Find your subsystem

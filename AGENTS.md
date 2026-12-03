@@ -69,7 +69,8 @@ Start with the [repository overview](README.md). Follow the map to the relevant 
 
 # Data
 
-- Use data-driven design: keep authored data separate from the engine in records accessed through a VFS. Engine code implements behavior and mechanisms; content and configuration belong to data.
+- Keep authored content and configuration separate from engine behavior. Installed Records come from the active profile's package manifests and MREC files. Asset reads use the VFS. [Portable layout](docs/records-installation.md)
+- For Records changes, keep the shared store schema-driven and borrow effective definitions from the accepted snapshot. Gameplay types and prepared resources belong to their consumers. Preserve record identity across overrides and shared preparations. [Records contracts](crates/mundus-records/README.md) · [Runtime API](crates/mundus-records/src/resident.md) · [Material preparation](docs/records-materials.md)
 
 # Versions
 

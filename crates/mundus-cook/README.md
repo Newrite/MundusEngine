@@ -16,7 +16,7 @@ Repeat `--overlay <directory-or-pack>` to add source overrides to an ordinary co
 
 Use the [portable installation and Records tools](../../docs/records-installation.md) to publish Core, Game and mods. Installed package selection and asset precedence come from the selected GameRoot profile.
 
-The detached world-development commands also accept `--records-overlay` for packages that affect Records only. They use the order of world mounts, records-only mounts and the writable package. Each group preserves argument order and package dependencies can move a required package earlier. `records-pack` produces a VFS overlay with complete binary Records packages. It can also explicitly import a single prototype JSON source. A rename of that source leaves its package and record keys intact.
+The detached world-development commands also accept `--records-overlay` for packages that affect Records only. They use the order of world mounts, records-only mounts and the writable package. Each group preserves argument order and package dependencies can move a required package earlier. `records-pack` takes a KDL package document or a source directory and produces a VFS overlay with complete MREC packages. For prototype JSON, use the separate `records-import-v1` conversion to KDL. [Migration](../../docs/records-migration.md)
 
 The cook reports whether it built or reused the native surface product. A gameplay definition change leaves the verified surface product reusable. A change to a shared material or its referenced texture content invalidates its previous receipt.
 
