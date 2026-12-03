@@ -1,6 +1,6 @@
 use super::*;
 use bevy::tasks::{IoTaskPool, TaskPool};
-use mundus_world::{Bounds, MeshLod, Pose, SpawnPoint, WORLD_FORMAT_VERSION, WorldRepresentation};
+use mundus_world::{Bounds, MeshLod, Pose, SpawnPoint, WorldRepresentation};
 
 pub(super) fn stream() -> MeshStream {
     stream_with_evidence(None)
@@ -26,7 +26,8 @@ fn stream_with_evidence(evidence: Option<(&Path, MeshAttachments)>) -> MeshStrea
             .collect(),
     };
     let index = WorldIndex {
-        version: WORLD_FORMAT_VERSION,
+        version: mundus_world::WORLD_INDEX_FORMAT_VERSION,
+        record_bases: Vec::new(),
         representation: WorldRepresentation::Cooked,
         id: "world".into(),
         spawn: SpawnPoint {
@@ -97,10 +98,8 @@ fn records_lod_override_reaches_ordinary_mesh_and_shadow_classification() {
         value["alpha"] = json!({"mode":"mask","cutoff":0.35})
     });
     update("mundus.base:0x10", &|value| {
-        *value = json!({
-            "world": "portal-lab", "legacyId": "sculpture",
-            "tierNumbers": [1], "tierMaterials": ["mundus.base:0x1"]
-        })
+        value["visual"]["material"] = json!("mundus.base:0x23");
+        value["visual"]["tiers"] = json!([{"level": 1, "material": "mundus.base:0x1"}]);
     });
     document
         .records
@@ -123,8 +122,8 @@ fn records_lod_override_reaches_ordinary_mesh_and_shadow_classification() {
     let mesh_slot = scene.2.meshes["sculpture"];
     let base_slot = scene.2.bases["sculpture"];
 
-    assert!(Arc::ptr_eq(&scene.3, &canonical));
-    assert!(canonical.base_objects[base_slot].lod_materials.is_empty());
+    assert!(Arc::ptr_eq(&scene.3.header, &canonical));
+    assert_eq!(scene.0.base_objects[base_slot].lod_materials.len(), 1);
     let mut meshes =
         MeshStream::for_scene(assets, &scene, default(), Duration::ZERO, None).unwrap();
     assert!(Arc::ptr_eq(&meshes.index, &scene.0));

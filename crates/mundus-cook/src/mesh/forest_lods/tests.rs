@@ -6,7 +6,7 @@ use mundus_world::hlod::forest_geometry::{
 use mundus_world::hlod::node_packet::tier::NodeTierBinding;
 use mundus_world::{
     BaseGeometry, BaseObject, Bounds, LodMaterial, Pose, Space, SpawnPoint, TextureAsset,
-    TextureFormat, WORLD_FORMAT_VERSION,
+    TextureFormat,
 };
 
 use super::*;
@@ -56,7 +56,8 @@ fn spatial_tiers_share_one_unchanged_lod_when_simplification_cannot_save_triangl
     write_staged(&staged, source_mesh_key, &bytes).unwrap();
     let color = [0.3, 0.5, 0.2];
     let world = Arc::new(WorldIndex {
-        version: WORLD_FORMAT_VERSION,
+        version: mundus_world::WORLD_INDEX_FORMAT_VERSION,
+        record_bases: Vec::new(),
         representation: WorldRepresentation::Cooked,
         id: "grove".into(),
         spawn: SpawnPoint {

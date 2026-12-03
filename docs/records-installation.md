@@ -60,7 +60,6 @@ Open the separate authored-world workflow to edit placement, pose or terrain dat
 
 ```powershell
 & "$root/Tools/mundus-cook.exe" records-cook $root $source
-& "$root/Tools/mundus-cook.exe" records-import-v1 $root C:\old\package.json Projects/Example/Imported.kdl
 ```
 
-The importer converts old prototype source JSON to KDL and rejects invalid identities through the current key parser. Pair migrated source with a KDL schema and manifest, then compile it. Cooked caches are regenerated from effective definitions and assets.
+Use current KDL schemas and package sources to rebuild the installed definitions. Cooked caches are regenerated from effective definitions and assets.

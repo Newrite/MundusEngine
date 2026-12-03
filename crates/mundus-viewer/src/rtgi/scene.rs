@@ -949,7 +949,8 @@ mod tests {
         use mundus_world::{BaseAlpha, WORLD_INDEX_KEY};
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
         let vfs = Vfs::new(vec![Mount::loose(&path).unwrap()]);
-        let mut world = WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap();
+        let world = WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap();
+        let mut world = crate::test_content::inline_portal_world(world);
         let base = world
             .base_objects
             .iter()

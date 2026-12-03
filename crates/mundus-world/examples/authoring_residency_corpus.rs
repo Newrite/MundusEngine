@@ -8,6 +8,7 @@ use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
@@ -18,6 +19,9 @@ use mundus_world::{
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
 use serde_json::json;
+
+#[path = "support/portal_lab.rs"]
+mod portal_lab_records;
 
 const PORTAL_LAB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/portal-lab");
 const ANNEX_LAYOUT: TerrainLayout = TerrainLayout {
@@ -158,18 +162,19 @@ fn prepare(root: &Path, space_count: usize) -> Result<(), Box<dyn Error>> {
     }
 
     index.spaces.extend((0..annex_count).map(annex_space));
-    let index = WorldIndex::from_bytes(&serde_json::to_vec(&index)?)?;
+    let index = Arc::new(WorldIndex::from_bytes(&serde_json::to_vec(&index)?)?);
     for (annex, space) in index.spaces[original_count..].iter().enumerate() {
         write_record(&source, &space.scene, &annex_scene(space, annex))?;
     }
 
     // Check the scene reader and bounds with one decoded room at a time.
     let generated = Vfs::new(vec![Mount::loose(&source)?]);
+    let effective = portal_lab_records::project_portal_lab(&index, &generated)?;
     let mut scene_bytes = 0;
     for space in &index.spaces {
         let bytes = generated.read(&space.scene)?;
         scene_bytes += bytes.len();
-        index.check_scene(&SpaceScene::from_bytes(&bytes)?)?;
+        effective.check_scene(&SpaceScene::from_bytes(&bytes)?)?;
     }
 
     let final_space = &index.spaces[space_count - 1].id;
@@ -188,7 +193,7 @@ fn prepare(root: &Path, space_count: usize) -> Result<(), Box<dyn Error>> {
         }],
     });
     write_record(&root.join("user-layer"), USER_LAYER_KEY, &user_layer)?;
-    write_record(&source, WORLD_INDEX_KEY, &index)?;
+    write_record(&source, WORLD_INDEX_KEY, index.as_ref())?;
     println!(
         "generated {space_count} spaces ({scene_bytes} authoring scene bytes), with inherited edits in {final_space}"
     );
@@ -237,7 +242,11 @@ mod tests {
         assert_eq!(index.spaces[2].id, "annex-000");
         assert_eq!(index.spaces[7].id, "annex-005");
 
-        let plain = WorldEditor::open(|key| source.read(key)).unwrap();
+        let plain = WorldEditor::open_with_projection(
+            |key| source.read(key),
+            |world| portal_lab_records::project_portal_lab(world, &source),
+        )
+        .unwrap();
         let base = plain.scene("annex-005").unwrap();
         let terrain = base.terrain.as_ref().unwrap();
         assert_eq!(terrain.dimensions, [257, 257]);
@@ -259,7 +268,11 @@ mod tests {
             Mount::loose(&root.join("source")).unwrap(),
             Mount::loose(&root.join("user-layer")).unwrap(),
         ]);
-        let editor = WorldEditor::open(|key| layered.read(key)).unwrap();
+        let editor = WorldEditor::open_with_projection(
+            |key| layered.read(key),
+            |world| portal_lab_records::project_portal_lab(world, &layered),
+        )
+        .unwrap();
         let edited = editor.scene("annex-005").unwrap();
         assert_eq!(edited.placements[0].id, "marker");
         assert_eq!(base.placements[0].pose.translation, [8.0, 1.0, 8.0]);

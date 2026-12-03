@@ -27,7 +27,8 @@ impl Harness {
         let layout = room.source.layout;
         const SCENE: &str = "world/portal-lab/yard.json";
         let index = WorldIndex {
-            version: WORLD_FORMAT_VERSION,
+            version: mundus_world::WORLD_INDEX_FORMAT_VERSION,
+            record_bases: Vec::new(),
             representation: WorldRepresentation::Authoring,
             id: "yard".into(),
             spawn: SpawnPoint {

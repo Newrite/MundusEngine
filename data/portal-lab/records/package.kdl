@@ -1,4 +1,4 @@
-package "mundus.base" version=1 release=1 next="0x22" {
+package "mundus.base" version=1 release=1 next="0x24" {
     requires "mundus.core" 1
     put "mundus.base:0x1" "mundus.native.material" version=1 {
         list "color" {
@@ -16,15 +16,23 @@ package "mundus.base" version=1 release=1 next="0x22" {
         field "damage" 10
         field "massGrams" 800
     }
-    put "mundus.base:0x10" "mundus.native.base-object" version=1 {
-        field "world" "portal-lab"
-        field "legacyId" "sculpture"
-        field "material" "mundus.base:0x1"
+    put "mundus.base:0x10" "mundus.native.base-object" version=2 {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "mesh"
+                field "mesh" "world/portal-lab/meshes/sculpture.mesh"
+            }
+            field "material" "mundus.base:0x1"
+        }
     }
-    put "mundus.base:0x11" "mundus.native.base-object" version=1 {
-        field "world" "portal-lab"
-        field "legacyId" "obelisk"
-        field "material" "mundus.base:0x1"
+    put "mundus.base:0x11" "mundus.native.base-object" version=2 {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "mesh"
+                field "mesh" "world/portal-lab/meshes/obelisk.mesh"
+            }
+            field "material" "mundus.base:0x1"
+        }
     }
     put "mundus.base:0x20" "mundus.native.texture" version=1 {
         field "world" "portal-lab"
@@ -33,5 +41,25 @@ package "mundus.base" version=1 release=1 next="0x22" {
     put "mundus.base:0x21" "mundus.native.texture" version=1 {
         field "world" "portal-lab"
         field "legacyId" "solar"
+    }
+    put "mundus.base:0x22" "mundus.native.base-object" version=2 {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 21.0
+                    item 0.4
+                    item 13.0
+                }
+            }
+            field "material" "mundus.base:0x23"
+        }
+    }
+    put "mundus.base:0x23" "mundus.native.material" version=1 {
+        list "color" {
+            item 0.26
+            item 0.38
+            item 0.45
+        }
     }
 }

@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::records::GeometryLookup;
 use crate::{
-    Bounds, GrassPatch, Placement, Record, Space, SpaceScene, Sun, TerrainLayout, WaterSurface,
-    WorldError, WorldIndex, WorldRepresentation, decode, encode, invalid, resource_io,
-    resource_validation, validate_id,
+    BaseGeometry, Bounds, GrassPatch, Placement, Record, Space, SpaceScene, Sun, TerrainLayout,
+    WaterSurface, WorldError, WorldIndex, WorldRepresentation, decode, encode, invalid,
+    resource_io, resource_validation, validate_id,
 };
 
 mod local_publish;
@@ -23,6 +23,7 @@ pub use startup::{PackedPlacementStartup, PlacementStartupBudget};
 
 const PREFIX: &str = "placement-pages/";
 const VERSION: u32 = 1;
+const INDEX_VERSION: u32 = 2;
 pub(crate) const CELL_METERS: f64 = 256.0;
 const PAGE_ROWS: usize = 1024;
 
@@ -124,11 +125,12 @@ struct PageIndex {
     scene: SpaceScene,
     environment: Option<Payload>,
     placement_count: u64,
+    geometry: BTreeMap<String, [u8; 32]>,
     pages: Vec<PlacementPage>,
 }
 
 impl Record for PageIndex {
-    const CURRENT_VERSION: u32 = VERSION;
+    const CURRENT_VERSION: u32 = INDEX_VERSION;
     const NAME: &'static str = "placement page index";
 
     fn version(&self) -> u32 {
@@ -502,6 +504,19 @@ impl PlacementPages {
 }
 
 impl PageIndex {
+    fn geometry_matches(
+        &self,
+        world: &WorldIndex,
+        geometry: &GeometryLookup,
+    ) -> Result<bool, WorldError> {
+        for (id, expected) in &self.geometry {
+            if placement_geometry(world, geometry, id)? != *expected {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn validate(
         &self,
         world: &WorldIndex,
@@ -521,7 +536,11 @@ impl PageIndex {
         }
         validate_metadata(&self.scene, world, space, geometry)?;
 
+        if !self.geometry_matches(world, geometry)? {
+            return Err(invalid("placement page index has stale geometry"));
+        }
         let mut total = 0u64;
+        let mut bases = BTreeSet::new();
         let mut previous: Option<&PlacementPage> = None;
         for page in &self.pages {
             if !follows(previous, page)
@@ -530,20 +549,23 @@ impl PageIndex {
                 || !inside(space.bounds, page.bounds)
                 || page.bases.is_empty()
                 || page.bases.windows(2).any(|ids| ids[0] >= ids[1])
-                || page
-                    .bases
-                    .iter()
-                    .any(|id| geometry.base(world, id).is_none())
             {
                 return Err(invalid(format!(
                     "invalid placement page descriptor {:?}",
                     page.id
                 )));
             }
+            bases.extend(page.bases.iter().map(String::as_str));
             total = total
                 .checked_add(page.placement_count as u64)
                 .ok_or_else(|| invalid("placement page count overflows"))?;
             previous = Some(page);
+        }
+        if !bases
+            .into_iter()
+            .eq(self.geometry.keys().map(String::as_str))
+        {
+            return Err(invalid("placement page geometry proof has wrong base IDs"));
         }
         if total != self.placement_count {
             return Err(invalid(
@@ -552,6 +574,52 @@ impl PageIndex {
         }
         Ok(())
     }
+}
+
+pub(crate) fn placement_geometry(
+    world: &WorldIndex,
+    geometry: &GeometryLookup,
+    id: &str,
+) -> Result<[u8; 32], WorldError> {
+    let base = geometry
+        .base(world, id)
+        .ok_or_else(|| invalid(format!("unknown placement base {id}")))?;
+    let mut hash = blake3::Hasher::new_derive_key("mundus.placement-base-geometry/v1");
+    match &base.geometry {
+        BaseGeometry::Primitive { primitive } => serde_json::to_writer(&mut hash, primitive),
+        BaseGeometry::Mesh { mesh } => {
+            let mesh = geometry
+                .mesh(world, mesh)
+                .ok_or_else(|| invalid(format!("unknown placement geometry {mesh}")))?;
+            serde_json::to_writer(
+                &mut hash,
+                &(
+                    mesh.bounds,
+                    mesh.skin
+                        .map(|skin| (skin.joint_count, skin.palette_translation_bound)),
+                ),
+            )
+        }
+    }
+    .map_err(|source| WorldError::Json {
+        record: "placement geometry",
+        source,
+    })?;
+    Ok(*hash.finalize().as_bytes())
+}
+
+fn page_geometry(
+    world: &WorldIndex,
+    geometry: &GeometryLookup,
+    pages: &[PlacementPage],
+) -> Result<BTreeMap<String, [u8; 32]>, WorldError> {
+    pages
+        .iter()
+        .flat_map(|page| page.bases.iter().map(String::as_str))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|id| Ok((id.to_owned(), placement_geometry(world, geometry, id)?)))
+        .collect()
 }
 
 fn validate_metadata(
@@ -697,11 +765,12 @@ fn write_located_pages(
     }
 
     let index = PageIndex {
-        version: VERSION,
+        version: INDEX_VERSION,
         world: world.id.clone(),
         scene,
         environment,
         placement_count: placements.len() as u64,
+        geometry: page_geometry(world, geometry, &pages)?,
         pages,
     };
     let key = index_key(&prefix);

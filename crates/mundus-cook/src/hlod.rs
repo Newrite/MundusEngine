@@ -613,8 +613,7 @@ pub fn prepare(
     }
     let effective = crate::records::cooked_world_view(source, &world)
         .map_err(|error| io("native records", error))?;
-    let pages = PlacementPages::read(source, world.clone(), &recipe.space)?;
-    pages.set_surface_world(&world, &effective)?;
+    let pages = PlacementPages::read(source, effective, &recipe.space)?;
     let mut prepared = prepare_pages(&pages, recipe, store, request, previous)?;
     prepared.source_metadata_bytes = world_len + pages_len;
     Ok(prepared)

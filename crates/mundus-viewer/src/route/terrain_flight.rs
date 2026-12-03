@@ -33,9 +33,9 @@ use crate::{
     terrain::TerrainStream,
 };
 
-mod sun;
 #[cfg(not(target_arch = "wasm32"))]
 mod focus;
+mod sun;
 pub(crate) use sun::drive_sun;
 
 const DEFAULT_LAPS: NonZeroU16 = NonZeroU16::new(2).unwrap();
@@ -2028,7 +2028,8 @@ mod tests {
         fs::write(scene_path, serde_json::to_vec(&scene).unwrap()).unwrap();
         let vfs = Vfs::new(vec![mundus_vfs::Mount::loose(temp.path()).unwrap()]);
         let index = WorldIndex {
-            version: scene.version,
+            version: mundus_world::WORLD_INDEX_FORMAT_VERSION,
+            record_bases: Vec::new(),
             representation: WorldRepresentation::Cooked,
             id: space.id.clone(),
             spawn: SpawnPoint {

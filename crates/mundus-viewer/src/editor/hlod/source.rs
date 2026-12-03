@@ -14,7 +14,8 @@ use mundus_vfs::{Mount, PublicationGuard, ResourceFingerprint, Vfs};
 use mundus_world::hlod::service::HlodProductTarget;
 use mundus_world::placement_overrides::{self, PlacementOverride};
 use mundus_world::{
-    EditorPlacementSource, PackedPlacementSource, ResolvedPlacements, WORLD_INDEX_KEY,
+    EditorPlacementSource, PackedPlacementSource, ResolvedPlacements, WORLD_INDEX_KEY, WorldError,
+    WorldIndex, records_native::SurfaceTable,
 };
 
 use super::RebuildError;
@@ -32,11 +33,18 @@ pub(super) struct Source {
 
 pub(super) struct Verified {
     baseline: PackedPlacementSource,
+    header: Arc<WorldIndex>,
+    surfaces: Arc<SurfaceTable>,
     unmodified: Vfs,
     world: ResourceFingerprint,
     scene: ResourceFingerprint,
     files: Vec<(PathBuf, FileStamp)>,
     pub(super) forest_tiers: Option<Arc<ForestTierPolicy>>,
+}
+
+pub(super) struct RecordInputs<'a> {
+    pub(super) header: Option<&'a WorldIndex>,
+    pub(super) surfaces: &'a Arc<SurfaceTable>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -102,6 +110,7 @@ impl Source {
         &self,
         target: &HlodProductTarget,
         snapshot: &EditorPlacementSource,
+        records: &RecordInputs<'_>,
         current: impl Fn() -> bool,
     ) -> Result<Verified, String> {
         let pack =
@@ -122,8 +131,27 @@ impl Source {
             }
             world_grant = world_grant.max(derived.len);
         }
-        let baseline =
-            PackedPlacementSource::load(&pack, world_grant).map_err(|error| error.to_string())?;
+        let mut header = None;
+        let baseline = PackedPlacementSource::load_with_projection(&pack, world_grant, |packed| {
+            if !packed.record_bases.is_empty() || records.surfaces.has_record_bases() {
+                let editor = records.header.ok_or_else(|| {
+                    WorldError::Invalid("editor HLOD requires an accepted Records projection".into())
+                })?;
+                if packed.record_bases != editor.record_bases
+                    || packed.base_objects != editor.base_objects
+                    || packed.meshes != editor.meshes
+                    || packed.textures != editor.textures
+                {
+                    return Err(WorldError::Invalid(
+                        "editor Records projection differs from the packed HLOD base and asset slots"
+                            .into(),
+                    ));
+                }
+            }
+            header = Some(packed.clone());
+            Ok(records.surfaces.project_world(packed))
+        })
+        .map_err(|error| error.to_string())?;
         let world = baseline.world();
         let scene = &world
             .space(&target.space)
@@ -222,6 +250,8 @@ impl Source {
         };
         Ok(Verified {
             baseline,
+            header: header.expect("verified placement loader read its packed header"),
+            surfaces: Arc::clone(records.surfaces),
             unmodified: pack,
             world: snapshot.world,
             scene: snapshot.scene,
@@ -236,11 +266,12 @@ impl Source {
         target: &HlodProductTarget,
         output: &Path,
         snapshot: EditorPlacementSource,
+        records: RecordInputs<'_>,
         current: impl Fn() -> bool,
     ) -> Result<(ResolvedPlacements, Arc<Verified>), RebuildError> {
         let verified = match known {
             Some(verified) => verified,
-            None => Arc::new(self.verify(target, &snapshot, &current)?),
+            None => Arc::new(self.verify(target, &snapshot, &records, &current)?),
         };
         if verified.world != snapshot.world
             || verified.scene != snapshot.scene
@@ -269,6 +300,14 @@ impl Source {
             self.grant.placement(),
             PublicationGuard::new(&current, &verify_source),
         )?;
+        if !Arc::ptr_eq(&verified.surfaces, records.surfaces) {
+            let (_, spatial) = pages.pages.source();
+            let effective = records.surfaces.project_world(&verified.header);
+            pages
+                .pages
+                .set_surface_world(spatial, &effective)
+                .map_err(|error| error.to_string())?;
+        }
         if !verified.current() {
             return Err("editor raw source changed during placement resolution".into());
         }

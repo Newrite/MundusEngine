@@ -1,14 +1,19 @@
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::Arc;
 
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
-    Bounds, PlacementMarker, Pose, Space, SpaceScene, SpawnPoint, Terrain, TerrainBrush,
-    TerrainEdit, TerrainLayout, TerrainLod, TerrainPage, TerrainSample, TerrainTile, TerrainVertex,
-    TextureLayout, USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY, WORLD_FORMAT_VERSION,
+    Bounds, PlacementMarker, PlacementPages, Pose, Space, SpaceScene, SpawnPoint, Terrain,
+    TerrainBrush, TerrainEdit, TerrainLayout, TerrainLod, TerrainPage, TerrainSample, TerrainTile,
+    TerrainVertex, TextureLayout, USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY, WORLD_FORMAT_VERSION,
     WORLD_INDEX_KEY, WorldEditor, WorldIndex, WorldRepresentation,
 };
+
+#[path = "../../mundus-world/examples/support/portal_lab.rs"]
+mod portal_lab_records;
+use portal_lab_records::project_portal_lab;
 
 #[test]
 fn cooks_identical_packed_and_loose_snapshots() {
@@ -58,7 +63,7 @@ fn authored_sun_undo_and_redo_round_trip_through_packed_and_loose_cook() {
     fs::create_dir_all(quality_file.parent().unwrap()).unwrap();
     fs::write(&quality_file, quality).unwrap();
 
-    let mut editor = WorldEditor::open(|key| base.read(key)).unwrap();
+    let mut editor = open_editor(&base);
     let space = "courtyard";
     let scene_key = editor.index().space(space).unwrap().scene.clone();
     let original = editor.scene(space).unwrap().sun.unwrap();
@@ -151,7 +156,7 @@ fn authored_sun_undo_and_redo_round_trip_through_packed_and_loose_cook() {
         Mount::loose(&source).unwrap(),
         Mount::loose(&user).unwrap(),
     ]);
-    let reopened = WorldEditor::open(|key| user_mount.read(key)).unwrap();
+    let reopened = open_editor(&user_mount);
     assert_eq!(reopened.scene(space).unwrap().sun, Some(edited));
 
     assert_products(cook(&source, &pack, Some(&user)), 1, 1);
@@ -167,7 +172,16 @@ fn authored_sun_undo_and_redo_round_trip_through_packed_and_loose_cook() {
         .into_iter()
         .filter(|key| packed.read(key).unwrap() != baseline.read(key).unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(changed, [scene_key]);
+    let mut expected = [
+        scene_key,
+        PlacementPages::index_key("portal-lab", "courtyard"),
+        format!(
+            "{}/environment.json",
+            PlacementPages::directory_key("portal-lab", "courtyard")
+        ),
+    ];
+    expected.sort_unstable();
+    assert_eq!(changed, expected);
     assert_eq!(fs::read(quality_file).unwrap(), quality);
     assert_eq!(
         packed
@@ -406,7 +420,8 @@ fn write_overview_source(source: &Path) -> (TerrainLayout, Terrain) {
         source,
         WORLD_INDEX_KEY,
         &WorldIndex {
-            version: WORLD_FORMAT_VERSION,
+            version: mundus_world::WORLD_INDEX_FORMAT_VERSION,
+            record_bases: Vec::new(),
             representation: WorldRepresentation::Authoring,
             id: "overview".into(),
             spawn: SpawnPoint {
@@ -478,7 +493,7 @@ fn boundary_edits_rebuild_only_dependent_pages() {
     let layout = cooked.terrain_pages.unwrap();
 
     let source = Vfs::new(vec![Mount::loose(&source).unwrap()]);
-    let mut editor = WorldEditor::open(|key| source.read(key)).unwrap();
+    let mut editor = open_editor(&source);
     let center = [6.0, 5.0];
     for edit in [
         TerrainEdit::Height { delta: 0.25 },
@@ -505,7 +520,7 @@ fn boundary_edits_rebuild_only_dependent_pages() {
         Mount::loose(&authored).unwrap(),
         Mount::loose(&layer).unwrap(),
     ]);
-    let mut reopened = WorldEditor::open(|key| layered.read(key)).unwrap();
+    let mut reopened = open_editor(&layered);
     assert_eq!(editor.scene("courtyard"), reopened.scene("courtyard"));
     let stdout = successful_stdout(cook(&authored, &pack, Some(&layer)));
     assert!(
@@ -684,7 +699,7 @@ fn editor_layer_reaches_runtime_only_after_successful_cook() {
     let authoring = Vfs::new(vec![Mount::loose(&source).unwrap()]);
     let authored_scene = read_scene(&authoring, &courtyard.scene);
     assert_texture_payloads(&original, &authoring, &old);
-    let mut editor = WorldEditor::open(|key| authoring.read(key)).unwrap();
+    let mut editor = open_editor(&authoring);
     let mut edited_portal = original.portals[0].clone();
     std::mem::swap(&mut edited_portal.a, &mut edited_portal.b);
     edited_portal.a.pose.translation[0] += 0.0625;
@@ -754,7 +769,7 @@ fn editor_layer_reaches_runtime_only_after_successful_cook() {
         Mount::loose(&source).unwrap(),
         Mount::loose(&layers).unwrap(),
     ]);
-    let reopened = WorldEditor::open(|key| authoring.read(key)).unwrap();
+    let reopened = open_editor(&authoring);
     assert_eq!(reopened.index().portals[0], edited_portal);
     let mut expected_sculpture = sculpture.clone();
     expected_sculpture.pose = sculpture_pose;
@@ -849,11 +864,13 @@ fn warmed_scene_cache_keeps_valid_textures_and_rejects_invalid_payloads_or_refer
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().join("source");
     let pack = scratch.path().join("pack");
-    // Exercise the standalone V8 scene cache. A bound record validates its own
-    // required texture during the earlier native-surface preparation stage.
+    // Exercise the inline v9 path. The native path checks resources earlier.
     let authoring = copy_fixture_matching(&source, |key| !key.starts_with("records/"));
     let index_path = source.join(WORLD_INDEX_KEY);
-    let mut index = read_index(&authoring);
+    let mut index = Arc::unwrap_or_clone(
+        project_portal_lab(&Arc::new(read_index(&authoring)), &authoring).unwrap(),
+    );
+    fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
     let texture_key = index.textures[0].key.clone();
     let texture_path = source.join(&texture_key);
 
@@ -934,7 +951,8 @@ fn warmed_scene_cache_rechecks_only_scenes_using_changed_mesh_bounds() {
         assert!(!failure.status.success());
         let error = String::from_utf8_lossy(&failure.stderr);
         assert!(
-            error.contains(&key) && error.contains("payload bytes"),
+            error.contains(&key)
+                && (error.contains("payload bytes") || error.contains("mesh payload")),
             "{error}"
         );
         assert_eq!(fs::read(pack.join("active.idx")).unwrap(), catalog);
@@ -960,6 +978,11 @@ fn warmed_scene_cache_rechecks_only_scenes_using_changed_mesh_bounds() {
 
 fn copy_fixture(destination: &Path) -> Vfs {
     copy_fixture_matching(destination, |_| true)
+}
+
+fn open_editor(vfs: &Vfs) -> WorldEditor {
+    WorldEditor::open_with_projection(|key| vfs.read(key), |world| project_portal_lab(world, vfs))
+        .unwrap()
 }
 
 fn copy_fixture_matching(destination: &Path, include: impl Fn(&str) -> bool) -> Vfs {

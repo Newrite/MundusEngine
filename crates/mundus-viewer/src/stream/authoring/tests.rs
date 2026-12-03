@@ -1,5 +1,5 @@
 use super::super::*;
-use crate::launch::{Source, open_inputs};
+use crate::{launch::Source, test_content::open_editor};
 use std::{fs, path::Path, time::Instant};
 
 #[test]
@@ -1019,7 +1019,8 @@ fn shared_demand_matches_full_placement_scan_for_main_portal_and_prefetch() {
     let main = TextureView::main(transform(index.spawn.pose), UVec2::new(960, 600));
 
     let mut subjects = Vec::new();
-    let model = &app.world().resource::<SceneIndex>().2;
+    let scene_index = app.world().resource::<SceneIndex>();
+    let model = &scene_index.2;
     for space in &index.spaces {
         let raw = fs::read(base.path().join(&space.scene)).unwrap();
         let scene = SpaceScene::from_bytes(&raw).unwrap();
@@ -1028,7 +1029,7 @@ fn shared_demand_matches_full_placement_scan_for_main_portal_and_prefetch() {
         let mut seen = std::collections::HashSet::new();
         let start = room.placements.assets.len() - scene.placements.len();
         for (ordinal, p) in scene.placements.iter().enumerate() {
-            let base = &index.base_objects[model.bases[&p.base]];
+            let base = &scene_index.0.base_objects[model.bases[&p.base]];
             let pose = transform(p.pose);
             let (bounds, mesh) = match &base.geometry {
                 BaseGeometry::Primitive { primitive } => {
@@ -1206,8 +1207,7 @@ fn shared_demand_matches_full_placement_scan_for_main_portal_and_prefetch() {
 
 pub(crate) fn test_app(base: &Path, layer: &Path, index: &mundus_world::WorldIndex) -> App {
     IoTaskPool::get_or_init(|| bevy::tasks::TaskPoolBuilder::new().num_threads(2).build());
-    let (vfs, editor, _) = open_inputs(&[Source::Loose(base.to_owned())], Some(layer)).unwrap();
-    let editor = editor.unwrap();
+    let (vfs, editor) = open_editor(&[Source::Loose(base.to_owned())], layer);
     assert_eq!(editor.world.resident_scene_count(), 0);
     let mut stream = Stream::new(vfs, Duration::from_millis(12));
     // These fixtures exercise the authored whole-room owner retained by ray views.
@@ -1331,9 +1331,7 @@ fn failed_file_replacement_keeps_inherited_overlay_pending_and_rechecks_the_sour
     let output = layer.path().join(USER_LAYER_KEY);
     fs::create_dir_all(output.parent().unwrap()).unwrap();
     fs::write(&output, &original).unwrap();
-    let (vfs, editor, _) =
-        open_inputs(&[Source::Loose(base.path().to_owned())], Some(layer.path())).unwrap();
-    let mut editor = editor.unwrap();
+    let (vfs, mut editor) = open_editor(&[Source::Loose(base.path().to_owned())], layer.path());
     let mut stream = Stream::new(vfs, Duration::ZERO);
 
     // A nonempty directory reliably prevents rename/replacement on Windows and Unix

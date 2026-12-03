@@ -1521,11 +1521,17 @@ mod tests {
             Mount::loose(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab"))
                 .unwrap(),
         ]);
+        let world = WorldIndex::from_bytes(&source.read(WORLD_INDEX_KEY).unwrap()).unwrap();
+        let world = crate::test_content::inline_portal_world(world);
+        let index_bytes = serde_json::to_vec(&world).unwrap();
         CookOptions {
             placement_pages: true,
         }
         .cook_to(
-            |key| source.read(key),
+            |key| match key {
+                WORLD_INDEX_KEY => Ok(index_bytes.clone()),
+                _ => source.read(key),
+            },
             |key, bytes| {
                 let path = stage.join(key);
                 fs::create_dir_all(path.parent().unwrap())?;

@@ -43,7 +43,8 @@ pub use placement_pages::{
 pub use portal::{Portal, PortalCrossing, PortalEndpoint, Pose};
 pub use records::{
     BaseAlpha, BaseGeometry, BaseMaterial, BaseObject, Bounds, LodMaterial, Placement,
-    PlacementMarker, Primitive, Space, SpaceScene, SpawnPoint, WorldIndex, WorldRepresentation,
+    PlacementMarker, Primitive, RecordBase, Space, SpaceScene, SpawnPoint, WorldIndex,
+    WorldRepresentation,
 };
 pub use skin::{
     MeshSkin, PreparedSkinRig, RotationKey, RotationTrack, SkinJoint, SkinLayout, SkinPlayback,
@@ -60,6 +61,7 @@ pub use texture::{MipTail, TextureAsset, TextureFormat, TextureLayout};
 
 pub const WORLD_INDEX_KEY: &str = "world/portal-lab/index.json";
 pub const USER_LAYER_KEY: &str = "world/portal-lab/edits.json";
+pub const WORLD_INDEX_FORMAT_VERSION: u32 = 9;
 pub const WORLD_FORMAT_VERSION: u32 = 8;
 pub const USER_LAYER_FORMAT_VERSION: u32 = 8;
 

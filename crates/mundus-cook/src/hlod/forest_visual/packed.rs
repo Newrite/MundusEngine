@@ -8,7 +8,7 @@ use mundus_world::hlod::donors::DonorResolver;
 use mundus_world::hlod::node_packet::codec::NodePacketSource;
 use mundus_world::hlod::service::HlodProductService;
 use mundus_world::hlod::{HlodLevel, HlodNode, HlodRequest};
-use mundus_world::{PackedPlacementSource, PackedPlacementStartup, WorldError};
+use mundus_world::{PackedPlacementStartup, WorldError};
 
 use crate::hlod::forest_packets::{self, ForestPacketPolicy};
 use crate::hlod::forest_tiers::{ForestTierPolicy, ForestTierProgress, ForestTierWork};
@@ -67,21 +67,16 @@ fn cook(
     let startup = PackedPlacementStartup::read_bytes(vfs)
         .map_err(|error| io(PackedPlacementStartup::KEY, error))?;
     let startup = PackedPlacementStartup::from_bytes(&startup)?;
-    let placements = PackedPlacementSource::load(vfs, startup.budget.world_bytes.get())?;
+    let budget = startup.budget.per_room();
+    let mut placements =
+        crate::records::packed_placement_source(vfs, startup.budget.world_bytes.get())?;
+    placements.discover_geometry_changes(budget.metadata_bytes, || true)?;
     let placement_cache = cache.join("placements");
     let pages = placements
-        .resolve(
-            &lower.target().space,
-            vfs,
-            &placement_cache,
-            startup.budget.per_room(),
-            || true,
-        )?
+        .resolve(&lower.target().space, vfs, &placement_cache, budget, || {
+            true
+        })?
         .pages;
-    let (_, canonical) = pages.source();
-    let effective = crate::records::cooked_world_view(vfs, canonical)
-        .map_err(|error| io("native records", error))?;
-    pages.set_surface_world(canonical, &effective)?;
     let (assets, world) = pages.derived_source();
     let resolver = DonorResolver::new(assets, world);
     let source = NodePacketSource {

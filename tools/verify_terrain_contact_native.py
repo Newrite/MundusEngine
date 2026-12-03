@@ -59,7 +59,8 @@ def write_case(root, x, blockers):
          "color": [0.85, 0.85, 0.85], "base_color_texture": "slot", "alpha": {"mode": "mask", "cutoff": 0.5}},
     ]
     index = {
-        "version": 8, "representation": "authoring", "id": "contact-terrain",
+        "version": 9, "representation": "authoring", "id": "contact-terrain",
+        "record_bases": [],
         "spawn": {"space": "witness", "pose": {"translation": camera(x).tolist(),
                                                   "rotation": [-math.sin(PITCH / 2), 0, 0, math.cos(PITCH / 2)]}},
         "spaces": [{"id": "witness", "scene": scene_key, "bounds": {"min": [-9, -7, -9], "max": [9, 7, 9]}}],

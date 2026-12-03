@@ -84,7 +84,8 @@ fn prepare(root: &Path, dimensions: [u32; 2]) -> Result<(), Box<dyn Error>> {
     fs::create_dir(root)?;
     let source = root.join("source");
     let index = WorldIndex {
-        version: WORLD_FORMAT_VERSION,
+        version: mundus_world::WORLD_INDEX_FORMAT_VERSION,
+        record_bases: Vec::new(),
         representation: WorldRepresentation::Authoring,
         id: SPACE.into(),
         spawn: SpawnPoint {

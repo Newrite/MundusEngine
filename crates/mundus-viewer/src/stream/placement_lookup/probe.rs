@@ -18,6 +18,12 @@ pub(crate) fn run(
     queries: &[(String, String)],
 ) -> Result<AppExit, Box<dyn std::error::Error>> {
     let world: Arc<WorldIndex> = startup.world.clone();
+    for receipt in startup.lookup_receipts() {
+        println!(
+            "PLACEMENT_STARTUP_ROOM {}",
+            serde_json::to_string(&receipt)?
+        );
+    }
     let mut app = App::new();
     let _accounts = memory::install(&mut app, memory);
     app.insert_resource(Stream::new(startup.vfs.clone(), Duration::ZERO));
@@ -61,6 +67,7 @@ pub(crate) fn run(
 fn reply_record(reply: PlacementLookupReply) -> Value {
     let PlacementLookupResult {
         outcome,
+        bounds,
         read_bytes,
         bucket_bytes,
         page_bytes,
@@ -76,6 +83,7 @@ fn reply_record(reply: PlacementLookupReply) -> Value {
         "status": status,
         "authority": blake3::Hash::from_bytes(reply.authority).to_hex().to_string(),
         "placement": placement,
+        "bounds": bounds,
         "read_bound": reply.read_bound,
         "host_grant": reply.host_grant,
         "read_bytes": read_bytes,

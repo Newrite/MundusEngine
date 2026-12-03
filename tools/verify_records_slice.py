@@ -1,7 +1,7 @@
 """Exercise Records through the shipped cooker, packed reader, Editor and Game.
 
 Run after a locked release build. Inputs and evidence are written under a fresh
-output directory. Reuse that directory for the native step after the headless step.
+output directory. Run prepare, spatial and native in that order.
 """
 import argparse
 import hashlib
@@ -107,7 +107,6 @@ def game_witness(log, run, variant):
     assert (weapon["result"]["status"], weapon["result"]["damage"],
             weapon["result"]["mass_grams"], weapon["result"]["visual_base"]) == (
                 "found", damage, 800, "mundus.base:0x10"), weapon
-    assert weapon["result"]["visual_base_slot"] >= 0, weapon
     assert weapon["catalog_bytes"] > 0 and weapon["result"]["payload_bytes_read"] == 0, weapon
     assert text.index("RECORDS_RECEIPT ") < text.index("stage=world_initialization"), log
     return {"focus": focused_samples(run), "capture": capture[0], "weapon": weapon}
@@ -186,15 +185,62 @@ def check_editor_receipt(directory, reopen):
     return proof
 
 
+def check_object_picks(out, viewer):
+    from capture_editor_picking import capture, project_ray
+    from verify_editor_picking import match_clicks, mesh_hit_depths
+
+    def prepare(destination):
+        shutil.copytree(SOURCE, destination)
+        world = read(destination / WORLD)
+        camera = world["spawn"]["pose"]
+        geometry = next(mesh for mesh in world["meshes"] if mesh["id"] == "sculpture")
+        space = next(space for space in world["spaces"] if space["id"] == world["spawn"]["space"])
+        placements = {row["id"]: row for row in read(destination / space["scene"])["placements"]}
+        cases = []
+        for key in ("sculpture-west", "sculpture-east"):
+            pose = placements[key]["pose"]
+            x, y, z = (p - c for p, c in zip(pose["translation"], camera["translation"], strict=True))
+            center = project_ray(x / -z, y / -z)
+            for dx, dy in [(0, 0), (12, 0), (-12, 0), (0, 20), (0, -20)]:
+                pixel = [center[0] + dx, center[1] + dy]
+                hits = mesh_hit_depths(destination, geometry, pose, camera, pixel)
+                if hits:
+                    cases.append({"case": key, "expected": key, "pixel": pixel, "depths": hits})
+                    break
+            else:
+                raise ValueError(f"No projected mesh witness for {key}")
+        return cases
+
+    directory = out / "object-picks"
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    options = argparse.Namespace(mode="portal", output=directory, config=ROOT / "config/viewer.json",
+                                 source=None, exe=viewer, pack=None, cache=None, presentmon=None,
+                                 revision=revision, settle=8.0, repeat=1, pause=1.0, deadline=90)
+    capture(options, prepare=prepare)
+    run = read(directory / "run.json")
+    world = read(directory / "authoring" / WORLD)
+    space = next(space for space in world["spaces"] if space["id"] == world["spawn"]["space"])
+    placements = read(directory / "authoring" / space["scene"])["placements"]
+    log = (directory / "viewer.log").read_text(encoding="utf-8", errors="replace")
+    picked = match_clicks(run, log, placements)
+    assert len(picked) == 2, picked
+    for row in picked:
+        assert row["outcome"] == "accepted" and row["placement"] == row["expected"], row
+        assert row["main_depth"] == row["prepass_depth"] and row["main_depth"] is not None, row
+        assert row["placement_tag"] and row["placement_tag"] == row["raw_tag"], row
+        assert any(math.isclose(row["sampled_depth"], depth, rel_tol=0.00015)
+                   for _, depth in row["depths"]), row
+    dump(directory / "proof.json", picked)
+
+
 class Check:
     def __init__(self, out, binaries):
         self.out = out
         self.binaries = binaries
         self.cook = binaries / "mundus-cook.exe"
         self.viewer = binaries / "mundus-viewer.exe"
-        self.probe = binaries / "examples/record_cost.exe"
 
-    def run(self, name, args, *, window=False, success=True, open_weapon_card=False):
+    def run(self, name, args, *, window=False, success=True, open_weapon_card=False, cwd=None):
         args = list(map(str, args))
         log = self.out / (name + ".log")
         focus = []
@@ -206,7 +252,8 @@ class Check:
             env = dict(os.environ)
             if window:
                 env.update(WGPU_BACKEND="vulkan", RUST_LOG="info,wgpu_core=warn,wgpu_hal=error", NO_COLOR="1")
-            proc = subprocess.Popen(args, cwd=self.out, env=env, stdout=stream, stderr=subprocess.STDOUT)
+            proc = subprocess.Popen(args, cwd=cwd or self.out, env=env, stdout=stream,
+                                    stderr=subprocess.STDOUT)
             try:
                 if window:
                     from capture_editor_picking import Desktop
@@ -237,7 +284,8 @@ class Check:
                     proc.kill()
                     proc.wait()
         dump(self.out / (name + ".json"), {
-            "argv": args, "exit": proc.returncode, "seconds": time.monotonic() - start,
+            "argv": args, "cwd": str(cwd or self.out), "exit": proc.returncode,
+            "seconds": time.monotonic() - start,
             "focus": focus, "window_origin": window_origin, "f10_seconds": card_opened_at,
             "render_environment": {key: env[key] for key in ("WGPU_BACKEND", "RUST_LOG", "NO_COLOR")} if window else {},
             "failure": str(failure) if failure else None,
@@ -274,11 +322,21 @@ class Check:
              dict(full, packages=["Data/Core", "Data/Game"]))
         for folder in full["packages"]:
             self.run("verify-" + Path(folder).name, [self.cook, "records-verify", root, folder])
-        args = [self.probe, WEAPON, "--assets", root / "Data/Game/Assets"]
-        for folder in ["Data/Core", "Data/Game"]:
-            args.append(root / folder / read(root / folder / "Manifest.json")["records"])
-        initial = read(self.run("real-read", args))
-        assert initial["damage"] == 10 and initial["request_payload_bytes"] == 0
+        export = Path("Projects/Game/AcceptanceExport.kdl")
+        (root / export).parent.mkdir(parents=True, exist_ok=True)
+        self.run("export-game", [self.cook, "records-export", root, "Data/Game", export])
+        content = (root / export).read_text(encoding="utf-8")
+        migrated = {row["id"]: row for row in index["record_bases"]}
+        assert {k: migrated[k]["definition"] for k in ("sculpture", "obelisk")} == {
+            "sculpture": "mundus.base:0x10", "obelisk": "mundus.base:0x11",
+        }, migrated
+        for base in ["sculpture", "obelisk", "courtyard-floor"]:
+            key = migrated[base]["definition"]
+            assert f'put "{key}" "mundus.native.base-object" version=2' in content
+        assert all(f'"{field}"' not in content for field in ("tierNumbers", "tierMaterials"))
+        for block in re.findall(r'put "[^"]+" "mundus\.native\.base-object".*?(?=\n    put |\n})',
+                                content, re.DOTALL):
+            assert '"world"' not in block and '"legacyId"' not in block, block
         # A separate installation has neither authoring files nor KDL sidecars.
         packed = self.out / "packed-only"
         shutil.copytree(root, packed, ignore=shutil.ignore_patterns("*.kdl", "Projects", "Cache"))
@@ -291,7 +349,12 @@ class Check:
             dump(installation / "Logs/capture.json", captures)
             (installation / "Screenshots").mkdir(exist_ok=True)
         dump(self.out / "binaries.json", {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                                         for p in (root / "Game.exe", root / "Tools/mundus-cook.exe", self.probe)})
+                                         for p in (root / "Game.exe", root / "Tools/mundus-cook.exe")})
+
+    def spatial(self):
+        from verify_records_object_spatial import verify
+
+        verify(self)
 
     def native(self):
         root = self.out / "install"
@@ -340,11 +403,12 @@ class Check:
         self.run("editor-cook", [self.cook, "records-cook", root, self.out / "source", "Data/Mods/Editor"])
         game["edited"] = capture("edited", root, "Default", "edited", card=True)
         dump(self.out / "game-materials.json", game)
+        check_object_picks(self.out, self.viewer)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=["prepare", "native"])
+    parser.add_argument("phase", choices=["prepare", "spatial", "native"])
     parser.add_argument("output", type=Path)
     parser.add_argument("--binaries", type=Path, default=ROOT / "target/release")
     options = parser.parse_args()

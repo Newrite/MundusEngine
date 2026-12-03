@@ -701,7 +701,7 @@ pub(crate) fn poll_hlod(mut editor: ResMut<Editor>, index: Option<Res<SceneIndex
         // Headless authoring and standalone HLOD fixtures already own their
         // canonical source. The viewer can additionally supply record surfaces.
         if let Some(index) = index {
-            hlod.set_surfaces(index.4.clone(), &editor.world);
+            hlod.set_surfaces(index.3.header.clone(), index.4.clone(), &editor.world);
         }
         hlod.poll(&editor.world);
     }

@@ -2,18 +2,75 @@ use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use mundus_cook::records::{SurfaceCacheStatus, open_catalog, prepare_surfaces};
 use mundus_game::{WeaponLookup, read_weapon};
 use mundus_records::{
-    RecordKey, ValueView,
-    storage::{AUTHORING_KEY, RecordStore},
+    Operation, RecordKey, ValueView,
+    storage::{AUTHORING_KEY, OperationDocument, PackageDocument, RecordStore},
 };
 use mundus_vfs::{Mount, Vfs, publish};
 use mundus_world::{WORLD_INDEX_KEY, WorldIndex};
 use serde_json::{Value, json};
 
-const PRODUCT_KEY: &str = "derived/records/native-surfaces-v2.bin";
+const PRODUCT_KEY: &str = "derived/records/native-surfaces-v3.bin";
+
+#[test]
+fn cooked_world_keeps_bound_definitions_in_records() {
+    let scratch = tempfile::tempdir().unwrap();
+    let destination = scratch.path().join("world");
+    let source = fixture("portal-lab");
+    cook(&[&source, &destination]);
+
+    let assets = Vfs::new(vec![Mount::packed(&destination).unwrap()]);
+    let header: Value = serde_json::from_slice(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap();
+    assert_eq!(header["version"], 9);
+    assert_eq!(header["representation"], "cooked");
+    let bindings = header["record_bases"].as_array().unwrap();
+    for (name, key) in [
+        ("sculpture", "mundus.base:0x10"),
+        ("obelisk", "mundus.base:0x11"),
+        ("courtyard-floor", "mundus.base:0x22"),
+    ] {
+        assert!(bindings.iter().any(|binding| {
+            binding["id"] == name && binding["definition"] == key && binding["origin"].is_string()
+        }));
+        assert!(
+            header["base_objects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|base| base["id"] != name)
+        );
+    }
+    for room in ["courtyard", "observatory"] {
+        let key = mundus_world::PlacementPages::index_key("portal-lab", room);
+        assert!(
+            assets.read(&key).is_ok(),
+            "missing placement index for {room}"
+        );
+    }
+}
+
+#[test]
+fn cook_rejects_bound_world_without_a_records_profile() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("source");
+    let world = source.join(WORLD_INDEX_KEY);
+    fs::create_dir_all(world.parent().unwrap()).unwrap();
+    fs::copy(fixture("portal-lab").join(WORLD_INDEX_KEY), world).unwrap();
+    let destination = scratch.path().join("world");
+
+    let result = command().args([&source, &destination]).output().unwrap();
+    assert!(!result.status.success());
+    let diagnostic = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        diagnostic.contains("requires an accepted Records profile for record_bases"),
+        "{diagnostic}"
+    );
+    assert!(!destination.join("active.idx").exists());
+}
 
 #[test]
 fn records_pack_preserves_identity_when_the_manifest_file_is_renamed() {
@@ -54,16 +111,7 @@ fn interleaved_overlay_flags_follow_the_viewer_profile_order() {
     let scratch = tempfile::tempdir().unwrap();
     let world_overlay = scratch.path().join("world-overlay");
     let destination = scratch.path().join("pack");
-    write_package(
-        &world_overlay,
-        json!([{
-            "key":"mundus.base:0x2",
-            "schema":"mundus.game.weapon-definition",
-            "version":1,
-            "op":"put",
-            "value":{"visualBase":"mundus.base:0x10","damage":37,"massGrams":800}
-        }]),
-    );
+    write_package(&world_overlay, weapon_override());
     cook(&[
         Path::new("--records-overlay"),
         &fixture("portal-lab-records-mod"),
@@ -74,9 +122,9 @@ fn interleaved_overlay_flags_follow_the_viewer_profile_order() {
     ]);
 
     let pack = Vfs::new(vec![Mount::packed(&destination).unwrap()]);
-    let (registry, store) = open_catalog(&pack).unwrap().unwrap();
+    let (_, store) = open_catalog(&pack).unwrap().unwrap();
     let key = "mundus.base:0x2".parse::<RecordKey>().unwrap();
-    let WeaponLookup::Found(weapon, _) = read_weapon(&store, &registry, &key).unwrap() else {
+    let WeaponLookup::Found(weapon, _) = read_weapon(&store, &key).unwrap() else {
         panic!("expected weapon from the last overlay");
     };
     assert_eq!(weapon.damage, 12);
@@ -91,16 +139,7 @@ fn ordinary_cook_reuses_native_preparation_after_gameplay_only_edit() {
     assert!(cook(&[&source, &destination]).contains("Native surface product Built"));
     let original = Vfs::new(vec![Mount::packed(&destination).unwrap()]);
 
-    write_package(
-        &writable,
-        json!([{
-            "key":"mundus.base:0x2",
-            "schema":"mundus.game.weapon-definition",
-            "version":1,
-            "op":"put",
-            "value":{"visualBase":"mundus.base:0x10","damage":37,"massGrams":800}
-        }]),
-    );
+    write_package(&writable, weapon_override());
     let result = cook(&[&source, &destination, &writable]);
     assert!(
         result.contains("Native surface product Private"),
@@ -120,9 +159,9 @@ fn ordinary_cook_reuses_native_preparation_after_gameplay_only_edit() {
         original.read(WORLD_INDEX_KEY).unwrap(),
         current.read(WORLD_INDEX_KEY).unwrap()
     );
-    let (registry, store) = open_catalog(&current).unwrap().unwrap();
+    let (_, store) = open_catalog(&current).unwrap().unwrap();
     let key = "mundus.base:0x2".parse::<RecordKey>().unwrap();
-    let WeaponLookup::Found(weapon, _) = read_weapon(&store, &registry, &key).unwrap() else {
+    let WeaponLookup::Found(weapon, _) = read_weapon(&store, &key).unwrap() else {
         panic!("expected the edited weapon");
     };
     assert_eq!(weapon.damage, 37);
@@ -131,12 +170,14 @@ fn ordinary_cook_reuses_native_preparation_after_gameplay_only_edit() {
     let published_index = fs::read(destination.join("active.idx")).unwrap();
     write_package(
         &writable,
-        json!([{
-            "key":"mundus.base:0x1",
-            "schema":"mundus.native.material",
-            "version":1,
-            "op":"remove"
-        }]),
+        OperationDocument {
+            key: "mundus.base:0x1".parse().unwrap(),
+            schema: "mundus.native.material".parse().unwrap(),
+            version: 1,
+            editor_id: None,
+            op: Operation::Remove,
+            value: None,
+        },
     );
     let error = command()
         .args([&source, &destination, &writable])
@@ -167,20 +208,21 @@ fn packed_overlay_and_replaced_texture_invalidate_only_the_surface_product() {
 
     let base_mount = Mount::packed(&destination).unwrap();
     let assets = Vfs::new(vec![base_mount.clone()]);
-    let world = WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap();
+    let world = Arc::new(WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap());
     let catalog = Vfs::new(vec![base_mount.clone(), Mount::packed(&renamed).unwrap()]);
     let (registry, store) = open_catalog(&catalog).unwrap().unwrap();
     let prepared = prepare_surfaces(&assets, &world, &store, &registry, Some(&cache)).unwrap();
     assert_eq!(prepared.status, SurfaceCacheStatus::Built);
     assert_eq!(prepared.texture_count, 1);
-    for (slot, base) in world.base_objects.iter().enumerate() {
-        let surface = prepared.table.base(slot, &world);
-        if matches!(base.id.as_str(), "sculpture" | "obelisk") {
+    let projected = prepared.table.project_world(&world);
+    for surface in &projected.base_objects {
+        if matches!(surface.id.as_str(), "sculpture" | "obelisk") {
             assert_eq!(surface.color, [0.2, 0.7, 0.9]);
             assert_eq!(surface.base_color_texture.as_deref(), Some("solar"));
-        } else {
-            assert_eq!(surface.as_ref(), base);
         }
+    }
+    for base in &world.base_objects {
+        assert!(projected.base_objects.contains(base));
     }
     assert_eq!(
         prepare_surfaces(&assets, &world, &store, &registry, Some(&cache))
@@ -240,7 +282,7 @@ fn packed_overlay_and_replaced_texture_invalidate_only_the_surface_product() {
     let affected = changed.table.changed_base_slots(&prepared.table, &world);
     let names = affected
         .iter()
-        .map(|&slot| world.base_objects[slot].id.as_str())
+        .map(|&slot| projected.base_objects[slot].id.as_str())
         .collect::<Vec<_>>();
     assert_eq!(names, ["sculpture", "obelisk"]);
     for slot in affected {
@@ -322,7 +364,7 @@ fn corrupt_mrec_rejects_reopen_without_changing_the_accepted_snapshot() {
         .expect("damaged MREC must reject profile opening");
     assert!(error.to_string().contains(".mrec"), "{error}");
     let key = "mundus.base:0x2".parse::<RecordKey>().unwrap();
-    let WeaponLookup::Found(weapon, _) = read_weapon(&store, &registry, &key).unwrap() else {
+    let WeaponLookup::Found(weapon, _) = read_weapon(&store, &key).unwrap() else {
         panic!("expected previous weapon after failed reopen");
     };
     assert_eq!(weapon.damage, 10);
@@ -334,18 +376,26 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn write_package(root: &Path, records: Value) {
+fn weapon_override() -> OperationDocument {
+    OperationDocument {
+        key: "mundus.base:0x2".parse().unwrap(),
+        schema: "mundus.game.weapon-definition".parse().unwrap(),
+        version: 1,
+        editor_id: None,
+        op: Operation::Put,
+        value: Some(json!({"visualBase":"mundus.base:0x10","damage":37,"massGrams":800})),
+    }
+}
+
+fn write_package(root: &Path, record: OperationDocument) {
     let path = root.join(mundus_records::storage::AUTHORING_KEY);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let body = json!({
-        "version":1,
-        "id":"acceptance.writable",
-        "release":1,
-        "requires":{"mundus.base":1,"mundus.core":1},
-        "ledger":{"next":"0x1"},
-        "records":records
-    });
-    let document = serde_json::from_value(body).unwrap();
+    let mut document = PackageDocument::empty("acceptance.writable".parse().unwrap());
+    document.requires.extend([
+        ("mundus.base".parse().unwrap(), 1),
+        ("mundus.core".parse().unwrap(), 1),
+    ]);
+    document.records.push(record);
     fs::write(path, mundus_records::authoring::render(&document)).unwrap();
 }
 

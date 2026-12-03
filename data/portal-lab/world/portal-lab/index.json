@@ -1,5 +1,10 @@
 {
-  "version": 8,
+  "version": 9,
+  "record_bases": [
+    {"id":"sculpture","definition":"mundus.base:0x10","origin":"data/portal-lab-mesh-sources/sculpture.json"},
+    {"id":"obelisk","definition":"mundus.base:0x11","origin":"data/portal-lab-mesh-sources/obelisk.json"},
+    {"id":"courtyard-floor","definition":"mundus.base:0x22","origin":"world/portal-lab/spaces/courtyard.json#floor"}
+  ],
   "representation": "authoring",
   "id": "portal-lab",
   "spawn": {
@@ -69,7 +74,6 @@
     }
   ],
   "base_objects": [
-    {"id":"courtyard-floor","geometry":{"kind":"primitive","primitive":{"shape":"box","size":[21,0.4,13]}},"color":[0.26,0.38,0.45],"origin":"world/portal-lab/spaces/courtyard.json#floor"},
     {"id":"courtyard-portal-wall-west","geometry":{"kind":"primitive","primitive":{"shape":"box","size":[9.25,5.5,0.5]}},"color":[0.54,0.66,0.68],"origin":"world/portal-lab/spaces/courtyard.json#portal-wall-west"},
     {"id":"courtyard-portal-wall-east","geometry":{"kind":"primitive","primitive":{"shape":"box","size":[9.25,5.5,0.5]}},"color":[0.54,0.66,0.68],"origin":"world/portal-lab/spaces/courtyard.json#portal-wall-east"},
     {"id":"courtyard-portal-wall-lintel","geometry":{"kind":"primitive","primitive":{"shape":"box","size":[2.5,2.2,0.5]}},"color":[0.54,0.66,0.68],"origin":"world/portal-lab/spaces/courtyard.json#portal-wall-lintel"},
@@ -129,9 +133,7 @@
     {"id":"observatory-far-globe-south","geometry":{"kind":"primitive","primitive":{"shape":"sphere","radius":0.69}},"color":[0.91,0.72,0.49],"origin":"world/portal-lab/spaces/observatory.json#far-globe-south"},
     {"id":"observatory-alcove-north","geometry":{"kind":"primitive","primitive":{"shape":"box","size":[0.14,2.7,2.1]}},"color":[0.55,0.3,0.24],"origin":"world/portal-lab/spaces/observatory.json#alcove-north"},
     {"id":"observatory-alcove-center","geometry":{"kind":"primitive","primitive":{"shape":"box","size":[0.14,2.7,2.1]}},"color":[0.74,0.4,0.23],"origin":"world/portal-lab/spaces/observatory.json#alcove-center"},
-    {"id":"observatory-alcove-south","geometry":{"kind":"primitive","primitive":{"shape":"box","size":[0.14,2.7,2.1]}},"color":[0.55,0.3,0.24],"origin":"world/portal-lab/spaces/observatory.json#alcove-south"},
-    {"id":"sculpture","geometry":{"kind":"mesh","mesh":"sculpture"},"color":[0.37,0.63,0.57],"origin":"data/portal-lab-mesh-sources/sculpture.json"},
-    {"id":"obelisk","geometry":{"kind":"mesh","mesh":"obelisk"},"color":[0.81,0.48,0.28],"origin":"data/portal-lab-mesh-sources/obelisk.json"}
+    {"id":"observatory-alcove-south","geometry":{"kind":"primitive","primitive":{"shape":"box","size":[0.14,2.7,2.1]}},"color":[0.55,0.3,0.24],"origin":"world/portal-lab/spaces/observatory.json#alcove-south"}
   ],
   "meshes": [
     {"id":"sculpture","key":"world/portal-lab/meshes/sculpture.mesh","bounds":{"min":[-0.60157,-0.9,-0.6275749],"max":[0.63425,0.9,0.6275749]},"lods":[{"vertices":1423,"indices":8352,"error":0.0},{"vertices":188,"indices":1080,"error":0.036951162},{"vertices":40,"indices":210,"error":0.219159}]},

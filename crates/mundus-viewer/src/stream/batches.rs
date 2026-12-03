@@ -362,10 +362,11 @@ mod tests {
 
     #[test]
     fn aliases_share_ordinary_batches_only_when_every_lod_surface_matches() {
-        let mut world = WorldIndex::from_bytes(include_bytes!(
+        let world = WorldIndex::from_bytes(include_bytes!(
             "../../../../data/portal-lab/world/portal-lab/index.json"
         ))
         .unwrap();
+        let mut world = crate::test_content::inline_portal_world(world);
         let mut a = world
             .base_objects
             .iter()
@@ -656,10 +657,11 @@ mod tests {
     }
 
     fn assert_partition(cell_meters: NonZeroU32) {
-        let mut world = WorldIndex::from_bytes(include_bytes!(
+        let world = WorldIndex::from_bytes(include_bytes!(
             "../../../../data/portal-lab/world/portal-lab/index.json"
         ))
         .unwrap();
+        let mut world = crate::test_content::inline_portal_world(world);
         let sculpture = world
             .base_objects
             .iter()

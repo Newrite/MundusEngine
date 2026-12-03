@@ -176,6 +176,8 @@ pub enum PlacementLookupOutcome {
 #[derive(Debug)]
 pub struct PlacementLookupResult {
     pub outcome: PlacementLookupOutcome,
+    /// Bounds of the found instance in its accepted space and geometry generation.
+    pub bounds: Option<Bounds>,
     pub read_bytes: u64,
     pub bucket_bytes: u64,
     pub page_bytes: u64,
@@ -244,6 +246,7 @@ impl PlacementLookupRequest<'_> {
     pub fn read(self, mut max_read_bytes: u64) -> Result<PlacementLookupResult, WorldError> {
         let mut result = PlacementLookupResult {
             outcome: PlacementLookupOutcome::Missing,
+            bounds: None,
             read_bytes: 0,
             bucket_bytes: 0,
             page_bytes: 0,
@@ -330,6 +333,13 @@ impl PlacementLookupRequest<'_> {
                 }
             }
             LookupTarget::Missing => {}
+        }
+        if let PlacementLookupOutcome::Found(placement) = &result.outcome {
+            result.bounds = Some(placement.bounds_in_space(
+                pages.space(),
+                |id| pages.geometry.base(&pages.world, id),
+                |id| pages.geometry.mesh(&pages.world, id),
+            )?);
         }
         result.read_bytes = result.override_bytes + result.bucket_bytes + result.page_bytes;
         Ok(result)

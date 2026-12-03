@@ -8,8 +8,8 @@ use mundus_cook::hlod::{
     forest_tiers::{self, ForestTierPolicy},
 };
 use mundus_vfs::{Mount, Vfs};
+use mundus_world::PackedPlacementStartup;
 use mundus_world::hlod::HlodRequest;
-use mundus_world::{PackedPlacementSource, PackedPlacementStartup};
 
 use super::parse_forest_node;
 
@@ -48,7 +48,10 @@ pub(super) fn run(mut args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
     let policy = ForestTierPolicy::read(&vfs, forest_tiers::POLICY_KEY)?;
     let authored = PackedPlacementStartup::from_bytes(&PackedPlacementStartup::read_bytes(&vfs)?)?;
     let resolution = Instant::now();
-    let placements = PackedPlacementSource::load(&vfs, authored.budget.world_bytes.get())?;
+    let budget = authored.budget.per_room();
+    let mut placements =
+        mundus_cook::records::packed_placement_source(&vfs, authored.budget.world_bytes.get())?;
+    placements.discover_geometry_changes(budget.metadata_bytes, || true)?;
     let placement_cache = if game_cache {
         output
             .parent()
@@ -61,12 +64,9 @@ pub(super) fn run(mut args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
         &lower.target().space,
         &vfs,
         &placement_cache,
-        authored.budget.per_room(),
+        budget,
         || true,
     )?;
-    let (assets, canonical) = effective.pages.source();
-    let projected = mundus_cook::records::cooked_world_view(assets, canonical)?;
-    effective.pages.set_surface_world(canonical, &projected)?;
     println!(
         "Forest effective placement resolution {:?} reads={:?}",
         resolution.elapsed(),

@@ -18,6 +18,7 @@ use mundus_world::{
     records_native::SurfaceTable,
 };
 use std::{
+    collections::BTreeSet,
     error::Error,
     fs, io,
     path::{Path, PathBuf},
@@ -91,8 +92,10 @@ impl Startup {
         donor_room: Option<(&str, &str)>,
         forest_room: Option<(&str, &str)>,
     ) -> Result<Self, Box<dyn Error>> {
+        let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?);
         Self::prepare_game(
             vfs,
+            world,
             base_pack,
             authored,
             cache_root,
@@ -110,6 +113,7 @@ impl Startup {
 
     pub(crate) fn prepare_game(
         vfs: Arc<Vfs>,
+        projected: Arc<WorldIndex>,
         base_pack: &Path,
         authored: &[&Path],
         cache_root: Option<&Path>,
@@ -131,11 +135,23 @@ impl Startup {
                 timeline.enter(Stage::FarGeometryPreparation);
                 timeline.enter(Stage::PlacementPreparation);
             }
-            let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?);
-            selected_rooms(&world, &vfs, None, &required)?;
+            let changed = if vfs.is_packed_snapshot() {
+                let mut source =
+                    PackedPlacementSource::load_projected(&vfs, u64::MAX, projected.clone())?;
+                source.discover_geometry_changes(u64::MAX, &current)?
+            } else {
+                let header = WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?;
+                if !header.record_bases.is_empty() {
+                    for space in &projected.spaces {
+                        PlacementPages::read(&vfs, projected.clone(), &space.id)?;
+                    }
+                }
+                BTreeSet::new()
+            };
+            selected_rooms(&projected, &vfs, None, &required, changed)?;
             return Ok(Self {
                 vfs,
-                world,
+                world: projected,
                 cut: None,
                 products: None,
                 forest_products: None,
@@ -167,8 +183,9 @@ impl Startup {
         if let Some(timeline) = timeline {
             timeline.enter(Stage::FarGeometryPreparation);
         }
+        let before_forest = Arc::clone(&vfs);
         let (vfs, forest_geometry) = if let Some((policy, mounts, surfaces)) =
-            forest.and_then(|forest| {
+            forest.as_ref().and_then(|forest| {
                 forest
                     .tiers
                     .map(|policy| (policy, forest.mounts, forest.surfaces))
@@ -180,6 +197,7 @@ impl Startup {
                 &namespace,
                 authored,
                 budget.world_bytes.get(),
+                &projected,
                 surfaces,
                 &current,
             )
@@ -199,13 +217,24 @@ impl Startup {
         if let Some(timeline) = timeline {
             timeline.enter(Stage::PlacementPreparation);
         }
+        let projected = if Arc::ptr_eq(&vfs, &before_forest) {
+            projected
+        } else {
+            let header = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?);
+            forest.and_then(|forest| forest.surfaces).map_or_else(
+                || header.clone(),
+                |surfaces| surfaces.project_world(&header),
+            )
+        };
         let cut = StartupPlacementCut::resolve_scoped(
             vfs.clone(),
+            Some(projected),
             &placement_store,
             budget.world_bytes.get(),
             budget.per_room(),
-            |world, vfs| {
-                selected_rooms(world, vfs, Some(budget), &required).map_err(|e| e.to_string())
+            |world, vfs, changed| {
+                selected_rooms(world, vfs, Some(budget), &required, changed)
+                    .map_err(|e| e.to_string())
             },
             &current,
         )?;
@@ -224,6 +253,25 @@ impl Startup {
         self.forest_geometry
             .as_ref()
             .is_some_and(|receipt| !matches!(receipt.state, ForestGeometryState::Unavailable(_)))
+    }
+
+    pub(crate) fn lookup_receipts(&self) -> impl Iterator<Item = serde_json::Value> + '_ {
+        self.cut
+            .iter()
+            .flat_map(|cut| cut.receipts.iter())
+            .map(|(space, room)| {
+                let hex = |digest| blake3::Hash::from_bytes(digest).to_hex().to_string();
+                serde_json::json!({
+                    "space": space,
+                    "geometry_key": hex(room.geometry_key),
+                    "page_backing": hex(room.page_backing),
+                    "locator_backing": hex(room.locator_backing),
+                    "regenerated": room.reads.canonical_scene_bytes != 0,
+                    "published": room.publication.is_some(),
+                    "canonical_scene_bytes": room.reads.canonical_scene_bytes,
+                    "placement_count": room.placements,
+                })
+            })
     }
 
     pub(crate) fn install(self, app: &mut App, world: &Arc<WorldIndex>) -> Result<(), String> {
@@ -254,19 +302,16 @@ fn prepare_forest_geometry(
     namespace: &Path,
     authored: &[&Path],
     world_bytes: u64,
+    projected: &Arc<WorldIndex>,
     surfaces: Option<&SurfaceTable>,
     current: impl Fn() -> bool,
 ) -> Result<(Arc<Vfs>, ForestGeometryState), Box<dyn Error>> {
     if !source.matches_authored_mounts(mounts) {
         return Err("forest geometry repair requires the exact authored startup mounts".into());
     }
-    let canonical = PackedPlacementSource::load(source, world_bytes)?
+    let world = PackedPlacementSource::load_projected(source, world_bytes, projected.clone())?
         .world()
         .clone();
-    let world = surfaces.map_or_else(
-        || canonical.clone(),
-        |table| table.project_world(&canonical),
-    );
     let (expected_world, room) = policy.scope();
     if world.id != expected_world || world.space(room).is_none() {
         return Err("forest geometry policy names a different world or an unknown room".into());
@@ -345,8 +390,18 @@ fn selected_rooms(
     vfs: &Vfs,
     budget: Option<PlacementStartupBudget>,
     required: &[Option<(&str, (&str, &str))>],
+    changed_geometry: BTreeSet<String>,
 ) -> Result<StartupPlacementRooms, Box<dyn Error>> {
-    let mut rooms = StartupPlacementRooms::new();
+    if budget.is_none() && !changed_geometry.is_empty() {
+        return Err(format!(
+            "changed Record geometry needs placement startup grants in {POLICY_KEY}"
+        )
+        .into());
+    }
+    let mut rooms = changed_geometry
+        .into_iter()
+        .map(|room| (room, BTreeSet::new()))
+        .collect::<StartupPlacementRooms>();
     for &(consumer, (world_id, room)) in required.iter().flatten() {
         if world.id != world_id || world.space(room).is_none() {
             return Err(
@@ -530,8 +585,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path().join("cache");
         let start = |vfs: Arc<Vfs>, mounts: &[Mount], authored: &[&Path]| {
+            let world =
+                Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
             Startup::prepare_game(
                 vfs,
+                world,
                 &base,
                 authored,
                 Some(&cache),
@@ -633,6 +691,7 @@ mod tests {
         let denied = ForestTierPolicy::from_bytes(&serde_json::to_vec(&denied).unwrap()).unwrap();
         let blocked = Startup::prepare_game(
             modified.clone(),
+            Arc::new(WorldIndex::from_bytes(&modified.read(WORLD_INDEX_KEY).unwrap()).unwrap()),
             &base,
             &authored,
             Some(&cache),
@@ -700,8 +759,10 @@ mod tests {
     fn first_packed_page_index_above_unpaged_room_requires_canonical_authority() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
         let source = Vfs::new(vec![Mount::loose(&fixture).unwrap()]);
-        let world =
-            Arc::new(WorldIndex::from_bytes(&source.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+        let world = WorldIndex::from_bytes(&source.read(WORLD_INDEX_KEY).unwrap()).unwrap();
+        // The inline-only fixture exercises the optional page writer.
+        let world = crate::test_content::inline_portal_world(world);
+        let index_bytes = serde_json::to_vec(&world).unwrap();
         let room = &world.spawn.space;
         let scene_key = &world.space(room).unwrap().scene;
         let original = SpaceScene::from_bytes(&source.read(scene_key).unwrap()).unwrap();
@@ -728,7 +789,9 @@ mod tests {
             }
             .cook_to(
                 |key| {
-                    if name == "wrong" && key == scene_key.as_str() {
+                    if key == WORLD_INDEX_KEY {
+                        Ok(index_bytes.clone())
+                    } else if name == "wrong" && key == scene_key.as_str() {
                         Ok(different.clone())
                     } else {
                         source.read(key)
@@ -941,38 +1004,45 @@ mod tests {
             &[(scene, "scene"), (&index, "index"), (&body, "body")],
         );
         assert!(
-            selected_rooms(&world, &Vfs::new(vec![base.clone()]), None, &[])
-                .unwrap()
-                .is_empty()
+            selected_rooms(
+                &world,
+                &Vfs::new(vec![base.clone()]),
+                None,
+                &[],
+                BTreeSet::new()
+            )
+            .unwrap()
+            .is_empty()
         );
         let packed_base = Vfs::new(vec![base.clone()]);
         let room = (world.id.as_str(), "observatory");
         let forest = [Some(("forest node packets", room))];
-        assert!(selected_rooms(&world, &packed_base, None, &forest).is_err());
+        assert!(selected_rooms(&world, &packed_base, None, &forest, BTreeSet::new()).is_err());
         let both = [Some(("compact HLOD", room)), forest[0]];
-        let selected = selected_rooms(&world, &packed_base, Some(budget), &both).unwrap();
+        let selected =
+            selected_rooms(&world, &packed_base, Some(budget), &both, BTreeSet::new()).unwrap();
         assert!(selected.keys().map(String::as_str).eq(["observatory"]));
         let mod_only = packed("mod", &[(&overlay_key, "remove")]);
         let mounts = Vfs::new(vec![base.clone(), mod_only]);
         assert!(
-            selected_rooms(&world, &mounts, None, &[])
+            selected_rooms(&world, &mounts, None, &[], BTreeSet::new())
                 .unwrap_err()
                 .to_string()
                 .contains(POLICY_KEY)
         );
-        let selected = selected_rooms(&world, &mounts, Some(budget), &[]).unwrap();
+        let selected = selected_rooms(&world, &mounts, Some(budget), &[], BTreeSet::new()).unwrap();
         assert!(selected["observatory"].is_empty());
         assert!(!selected.contains_key("courtyard"));
         let coincident = packed("coincident", &[(scene, "new scene"), (&index, "new index")]);
         let mounts = Vfs::new(vec![base.clone(), coincident]);
         assert!(
-            selected_rooms(&world, &mounts, Some(budget), &[]).unwrap()["observatory"]
+            selected_rooms(&world, &mounts, Some(budget), &[], BTreeSet::new()).unwrap()["observatory"]
                 .contains(&index)
         );
         let body_only = packed("body-only", &[(&body, "orphan")]);
         let mounts = Vfs::new(vec![base, body_only]);
         assert!(
-            selected_rooms(&world, &mounts, Some(budget), &[]).unwrap()["observatory"]
+            selected_rooms(&world, &mounts, Some(budget), &[], BTreeSet::new()).unwrap()["observatory"]
                 .contains(&body)
         );
     }

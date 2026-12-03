@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 use mundus_cook::cache::ProductCache;
@@ -17,7 +18,7 @@ use mundus_world::hlod::HlodNode;
 use mundus_world::hlod::forest_geometry::far_forest_level;
 use mundus_world::records_native::SurfaceTable;
 use mundus_world::{
-    CookOptions, PackedPlacementStartup, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldIndex,
+    CookOptions, PackedPlacementStartup, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldError, WorldIndex,
 };
 
 mod forest_canopy_command;
@@ -245,22 +246,12 @@ fn run_world(
     };
     let start = Instant::now();
     let records_vfs = Vfs::new(record_mounts);
-    let effective_assets = installed_catalog
+    let installed_asset_paths = installed_catalog
         .as_ref()
-        .map(|catalog| {
-            let mounts = catalog
-                .asset_paths
-                .iter()
-                .map(|path| {
-                    if path == destination {
-                        Mount::loose(source)
-                    } else {
-                        Mount::packed(path)
-                    }
-                })
-                .collect::<io::Result<Vec<_>>>()?;
-            Ok::<_, io::Error>(Vfs::new(mounts))
-        })
+        .map(|catalog| catalog.asset_paths.clone());
+    let effective_assets = installed_asset_paths
+        .as_deref()
+        .map(|paths| cook_asset_mounts(paths, destination, source))
         .transpose()?;
     let catalog = if cache_root.is_some() {
         installed_catalog.map(|catalog| (catalog.records.registry().clone(), catalog.records))
@@ -278,27 +269,54 @@ fn run_world(
             |parent| parent.join("RecordsSurfaces"),
         )
     });
-    let prepared = catalog
-        .as_ref()
-        .map(|(registry, store)| {
-            let world =
-                WorldIndex::from_bytes(&base.read(WORLD_INDEX_KEY)?).map_err(io::Error::other)?;
-            records::prepare_surfaces(
-                effective_assets.as_ref().unwrap_or(&base),
-                &world,
-                store,
-                registry,
-                surface_cache.as_deref(),
-            )
-        })
-        .transpose()?;
-    let surfaces = prepared.as_ref().map(|prepared| &prepared.table);
+    let mut prepared = None;
+    let project = |world: &Arc<WorldIndex>| {
+        let Some((registry, store)) = &catalog else {
+            if world.record_bases.is_empty() {
+                return Ok(Arc::clone(world));
+            }
+            return Err(WorldError::Invalid(format!(
+                "world {} requires an accepted Records profile for record_bases",
+                world.id
+            )));
+        };
+        let native = records::prepare_surfaces(
+            effective_assets.as_ref().unwrap_or(&base),
+            world,
+            store,
+            registry,
+            surface_cache.as_deref(),
+        )
+        .map_err(|source| WorldError::Io {
+            key: WORLD_INDEX_KEY.to_owned(),
+            source,
+        })?;
+        let effective = native.table.project_world(world);
+        prepared = Some(native);
+        Ok(effective)
+    };
+    let stage_records = |prepared| {
+        let assets = match &installed_asset_paths {
+            Some(paths) => cook_asset_mounts(paths, destination, stage.path())?,
+            None => Vfs::new(vec![Mount::loose(stage.path())?]),
+        };
+        stage_records(
+            stage.path(),
+            &assets,
+            catalog.as_ref(),
+            prepared,
+            surface_cache.as_deref(),
+            installed_asset_paths.is_none(),
+        )
+    };
     if loose {
-        options.cook_to(read, write, copy)?;
-        stage_vegetation(stage.path(), None, surfaces)?;
-        if cache_root.is_none() {
-            stage_records(stage.path(), catalog, prepared, surface_cache.as_deref())?;
-        }
+        options.cook_to_with_projection(read, write, copy, project)?;
+        stage_vegetation(
+            stage.path(),
+            None,
+            prepared.as_ref().map(|native| &native.table),
+        )?;
+        stage_records(prepared)?;
         require_fresh_destination(destination)?;
         fs::rename(stage.path(), destination)?;
         println!(
@@ -309,13 +327,19 @@ fn run_world(
         let forest = options.placement_pages
             && forest_world::stage_settings(&base, stage.path(), provenance.as_ref())?;
         let mut cache = ProductCache::open(product_cache.clone())?;
-        options.cook_cached_to(read, write, copy, |product, key, compile| {
-            cache.product(product, key, compile)
-        })?;
-        let vegetation = stage_vegetation(stage.path(), Some(&mut cache), surfaces)?;
-        if cache_root.is_none() {
-            stage_records(stage.path(), catalog, prepared, surface_cache.as_deref())?;
-        }
+        options.cook_cached_to_with_projection(
+            read,
+            write,
+            copy,
+            |product, key, compile| cache.product(product, key, compile),
+            project,
+        )?;
+        let vegetation = stage_vegetation(
+            stage.path(),
+            Some(&mut cache),
+            prepared.as_ref().map(|native| &native.table),
+        )?;
+        stage_records(prepared)?;
         if let Some(provenance) = provenance {
             let mut provenance = provenance.into_inner();
             for (key, fingerprint) in vegetation.assets {
@@ -371,14 +395,30 @@ fn run_world(
     Ok(())
 }
 
+fn cook_asset_mounts(paths: &[PathBuf], destination: &Path, loose: &Path) -> io::Result<Vfs> {
+    paths
+        .iter()
+        .map(|path| {
+            if path == destination {
+                Mount::loose(loose)
+            } else {
+                Mount::packed(path)
+            }
+        })
+        .collect::<io::Result<Vec<_>>>()
+        .map(Vfs::new)
+}
+
 fn stage_records(
     stage: &Path,
-    catalog: Option<(
+    assets: &Vfs,
+    catalog: Option<&(
         mundus_records::Registry,
         mundus_records::storage::RecordStore,
     )>,
     prepared: Option<records::PreparedSurfaces>,
     cache: Option<&Path>,
+    embed_profile: bool,
 ) -> Result<(), Box<dyn Error>> {
     let Some((registry, store)) = catalog else {
         return Ok(());
@@ -386,8 +426,8 @@ fn stage_records(
     let staged = Vfs::new(vec![Mount::loose(stage)?]);
     let world = WorldIndex::from_bytes(&staged.read(WORLD_INDEX_KEY)?)?;
     let prepared = match prepared {
-        Some(prepared) if prepared.matches(&staged, &world, &store, &registry)? => prepared,
-        _ => records::prepare_surfaces(&staged, &world, &store, &registry, cache)?,
+        Some(prepared) if prepared.matches(assets, &world, store, registry)? => prepared,
+        _ => records::prepare_surfaces(assets, &world, store, registry, cache)?,
     };
     println!(
         "Native surface product {:?}, {} texture inputs, {} product bytes.",
@@ -395,7 +435,9 @@ fn stage_records(
         prepared.texture_count,
         prepared.product_bytes(),
     );
-    store.stage(&registry, stage)?;
+    if embed_profile {
+        store.stage(registry, stage)?;
+    }
     prepared.stage(stage)?;
     Ok(())
 }

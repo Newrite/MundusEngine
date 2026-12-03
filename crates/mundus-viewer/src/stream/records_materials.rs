@@ -56,7 +56,7 @@ pub(crate) fn apply_record_surfaces(
     geometry: &mut MeshStream,
     surfaces: Arc<SurfaceTable>,
 ) {
-    let changed = index.4.changed_base_slots(&surfaces, &index.3);
+    let changed = index.4.changed_base_slots(&surfaces, &index.3.header);
     for (slot, version) in surfaces.preview_texture_versions() {
         let revision = match stream.placement_assets.texture_versions.entry(slot) {
             Entry::Occupied(entry) if entry.get().0 == version => continue,
@@ -76,7 +76,8 @@ pub(crate) fn apply_record_surfaces(
         return;
     }
 
-    let next = SceneIndex::with_surfaces(Arc::clone(&index.3), surfaces);
+    let mut next = SceneIndex::with_surfaces(Arc::clone(&index.3.header), surfaces);
+    next.3.spatial = index.3.spatial.clone();
     // Former profile IDs belong to the previous scene. The shared index is
     // keyed by the actual recipe and can still serve those active draws.
     stream

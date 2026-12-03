@@ -23,7 +23,8 @@ fn row(id: &str, x: f32) -> Placement {
 fn records() -> (Arc<WorldIndex>, SpaceScene) {
     let world = WorldIndex {
         id: "world".into(),
-        version: WORLD_FORMAT_VERSION,
+        version: crate::WORLD_INDEX_FORMAT_VERSION,
+        record_bases: Vec::new(),
         representation: WorldRepresentation::Cooked,
         spaces: vec![Space {
             id: "coast".into(),
@@ -72,13 +73,22 @@ fn records() -> (Arc<WorldIndex>, SpaceScene) {
 }
 
 fn seed(root: &Path, world: &WorldIndex, scene: &SpaceScene) -> (Vfs, PathBuf) {
+    seed_with_header(root, world, world, scene)
+}
+
+fn seed_with_header(
+    root: &Path,
+    header: &WorldIndex,
+    world: &WorldIndex,
+    scene: &SpaceScene,
+) -> (Vfs, PathBuf) {
     let loose = root.join("loose");
     let mut write = |key: &str, bytes: &[u8]| {
         let path = loose.join(key);
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(path, bytes)
     };
-    write(crate::WORLD_INDEX_KEY, &encode(world).unwrap()).unwrap();
+    write(crate::WORLD_INDEX_KEY, &encode(header).unwrap()).unwrap();
     write(&world.spaces[0].scene, &encode(scene).unwrap()).unwrap();
     write_pages(
         scene.clone(),
@@ -117,6 +127,64 @@ fn budget(read_body_bytes: u64) -> PlacementPublishBudget {
         staged_bytes: 1 << 20,
         published_bytes: 1 << 21,
     }
+}
+
+#[test]
+fn packed_projection_rebuilds_stale_geometry_and_reuses_color_only_backing() {
+    let temp = tempfile::tempdir().unwrap();
+    let (world, scene) = records();
+    let mut header = (*world).clone();
+    header.base_objects.clear();
+    header.record_bases.push(crate::RecordBase {
+        id: "rock".into(),
+        definition: "terrain.demo:0x1".parse().unwrap(),
+        origin: None,
+    });
+    let (assets, _) = seed_with_header(temp.path(), &header, &world, &scene);
+    let directory = temp.path().join("projected");
+    let budget = PlacementResolveBudget {
+        source_bytes: 2 << 20,
+        metadata_bytes: 1 << 20,
+        staged_bytes: 2 << 20,
+        published_bytes: 4 << 20,
+        max_placements: 2048,
+        max_override_ids: 100,
+    };
+    let placement = row("id-0000", 1.);
+    let page = PlacementPageId {
+        cell: placement_cell(&placement),
+        shard: 0,
+    };
+    let mut changed = (*world).clone();
+    changed.base_objects[0].geometry = BaseGeometry::Primitive {
+        primitive: Primitive::Box { size: [4., 1., 1.] },
+    };
+    let resolve = |world| {
+        let mut source = PackedPlacementSource::load_projected(&assets, 1 << 20, Arc::new(world))
+            .unwrap()
+            .with_lookup();
+        let changed = source
+            .discover_geometry_changes(budget.metadata_bytes, || true)
+            .unwrap();
+        assert!(changed.iter().map(String::as_str).eq(["coast"]));
+        source
+            .resolve("coast", &assets, &directory, budget, || true)
+            .unwrap()
+    };
+    let rebuilt = resolve(changed.clone());
+    assert_eq!(rebuilt.pages.descriptor(page).unwrap().bounds.min[0], -1.);
+    assert!(rebuilt.reads.canonical_scene_bytes > 0);
+    assert!(rebuilt.publication.is_some());
+
+    changed.base_objects[0].color = [0.2; 3];
+    let reused = resolve(changed);
+    assert_eq!(
+        reused.pages.index_fingerprint(),
+        rebuilt.pages.index_fingerprint()
+    );
+    assert_eq!(reused.authority, rebuilt.authority);
+    assert_eq!(reused.reads.canonical_scene_bytes, 0);
+    assert!(reused.publication.is_none());
 }
 
 #[test]

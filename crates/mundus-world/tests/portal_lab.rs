@@ -2,20 +2,37 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 
+use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
     BaseAlpha, CookProduct, EditorChange, PlacementMarker, PortalEndpoint, Pose, SpaceScene,
     TerrainBrush, TerrainEdit, TerrainLayout, TerrainLod, TerrainSampleChange, TextureLayout,
-    USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldError,
-    WorldIndex, WorldRepresentation, cook_cached_to, cook_to,
+    USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY, WORLD_FORMAT_VERSION, WORLD_INDEX_FORMAT_VERSION,
+    WORLD_INDEX_KEY, WorldEditor, WorldError, WorldIndex, WorldRepresentation, cook_cached_to,
+    cook_to,
 };
 use serde_json::{Value, json};
+
+#[path = "../examples/support/portal_lab.rs"]
+mod portal_lab_records;
 
 fn source_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab")
 }
 
 fn source(key: &str) -> io::Result<Vec<u8>> {
+    // These tests isolate the standalone World API using a projected test index.
+    static EFFECTIVE_INDEX: LazyLock<Vec<u8>> = LazyLock::new(|| {
+        let assets = Vfs::new(vec![Mount::loose(&source_root()).unwrap()]);
+        let canonical = WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap();
+        let effective =
+            portal_lab_records::project_portal_lab(&Arc::new(canonical), &assets).unwrap();
+        serde_json::to_vec(effective.as_ref()).unwrap()
+    });
+    if key == WORLD_INDEX_KEY {
+        return Ok(EFFECTIVE_INDEX.clone());
+    }
     fs::read(source_root().join(key))
 }
 
@@ -48,6 +65,45 @@ fn stage_payload(output: &mut BTreeMap<String, Vec<u8>>, key: &str, len: u64) ->
 
 fn authored_index() -> WorldIndex {
     WorldIndex::from_bytes(&source(WORLD_INDEX_KEY).unwrap()).unwrap()
+}
+
+#[test]
+fn world_index_v9_requires_unambiguous_spatial_bindings() {
+    let bytes = fs::read(source_root().join(WORLD_INDEX_KEY)).unwrap();
+    let mut header: Value = serde_json::from_slice(&bytes).unwrap();
+    let parse = |value: &Value| WorldIndex::from_bytes(&serde_json::to_vec(value).unwrap());
+    let index = parse(&header).unwrap();
+    assert_eq!(index.version, WORLD_INDEX_FORMAT_VERSION);
+    assert_eq!(index.record_bases.len(), 3);
+    assert!(index.record_bases.iter().all(|base| base.origin.is_some()));
+    let bindings = header["record_bases"].as_array_mut().unwrap();
+    let definition = bindings[0]["definition"].clone();
+    bindings.push(json!({"id":"other-base","definition":definition}));
+    assert_eq!(parse(&header).unwrap().record_bases.len(), 4);
+
+    let mut duplicate = header.clone();
+    duplicate["record_bases"][3]["id"] = duplicate["record_bases"][0]["id"].clone();
+    let message = parse(&duplicate).unwrap_err().to_string();
+    assert!(message.contains("duplicate base object ID"), "{message}");
+    duplicate["record_bases"][3]["id"] = duplicate["base_objects"][0]["id"].clone();
+    let message = parse(&duplicate).unwrap_err().to_string();
+    assert!(message.contains("duplicate base object ID"), "{message}");
+
+    header["record_bases"][3]["definition"] = json!("mundus.base:0x0");
+    assert!(matches!(parse(&header), Err(WorldError::Json { .. })));
+    header.as_object_mut().unwrap().remove("record_bases");
+    assert!(matches!(parse(&header), Err(WorldError::Json { .. })));
+    header["version"] = json!(8);
+    assert!(matches!(
+        parse(&header),
+        Err(WorldError::Version {
+            found: 8,
+            expected: WORLD_INDEX_FORMAT_VERSION,
+            ..
+        })
+    ));
+    let scene = SpaceScene::from_bytes(&source(&index.spaces[0].scene).unwrap()).unwrap();
+    assert_eq!(scene.version, WORLD_FORMAT_VERSION);
 }
 
 #[test]
@@ -168,7 +224,7 @@ fn scene_terrain_matches_the_index_representation() {
 }
 
 #[test]
-fn rejects_outdated_world_records_and_user_layer_before_reading_scenes() {
+fn rejects_outdated_scene_and_user_layer_versions() {
     let scene_key = authored_index().spaces[0].scene.clone();
     let cooked = cook(source).unwrap();
     let with_previous_version = |bytes: &[u8]| {
@@ -176,12 +232,6 @@ fn rejects_outdated_world_records_and_user_layer_before_reading_scenes() {
         record["version"] = json!(7);
         serde_json::to_vec(&record).unwrap()
     };
-    for bytes in [&source(WORLD_INDEX_KEY).unwrap(), &cooked[WORLD_INDEX_KEY]] {
-        assert!(matches!(
-            WorldIndex::from_bytes(&with_previous_version(bytes)).unwrap_err(),
-            WorldError::Version { found: 7, .. }
-        ));
-    }
     for bytes in [&source(&scene_key).unwrap(), &cooked[&scene_key]] {
         assert!(matches!(
             SpaceScene::from_bytes(&with_previous_version(bytes)).unwrap_err(),

@@ -18,7 +18,7 @@ including while preparation waits for a private catalogue lock. A contended
 private placement or far-geometry publication reopens and validates the winning
 catalogue against the same authored snapshot before startup proceeds.
 
-[Records startup](records_host.rs) opens the installed profile and validates its resident definitions before native preparation. Game and the Editor can read the same packed-only installation. The Editor publishes a writable overlay. Placement lookup retains the canonical World V8 index. Surface and mesh consumers use the effective projection, validated against world data and texture backing. [Profiles and launch options](../../../docs/records-installation.md)
+[Records startup](records_host.rs) opens the installed profile and validates its resident definitions before native preparation. Game and the Editor can read the same packed-only installation. The Editor publishes a writable overlay. The WorldIndex v9 header keeps authored local IDs, provenance and RecordKeys. Placement lookup and page validation use the effective geometry snapshot published at startup. Material-only edits retain that spatial snapshot. Surface and mesh consumers use prepared native slots. Use `--lookup-object PACKAGE:0xID` for pre-room definition and binding receipts. [Profiles and launch options](../../../docs/records-installation.md)
 
 [The weapon definitions panel](game_definitions.rs) consumes the game module's typed records. Game reads the first card before room admission. F10 opens it, and an explicit Open resolves a card in the current resident snapshot. Use `--lookup-weapon PACKAGE:0xID` for pre-room receipts with the winner, reached native base and bytes read for the lookup.
 

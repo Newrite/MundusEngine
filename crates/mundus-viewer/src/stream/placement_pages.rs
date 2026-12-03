@@ -3636,7 +3636,8 @@ mod tests {
             .unwrap()
             .unwrap();
         let scene = app.world().resource::<SceneIndex>();
-        let canonical = scene.3.clone();
+        let canonical = scene.3.header.clone();
+        let spatial = scene.3.spatial.clone();
         let assets = app.world().resource::<Stream>().vfs.clone();
         let next = Arc::new(
             SurfaceTable::build(&canonical, &store, store.registry(), &assets, None).unwrap(),
@@ -3687,7 +3688,7 @@ mod tests {
         let (current_generation, current_source) = stream.placement_page_source(&space).unwrap();
         assert_eq!(current_generation, generation);
         assert!(Arc::ptr_eq(current_source, &source));
-        assert!(Arc::ptr_eq(current_source.source().1, &canonical));
+        assert!(Arc::ptr_eq(current_source.source().1, &spatial));
         let draws = &stream.resident[&space].pages.as_ref().unwrap().resident[&affected].draws;
         let draw = draws
             .mesh_placements

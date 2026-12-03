@@ -1,62 +1,12 @@
-use std::collections::{BTreeMap, btree_map::Entry};
-use std::fmt;
-
-use serde::de::{MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, de};
+use serde::de;
 use serde_json::{Map, Number, Value, value::RawValue};
 
-use crate::PackageId;
-
 pub(super) fn strict(bytes: &[u8]) -> Result<Value, serde_json::Error> {
-    parse(serde_json::from_slice(bytes)?)
-}
-
-pub(super) fn optional<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Value>, D::Error> {
-    let raw = Box::<RawValue>::deserialize(deserializer)?;
-    parse(&raw).map(Some).map_err(de::Error::custom)
-}
-
-fn parse(raw: &RawValue) -> Result<Value, serde_json::Error> {
+    let raw: &RawValue = serde_json::from_slice(bytes)?;
     Body {
         remaining: raw.get(),
     }
     .value(0)
-}
-
-pub(super) fn unique_requires<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<BTreeMap<PackageId, u32>, D::Error> {
-    struct Requirements;
-
-    impl<'de> Visitor<'de> for Requirements {
-        type Value = BTreeMap<PackageId, u32>;
-
-        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-            out.write_str("a map of distinct package IDs to releases")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut values: A) -> Result<Self::Value, A::Error> {
-            let mut result = BTreeMap::new();
-            while let Some((key, release)) = values.next_entry::<PackageId, u32>()? {
-                match result.entry(key) {
-                    Entry::Vacant(slot) => {
-                        slot.insert(release);
-                    }
-                    Entry::Occupied(slot) => {
-                        return Err(de::Error::custom(format!(
-                            "duplicate required package {}",
-                            slot.key()
-                        )));
-                    }
-                }
-            }
-            Ok(result)
-        }
-    }
-
-    deserializer.deserialize_map(Requirements)
 }
 
 /// Traverse a body already validated by RawValue in one scan. This preserves

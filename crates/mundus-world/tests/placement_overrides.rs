@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{collections::BTreeSet, fs, path::Path, sync::Arc};
 
 use mundus_vfs::{Mount, Vfs, publish};
 use mundus_world::{
@@ -8,6 +8,9 @@ use mundus_world::{
 
 const WORLD: &str = "portal-lab";
 const SPACE: &str = "courtyard";
+
+#[path = "../examples/support/portal_lab.rs"]
+mod portal_lab_records;
 
 fn source(mounts: u64) -> PlacementSource {
     PlacementSource { base: 1, mounts }
@@ -27,7 +30,10 @@ fn fixture() -> (WorldIndex, SpaceScene) {
         "../../../data/portal-lab/world/portal-lab/spaces/courtyard.json"
     ))
     .unwrap();
-    (world, scene)
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+    let assets = Vfs::new(vec![Mount::loose(&path).unwrap()]);
+    let world = portal_lab_records::project_portal_lab(&Arc::new(world), &assets).unwrap();
+    (Arc::unwrap_or_clone(world), scene)
 }
 
 fn write(dir: &Path, id: &str, bytes: &[u8]) {

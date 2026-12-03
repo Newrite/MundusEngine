@@ -1,11 +1,16 @@
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
+use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
     SpaceScene, Terrain, TerrainSample, TerrainSurface, WORLD_INDEX_KEY, WorldIndex,
 };
 use serde_json::{Value, json};
+
+#[path = "../examples/support/portal_lab.rs"]
+mod portal_lab_records;
 
 fn source(key: &str) -> io::Result<Vec<u8>> {
     fs::read(
@@ -18,7 +23,13 @@ fn source(key: &str) -> io::Result<Vec<u8>> {
 fn authored_scene() -> (WorldIndex, Value) {
     let index = WorldIndex::from_bytes(&source(WORLD_INDEX_KEY).unwrap()).unwrap();
     let bytes = source(&index.space("courtyard").unwrap().scene).unwrap();
-    (index, serde_json::from_slice(&bytes).unwrap())
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+    let assets = Vfs::new(vec![Mount::loose(&root).unwrap()]);
+    let index = portal_lab_records::project_portal_lab(&Arc::new(index), &assets).unwrap();
+    (
+        Arc::unwrap_or_clone(index),
+        serde_json::from_slice(&bytes).unwrap(),
+    )
 }
 
 #[test]

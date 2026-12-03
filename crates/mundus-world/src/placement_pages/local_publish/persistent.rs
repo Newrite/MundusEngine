@@ -55,7 +55,7 @@ struct PersistentState {
 }
 impl Record for PersistentState {
     const NAME: &'static str = "persistent placement state";
-    const CURRENT_VERSION: u32 = 1;
+    const CURRENT_VERSION: u32 = 2;
     fn version(&self) -> u32 {
         self.version
     }
@@ -80,6 +80,8 @@ pub struct PackedPlacementSource {
     assets: Vfs,
     world: Arc<WorldIndex>,
     stamp: Stamp,
+    has_record_bases: bool,
+    room_geometry: BTreeMap<String, Stamp>,
     asset_inputs: std::sync::OnceLock<[u8; 32]>,
     retain_lookup_source: bool,
 }
@@ -152,6 +154,10 @@ pub struct ResolvedPlacements {
     /// Includes mounted world asset inputs, space, scene, effective page index and mod winners.
     pub authority: [u8; 32],
     pub reads: PlacementResolveReads,
+    /// Stable content key for the room's canonical spatial and geometry inputs.
+    pub geometry_key: [u8; 32],
+    /// Stable content key for the checked placement ID buckets.
+    pub locator_backing: [u8; 32],
     pub publication: Option<DeltaPublishStats>,
     lookup_source: Option<Arc<LookupSource>>,
 }
@@ -223,24 +229,138 @@ fn read_canonical_index(
 impl PackedPlacementSource {
     /// Load the authoritative world once as part of ordinary game startup.
     pub fn load(assets: &Vfs, max_world_bytes: u64) -> Result<Self, WorldError> {
+        Self::load_with_projection(assets, max_world_bytes, |world| Ok(world.clone()))
+    }
+
+    /// Use the same fully resolved World generation as rendering and HLOD.
+    pub fn load_projected(
+        assets: &Vfs,
+        max_world_bytes: u64,
+        world: Arc<WorldIndex>,
+    ) -> Result<Self, WorldError> {
+        Self::load_with_projection(assets, max_world_bytes, |_| Ok(world))
+    }
+
+    /// Apply the accepted native definitions to the authenticated cooked header.
+    pub fn load_with_projection(
+        assets: &Vfs,
+        max_world_bytes: u64,
+        project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<WorldIndex>, WorldError>,
+    ) -> Result<Self, WorldError> {
         if !assets.is_packed_snapshot() {
             return Err(invalid("placement source requires immutable packed assets"));
         }
         let mut remaining = max_world_bytes;
         let (bytes, fp) = asset(assets, WORLD_INDEX_KEY, &mut remaining)?;
-        let world = WorldIndex::from_bytes(&bytes)?;
-        if world.representation != WorldRepresentation::Cooked {
+        let authored = Arc::new(WorldIndex::from_bytes(&bytes)?);
+        if authored.representation != WorldRepresentation::Cooked {
             return Err(invalid(
                 "persistent placement source requires a cooked world",
             ));
         }
+        let has_record_bases = !authored.record_bases.is_empty();
+        let world = project(&authored)?;
+        if !world.record_bases.is_empty() {
+            return Err(invalid(
+                "packed placement source requires resolved record bases",
+            ));
+        }
+        if world.id != authored.id
+            || world.representation != authored.representation
+            || world.spaces != authored.spaces
+        {
+            return Err(invalid(
+                "prepared placement world disagrees with packed header",
+            ));
+        }
         Ok(Self {
-            world: Arc::new(world),
+            world,
             assets: assets.clone(),
             stamp: fp.into(),
+            has_record_bases,
+            room_geometry: BTreeMap::new(),
             asset_inputs: Default::default(),
             retain_lookup_source: false,
         })
+    }
+
+    /// Compare cooked room metadata against effective geometry before any room is admitted.
+    /// The caller merges the mismatches with ordinary startup consumers and per-ID overrides.
+    pub fn discover_geometry_changes(
+        &mut self,
+        per_room_metadata_bytes: u64,
+        current: impl Fn() -> bool,
+    ) -> Result<BTreeSet<String>, WorldError> {
+        if !self.has_record_bases {
+            return Ok(BTreeSet::new());
+        }
+        let geometry = self.world.geometry_lookup();
+        let mut bases = BTreeMap::new();
+        let mut changed = BTreeSet::new();
+        for space in &self.world.spaces {
+            if !current() {
+                return Err(invalid("placement source generation changed"));
+            }
+            let (room, stale) =
+                self.room_input(space, &geometry, &mut bases, per_room_metadata_bytes)?;
+            if stale {
+                changed.insert(space.id.clone());
+            }
+            self.room_geometry.insert(space.id.clone(), room);
+        }
+        Ok(changed)
+    }
+
+    fn room_input(
+        &self,
+        space: &Space,
+        geometry: &GeometryLookup,
+        bases: &mut BTreeMap<String, [u8; 32]>,
+        mut remaining: u64,
+    ) -> Result<(Stamp, bool), WorldError> {
+        let key = PlacementPages::index_key(&self.world.id, &space.id);
+        let (bytes, _) = asset(&self.assets, &key, &mut remaining)?;
+        let index: PageIndex = decode(&bytes).map_err(|error| resource_validation(&key, error))?;
+        if index.world != self.world.id || index.scene.space != space.id {
+            return Err(resource_validation(
+                &key,
+                invalid("wrong placement geometry proof scope"),
+            ));
+        }
+        let mut expected = BTreeMap::new();
+        for id in index
+            .pages
+            .iter()
+            .flat_map(|page| &page.bases)
+            .collect::<BTreeSet<_>>()
+        {
+            let fingerprint = if let Some(&known) = bases.get(id) {
+                known
+            } else {
+                let fingerprint = placement_geometry(&self.world, geometry, id)?;
+                bases.insert(id.clone(), fingerprint);
+                fingerprint
+            };
+            expected.insert(id.as_str(), fingerprint);
+        }
+        if expected
+            .keys()
+            .copied()
+            .ne(index.geometry.keys().map(String::as_str))
+        {
+            return Err(resource_validation(
+                &key,
+                invalid("placement geometry proof has wrong base IDs"),
+            ));
+        }
+        let stale = expected
+            .iter()
+            .any(|(id, digest)| index.geometry.get(*id) != Some(digest));
+        let bytes = serde_json::to_vec(&(space, expected)).map_err(|source| WorldError::Json {
+            record: "placement source geometry",
+            source,
+        })?;
+        Ok((ResourceFingerprint::from_bytes(&bytes).into(), stale))
     }
 
     /// Keep the resolved snapshot's locator and override metadata for later lookup preparation.
@@ -374,9 +494,22 @@ impl PackedPlacementSource {
             .assets
             .resource_fingerprint(&space.scene, 0)
             .map_err(|e| resource_io(&space.scene, e))?;
-        let source = [self.stamp, scene.fingerprint.into()];
+        let room = if let Some(&room) = self.room_geometry.get(&space.id) {
+            room
+        } else if self.has_record_bases {
+            self.room_input(
+                space,
+                &self.world.geometry_lookup(),
+                &mut BTreeMap::new(),
+                budget.metadata_bytes,
+            )?
+            .0
+        } else {
+            self.stamp
+        };
+        let source = [room, scene.fingerprint.into()];
         let prefix = space_prefix(&self.world.id, &space.id);
-        let mut hash = blake3::Hasher::new_derive_key("mundus.persistent-placement-namespace/v1");
+        let mut hash = blake3::Hasher::new_derive_key("mundus.persistent-placement-namespace/v2");
         hash.update(prefix.as_bytes());
         for s in source {
             hash.update(&s.len.to_le_bytes());
@@ -601,6 +734,29 @@ impl Resolution<'_> {
         publication: Option<DeltaPublishStats>,
     ) -> ResolvedPlacements {
         self.reads.metadata_bytes = self.budget.metadata_bytes - self.metadata;
+        let mut geometry = blake3::Hasher::new_derive_key("mundus.placement-room-geometry/v1");
+        geometry.update(self.prefix.as_bytes());
+        for stamp in self.source {
+            geometry.update(&stamp.len.to_le_bytes());
+            geometry.update(&stamp.digest);
+        }
+        for (id, fingerprint) in &pages.index.geometry {
+            geometry.update(id.as_bytes());
+            geometry.update(&[0]);
+            geometry.update(fingerprint);
+        }
+        for (id, winner) in &state.winners {
+            geometry.update(id.as_bytes());
+            geometry.update(&[0]);
+            geometry.update(&winner.body.len.to_le_bytes());
+            geometry.update(&winner.body.digest);
+        }
+        let mut locator = blake3::Hasher::new_derive_key("mundus.placement-locator-backing/v1");
+        for (bucket, stamp) in &state.buckets {
+            locator.update(&[*bucket]);
+            locator.update(&stamp.len.to_le_bytes());
+            locator.update(&stamp.digest);
+        }
         let mut authority = blake3::Hasher::new_derive_key("mundus.effective-placement-input/v1");
         authority.update(self.owner.asset_inputs.get_or_init(|| {
             self.owner
@@ -623,6 +779,8 @@ impl Resolution<'_> {
             pages,
             authority: *authority.finalize().as_bytes(),
             reads: std::mem::take(&mut self.reads),
+            geometry_key: *geometry.finalize().as_bytes(),
+            locator_backing: *locator.finalize().as_bytes(),
             publication,
             lookup_source,
         }
@@ -780,7 +938,7 @@ impl Resolution<'_> {
             )?;
         }
         let state = PersistentState {
-            version: 1,
+            version: PersistentState::CURRENT_VERSION,
             world: world.id.clone(),
             space: self.space.id.clone(),
             source: self.source,

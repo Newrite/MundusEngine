@@ -12,6 +12,10 @@ use mundus_world::{
     SpaceScene, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldIndex,
 };
 
+#[path = "../../mundus-world/examples/support/portal_lab.rs"]
+mod portal_lab_records;
+use portal_lab_records::project_portal_lab;
+
 #[test]
 fn ordinary_editor_baseline_records_consumed_raw_world_scene_and_assets() {
     let source = fixture();
@@ -22,7 +26,11 @@ fn ordinary_editor_baseline_records_consumed_raw_world_scene_and_assets() {
     let raw = Vfs::new(vec![Mount::loose(&source).unwrap()]);
     let baseline = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
     let cook_world = world(&baseline);
-    let mut editor = WorldEditor::open(|key| raw.read(key)).unwrap();
+    let mut editor = WorldEditor::open_with_projection(
+        |key| raw.read(key),
+        |world| project_portal_lab(world, &raw),
+    )
+    .unwrap();
     let snapshot = editor.placement_source("courtyard", 0).unwrap().unwrap();
     let scene = &cook_world.space("courtyard").unwrap().scene;
     let provenance_bytes = baseline.resource_len(source_provenance::KEY).unwrap();
@@ -55,7 +63,8 @@ fn ordinary_editor_baseline_records_consumed_raw_world_scene_and_assets() {
     }
     assert!(cook(&source, &pack, &flags, None).contains("written_entries: 0"));
 
-    let source = PackedPlacementSource::load(&baseline, 1 << 20).unwrap();
+    let source =
+        PackedPlacementSource::load_projected(&baseline, 1 << 20, cook_world.clone()).unwrap();
     let budget = PlacementResolveBudget {
         source_bytes: 1 << 20,
         metadata_bytes: 1 << 20,
@@ -154,7 +163,11 @@ fn placement_pages_are_opt_in_for_both_mounts() {
         include_bytes!("../../../data/coastal-packed-placements/settings/packed-placements.json");
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().join("source");
-    stage_fixture(&Vfs::new(vec![Mount::loose(&fixture()).unwrap()]), &source);
+    let inline_fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/alpha-lab");
+    stage_fixture(
+        &Vfs::new(vec![Mount::loose(&inline_fixture).unwrap()]),
+        &source,
+    );
     let policy = source.join(PackedPlacementStartup::KEY);
     fs::create_dir_all(policy.parent().unwrap()).unwrap();
     fs::write(policy, POLICY).unwrap();
@@ -269,7 +282,11 @@ fn a_sparse_edit_crosses_cells_and_pages_load_without_scene_payload() {
     let layer = scratch.path().join("layer");
     let layer_path = layer.join(USER_LAYER_KEY);
     fs::create_dir_all(layer_path.parent().unwrap()).unwrap();
-    let mut editor = WorldEditor::open(|key| source.read(key)).unwrap();
+    let mut editor = WorldEditor::open_with_projection(
+        |key| source.read(key),
+        |world| project_portal_lab(world, &source),
+    )
+    .unwrap();
     let authored = editor
         .scene("courtyard")
         .unwrap()
@@ -488,7 +505,12 @@ fn dense_cells_are_sharded_deterministically_without_truncation() {
 }
 
 fn world(vfs: &Vfs) -> Arc<WorldIndex> {
-    Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap())
+    let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    if world.representation == mundus_world::WorldRepresentation::Cooked {
+        mundus_cook::records::cooked_world_view(vfs, &world).unwrap()
+    } else {
+        world
+    }
 }
 
 fn fixture() -> std::path::PathBuf {

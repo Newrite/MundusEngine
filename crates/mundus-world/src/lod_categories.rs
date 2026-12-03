@@ -180,12 +180,18 @@ impl LodCategories {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::Arc;
 
     use mundus_vfs::{Mount, Vfs};
     use serde_json::json;
 
     use super::*;
     use crate::{CookOptions, WORLD_INDEX_KEY};
+
+    mod portal_lab_records {
+        use crate as mundus_world;
+        include!("../examples/support/portal_lab.rs");
+    }
 
     const CATEGORIES: &[u8] = br#"{
         "version":1,"world":"portal-lab","categories":[
@@ -196,18 +202,17 @@ mod tests {
 
     #[test]
     fn resolves_explicit_mesh_categories_and_effective_base_aliases() {
-        let mut world = WorldIndex::from_bytes(include_bytes!(
-            "../../../data/portal-lab/world/portal-lab/index.json"
-        ))
-        .unwrap();
+        let assets = portal_lab_assets();
+        let mut world = WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap();
         let mut alias = world
-            .base_objects
+            .record_bases
             .iter()
             .find(|base| base.id == "sculpture")
             .unwrap()
             .clone();
         alias.id = "different-base-name".into();
-        world.base_objects.push(alias);
+        world.record_bases.push(alias);
+        let world = portal_lab_records::project_portal_lab(&Arc::new(world), &assets).unwrap();
         let categories = LodCategories::from_bytes(&world, CATEGORIES).unwrap();
         let near = categories.category("large-detail").unwrap();
         let sculpture = world
@@ -253,13 +258,12 @@ mod tests {
 
     #[test]
     fn ordinary_cook_preserves_the_validated_category_record() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
-        let source = Vfs::new(vec![Mount::loose(&path).unwrap()]);
+        let source = portal_lab_assets();
         let key = LodCategories::key("portal-lab");
         let mut world = None;
         let mut cooked = None;
         CookOptions::default()
-            .cook_to(
+            .cook_to_with_projection(
                 |path| {
                     if path == key {
                         Ok(CATEGORIES.to_vec())
@@ -277,11 +281,14 @@ mod tests {
                     Ok(())
                 },
                 |_, _| Ok(()),
+                |world| portal_lab_records::project_portal_lab(world, &source),
             )
             .unwrap();
         let cooked = cooked.unwrap();
         assert_eq!(cooked, CATEGORIES);
-        let categories = LodCategories::read(&world.unwrap(), |read_key| {
+        let world =
+            portal_lab_records::project_portal_lab(&Arc::new(world.unwrap()), &source).unwrap();
+        let categories = LodCategories::read(&world, |read_key| {
             assert_eq!(read_key, key);
             Ok(cooked.clone())
         })
@@ -291,5 +298,10 @@ mod tests {
             categories.category("large-detail").unwrap().base_ids(),
             ["sculpture"]
         );
+    }
+
+    fn portal_lab_assets() -> Vfs {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+        Vfs::new(vec![Mount::loose(&path).unwrap()])
     }
 }

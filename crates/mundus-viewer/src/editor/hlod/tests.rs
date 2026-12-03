@@ -783,6 +783,9 @@ fn sculpture_fixture_with_rows(
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let source = Vfs::new(vec![Mount::loose(&fixture).unwrap()]);
     let index = WorldIndex::from_bytes(&source.read(WORLD_INDEX_KEY).unwrap()).unwrap();
+    // Isolate the editor HLOD recipe from installed Records resolution.
+    let index = crate::test_content::inline_portal_world(index);
+    let index_bytes = serde_json::to_vec(&index).unwrap();
     let room = "courtyard";
     let key = index.space(room).unwrap().scene.as_str();
     let mut scene: Value = serde_json::from_slice(&source.read(key).unwrap()).unwrap();
@@ -796,6 +799,8 @@ fn sculpture_fixture_with_rows(
     let read = |resource: &str| {
         if resource == key {
             Ok(scene.clone())
+        } else if resource == WORLD_INDEX_KEY {
+            Ok(index_bytes.clone())
         } else {
             source.read(resource)
         }

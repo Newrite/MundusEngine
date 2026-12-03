@@ -1,7 +1,7 @@
 use std::{path::Path, time::Duration};
 
 use super::*;
-use crate::launch::{Source, open_inputs};
+use crate::{launch::Source, test_content::open_editor};
 use egui::{Event, Pos2, RawInput};
 use mundus_world::USER_LAYER_FORMAT_VERSION;
 
@@ -10,8 +10,7 @@ fn editor_hlod_coalesces_committed_moves_and_waits_for_effective_pages() {
     let temp = tempfile::tempdir().unwrap();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let layer = temp.path().join("edits");
-    let (source, editor, _) = open_inputs(&[Source::Loose(fixture)], Some(&layer)).unwrap();
-    let mut editor = editor.unwrap();
+    let (source, mut editor) = open_editor(&[Source::Loose(fixture)], &layer);
     let space = "courtyard";
     let scene = editor
         .world
@@ -263,9 +262,7 @@ fn editor_widgets_save_reopen() {
         None => tempfile::tempdir().unwrap(),
     };
     let open = || {
-        let (vfs, editor, _) =
-            open_inputs(&[Source::Loose(fixture.clone())], Some(dir.path())).unwrap();
-        let mut editor = editor.unwrap();
+        let (vfs, mut editor) = open_editor(&[Source::Loose(fixture.clone())], dir.path());
         assert_eq!(editor.world.resident_scene_count(), 0);
         for space in ["courtyard", "observatory"] {
             let scene = editor
@@ -529,14 +526,7 @@ fn editor_widgets_apply_portal_sides_and_opening_as_one_edit() {
     fs::create_dir_all(index_path.parent().unwrap()).unwrap();
     fs::write(index_path, serde_json::to_vec(&authored).unwrap()).unwrap();
     let layer = tempfile::tempdir().unwrap();
-    let open = || {
-        let (vfs, editor, _) = open_inputs(
-            &[Source::Loose(source.path().to_owned())],
-            Some(layer.path()),
-        )
-        .unwrap();
-        (vfs, editor.unwrap())
-    };
+    let open = || open_editor(&[Source::Loose(source.path().to_owned())], layer.path());
     let (vfs, editor) = open();
     let mut panel = Panel {
         ctx: egui::Context::default(),
@@ -651,8 +641,7 @@ fn editor_widgets_virtualize_dense_placement_picker() {
 
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let layer = tempfile::tempdir().unwrap();
-    let (vfs, editor, _) = open_inputs(&[Source::Loose(fixture)], Some(layer.path())).unwrap();
-    let editor = editor.unwrap();
+    let (vfs, editor) = open_editor(&[Source::Loose(fixture)], layer.path());
     let space = "courtyard";
     let scene_key = &editor.world.index().space(space).unwrap().scene;
     let mut authored = mundus_world::SpaceScene::from_bytes(&vfs.read(scene_key).unwrap()).unwrap();
@@ -759,8 +748,7 @@ fn editor_widgets_virtualize_dense_placement_picker() {
 fn viewport_selection_shares_combo_identity_and_preserves_the_draft() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let layer = tempfile::tempdir().unwrap();
-    let (vfs, editor, _) = open_inputs(&[Source::Loose(fixture)], Some(layer.path())).unwrap();
-    let mut editor = editor.unwrap();
+    let (vfs, mut editor) = open_editor(&[Source::Loose(fixture)], layer.path());
     let space = "courtyard";
     let scene = editor
         .world

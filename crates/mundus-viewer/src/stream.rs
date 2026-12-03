@@ -779,60 +779,38 @@ pub(crate) struct StartupPlacementReceipt {
     pub(crate) reads: mundus_world::PlacementResolveReads,
     pub(crate) publication: Option<mundus_vfs::DeltaPublishStats>,
     pub(crate) legacy_index_matches: bool,
+    pub(crate) geometry_key: [u8; 32],
+    pub(crate) page_backing: [u8; 32],
+    pub(crate) locator_backing: [u8; 32],
 }
 
 impl StartupPlacementCut {
-    pub(crate) fn set_surface_world(
-        &self,
-        effective: &Arc<mundus_world::WorldIndex>,
-    ) -> Result<(), mundus_world::WorldError> {
-        for room in self.rooms.values() {
-            room.pages.set_surface_world(&self.world, effective)?;
-        }
-        Ok(())
-    }
-
-    /// The caller chooses every selected room before startup. Both ordinary world inputs
-    /// and the effective override directory resolve against the same immutable mount stack.
-    #[cfg(test)]
-    pub(crate) fn resolve(
-        vfs: Arc<Vfs>,
-        scope: &BTreeSet<String>,
-        cache_root: &std::path::Path,
-        max_world_bytes: u64,
-        budget: mundus_world::PlacementResolveBudget,
-    ) -> Result<Self, String> {
-        Self::resolve_scoped(
-            vfs,
-            cache_root,
-            max_world_bytes,
-            budget,
-            |_, _| {
-                Ok(scope
-                    .iter()
-                    .map(|id| (id.clone(), BTreeSet::new()))
-                    .collect())
-            },
-            || true,
-        )
-    }
-
     /// Select affected rooms using the exact authenticated world before resolving them.
     pub(crate) fn resolve_scoped(
         vfs: Arc<Vfs>,
+        projected: Option<Arc<mundus_world::WorldIndex>>,
         cache_root: &std::path::Path,
         max_world_bytes: u64,
         budget: mundus_world::PlacementResolveBudget,
         select_rooms: impl FnOnce(
             &mundus_world::WorldIndex,
             &Vfs,
+            BTreeSet<String>,
         ) -> Result<StartupPlacementRooms, String>,
         current: impl Fn() -> bool,
     ) -> Result<Self, String> {
-        let source = mundus_world::PackedPlacementSource::load(&vfs, max_world_bytes)
-            .map_err(|e| e.to_string())?
-            .with_lookup();
-        let scope = select_rooms(source.world(), &vfs)?;
+        let mut source = match projected {
+            Some(world) => {
+                mundus_world::PackedPlacementSource::load_projected(&vfs, max_world_bytes, world)
+            }
+            None => mundus_world::PackedPlacementSource::load(&vfs, max_world_bytes),
+        }
+        .map_err(|e| e.to_string())?
+        .with_lookup();
+        let changed_geometry = source
+            .discover_geometry_changes(budget.metadata_bytes, &current)
+            .map_err(|error| error.to_string())?;
+        let scope = select_rooms(source.world(), &vfs, changed_geometry)?;
         let mut rooms = BTreeMap::new();
         let mut receipts = BTreeMap::new();
         for (id, cooked) in scope {
@@ -862,6 +840,9 @@ impl StartupPlacementCut {
                     reads: resolved.reads,
                     publication: resolved.publication,
                     legacy_index_matches,
+                    geometry_key: resolved.geometry_key,
+                    page_backing: resolved.pages.index_fingerprint().digest,
+                    locator_backing: resolved.locator_backing,
                 },
             );
             rooms.insert(
@@ -5090,7 +5071,7 @@ pub fn stream_spaces(
     let vfs = Arc::clone(&stream.vfs);
     let slots = Arc::clone(&index.2);
     let track_record_surfaces = input.is_some() && slots.track_record_surfaces;
-    let canonical = Arc::clone(&index.3);
+    let canonical = Arc::clone(&index.3.spatial);
     let index = Arc::clone(&index.0);
     let capacity =
         if input.is_some() || index.representation == mundus_world::WorldRepresentation::Cooked {
@@ -6323,10 +6304,11 @@ mod tests {
 
     #[test]
     fn placement_ray_preserves_authored_mesh_endpoints_at_f32_extremes() {
-        let mut world = mundus_world::WorldIndex::from_bytes(include_bytes!(
+        let world = mundus_world::WorldIndex::from_bytes(include_bytes!(
             "../../../data/portal-lab/world/portal-lab/index.json"
         ))
         .unwrap();
+        let mut world = crate::test_content::inline_portal_world(world);
         let cases = [
             (
                 "sculpture",

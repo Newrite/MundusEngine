@@ -17,16 +17,7 @@ fn startup_placement_cut_publishes_exact_room_arc_and_winner() {
     let (fixture, mut app, space) = cooked_viewer("basin-orb");
     let loose = Vfs::new(vec![Mount::loose(fixture.path()).unwrap()]);
     let world = app.world().resource::<SceneIndex>().0.clone();
-    let base = PlacementPages::read(&loose, world.clone(), &space).unwrap();
-    let mut canonical = base.read_metadata().unwrap();
-    for page in base.pages() {
-        canonical
-            .placements
-            .extend(base.read_page(page.id).unwrap());
-    }
-    let scene = fixture.path().join(&world.space(&space).unwrap().scene);
-    fs::create_dir_all(scene.parent().unwrap()).unwrap();
-    fs::write(scene, serde_json::to_vec(&canonical).unwrap()).unwrap();
+    let canonical = write_canonical_scene(fixture.path(), &loose, world.clone(), &space);
     let key = placement_overrides::key(&world.id, &space, "near-west-orb").unwrap();
     let file = fixture.path().join(key);
     fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -50,12 +41,17 @@ fn startup_placement_cut_publishes_exact_room_arc_and_winner() {
         max_override_ids: 4,
     };
     let resolve = || {
-        StartupPlacementCut::resolve(
+        StartupPlacementCut::resolve_scoped(
             vfs.clone(),
-            &BTreeSet::from([space.clone()]),
+            Some(Arc::new((*world).clone())),
             &private.path().join("derived"),
             1 << 22,
             budget,
+            |_, _, changed_geometry| {
+                assert!(changed_geometry.is_empty());
+                Ok([(space.clone(), BTreeSet::new())].into())
+            },
+            || true,
         )
         .unwrap()
     };
@@ -146,6 +142,174 @@ fn startup_placement_cut_publishes_exact_room_arc_and_winner() {
     assert_eq!(lookup(&app, "near-orb"), expected);
 }
 
+#[test]
+fn checked_geometry_replaces_lookup_authority_and_survives_room_eviction() {
+    use crate::stream::placement_lookup::PlacementLookupError;
+    use mundus_world::{BaseGeometry, Bounds, PlacementLookupOutcome, PlacementResolveBudget};
+
+    let (fixture, mut app, space) = cooked_viewer("sculpture-west");
+    let before = app.world().resource::<SceneIndex>().0.clone();
+    let loose = Vfs::new(vec![Mount::loose(fixture.path()).unwrap()]);
+    let scene = write_canonical_scene(fixture.path(), &loose, before.clone(), &space);
+    let control = scene
+        .placements
+        .iter()
+        .find(|row| row.id == "near-orb")
+        .unwrap();
+    let private = tempfile::tempdir().unwrap();
+    let pack = private.path().join("world");
+    mundus_vfs::publish(&loose, &pack).unwrap();
+    let vfs = Arc::new(Vfs::new(vec![Mount::packed(&pack).unwrap()]));
+    let budget = PlacementResolveBudget {
+        source_bytes: 1 << 22,
+        metadata_bytes: 1 << 22,
+        staged_bytes: 1 << 22,
+        published_bytes: 1 << 22,
+        max_placements: 128,
+        max_override_ids: 4,
+    };
+    let resolve = |world: Arc<WorldIndex>, initial| {
+        StartupPlacementCut::resolve_scoped(
+            vfs.clone(),
+            Some(world),
+            &private.path().join("derived"),
+            1 << 22,
+            budget,
+            |_, _, changed_geometry| {
+                let selected = if initial {
+                    assert!(changed_geometry.is_empty());
+                    BTreeSet::from([space.clone()])
+                } else {
+                    assert!(changed_geometry.contains(&space));
+                    changed_geometry
+                };
+                Ok(selected
+                    .into_iter()
+                    .map(|space| (space, BTreeSet::new()))
+                    .collect())
+            },
+            || true,
+        )
+        .unwrap()
+    };
+    let initial = resolve(before.clone(), true);
+    let initial_authority = initial.room(&space).unwrap().1;
+    let mut stream = Stream::new(vfs.clone(), Duration::ZERO);
+    stream
+        .install_effective_placements(&before, initial)
+        .unwrap();
+    app.insert_resource(stream);
+    crate::memory::install(&mut app, crate::memory::Settings::default());
+    let request = |app: &App| {
+        app.world()
+            .resource::<Stream>()
+            .request_placement_lookup(
+                app.world().resource::<crate::memory::Memory>(),
+                &before.id,
+                &space,
+                &control.id,
+                u64::MAX,
+            )
+            .unwrap()
+    };
+    let mut old = request(&app);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !old.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "old placement lookup did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let mut after = (*before).clone();
+    after
+        .base_objects
+        .iter_mut()
+        .find(|base| base.id == control.base)
+        .unwrap()
+        .geometry = BaseGeometry::Mesh {
+        mesh: "obelisk".into(),
+    };
+    let after = Arc::new(after);
+    let next = resolve(after.clone(), false);
+    let authority = next.room(&space).unwrap().1;
+    assert_ne!(authority, initial_authority);
+    let mut stream = Stream::new(vfs, Duration::ZERO);
+    stream.install_effective_placements(&after, next).unwrap();
+    assert!(matches!(
+        old.poll(&stream),
+        Some(Err(PlacementLookupError::StaleSnapshot))
+    ));
+    app.insert_resource(SceneIndex::new(after))
+        .insert_resource(stream);
+
+    let bounds = Bounds {
+        min: [-0.24, 1.0 - 0.65, 3.0 - 0.24],
+        max: [0.24, 1.0 + 0.65, 3.0 + 0.24],
+    };
+    let assert_lookup = |app: &App| {
+        let mut ticket = request(app);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(result) = ticket.poll(app.world().resource::<Stream>()) {
+                let reply = result.unwrap();
+                assert_eq!(reply.authority, authority);
+                assert_eq!(
+                    reply.result.outcome,
+                    PlacementLookupOutcome::Found(control.clone())
+                );
+                assert_eq!(reply.result.bounds, Some(bounds));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "new placement lookup did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    assert_eq!(app.world().resource::<Stream>().requested, 0);
+    assert_lookup(&app);
+    until(&mut app, |world| {
+        world
+            .resource::<Stream>()
+            .placement_page_source(&space)
+            .is_some()
+    });
+    let (room, _) = app
+        .world()
+        .resource::<Stream>()
+        .placement_page_source(&space)
+        .unwrap();
+    app.world_mut().resource_mut::<Pilot>().space = "observatory".into();
+    until(&mut app, |world| world.get_entity(room).is_err());
+    assert!(
+        app.world()
+            .resource::<Stream>()
+            .placement_page_source(&space)
+            .is_none()
+    );
+    assert_lookup(&app);
+}
+
+fn write_canonical_scene(
+    root: &Path,
+    loose: &Vfs,
+    world: Arc<WorldIndex>,
+    space: &str,
+) -> SpaceScene {
+    let base = PlacementPages::read(loose, world.clone(), space).unwrap();
+    let mut scene = base.read_metadata().unwrap();
+    for page in base.pages() {
+        scene.placements.extend(base.read_page(page.id).unwrap());
+    }
+    let path = root.join(&world.space(space).unwrap().scene);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, serde_json::to_vec(&scene).unwrap()).unwrap();
+    scene
+}
+
 pub(super) fn cooked_viewer_material(
     template_id: &str,
     texture: Option<&str>,
@@ -193,7 +357,26 @@ pub(super) fn cooked_viewer_placements(
         .iter()
         .find(|p| p.id == template_id)
         .unwrap();
-    if let Some(texture) = texture {
+    if let Some(texture) = texture
+        && index
+            .record_bases
+            .iter()
+            .any(|base| base.id == template.base)
+    {
+        let header = Arc::new(index.clone());
+        let surfaces = crate::test_content::portal_surfaces(&header);
+        let projected = surfaces.project_world(&header);
+        assert_eq!(
+            projected
+                .base_objects
+                .iter()
+                .find(|base| base.id == template.base)
+                .unwrap()
+                .base_color_texture
+                .as_deref(),
+            Some(texture)
+        );
+    } else if let Some(texture) = texture {
         index
             .base_objects
             .iter_mut()
@@ -217,7 +400,7 @@ pub(super) fn cooked_viewer_placements(
     CookOptions {
         placement_pages: true,
     }
-    .cook_to(
+    .cook_to_with_projection(
         |key| match key {
             WORLD_INDEX_KEY => Ok(serde_json::to_vec(&index).unwrap()),
             key if key == scene_key => Ok(serde_json::to_vec(&scene).unwrap()),
@@ -228,6 +411,7 @@ pub(super) fn cooked_viewer_placements(
             let payload = source.read_range_exact_measured(key, 0..len, len)?;
             write(key, &payload.bytes)
         },
+        |header| Ok(crate::test_content::portal_surfaces(header).project_world(header)),
     )
     .unwrap();
     let vfs = Arc::new(Vfs::new(vec![Mount::loose(scratch.path()).unwrap()]));

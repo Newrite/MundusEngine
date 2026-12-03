@@ -58,17 +58,16 @@ Full structures use the descriptor slot as a direct cell offset. Sparse
 structures search the sorted slots in their own span.
 
 ```rust
-use mundus_records::{RecordKey, resident::FieldHandle, storage::RecordStore};
+use mundus_records::{RecordKey, resident::{FieldHandle, RecordView}, storage::RecordStore};
 
-fn visual_base_name<'a>(
+fn visual_definition<'a>(
     store: &'a RecordStore,
     weapon: &RecordKey,
     visual_base: &FieldHandle,
-) -> Option<&'a str> {
+) -> Option<RecordView<'a>> {
     let fields = store.view(weapon)?.fields();
     let value = fields.field(visual_base).ok()??;
-    let target = store.view_reference(value.as_reference()?)?;
-    target.fields().get("legacyId")?.as_str()
+    store.view_reference(value.as_reference()?)
 }
 ```
 

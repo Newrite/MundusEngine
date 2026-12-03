@@ -15,7 +15,7 @@ use mundus_world::{
     BaseAlpha, BaseGeometry, BaseObject, Bounds, GrassPatch, LodCategories, MeshAsset,
     PackedPlacementStartup, Placement, Pose, Space, SpaceScene, SpawnPoint, Sun, Terrain,
     TerrainLayout, TerrainSample, TextureAsset, TextureLayout, WORLD_FORMAT_VERSION,
-    WORLD_INDEX_KEY, WaterSurface, WorldIndex, WorldRepresentation,
+    WORLD_INDEX_FORMAT_VERSION, WORLD_INDEX_KEY, WaterSurface, WorldIndex, WorldRepresentation,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -1232,7 +1232,8 @@ fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Bo
         "mountain_pass": sightline_ground(&terrain, pass),
     });
     let index = WorldIndex {
-        version: WORLD_FORMAT_VERSION,
+        version: WORLD_INDEX_FORMAT_VERSION,
+        record_bases: Vec::new(),
         representation: WorldRepresentation::Authoring,
         id: WORLD.into(),
         spawn: SpawnPoint {
@@ -1291,7 +1292,7 @@ fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Bo
     fs::rename(stage.path(), output)?;
 
     println!(
-        "Coastal Highlands V{WORLD_FORMAT_VERSION}: {TREE_COUNT} tree pairs, {} placements, {} grass pages",
+        "Coastal Highlands (WorldIndex v{WORLD_INDEX_FORMAT_VERSION}): {TREE_COUNT} tree pairs, {} placements, {} grass pages",
         scene.placements.len(),
         scene.grass_patches.len()
     );

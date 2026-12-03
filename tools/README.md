@@ -2,13 +2,15 @@
 
 Run Python tools from the repository root. Use Python 3.11 or later. Install Pillow for image checks and NumPy for atmosphere and VBAO checks. Use the Python bundled with Blender for asset generation. The PowerShell capture launchers use Windows native viewer binaries and their declared fixture inputs. Keep raw captures and locally cooked data under the ignored `artifacts/` and `local-data/` directories.
 
-For Records, build the release hosts and the allocation probe before launching the native window checks. The first command below uses the repository toolchain. Each proof needs a fresh output directory and uses the same packs in both phases. The separate placement replay consumes the previously accepted Coastal fixture. [Placement fixture inputs](../crates/mundus-world/examples/README.md)
+For the Portal Lab Records proof, build the release hosts and the VFS pack publisher. Use a fresh output directory and complete the three phases in order. The spatial phase uses a separate packed fixture with a control room and preserves per-room startup receipts. The native phase captures installed Game, Editor records transactions and individual viewport picks. Build the allocation probe separately when running the cost comparison. The placement replay consumes the previously accepted Coastal fixture. [Placement fixture inputs](../crates/mundus-world/examples/README.md)
 
 ```powershell
-cargo build --locked --release --workspace --bins --example record_cost -j 2
+cargo build --locked --release -j 2 -p mundus-viewer -p mundus-cook -p mundus-vfs
 python -B tools/verify_records_slice.py prepare artifacts/records-proof
+python -B tools/verify_records_slice.py spatial artifacts/records-proof
 python -B tools/verify_records_slice.py native artifacts/records-proof
 python -B tools/verify_records_extensions.py artifacts/records-extensions
+cargo build --locked --release -j 2 -p mundus-game --example record_cost
 python -B tools/bench/measure_records.py artifacts/records-proof/install artifacts/records-cost --baseline
 python -B tools/bench/check_placement_lookup.py --viewer target/release/mundus-viewer.exe --output artifacts/records-placement-check
 ```

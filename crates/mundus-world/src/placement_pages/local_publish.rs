@@ -348,6 +348,7 @@ impl Store {
                     total.checked_add(page.placement_count as u64)
                 })
                 .ok_or_else(|| invalid("placement count overflow"))?;
+            next.geometry = page_geometry(&pages.world, &pages.geometry, &next.pages)?;
             next.validate(&pages.world, pages.space(), &pages.geometry)?;
             let bytes = encode(&next)?;
             stage_bytes(stage.path(), &marker, &bytes, &mut stage_remaining)?;

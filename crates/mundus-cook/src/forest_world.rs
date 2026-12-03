@@ -17,7 +17,7 @@ use mundus_world::hlod::forest_canopy::{FOREST_CANOPY_RECIPE_BYTES, FOREST_CANOP
 use mundus_world::hlod::forest_geometry::FOREST_RECIPE_BYTES;
 use mundus_world::hlod::node_packet::codec::NodePacketSource;
 use mundus_world::hlod::selection::HlodDistanceBands;
-use mundus_world::{PackedPlacementSource, PackedPlacementStartup, PlacementPages};
+use mundus_world::{PackedPlacementStartup, PlacementPages};
 
 pub(super) const RECIPE_KEY: &str = "settings/forest-far-lods.json";
 const BANDS_KEY: &str = "settings/forest-spatial-bands.json";
@@ -105,10 +105,9 @@ fn verify(vfs: &Vfs) -> Result<(), Box<dyn Error>> {
     }
     packets.read_main_view(vfs)?;
     let grants = PackedPlacementStartup::from_bytes(&PackedPlacementStartup::read_bytes(vfs)?)?;
-    let source = PackedPlacementSource::load(vfs, grants.budget.world_bytes.get())?;
+    let source =
+        mundus_cook::records::packed_placement_source(vfs, grants.budget.world_bytes.get())?;
     let pages = PlacementPages::read(vfs, source.world().clone(), space)?;
-    let effective = mundus_cook::records::cooked_world_view(vfs, source.world())?;
-    pages.set_surface_world(source.world(), &effective)?;
     let (assets, index) = pages.derived_source();
     let resolver = DonorResolver::new(assets, index);
     let source = NodePacketSource {

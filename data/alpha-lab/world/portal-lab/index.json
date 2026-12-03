@@ -1,5 +1,6 @@
 {
-  "version": 8,
+  "version": 9,
+  "record_bases": [],
   "representation": "authoring",
   "id": "alpha-lab",
   "spawn": {"space":"gallery","pose":{"translation":[0,1.65,7.6],"rotation":[0,0,0,1]}},

@@ -25,7 +25,7 @@ impl From<ResourceFingerprint> for TextureVersion {
     }
 }
 
-/// An immutable surface recipe for the World V8 PBR representation.
+/// An immutable surface recipe for the native PBR representation.
 #[derive(Debug, PartialEq)]
 pub struct PreparedMaterial {
     pub(super) surface: LodMaterial,

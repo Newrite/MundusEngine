@@ -1,18 +1,19 @@
-//! Native surface definitions and their projection into existing world consumers.
+//! Checked native definitions and prepared geometry and surface bindings.
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     sync::Arc,
 };
 
 use mundus_records::{
-    Operation, RecordKey, ReferenceView, Registry, parse_schemas, storage::RecordStore,
+    Lookup, RecordKey, ReferenceView, Registry, parse_schemas, storage::RecordStore,
 };
-use mundus_vfs::Vfs;
+use mundus_vfs::{ResourceFingerprint, Vfs};
+use serde::{Deserialize, Serialize};
 
 use crate::{
-    BaseGeometry, BaseObject, LodMaterial, TextureFormat, WorldIndex,
+    BaseGeometry, BaseObject, LodMaterial, Primitive, RecordBase, TextureFormat, WorldIndex,
     records::validate_base_materials, valid_color, validate_id,
 };
 
@@ -22,7 +23,7 @@ mod projections;
 
 use interning::MaterialInterner;
 pub use interning::{PreparedMaterial, TextureVersion};
-pub use projections::{BaseObjectExport, Material, TextureExport};
+pub use projections::{Material, ObjectDefinition, ObjectGeometry, TextureExport};
 
 pub const MATERIAL_SCHEMA: &str = "mundus.native.material";
 pub const BASE_OBJECT_SCHEMA: &str = "mundus.native.base-object";
@@ -32,8 +33,8 @@ pub fn is_native_schema(id: &str) -> bool {
     matches!(id, MATERIAL_SCHEMA | BASE_OBJECT_SCHEMA | TEXTURE_SCHEMA)
 }
 
-/// Built-in schema source for migrating the first-slice single-package project.
-/// Installed games receive these descriptions from the mounted Core MREC.
+/// Built-in native schema source for cooking loose content and fixtures.
+/// Installed profiles get the descriptors from the mounted Core MREC.
 pub fn register(registry: &mut Registry) -> Result<(), String> {
     let owner = "mundus.core"
         .parse()
@@ -63,27 +64,90 @@ struct BoundMaterial {
     recipe: Arc<PreparedMaterial>,
 }
 
-/// Ranked and checked surface inputs. A native base slot is local to the
-/// canonical World V8 index. Bindings preserve their keys and share equal recipes.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+enum PreparedGeometry {
+    Mesh(u32),
+    Primitive(Primitive),
+}
+
+impl PreparedGeometry {
+    fn mesh_slot(self) -> Option<usize> {
+        match self {
+            Self::Mesh(slot) => Some(slot as usize),
+            Self::Primitive(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct PreparedObject {
+    geometry: PreparedGeometry,
+    material: BoundMaterial,
+    tiers: BTreeMap<usize, BoundMaterial>,
+}
+
+impl PreparedObject {
+    fn project(&self, world: &WorldIndex, binding: &RecordBase) -> BaseObject {
+        let surface = self.material.recipe.surface();
+        BaseObject {
+            id: binding.id.clone(),
+            geometry: match self.geometry {
+                PreparedGeometry::Mesh(slot) => BaseGeometry::Mesh {
+                    mesh: world.meshes[slot as usize].id.clone(),
+                },
+                PreparedGeometry::Primitive(primitive) => BaseGeometry::Primitive { primitive },
+            },
+            color: surface.color,
+            alpha: surface.alpha,
+            base_color_texture: surface.base_color_texture.clone(),
+            normal_texture: surface.normal_texture.clone(),
+            metallic_roughness_texture: surface.metallic_roughness_texture.clone(),
+            lod_materials: self
+                .tiers
+                .iter()
+                .map(|(&tier, material)| (tier, material.recipe.surface().clone()))
+                .collect(),
+            origin: binding.origin.clone(),
+        }
+    }
+
+    fn binding(&self, tier: usize) -> Option<&BoundMaterial> {
+        if tier == 0 {
+            Some(&self.material)
+        } else {
+            self.tiers.get(&tier)
+        }
+    }
+}
+
+/// Native projections belong to one canonical world index and Records snapshot.
+/// Spatial aliases share the same resolved definition and material recipes.
 #[derive(Debug, Default)]
 pub struct SurfaceTable {
-    bases: BTreeMap<usize, BTreeMap<usize, BoundMaterial>>,
-    exported_bases: BTreeMap<RecordKey, usize>,
+    definitions: BTreeMap<RecordKey, Arc<PreparedObject>>,
+    record_slots: BTreeMap<RecordKey, Vec<usize>>,
+    first_record_slot: usize,
+    base_definitions: Vec<Arc<PreparedObject>>,
     texture_versions: BTreeMap<usize, TextureVersion>,
-    fallback_texture_updates: BTreeMap<usize, TextureVersion>,
-    fallback_changed_bases: BTreeSet<usize>,
+    inline_texture_updates: BTreeMap<usize, TextureVersion>,
+    mesh_versions: BTreeMap<usize, ResourceFingerprint>,
     materials: Arc<MaterialInterner>,
 }
 
 impl PartialEq for SurfaceTable {
     fn eq(&self, other: &Self) -> bool {
-        self.bases == other.bases && self.exported_bases == other.exported_bases
+        self.definitions == other.definitions
+            && self.record_slots == other.record_slots
+            && self.texture_versions == other.texture_versions
+            && self.inline_texture_updates == other.inline_texture_updates
+            && self.mesh_versions == other.mesh_versions
     }
 }
 
 impl SurfaceTable {
-    pub fn has_base_exports(&self) -> bool {
-        !self.exported_bases.is_empty()
+    pub fn has_record_bases(&self) -> bool {
+        !self.base_definitions.is_empty()
     }
 
     pub fn build(
@@ -100,68 +164,75 @@ impl SurfaceTable {
             .enumerate()
             .map(|(slot, texture)| (texture.id.as_str(), slot))
             .collect();
-        let mesh_by_id: BTreeMap<_, _> = world
+        let mesh_slots: BTreeMap<_, _> = world
             .meshes
             .iter()
-            .map(|mesh| (mesh.id.as_str(), mesh))
-            .collect();
-        let base_slots: BTreeMap<_, _> = world
-            .base_objects
-            .iter()
             .enumerate()
-            .map(|(slot, base)| (base.id.as_str(), slot))
+            .map(|(slot, mesh)| (mesh.key.as_str(), slot))
             .collect();
         let mut table = Self {
             materials: previous.map_or_else(Arc::default, |table| table.materials.clone()),
             ..Self::default()
         };
         table.materials.prune();
-        let mut claimed = BTreeSet::new();
         let mut materials = BTreeMap::new();
-        for winner in store.snapshot().entries() {
-            if winner.schema.as_str() != BASE_OBJECT_SCHEMA || winner.op != Operation::Put {
+        let snapshot = store.snapshot();
+        for binding in &world.record_bases {
+            if table.definitions.contains_key(&binding.definition) {
                 continue;
             }
-            let key = store
-                .snapshot()
-                .key(winner.key)
-                .ok_or("invalid package slot for base export")?;
+            let key = &binding.definition;
+            let binding_path = || format!("{} base {} ({key})", world.id, binding.id);
+            let winner = match snapshot.outcome(key) {
+                Lookup::Found(winner) => winner,
+                Lookup::Removed(winner) => {
+                    let provider = snapshot.package(winner.provider).expect("indexed provider");
+                    return Err(format!(
+                        "{}: ObjectDefinition removed by {provider} ({})",
+                        binding_path(),
+                        winner.source
+                    ));
+                }
+                Lookup::Missing => {
+                    return Err(format!("{}: ObjectDefinition is missing", binding_path()));
+                }
+            };
+            let context = |error| {
+                let provider = snapshot.package(winner.provider).expect("indexed provider");
+                format!(
+                    "{} from {provider} ({}): {error}",
+                    binding_path(),
+                    winner.source
+                )
+            };
             let view = store
                 .view_winner(winner)
-                .map_err(|error| error.to_string())?;
-            let export =
-                BaseObjectExport::project(view).map_err(|error| format!("{key}: {error}"))?;
-            if export.world != world.id {
-                return Err(format!(
-                    "{key}: base export targets unknown world {}",
-                    export.world
-                ));
-            }
-            let slot = *base_slots.get(export.legacy_id).ok_or_else(|| {
-                format!(
-                    "{key}: unknown base {} in {}",
-                    export.legacy_id, export.world
-                )
-            })?;
-            if !claimed.insert(slot) {
-                return Err(format!(
-                    "{key}: duplicate native export for base {}",
-                    export.legacy_id
-                ));
-            }
-            let mut bindings = BTreeMap::new();
-            for (tier, reference) in export.bindings {
-                let surface = match materials.entry(reference.packed_key()) {
-                    std::collections::btree_map::Entry::Occupied(entry) => Arc::clone(entry.get()),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
+                .map_err(|error| context(error.to_string()))?;
+            let definition = ObjectDefinition::project(view).map_err(context)?;
+            let geometry = match definition.geometry {
+                ObjectGeometry::Primitive { primitive } => PreparedGeometry::Primitive(primitive),
+                ObjectGeometry::Mesh { key } => {
+                    let slot = *mesh_slots.get(key).ok_or_else(|| {
+                        context(format!("no mesh descriptor for VFS resource {key}"))
+                    })?;
+                    if let Entry::Vacant(entry) = table.mesh_versions.entry(slot) {
+                        entry.insert(mesh_version(world, assets, slot).map_err(context)?);
+                    }
+                    PreparedGeometry::Mesh(
+                        u32::try_from(slot).map_err(|_| context("mesh slot exceeds u32".into()))?,
+                    )
+                }
+            };
+            let mut bind_material = |reference: ReferenceView<'_>| {
+                let recipe = match materials.entry(reference.packed_key()) {
+                    Entry::Occupied(entry) => Arc::clone(entry.get()),
+                    Entry::Vacant(entry) => {
                         let surface = resolve_material(world, &textures, store, reference)?;
                         let versions = surface_texture_versions(&surface, |name| {
                             let slot = texture_slots[name];
                             match table.texture_versions.entry(slot) {
-                                std::collections::btree_map::Entry::Occupied(entry) => {
-                                    Ok(*entry.get())
-                                }
-                                std::collections::btree_map::Entry::Vacant(entry) => {
+                                Entry::Occupied(entry) => Ok(*entry.get()),
+                                Entry::Vacant(entry) => {
                                     Ok(*entry.insert(texture_version(world, assets, slot)?))
                                 }
                             }
@@ -172,33 +243,79 @@ impl SurfaceTable {
                         })))
                     }
                 };
-                bindings.insert(
-                    tier,
-                    BoundMaterial {
-                        key: reference.key(),
-                        recipe: surface,
-                    },
-                );
-            }
-            if !bindings.is_empty() {
-                let effective = project_base(&world.base_objects[slot], &bindings);
-                let mesh = match &effective.geometry {
-                    BaseGeometry::Primitive { .. } => None,
-                    BaseGeometry::Mesh { mesh } => mesh_by_id.get(mesh.as_str()).copied(),
-                };
-                validate_base_materials(&effective, mesh, &textures)
-                    .map_err(|error| format!("{key}: {error}"))?;
-                table.bases.insert(slot, bindings);
-            }
-            table.exported_bases.insert(key, slot);
+                Ok::<_, String>(BoundMaterial {
+                    key: reference.key(),
+                    recipe,
+                })
+            };
+            let material = bind_material(definition.material).map_err(context)?;
+            let tiers = definition
+                .tiers
+                .into_iter()
+                .map(|(level, reference)| Ok((level, bind_material(reference)?)))
+                .collect::<Result<_, String>>()
+                .map_err(context)?;
+            let object = PreparedObject {
+                geometry,
+                material,
+                tiers,
+            };
+            Self::validate_object(world, binding, &object, &textures).map_err(context)?;
+            table.definitions.insert(key.clone(), Arc::new(object));
         }
+        table.bind_spatial_slots(world)?;
         if let Some(previous) = previous {
-            table.check_fallback_textures(previous, world, assets, &texture_slots)?;
+            table.check_inline_texture_updates(previous, world, assets, &texture_slots)?;
         }
         Ok(table)
     }
 
-    fn check_fallback_textures(
+    fn validate_object(
+        world: &WorldIndex,
+        binding: &RecordBase,
+        object: &PreparedObject,
+        textures: &BTreeMap<&str, TextureFormat>,
+    ) -> Result<(), String> {
+        let mesh = match object.geometry {
+            PreparedGeometry::Primitive(primitive) => {
+                if !primitive.is_valid() {
+                    return Err("primitive dimensions must be finite and positive".into());
+                }
+                None
+            }
+            PreparedGeometry::Mesh(slot) => Some(
+                world
+                    .meshes
+                    .get(slot as usize)
+                    .ok_or("invalid prepared mesh slot")?,
+            ),
+        };
+        let effective = object.project(world, binding);
+        validate_base_materials(&effective, mesh, textures).map_err(|error| error.to_string())
+    }
+
+    fn bind_spatial_slots(&mut self, world: &WorldIndex) -> Result<(), String> {
+        self.first_record_slot = world.base_objects.len();
+        for (ordinal, binding) in world.record_bases.iter().enumerate() {
+            let object = self.definitions.get(&binding.definition).ok_or_else(|| {
+                format!(
+                    "{} base {}: missing definition {}",
+                    world.id, binding.id, binding.definition
+                )
+            })?;
+            self.base_definitions.push(Arc::clone(object));
+            self.record_slots
+                .entry(binding.definition.clone())
+                .or_default()
+                .push(self.first_record_slot + ordinal);
+        }
+        if self.record_slots.len() != self.definitions.len() {
+            return Err("unused prepared object definition".into());
+        }
+        Ok(())
+    }
+
+    fn check_inline_texture_updates(
         &mut self,
         previous: &Self,
         world: &WorldIndex,
@@ -206,59 +323,38 @@ impl SurfaceTable {
         texture_slots: &BTreeMap<&str, usize>,
     ) -> Result<(), String> {
         let retiring: BTreeMap<_, _> = previous
-            .texture_versions()
+            .preview_texture_versions()
             .filter(|(slot, _)| !self.texture_versions.contains_key(slot))
             .collect();
-        if retiring.is_empty() {
-            return Ok(());
-        }
-        let mut observed = BTreeMap::new();
-        let mut updates = BTreeMap::new();
-        let mut changed_bases = BTreeSet::new();
-        for (&slot, bindings) in &previous.bases {
-            let exposed = bindings
-                .keys()
-                .copied()
-                .filter(|&tier| self.material_key(slot, tier).is_none());
-            let effective = self.base(slot, world);
-            for name in exposed.flat_map(|tier| {
-                let fallback = effective.material_at(tier);
-                [
-                    fallback.base_color_texture,
-                    fallback.normal_texture,
-                    fallback.metallic_roughness_texture,
-                ]
-                .into_iter()
-                .flatten()
-            }) {
-                let texture = texture_slots[name];
-                let Some(&known) = retiring.get(&texture) else {
-                    continue;
-                };
-                let observed = match observed.entry(texture) {
-                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        *entry.insert(texture_version(world, assets, texture)?)
-                    }
-                };
-                if observed != known {
-                    updates.insert(texture, observed);
-                    changed_bases.insert(slot);
-                }
+        if !retiring.is_empty() {
+            let used: BTreeSet<_> = world
+                .base_objects
+                .iter()
+                .flat_map(inline_texture_names)
+                .filter_map(|name| texture_slots.get(name).copied())
+                .filter(|slot| retiring.contains_key(slot))
+                .collect();
+            for slot in used {
+                let current = texture_version(world, assets, slot)?;
+                self.inline_texture_updates.insert(slot, current);
             }
         }
-        self.fallback_texture_updates = updates;
-        self.fallback_changed_bases = changed_bases;
         Ok(())
+    }
+
+    fn definition(&self, slot: usize) -> Option<&PreparedObject> {
+        self.base_definitions
+            .get(slot.checked_sub(self.first_record_slot)?)
+            .map(Arc::as_ref)
     }
 
     /// The explicit record binding for a base/tier, if the tier has one.
     pub fn material_key(&self, base: usize, tier: usize) -> Option<&RecordKey> {
-        Some(&self.bases.get(&base)?.get(&tier)?.key)
+        Some(&self.definition(base)?.binding(tier)?.key)
     }
 
     pub fn prepared_material(&self, base: usize, tier: usize) -> Option<&Arc<PreparedMaterial>> {
-        Some(&self.bases.get(&base)?.get(&tier)?.recipe)
+        Some(&self.definition(base)?.binding(tier)?.recipe)
     }
 
     pub fn texture_versions(&self) -> impl Iterator<Item = (usize, TextureVersion)> + '_ {
@@ -267,66 +363,109 @@ impl SurfaceTable {
             .map(|(&slot, &version)| (slot, version))
     }
 
-    /// Dependencies for preview publication, including changed backing whose
-    /// last Records binding just reverted to an inline surface.
+    /// Also includes backing still used by inline bases after Records stop using it.
     pub fn preview_texture_versions(&self) -> impl Iterator<Item = (usize, TextureVersion)> + '_ {
         self.texture_versions().chain(
-            self.fallback_texture_updates
+            self.inline_texture_updates
                 .iter()
                 .map(|(&slot, &version)| (slot, version)),
         )
     }
 
-    /// Resolve a checked native export without admitting its placements or assets.
-    pub fn base_slot(&self, key: &RecordKey) -> Option<usize> {
-        self.exported_bases.get(key).copied()
+    pub fn mesh_versions(&self) -> impl Iterator<Item = (usize, ResourceFingerprint)> + '_ {
+        self.mesh_versions
+            .iter()
+            .map(|(&slot, &version)| (slot, version))
+    }
+
+    /// World-local aliases of a stable definition, in resolved base slot order.
+    pub fn base_slots(&self, key: &RecordKey) -> &[usize] {
+        self.record_slots.get(key).map_or(&[], Vec::as_slice)
     }
 
     /// Borrow an unchanged definition, or project a single base into an existing
     /// native reader. Callers must pass the canonical world for this table.
     pub fn base<'a>(&'a self, slot: usize, world: &'a WorldIndex) -> Cow<'a, BaseObject> {
-        let authored = &world.base_objects[slot];
-        self.bases.get(&slot).map_or_else(
-            || Cow::Borrowed(authored),
-            |bindings| Cow::Owned(project_base(authored, bindings)),
-        )
+        match self.definition(slot) {
+            Some(object) => Cow::Owned(
+                object.project(world, &world.record_bases[slot - self.first_record_slot]),
+            ),
+            None => Cow::Borrowed(&world.base_objects[slot]),
+        }
     }
 
-    /// Feed existing native compilers an effective view. The placement authority
-    /// keeps its original WorldIndex Arc and never receives this projection.
+    /// Produce the complete native view for geometry, placement and surface consumers.
+    /// Persist the canonical index separately; it owns the authoring links.
     pub fn project_world(&self, canonical: &Arc<WorldIndex>) -> Arc<WorldIndex> {
-        if self.bases.is_empty() {
+        if canonical.record_bases.is_empty() {
             return Arc::clone(canonical);
         }
+        assert_eq!(self.base_definitions.len(), canonical.record_bases.len());
         let mut projected = (**canonical).clone();
-        for (&slot, bindings) in &self.bases {
-            projected.base_objects[slot] = project_base(&canonical.base_objects[slot], bindings);
-        }
+        projected.base_objects.extend(
+            canonical
+                .record_bases
+                .iter()
+                .zip(&self.base_definitions)
+                .map(|(binding, definition)| definition.project(canonical, binding)),
+        );
+        projected.record_bases.clear();
         Arc::new(projected)
     }
 
-    /// Compare only bases which have a companion binding in either table.
+    /// Compare native bindings and shared texture backing on the same canonical index.
     pub fn changed_base_slots(&self, next: &Self, canonical: &WorldIndex) -> BTreeSet<usize> {
-        self.bases
-            .keys()
-            .chain(next.bases.keys())
-            .copied()
+        let mut changed = self.changed_geometry_base_slots(next);
+        for slot in self.record_range(next) {
+            if self.definition(slot) != next.definition(slot) {
+                changed.insert(slot);
+            }
+        }
+        let versions: BTreeMap<_, _> = self.preview_texture_versions().collect();
+        let changed_textures: BTreeSet<_> = next
+            .preview_texture_versions()
+            .filter(|(slot, version)| versions.get(slot) != Some(version))
+            .map(|(slot, _)| canonical.textures[slot].id.as_str())
+            .collect();
+        if !changed_textures.is_empty() {
+            changed.extend(
+                canonical
+                    .base_objects
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, base)| {
+                        inline_texture_names(base)
+                            .any(|name| changed_textures.contains(name))
+                            .then_some(slot)
+                    }),
+            );
+        }
+        changed
+    }
+
+    /// Compare geometry choices and their backing on the same canonical index.
+    pub fn changed_geometry_base_slots(&self, next: &Self) -> BTreeSet<usize> {
+        self.record_range(next)
             .filter(|&slot| {
-                next.fallback_changed_bases.contains(&slot)
-                    || self.base(slot, canonical) != next.base(slot, canonical)
-                    || self
-                        .bases
-                        .get(&slot)
-                        .into_iter()
-                        .flatten()
-                        .any(|(&tier, material)| {
-                            next.prepared_material(slot, tier)
-                                .is_some_and(|next_recipe| {
-                                    material.recipe.textures != next_recipe.textures
-                                })
+                let before = self.definition(slot).map(|object| object.geometry);
+                let after = next.definition(slot).map(|object| object.geometry);
+                before != after
+                    || after
+                        .and_then(PreparedGeometry::mesh_slot)
+                        .is_some_and(|mesh| {
+                            self.mesh_versions.get(&mesh) != next.mesh_versions.get(&mesh)
                         })
             })
             .collect()
+    }
+
+    fn record_range(&self, next: &Self) -> std::ops::Range<usize> {
+        let start = if self.has_record_bases() {
+            self.first_record_slot
+        } else {
+            next.first_record_slot
+        };
+        start..start + self.base_definitions.len().max(next.base_definitions.len())
     }
 
     pub fn dependent_texture_slots(&self) -> impl Iterator<Item = usize> + '_ {
@@ -354,6 +493,39 @@ pub fn texture_version(
     Ok(version.into())
 }
 
+pub fn mesh_version(
+    world: &WorldIndex,
+    assets: &Vfs,
+    slot: usize,
+) -> Result<ResourceFingerprint, String> {
+    let mesh = world.meshes.get(slot).ok_or("unknown mesh slot")?;
+    mesh.validate().map_err(|error| error.to_string())?;
+    let len = mesh.byte_len().ok_or("invalid mesh layout")?;
+    let version = assets
+        .resource_fingerprint(&mesh.key, len)
+        .map_err(|error| format!("{}: {error}", mesh.key))?
+        .fingerprint;
+    if version.len != len {
+        return Err(format!("{} has incorrect mesh payload length", mesh.key));
+    }
+    Ok(version)
+}
+
+fn inline_texture_names(base: &BaseObject) -> impl Iterator<Item = &str> {
+    std::iter::once(0)
+        .chain(base.lod_materials.keys().copied())
+        .flat_map(|level| {
+            let surface = base.material_at(level);
+            [
+                surface.base_color_texture,
+                surface.normal_texture,
+                surface.metallic_roughness_texture,
+            ]
+            .into_iter()
+            .flatten()
+        })
+}
+
 fn surface_texture_versions(
     surface: &LodMaterial,
     mut lookup: impl FnMut(&str) -> Result<TextureVersion, String>,
@@ -376,23 +548,6 @@ fn texture_formats(world: &WorldIndex) -> BTreeMap<&str, TextureFormat> {
         .iter()
         .map(|texture| (texture.id.as_str(), texture.format))
         .collect()
-}
-
-fn project_base(base: &BaseObject, bindings: &BTreeMap<usize, BoundMaterial>) -> BaseObject {
-    let mut result = base.clone();
-    for (&level, material) in bindings {
-        let surface = material.recipe.surface();
-        if level == 0 {
-            result.color = surface.color;
-            result.alpha = surface.alpha;
-            result.base_color_texture = surface.base_color_texture.clone();
-            result.normal_texture = surface.normal_texture.clone();
-            result.metallic_roughness_texture = surface.metallic_roughness_texture.clone();
-        } else {
-            result.lod_materials.insert(level, surface.clone());
-        }
-    }
-    result
 }
 
 fn resolve_material(

@@ -82,6 +82,7 @@ impl Worker {
 pub(super) struct Rebuild {
     recipe: Option<Arc<HlodCookRecipe>>,
     surfaces: Arc<mundus_world::records_native::SurfaceTable>,
+    source_header: Option<Arc<mundus_world::WorldIndex>>,
     forest: Option<forest::Rebuild>,
     target: HlodProductTarget,
     output: PathBuf,
@@ -128,6 +129,7 @@ impl Rebuild {
         Self {
             recipe: recipe.map(Arc::new),
             surfaces: Arc::default(),
+            source_header: None,
             forest: forest.map(|(policy, store)| forest::Rebuild::new(policy, store)),
             target,
             output,
@@ -315,9 +317,11 @@ impl Rebuild {
 
     pub(super) fn set_surfaces(
         &mut self,
+        header: Arc<mundus_world::WorldIndex>,
         surfaces: Arc<mundus_world::records_native::SurfaceTable>,
         world: &WorldEditor,
     ) {
+        self.source_header = Some(header);
         if Arc::ptr_eq(&self.surfaces, &surfaces) {
             return;
         }
@@ -496,6 +500,7 @@ impl Rebuild {
         let sequence = self.sequence.clone();
         let verified = self.verified.clone();
         let surfaces = Arc::clone(&self.surfaces);
+        let header = self.source_header.clone();
         let forest = self.forest.as_ref().map(forest::Rebuild::diff_input);
         self.source_issued = true;
         self.status = "Resolving current editor HLOD placement pages".into();
@@ -504,14 +509,17 @@ impl Rebuild {
             Worker::Source(IoTaskPool::get().spawn(async move {
                 let footprint = forest.as_ref().map(|input| input.footprint(&snapshot));
                 let current = || sequence.load(Ordering::Acquire) == request.sequence;
-                let (resolved, proof) =
-                    source.resolve(verified, &target, &output, snapshot, current)?;
-                let (_, canonical) = resolved.pages.source();
-                let effective = surfaces.project_world(canonical);
-                resolved
-                    .pages
-                    .set_surface_world(canonical, &effective)
-                    .map_err(|error| error.to_string())?;
+                let (resolved, proof) = source.resolve(
+                    verified,
+                    &target,
+                    &output,
+                    snapshot,
+                    source::RecordInputs {
+                        header: header.as_deref(),
+                        surfaces: &surfaces,
+                    },
+                    current,
+                )?;
                 let forest = forest
                     .zip(footprint)
                     .map(|(input, footprint)| input.changes(&resolved.pages, footprint, current))

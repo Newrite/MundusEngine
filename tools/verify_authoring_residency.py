@@ -224,10 +224,11 @@ def check_cooked(cooked, edits, placement):
     inherited = placement["space"]
     index = records(cooked / INDEX)
     scene_paths = {record["id"]: record["scene"] for record in index["spaces"]}
-    require(index["version"] == 8 and index["representation"] == "cooked", "expected cooked V8")
+    require(index["version"] == 9 and index["representation"] == "cooked"
+            and isinstance(index["record_bases"], list), "expected a cooked WorldIndex v9")
     scene = records(cooked / scene_paths[inherited])
     marker = next(record for record in scene["placements"] if record["id"] == "marker")
-    require(marker["pose"] == placement["pose"] and "terrain_pages" in scene,
+    require(scene["version"] == 8 and marker["pose"] == placement["pose"] and "terrain_pages" in scene,
             "cooked inherited marker or terrain is missing")
     for space, sample_value in edits.items():
         for page_x, page_z in SEAM:
@@ -238,7 +239,7 @@ def check_cooked(cooked, edits, placement):
             height, _, _, _, material = FINE_VERTEX.unpack_from(data, vertex * FINE_VERTEX.size)
             require((height, material) == sample_value,
                     f"{space} fine page {(page_x, page_z)} did not retain the exact seam sample")
-    print(f"cooked V8 retained {len(edits) * len(SEAM)} exact seam vertices and the inherited marker")
+    print(f"cooked scenes retained {len(edits) * len(SEAM)} exact seam vertices and the inherited marker")
 
 
 def image(path):
@@ -286,8 +287,9 @@ def main():
         index = records(args.source / INDEX)
         scene_paths = {space["id"]: space["scene"] for space in index["spaces"]}
         total = len(scene_paths)
-        require(total in (8, 128) and index["version"] == 8
-                and index["representation"] == "authoring", "unexpected original V8 corpus")
+        require(total in (8, 128) and index["version"] == 9
+                and index["representation"] == "authoring"
+                and isinstance(index["record_bases"], list), "unexpected authoring WorldIndex v9 corpus")
         expected = expected_edits(min(total - 3, 24))
         edited = list(expected)
         inherited = annex(total - 3)

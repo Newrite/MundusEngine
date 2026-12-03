@@ -1,11 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use mundus_records::{RecordType, RecordView, ReferenceView, StructView, ValueView};
 
 use super::{BASE_OBJECT_SCHEMA, MATERIAL_SCHEMA, TEXTURE_SCHEMA, validate_export_ids};
-use crate::BaseAlpha;
+use crate::{BaseAlpha, Primitive, validate_payload_key};
 
-/// Renderer-owned bindings for a complete World V8 surface.
+/// Renderer-owned bindings for a complete native surface.
 pub struct Material<'a> {
     pub color: [f32; 3],
     pub alpha: BaseAlpha,
@@ -80,59 +80,112 @@ fn project_alpha(fields: StructView<'_>) -> Result<BaseAlpha, String> {
     Ok(alpha)
 }
 
-/// Stable companion address of a native V8 base and its authored bindings.
-pub struct BaseObjectExport<'a> {
-    pub world: &'a str,
-    pub legacy_id: &'a str,
-    pub(super) bindings: Vec<(usize, ReferenceView<'a>)>,
+/// Authored geometry of a placeable object. Mesh keys resolve through the VFS.
+pub enum ObjectGeometry<'a> {
+    Mesh { key: &'a str },
+    Primitive { primitive: Primitive },
 }
 
-impl RecordType for BaseObjectExport<'_> {
+/// Borrow an object's complete visual definition from an accepted snapshot.
+pub struct ObjectDefinition<'a> {
+    pub geometry: ObjectGeometry<'a>,
+    pub material: ReferenceView<'a>,
+    pub tiers: BTreeMap<usize, ReferenceView<'a>>,
+}
+
+impl RecordType for ObjectDefinition<'_> {
     const SCHEMA: &'static str = BASE_OBJECT_SCHEMA;
+    const VERSION: u32 = 2;
     const OWNER: Option<&'static str> = Some("mundus.core");
 }
 
-impl<'a> BaseObjectExport<'a> {
-    pub(super) fn project(view: RecordView<'a>) -> Result<Self, String> {
+impl<'a> ObjectDefinition<'a> {
+    /// Validate the shape of the visual definition without acquiring its resources.
+    pub fn project(view: RecordView<'a>) -> Result<Self, String> {
         view.require_binding::<Self>()
             .map_err(|error| error.to_string())?;
         let fields = view.fields();
-        let world = required(fields, 1, "world", ValueView::as_str)?;
-        let legacy_id = required(fields, 2, "legacyId", ValueView::as_str)?;
-        validate_export_ids(world, legacy_id)?;
-        let stock = optional(fields, 3, "material", ValueView::as_reference)?;
-        let tiers = optional(fields, 4, "tierNumbers", ValueView::as_list)?;
-        let materials = optional(fields, 5, "tierMaterials", ValueView::as_list)?;
-        let tier_count = tiers.map_or(0, |tiers| tiers.len());
-        if tier_count != materials.map_or(0, |materials| materials.len()) {
-            return Err("tierNumbers and tierMaterials must have equal lengths".into());
-        }
-        let mut bindings = Vec::with_capacity(tier_count + usize::from(stock.is_some()));
-        bindings.extend(stock.map(|reference| (0, reference)));
-        let mut used_tiers = BTreeSet::new();
-        for (number, material) in tiers
+        let visual = required(fields, 6, "visual", ValueView::as_struct)?;
+        check_fields(fields, &[6], "object definition")?;
+        check_fields(visual, &[1, 2, 3], "visual")?;
+        let geometry = project_geometry(required(visual, 1, "geometry", ValueView::as_struct)?)?;
+        let material = required(visual, 2, "material", ValueView::as_reference)?;
+        let mut tiers = BTreeMap::new();
+        for tier in optional(visual, 3, "tiers", ValueView::as_list)?
             .into_iter()
             .flat_map(|tiers| tiers.iter())
-            .zip(materials.into_iter().flat_map(|materials| materials.iter()))
         {
-            let number = number.as_u32().ok_or("tierNumbers entries must be u32")? as usize;
-            if number == 0 || !used_tiers.insert(number) {
-                return Err("tierNumbers must contain distinct nonzero tier numbers".into());
+            let tier = tier.as_struct().ok_or("tiers must contain structs")?;
+            check_fields(tier, &[1, 2], "tier material binding")?;
+            let level = required(tier, 1, "level", ValueView::as_u32)? as usize;
+            let reference = required(tier, 2, "material", ValueView::as_reference)?;
+            if level == 0 || tiers.insert(level, reference).is_some() {
+                return Err("tiers must contain distinct nonzero levels".into());
             }
-            let material = material
-                .as_reference()
-                .ok_or("tierMaterials entries must be references")?;
-            bindings.push((number, material));
         }
         Ok(Self {
-            world,
-            legacy_id,
-            bindings,
+            geometry,
+            material,
+            tiers,
         })
     }
 }
 
-/// Stable companion address of a native V8 texture descriptor.
+fn project_geometry(fields: StructView<'_>) -> Result<ObjectGeometry<'_>, String> {
+    let kind = required(fields, 1, "kind", ValueView::as_str)?;
+    let primitive = match kind {
+        "mesh" => {
+            check_fields(fields, &[1, 2], kind)?;
+            let key = required(fields, 2, "mesh", ValueView::as_str)?;
+            validate_payload_key(key, ".mesh").map_err(|error| error.to_string())?;
+            return Ok(ObjectGeometry::Mesh { key });
+        }
+        "box" => {
+            check_fields(fields, &[1, 3], kind)?;
+            let size = required(fields, 3, "sizeMeters", ValueView::as_list)?;
+            let (Some(x), Some(y), Some(z), 3) =
+                (size.get(0), size.get(1), size.get(2), size.len())
+            else {
+                return Err("sizeMeters must contain exactly three dimensions".into());
+            };
+            let dimension =
+                |value: ValueView<'_>| value.as_f32().ok_or("sizeMeters dimensions must be f32");
+            Primitive::Box {
+                size: [dimension(x)?, dimension(y)?, dimension(z)?],
+            }
+        }
+        "sphere" => {
+            check_fields(fields, &[1, 4], kind)?;
+            Primitive::Sphere {
+                radius: required(fields, 4, "radiusMeters", ValueView::as_f32)?,
+            }
+        }
+        "cylinder" => {
+            check_fields(fields, &[1, 4, 5], kind)?;
+            Primitive::Cylinder {
+                radius: required(fields, 4, "radiusMeters", ValueView::as_f32)?,
+                height: required(fields, 5, "heightMeters", ValueView::as_f32)?,
+            }
+        }
+        _ => return Err(format!("unknown geometry kind {kind}")),
+    };
+    if !primitive.is_valid() {
+        return Err(format!("{kind} dimensions must be finite and positive"));
+    }
+    Ok(ObjectGeometry::Primitive { primitive })
+}
+
+fn check_fields(fields: StructView<'_>, allowed: &[u16], path: &str) -> Result<(), String> {
+    if let Some((field, _)) = fields
+        .entries()
+        .find(|(field, _)| !allowed.contains(&field.id))
+    {
+        return Err(format!("unexpected field {} for {path}", field.name));
+    }
+    Ok(())
+}
+
+/// Stable companion address of a world texture descriptor.
 pub struct TextureExport<'a> {
     pub world: &'a str,
     pub legacy_id: &'a str,

@@ -24,7 +24,8 @@ const SPACE: &str = "coast";
 
 fn world() -> Arc<WorldIndex> {
     Arc::new(WorldIndex {
-        version: WORLD_FORMAT_VERSION,
+        version: crate::WORLD_INDEX_FORMAT_VERSION,
+        record_bases: Vec::new(),
         representation: WorldRepresentation::Cooked,
         id: "world".into(),
         spawn: SpawnPoint {

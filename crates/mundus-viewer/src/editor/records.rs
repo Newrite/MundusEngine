@@ -21,6 +21,8 @@ use crate::{
 
 mod draft;
 pub(crate) mod proof;
+#[cfg(test)]
+mod tests;
 use draft::RecordDetail;
 
 #[derive(Resource)]
@@ -81,6 +83,10 @@ enum Work {
 }
 
 impl Workspace {
+    pub(crate) fn set_prepared_assets(&mut self, assets: Arc<Vfs>) {
+        self.assets = assets;
+    }
+
     pub(crate) fn new(
         base: Arc<RecordStore>,
         visible: Arc<RecordStore>,
@@ -226,7 +232,7 @@ impl Workspace {
         let base = self.base.clone();
         let registry = self.registry.clone();
         let assets = self.assets.clone();
-        let world = index.3.clone();
+        let world = index.3.header.clone();
         let active_surfaces = index.4.clone();
         let generation = self.generation;
         self.status = "Preparing record preview".into();
@@ -322,6 +328,11 @@ impl Workspace {
                     })
                     .transpose()?
                     .filter(|table| **table != *active_surfaces);
+                if let Some(next) = &surfaces
+                    && !active_surfaces.changed_geometry_base_slots(next).is_empty()
+                {
+                    return Err("Object geometry changes require reopening the profile to prepare spatial pages".into());
+                }
                 let dirty = document != *writable.document();
                 Ok(Work::Preview(Box::new(Preview {
                     action,

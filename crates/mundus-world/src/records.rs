@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use glam::{Quat, Vec3};
+use mundus_records::RecordKey;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::terrain_pages::TERRAIN_PAGE_PREFIX;
 use crate::{
     GrassPatch, MeshAsset, Portal, Pose, Record, Sun, Terrain, TerrainLayout, TerrainLod,
-    TextureAsset, TextureFormat, USER_LAYER_KEY, WORLD_INDEX_KEY, WaterSurface, WorldError, decode,
-    invalid, valid_color, validate_id, validate_payload_key,
+    TextureAsset, TextureFormat, USER_LAYER_KEY, WORLD_INDEX_FORMAT_VERSION, WORLD_INDEX_KEY,
+    WaterSurface, WorldError, decode, invalid, valid_color, validate_id, validate_payload_key,
 };
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -21,7 +22,19 @@ pub struct WorldIndex {
     pub portals: Vec<Portal>,
     pub textures: Vec<TextureAsset>,
     pub base_objects: Vec<BaseObject>,
+    pub record_bases: Vec<RecordBase>,
     pub meshes: Vec<MeshAsset>,
+}
+
+/// A spatial name bound to a definition from the accepted Records profile.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordBase {
+    pub id: String,
+    pub definition: RecordKey,
+    /// Optional provenance of the spatial binding, independent of the definition provider.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -243,6 +256,7 @@ pub enum Primitive {
 }
 
 impl Record for WorldIndex {
+    const CURRENT_VERSION: u32 = WORLD_INDEX_FORMAT_VERSION;
     const NAME: &'static str = "world index";
 
     fn version(&self) -> u32 {
@@ -416,6 +430,12 @@ impl WorldIndex {
                 ),
             };
             validate_base_materials(base, mesh, &texture_ids)?;
+        }
+        for base in &self.record_bases {
+            validate_id(&base.id)?;
+            if !base_ids.insert(base.id.as_str()) {
+                return Err(invalid(format!("duplicate base object ID {}", base.id)));
+            }
         }
         for key in &resource_keys {
             if key.starts_with(crate::LOCAL_LIGHTS_PREFIX) {
@@ -782,7 +802,7 @@ impl Primitive {
         }
     }
 
-    fn is_valid(self) -> bool {
+    pub(crate) fn is_valid(self) -> bool {
         let positive = |value: f32| value.is_finite() && value > 0.0;
         match self {
             Self::Box { size } => size.into_iter().all(positive),

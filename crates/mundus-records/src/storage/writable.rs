@@ -31,7 +31,7 @@ impl WritablePackage {
         Self::open_path(root.join(WRITABLE_KEY), id, registry)
     }
 
-    /// Detached World V8 authoring mounts use a canonical lowercase VFS key.
+    /// Detached world authoring mounts use a canonical lowercase VFS key.
     pub fn open_vfs_overlay(
         root: &Path,
         id: PackageId,

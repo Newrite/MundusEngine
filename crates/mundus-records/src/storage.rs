@@ -29,13 +29,13 @@ use crate::{
     resident::{Arena, ArenaBuilder, RecordView, ReferenceView, ResidentStats, Root},
 };
 
-pub const PACKAGE_KEY: &str = "records/package.json";
 pub const AUTHORING_KEY: &str = "records/package.kdl";
 pub const PROFILE_KEY: &str = "records/profile.json";
 pub const VERSION: u32 = 1;
 pub const CATALOG_KEY: &str = format::CATALOG_KEY;
 pub const WRITABLE_KEY: &str = "Records.mrec";
 const VFS_WRITABLE_KEY: &str = "records.mrec";
+const OBSOLETE_AUTHORING_KEY: &str = "records/package.json";
 
 /// Parse a field in the inspector with the same numeric and duplicate-key
 /// rules as a complete authoring document or a checked packed body.
@@ -105,40 +105,25 @@ fn invalid(message: impl Into<String>) -> StorageError {
     StorageError::Invalid(message.into())
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PackageDocument {
     pub version: u32,
     pub id: PackageId,
     pub release: u32,
-    #[serde(
-        default,
-        deserialize_with = "value::unique_requires",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
     pub requires: BTreeMap<PackageId, u32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub before: Vec<PackageId>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<PackageId>,
     pub ledger: IdLedger,
     pub records: Vec<OperationDocument>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OperationDocument {
     pub key: RecordKey,
     pub schema: SchemaId,
     pub version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor_id: Option<String>,
     pub op: Operation,
-    #[serde(
-        default,
-        deserialize_with = "value::optional",
-        skip_serializing_if = "Option::is_none"
-    )]
     pub value: Option<Value>,
 }
 
@@ -184,7 +169,13 @@ impl PackageDocument {
 /// Detect a records namespace without reading a catalog or any record bodies.
 pub fn advertised(vfs: &Vfs) -> io::Result<bool> {
     for layer in vfs.authored_layers() {
-        for key in [PROFILE_KEY, AUTHORING_KEY, CATALOG_KEY, VFS_WRITABLE_KEY] {
+        for key in [
+            PROFILE_KEY,
+            AUTHORING_KEY,
+            CATALOG_KEY,
+            VFS_WRITABLE_KEY,
+            OBSOLETE_AUTHORING_KEY,
+        ] {
             match layer.resource_len(key) {
                 Ok(_) => return Ok(true),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -292,7 +283,6 @@ struct Inputs {
 enum Source {
     Packed(String, Arc<Vec<u8>>),
     Authored(String, Vec<u8>),
-    Legacy(usize, Vec<u8>),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -300,7 +290,6 @@ enum OpenMode {
     Runtime,
     Editor,
     Cooker,
-    LegacyImport,
 }
 
 impl Inputs {
@@ -319,6 +308,15 @@ impl Inputs {
         let mut inputs = Vec::new();
         for (index, vfs) in vfs.authored_layers().enumerate() {
             let mount = index + 1;
+            match vfs.resource_len(OBSOLETE_AUTHORING_KEY) {
+                Ok(_) => {
+                    return Err(invalid(format!(
+                        "mount {mount}/{OBSOLETE_AUTHORING_KEY}: obsolete Records authoring format, use {AUTHORING_KEY}"
+                    )));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(StorageError::io(OBSOLETE_AUTHORING_KEY, error)),
+            }
             if let Some(bytes) = optional_resource(&vfs, PROFILE_KEY)? {
                 metadata_bytes += bytes.len() as u64;
                 profile.merge(decode_json(PROFILE_KEY, &bytes)?)?;
@@ -341,10 +339,6 @@ impl Inputs {
                     format!("mount {mount}/{VFS_WRITABLE_KEY}"),
                     Arc::new(bytes),
                 ));
-            } else if mode == OpenMode::LegacyImport {
-                if let Some(bytes) = optional_resource(&vfs, PACKAGE_KEY)? {
-                    inputs.push(Source::Legacy(mount, bytes));
-                }
             } else if mode != OpenMode::Runtime
                 && let Some(bytes) = optional_resource(&vfs, AUTHORING_KEY)?
             {
@@ -380,7 +374,7 @@ impl Inputs {
                         check(name, &metadata)?;
                         Ok(Some(metadata))
                     }
-                    Source::Legacy(..) | Source::Authored(..) => Ok(None),
+                    Source::Authored(..) => Ok(None),
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -427,7 +421,7 @@ impl Inputs {
                 ),
                 (Source::Authored(name, bytes), None) => {
                     let document = decode_authoring(name, bytes)?;
-                    // Supply the native descriptor package to detached World V8
+                    // Supply the native descriptor package to detached world
                     // authoring. Installed profiles list Core explicitly.
                     synthetic_core |= !has_core
                         && document.id.as_str() == "mundus.base"
@@ -437,22 +431,6 @@ impl Inputs {
                         Layer::from_document(
                             &document,
                             Arc::from(name.as_str()),
-                            &registry,
-                            ResourceFingerprint::from_bytes(bytes),
-                        )?,
-                        bytes.len(),
-                    )
-                }
-                (Source::Legacy(mount, bytes), None) => {
-                    let document = parse_legacy_json(bytes)?;
-                    synthetic_core |= !has_core
-                        && document.id.as_str() == "mundus.base"
-                        && document.requires.contains_key(&core)
-                        && registry.descriptors().any(|schema| schema.owner == core);
-                    (
-                        Layer::from_document(
-                            &document,
-                            format!("mount {mount}/{PACKAGE_KEY}").into(),
                             &registry,
                             ResourceFingerprint::from_bytes(bytes),
                         )?,
@@ -498,40 +476,6 @@ fn optional_resource(vfs: &Vfs, key: &str) -> Result<Option<Vec<u8>>, StorageErr
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(StorageError::io(key, error)),
     }
-}
-
-/// Convert the first slice's inline JSON source to the current authoring model.
-/// This import keeps keys and the ledger, and supplies the Portal Lab Core
-/// dependency after the native schemas moved into their own package.
-pub fn parse_legacy_json(bytes: &[u8]) -> Result<PackageDocument, StorageError> {
-    let mut document: PackageDocument = decode_json(PACKAGE_KEY, bytes)?;
-    if document.version != VERSION || document.release == 0 {
-        return Err(invalid(format!(
-            "{} has unsupported legacy source version {} or zero release",
-            document.id, document.version
-        )));
-    }
-    document.ledger.validate()?;
-    for row in &document.records {
-        if !matches!(
-            (row.op, &row.value),
-            (Operation::Put, Some(Value::Object(_))) | (Operation::Remove, None)
-        ) {
-            return Err(invalid(format!(
-                "{} has an invalid legacy operation payload",
-                row.key
-            )));
-        }
-    }
-    if document.id.as_str() != "mundus.core"
-        && document.records.iter().any(|row| {
-            let schema = row.schema.as_str();
-            schema.starts_with("mundus.native.") || schema == "mundus.game.weapon-definition"
-        })
-    {
-        document.requires.entry("mundus.core".parse()?).or_insert(1);
-    }
-    Ok(document)
 }
 
 fn decode_authoring(resource: &str, bytes: &[u8]) -> Result<PackageDocument, StorageError> {
@@ -646,17 +590,9 @@ impl RecordStore {
         Self::open_with_mode(vfs, registry, OpenMode::Runtime)
     }
 
-    /// Open World V8 sources for cooking using KDL or packed packages.
+    /// Open world sources for cooking using KDL or packed packages.
     pub fn open_for_cooking(vfs: &Vfs, registry: &Registry) -> Result<Option<Self>, StorageError> {
         Self::open_with_mode(vfs, registry, OpenMode::Cooker)
-    }
-
-    /// Explicit conversion of the abandoned inline JSON authoring document.
-    pub fn import_legacy_json(
-        vfs: &Vfs,
-        registry: &Registry,
-    ) -> Result<Option<Self>, StorageError> {
-        Self::open_with_mode(vfs, registry, OpenMode::LegacyImport)
     }
 
     /// Open an independent editable view of a checked authoring or packed profile.

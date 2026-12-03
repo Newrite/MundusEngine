@@ -4,8 +4,7 @@ use std::path::Path;
 use mundus_vfs::{Mount, publish};
 
 use crate::{
-    Bounds, LodMaterial, Pose, Primitive, SkinLayout, Space, SpawnPoint, WORLD_FORMAT_VERSION,
-    WorldRepresentation,
+    Bounds, LodMaterial, Pose, Primitive, SkinLayout, Space, SpawnPoint, WorldRepresentation,
 };
 
 use super::*;
@@ -34,7 +33,8 @@ pub(super) fn world() -> WorldIndex {
         max: [2.0; 3],
     };
     WorldIndex {
-        version: WORLD_FORMAT_VERSION,
+        version: crate::WORLD_INDEX_FORMAT_VERSION,
+        record_bases: Vec::new(),
         representation: WorldRepresentation::Cooked,
         id: "coast".into(),
         spawn: SpawnPoint {

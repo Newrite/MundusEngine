@@ -3,18 +3,18 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
-use mundus_records::{Lookup, Operation, Registry, storage::RecordStore};
+use mundus_records::{Lookup, Registry, storage::RecordStore};
 use mundus_vfs::Vfs;
 use mundus_world::{
     WorldIndex,
     records_native::{
-        BASE_OBJECT_SCHEMA, BaseObjectExport, MATERIAL_SCHEMA, Material, SurfaceTable,
-        TEXTURE_SCHEMA, TextureExport, texture_version,
+        BASE_OBJECT_SCHEMA, MATERIAL_SCHEMA, Material, ObjectDefinition, SurfaceTable,
+        TEXTURE_SCHEMA, TextureExport, mesh_version, texture_version,
     },
 };
 
-const KEY: &str = "derived/records/native-surfaces-v2.bin";
-const MAGIC: [u8; 4] = *b"MSF2";
+const KEY: &str = "derived/records/native-surfaces-v3.bin";
+const MAGIC: [u8; 4] = *b"MSF3";
 const HEADER_BYTES: usize = MAGIC.len() + 3 * 32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,8 +52,8 @@ impl PreparedSurfaces {
         if self.body[4..36] != input_proof(world, store)? {
             return Ok(false);
         }
-        Ok(texture_inputs_current(assets, world, &self.table)?
-            && self.body[36..68] == texture_proof(world, &self.table)?)
+        Ok(asset_inputs_current(assets, world, &self.table)?
+            && self.body[36..68] == asset_proof(world, &self.table)?)
     }
 }
 
@@ -111,13 +111,13 @@ fn build_product(
     table: SurfaceTable,
     input: [u8; 32],
 ) -> io::Result<PreparedSurfaces> {
-    let textures = texture_proof(world, &table)?;
+    let assets = asset_proof(world, &table)?;
     let texture_count = table.dependent_texture_slots().count();
     let payload = table.encode().map_err(invalid)?;
     let mut body = Vec::with_capacity(HEADER_BYTES + payload.len());
     body.extend(MAGIC);
     body.extend(input);
-    body.extend(textures);
+    body.extend(assets);
     let digest = blake3::Hasher::new()
         .update(&body)
         .update(&payload)
@@ -134,12 +134,13 @@ fn build_product(
 
 fn input_proof(world: &WorldIndex, store: &RecordStore) -> io::Result<[u8; 32]> {
     let registry = store.registry();
-    let mut hash = blake3::Hasher::new_derive_key("mundus.records/native-surfaces/v2");
+    let mut hash = blake3::Hasher::new_derive_key("mundus.records/native-surfaces/v3");
     serde_json::to_writer(
         &mut hash,
         &(
             &world.id,
             &world.base_objects,
+            &world.record_bases,
             &world.meshes,
             &world.textures,
         ),
@@ -147,13 +148,35 @@ fn input_proof(world: &WorldIndex, store: &RecordStore) -> io::Result<[u8; 32]> 
     .map_err(io::Error::other)?;
     let snapshot = store.snapshot();
     let mut visited = BTreeSet::new();
-    let mut pending: Vec<_> = snapshot
-        .entries()
-        .filter(|winner| {
-            winner.schema.as_str() == BASE_OBJECT_SCHEMA && winner.op == Operation::Put
-        })
-        .map(|winner| winner.key)
-        .collect();
+    let mut pending = Vec::with_capacity(world.record_bases.len());
+    for binding in &world.record_bases {
+        let context = || format!("{} base {} ({})", world.id, binding.id, binding.definition);
+        let winner = match snapshot.outcome(&binding.definition) {
+            Lookup::Found(winner) => winner,
+            Lookup::Removed(winner) => {
+                return Err(invalid(format!(
+                    "{}: ObjectDefinition removed by {}",
+                    context(),
+                    winner.source
+                )));
+            }
+            Lookup::Missing => {
+                return Err(invalid(format!(
+                    "{}: ObjectDefinition is missing",
+                    context()
+                )));
+            }
+        };
+        if winner.schema.as_str() != BASE_OBJECT_SCHEMA {
+            return Err(invalid(format!(
+                "{} from {} has type {}, expected {BASE_OBJECT_SCHEMA}",
+                context(),
+                winner.source,
+                winner.schema
+            )));
+        }
+        pending.push(winner.key);
+    }
     while let Some(key) = pending.pop() {
         if visited.insert(key)
             && let Lookup::Found(winner) = snapshot.outcome_packed(key)
@@ -178,7 +201,7 @@ fn input_proof(world: &WorldIndex, store: &RecordStore) -> io::Result<[u8; 32]> 
     consumed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     for (key, winner) in consumed {
         let schema = match winner.schema.as_str() {
-            BASE_OBJECT_SCHEMA => registry.require_binding::<BaseObjectExport>(),
+            BASE_OBJECT_SCHEMA => registry.require_binding::<ObjectDefinition>(),
             MATERIAL_SCHEMA => registry.require_binding::<Material>(),
             TEXTURE_SCHEMA => registry.require_binding::<TextureExport>(),
             id => registry
@@ -194,7 +217,7 @@ fn input_proof(world: &WorldIndex, store: &RecordStore) -> io::Result<[u8; 32]> 
     Ok(*hash.finalize().as_bytes())
 }
 
-fn texture_inputs_current(
+fn asset_inputs_current(
     assets: &Vfs,
     world: &WorldIndex,
     table: &SurfaceTable,
@@ -204,14 +227,26 @@ fn texture_inputs_current(
             return Ok(false);
         }
     }
+    for (slot, expected) in table.mesh_versions() {
+        if mesh_version(world, assets, slot).map_err(invalid)? != expected {
+            return Ok(false);
+        }
+    }
     Ok(true)
 }
 
-fn texture_proof(world: &WorldIndex, table: &SurfaceTable) -> io::Result<[u8; 32]> {
-    let mut hash = blake3::Hasher::new_derive_key("mundus.records/native-surface-textures/v2");
+fn asset_proof(world: &WorldIndex, table: &SurfaceTable) -> io::Result<[u8; 32]> {
+    let mut hash = blake3::Hasher::new_derive_key("mundus.records/native-surface-assets/v3");
     for (slot, version) in table.texture_versions() {
         let texture = &world.textures[slot];
-        serde_json::to_writer(&mut hash, &(&texture.key, version.len)).map_err(io::Error::other)?;
+        serde_json::to_writer(&mut hash, &("texture", &texture.key, version.len))
+            .map_err(io::Error::other)?;
+        hash.update(&version.digest);
+    }
+    for (slot, version) in table.mesh_versions() {
+        let mesh = &world.meshes[slot];
+        serde_json::to_writer(&mut hash, &("mesh", &mesh.key, version.len))
+            .map_err(io::Error::other)?;
         hash.update(&version.digest);
     }
     Ok(*hash.finalize().as_bytes())
@@ -240,8 +275,7 @@ fn open_product(
     let Ok(table) = SurfaceTable::decode(body, world) else {
         return Ok(None);
     };
-    if head[36..68] != texture_proof(world, &table)?
-        || !texture_inputs_current(assets, world, &table)?
+    if head[36..68] != asset_proof(world, &table)? || !asset_inputs_current(assets, world, &table)?
     {
         return Ok(None);
     }

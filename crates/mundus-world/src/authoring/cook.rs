@@ -1,15 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::sync::Arc;
 
 use crate::placement_pages;
 use crate::records::GeometryLookup;
 use crate::{
-    BaseGeometry, PackedPlacementStartup, Space, SpaceScene, TerrainLayout, TerrainLod,
-    USER_LAYER_KEY, WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldError, WorldIndex,
-    WorldRepresentation, encode, resource_io, resource_validation,
+    PackedPlacementStartup, Space, SpaceScene, TerrainLayout, TerrainLod, USER_LAYER_KEY,
+    WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldError, WorldIndex, WorldRepresentation, encode,
+    resource_io, resource_validation,
 };
 
-use super::{decode_scene, read_header};
+use super::{decode_scene, inline_world, project_world, read_header};
 
 /// Emit checked scenes, terrain pages and overview tiles, stage declared payloads,
 /// and emit the index last.
@@ -70,11 +71,37 @@ impl CookOptions {
         write: impl FnMut(&str, &[u8]) -> io::Result<()>,
         stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
     ) -> Result<(), WorldError> {
-        cook(read, write, stage_payload, None, self)
+        self.cook_to_with_projection(read, write, stage_payload, inline_world)
+    }
+
+    /// Resolve native bases for validation while emitting the original authoring header.
+    pub fn cook_to_with_projection(
+        self,
+        read: impl FnMut(&str) -> io::Result<Vec<u8>>,
+        write: impl FnMut(&str, &[u8]) -> io::Result<()>,
+        stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
+        project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<WorldIndex>, WorldError>,
+    ) -> Result<(), WorldError> {
+        cook(read, write, stage_payload, None, self, project)
     }
 
     /// Stage world products while reusing verified cache entries as in [`cook_cached_to`].
     pub fn cook_cached_to(
+        self,
+        read: impl FnMut(&str) -> io::Result<Vec<u8>>,
+        write: impl FnMut(&str, &[u8]) -> io::Result<()>,
+        stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
+        cache: impl FnMut(
+            CookProduct,
+            [u8; 32],
+            &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
+        ) -> Result<Vec<u8>, WorldError>,
+    ) -> Result<(), WorldError> {
+        self.cook_cached_to_with_projection(read, write, stage_payload, cache, inline_world)
+    }
+
+    /// Resolve native geometry before reading scenes and building cached world products.
+    pub fn cook_cached_to_with_projection(
         self,
         read: impl FnMut(&str) -> io::Result<Vec<u8>>,
         write: impl FnMut(&str, &[u8]) -> io::Result<()>,
@@ -84,8 +111,9 @@ impl CookOptions {
             [u8; 32],
             &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
         ) -> Result<Vec<u8>, WorldError>,
+        project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<WorldIndex>, WorldError>,
     ) -> Result<(), WorldError> {
-        cook(read, write, stage_payload, Some(&mut cache), self)
+        cook(read, write, stage_payload, Some(&mut cache), self, project)
     }
 }
 
@@ -95,13 +123,20 @@ fn cook(
     mut stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
     mut cache: Option<&mut ProductCache<'_>>,
     options: CookOptions,
+    project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<WorldIndex>, WorldError>,
 ) -> Result<(), WorldError> {
     let (mut index, mut edits) = read_header(&mut read)?;
-    if let Some((_, categories)) = crate::LodCategories::read_record(&index, &mut read)? {
+    edits
+        .apply_portals(&mut index)
+        .map_err(|error| resource_validation(USER_LAYER_KEY, error))?;
+    let index = Arc::new(index);
+    let effective = project_world(&index, project)?;
+    let placement_pages = options.placement_pages || !index.record_bases.is_empty();
+    if let Some((_, categories)) = crate::LodCategories::read_record(&effective, &mut read)? {
         let key = crate::LodCategories::key(&index.id);
         write(&key, &categories).map_err(|error| resource_io(&key, error))?;
     }
-    if options.placement_pages {
+    if placement_pages {
         placement_pages::check_namespace(&index)
             .map_err(|error| resource_validation(WORLD_INDEX_KEY, error))?;
         let key = PackedPlacementStartup::KEY;
@@ -114,10 +149,7 @@ fn cook(
             Err(error) => return Err(resource_io(key, error)),
         }
     }
-    edits
-        .apply_portals(&mut index)
-        .map_err(|error| resource_validation(USER_LAYER_KEY, error))?;
-    let geometry = index.geometry_lookup();
+    let geometry = effective.geometry_lookup();
     let mut base_hashes = HashMap::new();
     for space in &index.spaces {
         if let Some(lights) = crate::LocalLights::read(space, &mut read)? {
@@ -128,14 +160,14 @@ fn cook(
         let key = &space.scene;
         let source = read(key).map_err(|error| resource_io(key, error))?;
         let scene_edits = edits.take_scene(&space.id);
-        let (mut scene, _) = decode_scene(&source, space, &scene_edits, &index, &geometry)?;
+        let (mut scene, _) = decode_scene(&source, space, &scene_edits, &effective, &geometry)?;
         drop(source);
         let terrain = scene.terrain.take();
         scene.terrain_pages = terrain.as_ref().map(TerrainLayout::from);
 
         let mut compile = || encode(&scene).map_err(|error| resource_validation(key, error));
         let product = if let Some(cache) = cache.as_deref_mut() {
-            let hash = scene_product_key(&scene, space, &index, &geometry, &mut base_hashes)?;
+            let hash = scene_product_key(&scene, space, &effective, &geometry, &mut base_hashes)?;
             cache(CookProduct::Scene, hash, &mut compile)?
         } else {
             compile()?
@@ -189,8 +221,8 @@ fn cook(
                 write(&key, &bytes).map_err(|error| resource_io(&key, error))?;
             }
         }
-        if options.placement_pages {
-            placement_pages::write_pages(scene, &index, space, &geometry, &mut write)?;
+        if placement_pages {
+            placement_pages::write_pages(scene, &effective, space, &geometry, &mut write)?;
         }
     }
     for texture in &index.textures {
@@ -203,6 +235,8 @@ fn cook(
         stage_payload(&mesh.key, len).map_err(|error| resource_io(&mesh.key, error))?;
     }
     let key = WORLD_INDEX_KEY;
+    drop(effective);
+    let mut index = Arc::unwrap_or_clone(index);
     index.representation = WorldRepresentation::Cooked;
     let bytes = encode(&index).map_err(|error| resource_validation(key, error))?;
     write(key, &bytes).map_err(|error| resource_io(key, error))
@@ -213,10 +247,10 @@ fn scene_product_key(
     space: &Space,
     index: &WorldIndex,
     geometry: &GeometryLookup,
-    base_hashes: &mut HashMap<String, blake3::Hash>,
+    base_hashes: &mut HashMap<String, [u8; 32]>,
 ) -> Result<[u8; 32], WorldError> {
     // Increment when scene validation or conversion changes independently of the record version.
-    const SCENE_PRODUCT_REVISION: u32 = 2;
+    const SCENE_PRODUCT_REVISION: u32 = 3;
     let mut hash = blake3::Hasher::new();
     hash.update(b"mundus-world:scene-product\0");
     hash.update(&SCENE_PRODUCT_REVISION.to_le_bytes());
@@ -232,32 +266,14 @@ fn scene_product_key(
         if !seen.insert(id) {
             continue;
         }
-        let base = geometry.base(index, id).expect("checked scene base");
         let base_hash = if let Some(cached) = base_hashes.get(id) {
             *cached
         } else {
-            let bounds = match &base.geometry {
-                BaseGeometry::Primitive { .. } => None,
-                BaseGeometry::Mesh { mesh } => geometry.mesh(index, mesh).map(|mesh| {
-                    (
-                        mesh.bounds,
-                        mesh.skin
-                            .map(|skin| (skin.joint_count, skin.palette_translation_bound)),
-                    )
-                }),
-            };
-            let mut hasher = blake3::Hasher::new();
-            serde_json::to_writer(&mut hasher, &(base, bounds)).map_err(|source| {
-                WorldError::Json {
-                    record: "scene base object inputs",
-                    source,
-                }
-            })?;
-            let base_hash = hasher.finalize();
+            let base_hash = placement_pages::placement_geometry(index, geometry, id)?;
             base_hashes.insert(id.clone(), base_hash);
             base_hash
         };
-        hash.update(base_hash.as_bytes());
+        hash.update(&base_hash);
     }
     Ok(*hash.finalize().as_bytes())
 }

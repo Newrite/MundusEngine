@@ -32,7 +32,6 @@ pub(super) fn handles(command: &Path) -> bool {
                 | "records-verify"
                 | "records-schemas"
                 | "records-export"
-                | "records-import-v1"
         )
     )
 }
@@ -43,13 +42,6 @@ pub(super) fn run(command: &Path, args: &[PathBuf]) -> Result<()> {
         ("records-cook", [root, source, layer]) => recook(root, source, Some(layer)),
         ("records-install", [root, source]) => install(root, source, None),
         ("records-install", [root, source, example_mod]) => install(root, source, Some(example_mod)),
-        ("records-import-v1", [root, source, output]) => {
-            let root = GameRoot::resolve(Some(root))?;
-            let document = mundus_records::storage::parse_legacy_json(&read(source)?)
-                .map_err(|error| at(source, error))?;
-            atomic_write(&kdl_path(&root, output)?, authoring::render(&document).as_bytes())?;
-            Ok(())
-        }
         ("records-compile", [root, package, source]) => {
             let root = GameRoot::resolve(Some(root))?;
             let source = kdl_path(&root, source)?;
@@ -70,8 +62,7 @@ pub(super) fn run(command: &Path, args: &[PathBuf]) -> Result<()> {
             "       mundus-cook records-cook <GameRoot> <PortalLabAuthoringDir> [UserWorldLayer]\n",
             "       mundus-cook records-compile <GameRoot> <PackageDir> <Source.kdl>\n",
             "       mundus-cook records-inspect|records-verify <GameRoot> <PackageDir>\n",
-            "       mundus-cook records-export|records-schemas <GameRoot> <PackageDir> <Output.kdl>\n",
-            "       mundus-cook records-import-v1 <GameRoot> <V1Package.json> <Output.kdl>",
+            "       mundus-cook records-export|records-schemas <GameRoot> <PackageDir> <Output.kdl>",
         ).into()),
     }
 }
@@ -341,11 +332,6 @@ fn install(root: &Path, source: &Path, example_mod: Option<&Path>) -> Result<()>
     let game_dir = root.package_dir(Path::new("Data/Game"))?;
     let assets = root.checked_path(Path::new("Data/Game/Assets"))?;
     let cache = root.checked_path(Path::new("Cache/Cook"))?;
-    super::run_world(
-        &["--placement-pages".into(), source.clone(), assets],
-        Some(&cache),
-        None,
-    )?;
 
     let core = PackageDocument::empty("mundus.core".parse()?);
     let game = read_authoring(&source.join("records/package.kdl"))?;
@@ -376,7 +362,6 @@ fn install(root: &Path, source: &Path, example_mod: Option<&Path>) -> Result<()>
         mounted.push(install_package(&mod_dir, &manifest, &document, &mounted)?);
         packages.push(mod_path.into());
     }
-    RecordStore::from_packed(mounted)?;
     let tools = root.checked_path(Path::new("Tools"))?;
     let viewer = env::current_exe()?.with_file_name(exe("mundus-viewer"));
     if !viewer.is_file() {
@@ -386,6 +371,15 @@ fn install(root: &Path, source: &Path, example_mod: Option<&Path>) -> Result<()>
         )
         .into());
     }
+    let catalog = super::InstalledCatalog {
+        records: RecordStore::from_packed(mounted)?,
+        asset_paths: vec![assets.clone()],
+    };
+    super::run_world(
+        &["--placement-pages".into(), source, assets],
+        Some(&cache),
+        Some(catalog),
+    )?;
     fs::create_dir_all(&tools)?;
     fs::copy(&viewer, root.checked_path(Path::new(&exe("Game")))?)
         .map_err(|error| at(&viewer, error))?;

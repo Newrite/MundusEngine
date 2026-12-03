@@ -5,12 +5,12 @@ use mundus_records::{
     parse_schemas,
     storage::{ReadMetrics, RecordStore},
 };
-use mundus_world::records_native::{self, BaseObjectExport};
+use mundus_world::records_native::{self, ObjectDefinition};
 
 pub const WEAPON_SCHEMA: &str = "mundus.game.weapon-definition";
 
 pub struct WeaponDefinition {
-    pub visual_base: RecordRef<BaseObjectExport<'static>>,
+    pub visual_base: RecordRef<ObjectDefinition<'static>>,
     pub damage: u16,
     pub mass_grams: u32,
 }
@@ -23,11 +23,11 @@ impl WeaponDefinition {
         let visual_base = fields
             .field_by_id_with_default(1)
             .and_then(ValueView::as_reference)
-            .ok_or("visualBase must be a BaseObject reference")?;
+            .ok_or("visualBase must be an ObjectDefinition reference")?;
         store
             .view_reference(visual_base)
-            .ok_or("visualBase refers to a missing BaseObject")?
-            .require_binding::<BaseObjectExport>()
+            .ok_or("visualBase refers to a missing ObjectDefinition")?
+            .require_binding::<ObjectDefinition>()
             .map_err(|error| error.to_string())?;
         let damage = fields
             .field_by_id_with_default(2)
@@ -51,7 +51,7 @@ impl RecordType for WeaponDefinition {
     const OWNER: Option<&'static str> = Some("mundus.base");
 }
 
-/// Schema sources for tools importing an old single-package Portal Lab project.
+/// Schema sources for detached Portal Lab authoring and cooking.
 pub fn registry() -> Result<Registry, String> {
     let mut registry = Registry::new();
     records_native::register(&mut registry)?;
@@ -90,11 +90,7 @@ pub enum WeaponLookup {
 }
 
 /// Project one definition from the accepted resident store.
-pub fn read_weapon(
-    store: &RecordStore,
-    _registry: &Registry,
-    key: &RecordKey,
-) -> Result<WeaponLookup, String> {
+pub fn read_weapon(store: &RecordStore, key: &RecordKey) -> Result<WeaponLookup, String> {
     let winner = match store.snapshot().outcome(key) {
         Lookup::Found(winner) | Lookup::Removed(winner) => winner,
         Lookup::Missing => return Ok(WeaponLookup::Missing),

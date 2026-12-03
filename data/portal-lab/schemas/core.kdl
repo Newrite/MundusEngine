@@ -22,14 +22,29 @@ record "mundus.native.material" 1 {
     field 5 "metallicRoughnessTexture" "ref" target="mundus.native.texture" optional=#true
 }
 
-record "mundus.native.base-object" 1 {
-    field 1 "world" "text"
-    field 2 "legacyId" "text"
-    field 3 "material" "ref" target="mundus.native.material" optional=#true
-    field 4 "tierNumbers" "list" optional=#true {
-        item "u32" min=1
-    }
-    field 5 "tierMaterials" "list" optional=#true {
-        item "ref" target="mundus.native.material"
+// Field IDs 1–5 belonged to the former world/legacyId export.
+record "mundus.native.base-object" 2 extensions=#true {
+    field 6 "visual" "struct" {
+        field 1 "geometry" "struct" {
+            field 1 "kind" "enum" {
+                case "mesh"
+                case "box"
+                case "sphere"
+                case "cylinder"
+            }
+            field 2 "mesh" "text" optional=#true
+            field 3 "sizeMeters" "list" optional=#true min=3 max=3 {
+                item "f32" min=0.0
+            }
+            field 4 "radiusMeters" "f32" min=0.0 optional=#true
+            field 5 "heightMeters" "f32" min=0.0 optional=#true
+        }
+        field 2 "material" "ref" target="mundus.native.material"
+        field 3 "tiers" "list" optional=#true {
+            item "struct" {
+                field 1 "level" "u32" min=1
+                field 2 "material" "ref" target="mundus.native.material"
+            }
+        }
     }
 }

@@ -567,10 +567,11 @@ mod tests {
 
     #[test]
     fn mesh_proof_rejects_a_missing_fixture_mesh() {
-        let mut index = WorldIndex::from_bytes(include_bytes!(
+        let index = WorldIndex::from_bytes(include_bytes!(
             "../../../../data/portal-lab/world/portal-lab/index.json"
         ))
         .unwrap();
+        let mut index = crate::test_content::inline_portal_world(index);
         let directory = tempfile::tempdir().unwrap();
         assert!(MeshProof::new(&index, directory.path()).is_ok());
         index.meshes.retain(|mesh| mesh.id != OBELISK.base);

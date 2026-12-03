@@ -34,11 +34,6 @@ fn shuffle(keys: &mut [RecordKey]) {
     }
 }
 
-// BEGIN STORE ADAPTER
-fn borrow_base_id<'a>(store: &'a RecordStore, key: &RecordKey) -> Option<&'a str> {
-    store.view(key)?.fields().get("legacyId")?.as_str()
-}
-
 fn borrowed_record<'a>(store: &'a RecordStore, key: &RecordKey) -> impl Sized + use<'a> {
     store.view(key).unwrap()
 }
@@ -82,7 +77,6 @@ fn resident_representation_stats(store: &RecordStore) -> Value {
         "arena_data_bytes_excluding_roots": stats.value_bytes,
     })
 }
-// END STORE ADAPTER
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
@@ -121,13 +115,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let snapshot = store.snapshot().clone();
     let registry = store.shared_registry();
     let checked = store.catalog_bytes();
-    let (typed, request) = measure(|| read_weapon(&store, &registry, &key));
+    let (typed, request) = measure(|| read_weapon(&store, &key));
     let WeaponLookup::Found(card, metrics) = typed? else {
         return Err("missing weapon".into());
     };
-    let base_id = borrow_base_id(&store, &card.visual_base)
-        .ok_or("missing legacyId")?
-        .to_owned();
     let mut keys = Vec::new();
     let mut weapon_keys = Vec::new();
     for winner in snapshot.entries().filter(|w| w.op == Operation::Put) {
@@ -152,7 +143,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         })
     };
     let typed_weapons = measure_reads(&weapon_keys, |key| {
-        let WeaponLookup::Found(weapon, _) = read_weapon(&store, &registry, key).unwrap() else {
+        let WeaponLookup::Found(weapon, _) = read_weapon(&store, key).unwrap() else {
             panic!("expected a weapon definition");
         };
         weapon
@@ -180,7 +171,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
-            "key": card.key, "damage": card.damage, "visual_base": card.visual_base, "legacy_id": base_id,
+            "key": card.key, "damage": card.damage, "visual_base": card.visual_base,
             "package_count": paths.len(), "mrec_bytes": checked,
             "schemas": schemas, "component_types": component_types, "inline_components": layout.component_values,
             "references": layout.record_references, "records": layout.records, "logical_body_bytes": layout.body_bytes,

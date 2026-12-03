@@ -877,7 +877,8 @@ fn generate(
         .try_fold(0u64, |total, mesh| total.checked_add(mesh.byte_len()?))
         .ok_or("unique mesh byte total overflows")?;
     let index = WorldIndex {
-        version: WORLD_FORMAT_VERSION,
+        version: mundus_world::WORLD_INDEX_FORMAT_VERSION,
+        record_bases: Vec::new(),
         representation: WorldRepresentation::Authoring,
         id: WORLD.into(),
         spawn: SpawnPoint {

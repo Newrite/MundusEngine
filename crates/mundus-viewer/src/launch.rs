@@ -37,6 +37,7 @@ Use --authoring-residency-route OUTPUT_DIR with --editor to exercise room loadin
 Use --lookup-placement SPACE/ID with packed inputs to print one JSON result per occurrence before loading any room.
 Use --records-overlay DIR to add an ordered loose or packed records-only package. The editor keeps one --loose world baseline.
 Use --records-cache DIR to choose a private surface preparation cache outside the authored inputs.
+Use --lookup-object PACKAGE:0xID to inspect the accepted visual definition and its local bindings before room admission and exit.
 Use --lookup-weapon PACKAGE:0xID to print a RECORDS_RECEIPT before loading a room, then continue normal startup.
 Press F10 in Game to open the weapon definitions panel when a records profile is active.
 All modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-read-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.
@@ -63,40 +64,7 @@ impl Source {
     }
 }
 
-pub(super) fn open_inputs(
-    sources: &[Source],
-    user: Option<&Path>,
-) -> Result<(Arc<Vfs>, Option<editor::Editor>, Vec<Mount>), Box<dyn Error>> {
-    if let Some(directory) = user {
-        let [Source::Loose(source)] = sources else {
-            return Err(
-                "editor requires exactly one --loose AUTHORING_DIR as its original baseline".into(),
-            );
-        };
-        let mount = Mount::loose(source)?;
-        let base = Arc::new(Vfs::new(vec![mount.clone()]));
-        match base.read(USER_LAYER_KEY) {
-            Err(e) if e.kind()==io::ErrorKind::NotFound => {}
-            Err(e)=>return Err(e.into()),
-            Ok(_)=>return Err("authoring source already contains a user layer; use separate authoring and edit directories".into()),
-        }
-        fs::create_dir_all(directory)?;
-        if source.canonicalize()? == directory.canonicalize()? {
-            return Err(
-                "authoring source and writable user layer must be separate directories".into(),
-            );
-        }
-        let user = Vfs::new(vec![Mount::loose(directory)?]);
-        let world = WorldEditor::open_index(|key| {
-            if key == USER_LAYER_KEY {
-                user.read(key)
-            } else {
-                base.read(key)
-            }
-        })?;
-        let editor = editor::Editor::new(world, directory.to_owned());
-        return Ok((base, Some(editor), vec![mount]));
-    }
+pub(super) fn open_inputs(sources: &[Source]) -> io::Result<(Arc<Vfs>, Vec<Mount>)> {
     let mut mounts = sources
         .iter()
         .map(Source::mount)
@@ -104,7 +72,41 @@ pub(super) fn open_inputs(
     if mounts.is_empty() {
         mounts.push(Mount::packed(Path::new(DEFAULT_PACK))?);
     }
-    Ok((Arc::new(Vfs::new(mounts.clone())), None, mounts))
+    Ok((Arc::new(Vfs::new(mounts.clone())), mounts))
+}
+
+pub(super) fn open_world_editor(
+    sources: &[Source],
+    directory: &Path,
+    assets: &Vfs,
+    project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<WorldIndex>, mundus_world::WorldError>,
+) -> Result<editor::Editor, Box<dyn Error>> {
+    let [Source::Loose(source)] = sources else {
+        return Err(
+            "editor requires exactly one --loose AUTHORING_DIR as its original baseline".into(),
+        );
+    };
+    match assets.read(USER_LAYER_KEY) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => return Err("authoring source already contains a user layer; use separate authoring and edit directories".into()),
+    }
+    fs::create_dir_all(directory)?;
+    if source.canonicalize()? == directory.canonicalize()? {
+        return Err("authoring source and writable user layer must be separate directories".into());
+    }
+    let user = Vfs::new(vec![Mount::loose(directory)?]);
+    let world = WorldEditor::open_index_with_projection(
+        |key| {
+            if key == USER_LAYER_KEY {
+                user.read(key)
+            } else {
+                assets.read(key)
+            }
+        },
+        project,
+    )?;
+    Ok(editor::Editor::new(world, directory.to_owned()))
 }
 
 pub(super) struct EditorVegetation {
@@ -205,6 +207,7 @@ pub(super) struct LaunchOptions {
     pub(super) sources: Vec<Source>,
     pub(super) placement_lookups: Vec<(String, String)>,
     pub(super) records_overlays: Vec<PathBuf>,
+    pub(super) object_lookups: Vec<mundus_records::RecordKey>,
     pub(super) weapon_lookups: Vec<mundus_records::RecordKey>,
     pub(super) records_editor_proof: Option<PathBuf>,
     pub(super) records_cache: Option<PathBuf>,
@@ -385,6 +388,7 @@ pub(super) fn parse_args(
             "--editor" => options.user_dir = Some(PathBuf::from(value)),
             "--records-overlay" => options.records_overlays.push(PathBuf::from(value)),
             "--records-cache" => options.records_cache = Some(PathBuf::from(value)),
+            "--lookup-object" => options.object_lookups.push(text()?.parse()?),
             "--lookup-weapon" => options.weapon_lookups.push(text()?.parse()?),
             "--records-editor-proof" => options.records_editor_proof = Some(PathBuf::from(value)),
             "--route" => options.evidence = Some(PathBuf::from(value)),

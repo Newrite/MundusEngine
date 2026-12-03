@@ -262,33 +262,21 @@ fn tombstone_rejects_live_inbound_reference_and_later_put_restores() {
 }
 
 #[test]
-fn json_authoring_is_only_available_through_explicit_migration() {
+fn obsolete_json_authoring_is_rejected() {
     let source = tempdir().unwrap();
     let registry = registry();
-    let (base, number, _) = base();
-    let legacy = serde_json::to_string(&base).unwrap();
-    write(source.path(), PACKAGE_KEY, legacy.as_bytes());
+    write(source.path(), OBSOLETE_AUTHORING_KEY, br#"{"version":1}"#);
     let vfs = Vfs::new(vec![loose(source.path())]);
-    assert!(RecordStore::open(&vfs, &registry).unwrap().is_none());
-    assert!(
-        RecordStore::open_for_cooking(&vfs, &registry)
-            .unwrap()
-            .is_none()
-    );
-    let migrated = RecordStore::import_legacy_json(&vfs, &registry)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        migrated.view(&number).unwrap().to_document(),
-        json!({"number": 41}),
-    );
-    let dup = legacy.replace(r#""number":41"#, r#""number":42,"number":41"#);
-    write(source.path(), PACKAGE_KEY, dup.as_bytes());
-    let message = RecordStore::import_legacy_json(&vfs, &registry)
+    assert!(advertised(&vfs).unwrap());
+    let message = RecordStore::open_for_cooking(&vfs, &registry)
         .err()
         .unwrap()
         .to_string();
-    assert!(message.contains("duplicate JSON field"), "{message}");
+    assert!(
+        message.contains("obsolete Records authoring format"),
+        "{message}"
+    );
+    assert!(message.contains(AUTHORING_KEY), "{message}");
 }
 
 #[test]

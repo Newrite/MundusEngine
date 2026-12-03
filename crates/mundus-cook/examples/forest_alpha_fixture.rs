@@ -12,8 +12,8 @@ use std::{
 use mundus_cook::hlod::forest_packets::ForestPacketPolicy;
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
-    BaseAlpha, BaseGeometry, Bounds, Placement, PlacementPages, SpaceScene, WORLD_INDEX_KEY,
-    WorldIndex, WorldRepresentation,
+    BaseAlpha, BaseGeometry, Bounds, Placement, PlacementPages, SpaceScene, WORLD_FORMAT_VERSION,
+    WORLD_INDEX_KEY, WorldIndex, WorldRepresentation,
     hlod::{
         HlodLevel, HlodNode,
         selection::{HlodDistance, HlodDistanceBands},
@@ -184,7 +184,7 @@ fn prepare(
 
     let mut scene: SpaceScene =
         serde_json::from_reader(BufReader::new(File::open(authoring.join(&space.scene))?))?;
-    if scene.version != original.version || scene.space != space.id {
+    if scene.version != WORLD_FORMAT_VERSION || scene.space != space.id {
         return Err("scene source version or room differs".into());
     }
     let original_placements = scene.placements.len();
