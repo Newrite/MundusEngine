@@ -238,6 +238,47 @@ def verify_empty_bindings_and_old_header(check, out):
     assert "missing field `record_bases`" in log.read_text(encoding="utf-8"), log
 
 
+def verify_pose_recook(check, out, root, source, rows, sculpture, mesh_bounds, cwd):
+    installation = out / "pose-recook"
+    shutil.copytree(root, installation, ignore=shutil.ignore_patterns("Cache", "Logs"))
+    assets = installation / "Data/Game/Assets"
+    original_pack = hash_pack(assets)
+    game = installation / "Data/Game"
+    records = game / read(game / "Manifest.json")["records"]
+    original_records = hashlib.sha256(records.read_bytes()).hexdigest()
+
+    west = (COURTYARD, "sculpture-west")
+    east = (COURTYARD, "sculpture-east")
+    original = rows[west]["placement"]
+    translation = original["pose"]["translation"].copy()
+    translation[1] += 0.2
+    pose = dict(original["pose"], translation=translation)
+    layer = Path("Projects/Pose")
+    # This fixture is written directly in the sparse UserLayer format. The
+    # separate WorldEditor round trip exercises producing it through an edit.
+    dump(installation / layer / "world/portal-lab/edits.json", {
+        "version": 8, "world": WORLD_ID, "portals": [], "terrain_samples": [], "suns": [],
+        "placements": [{"space": west[0], "id": west[1], "pose": pose}],
+    })
+    check.run("object-recook-pose", [check.cook, "records-cook", installation, source, layer])
+    assert hash_pack(assets)["active.idx"] != original_pack["active.idx"], assets
+    assert hashlib.sha256(records.read_bytes()).hexdigest() == original_records, records
+
+    # The already accepted PerId profile grants private lookup via operations on
+    # unrelated rows. Neither operation addresses the two sculptures.
+    cooked, rooms = run_placements(check, installation, "lookup-recooked-pose", "PerId",
+                                   Path("Cache/PlacementPose"), (west, east))
+    assert_placement(cooked[west], dict(original, pose=pose), mesh_bounds)
+    assert_placement(cooked[east], rows[east]["placement"], mesh_bounds)
+    assert cooked[west]["authority"] != rows[west]["authority"]
+    definitions = run_objects(check, installation, "recooked-object-binding", {
+        SCULPTURE: ("mundus.base", SCULPTURE_MESH, MATERIAL),
+    }, profile="PerId", cwd=cwd)
+    assert definitions[SCULPTURE] == sculpture, definitions
+    return {"before": rows[west], "after": cooked[west], "unchanged_placement": cooked[east],
+            "rooms": rooms, "sculpture": definitions[SCULPTURE], "game_mrec_sha256": original_records}
+
+
 def verify(check):
     out = check.out / "spatial"
     out.mkdir()
@@ -402,6 +443,8 @@ def verify(check):
     for key in query:
         assert geo_rows[key]["authority"] == recovered_rows[key]["authority"], key
 
+    pose = verify_pose_recook(check, out, root, source, stock_rows, stock[SCULPTURE],
+                              original_meshes[SCULPTURE_MESH], unrelated)
     assert hash_pack(root / "Data/Game/Assets") == original_pack, "spatial proof changed the shipped world pack"
     dump(out / "proof.json", {
         "pack_sha256": original_pack, "control_cold": seed, "geometry_cold": geometry,
@@ -412,5 +455,5 @@ def verify(check):
                             for (space, key), row in geo_rows.items()],
         "stock_objects": stock | {floor: floor_object},
         "geometry_then_paint": painted, "paint_then_geometry": geometry_wins,
-        "rgb_objects": rgb_objects,
+        "rgb_objects": rgb_objects, "pose_recook": pose,
     })
