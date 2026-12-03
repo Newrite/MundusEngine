@@ -1,5 +1,5 @@
 # Portal Lab game module
 
-The [module](src/lib.rs) owns WeaponDefinition and the card read by Game. Its headless registration entry point assembles the native and game descriptors for the cooker, Editor and Game. The visual reference targets the world module's BaseObject export. Reading the definition does not request the mesh or any placement.
+The [game module](src/lib.rs) owns the meaning of WeaponDefinition and the card shown in Game. Its visual reference targets the native BaseObject export. Reading the definition is independent of geometry, placement residency and open rooms. The Editor inspector also understands types exported by newly installed packages through their compiled descriptors.
 
-The [fixture](../../data/portal-lab/records/package.json) binds the same surface to sculpture and obelisk. Gameplay fields live in the weapon record. Their meaning is private to this module.
+The fixture binds one Material to sculpture and obelisk. Gameplay fields live in the weapon record. The [installed example](../../docs/records-installation.md) describes the Core and Game packages and shows how to launch them.

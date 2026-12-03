@@ -24,6 +24,7 @@ mod forest_canopy_command;
 mod forest_visual_command;
 mod forest_world;
 mod hlod_command;
+mod records_command;
 mod sun_horizon;
 use mundus_cook::texture;
 use mundus_world::TextureFormat;
@@ -41,6 +42,9 @@ fn main() -> ExitCode {
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<PathBuf> = env::args_os().skip(1).map(PathBuf::from).collect();
     if let [command, rest @ ..] = args.as_slice() {
+        if records_command::handles(command) {
+            return records_command::run(command, rest);
+        }
         if command == Path::new("records-pack") {
             let [source, destination] = rest else {
                 return Err(
@@ -96,11 +100,23 @@ fn run() -> Result<(), Box<dyn Error>> {
     {
         return mesh::convert_mesh(source, destination);
     }
+    run_world(&args, None, None)
+}
+
+struct InstalledCatalog {
+    records: mundus_records::storage::RecordStore,
+    asset_paths: Vec<PathBuf>,
+}
+fn run_world(
+    args: &[PathBuf],
+    cache_root: Option<&Path>,
+    installed_catalog: Option<InstalledCatalog>,
+) -> Result<(), Box<dyn Error>> {
     let mut loose = false;
     let mut capture_source = false;
     let mut overlays = Vec::new();
     let mut options = CookOptions::default();
-    let mut cook_args = args.as_slice();
+    let mut cook_args = args;
     while let [flag, rest @ ..] = cook_args {
         if flag == Path::new("--loose") {
             loose = true;
@@ -229,21 +245,60 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
     let start = Instant::now();
     let records_vfs = Vfs::new(record_mounts);
-    let catalog = records::open_catalog(&records_vfs)?;
-    let surface_cache = (!loose).then(|| destination.join(".cook-cache/records-surfaces-v1"));
+    let effective_assets = installed_catalog
+        .as_ref()
+        .map(|catalog| {
+            let mounts = catalog
+                .asset_paths
+                .iter()
+                .map(|path| {
+                    if path == destination {
+                        Mount::loose(source)
+                    } else {
+                        Mount::packed(path)
+                    }
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            Ok::<_, io::Error>(Vfs::new(mounts))
+        })
+        .transpose()?;
+    let catalog = if cache_root.is_some() {
+        installed_catalog.map(|catalog| (catalog.records.registry().clone(), catalog.records))
+    } else {
+        let seed = records::registry()?;
+        mundus_records::storage::RecordStore::open_for_cooking(&records_vfs, &seed)?
+            .map(|store| (store.registry().clone(), store))
+    };
+    let product_cache = cache_root
+        .map(Path::to_owned)
+        .unwrap_or_else(|| destination.join(".cook-cache"));
+    let surface_cache = (!loose).then(|| {
+        cache_root.and_then(Path::parent).map_or_else(
+            || product_cache.join("records-surfaces"),
+            |parent| parent.join("RecordsSurfaces"),
+        )
+    });
     let prepared = catalog
         .as_ref()
         .map(|(registry, store)| {
             let world =
                 WorldIndex::from_bytes(&base.read(WORLD_INDEX_KEY)?).map_err(io::Error::other)?;
-            records::prepare_surfaces(&base, &world, store, registry, surface_cache.as_deref())
+            records::prepare_surfaces(
+                effective_assets.as_ref().unwrap_or(&base),
+                &world,
+                store,
+                registry,
+                surface_cache.as_deref(),
+            )
         })
         .transpose()?;
     let surfaces = prepared.as_ref().map(|prepared| &prepared.table);
     if loose {
         options.cook_to(read, write, copy)?;
         stage_vegetation(stage.path(), None, surfaces)?;
-        stage_records(stage.path(), catalog, prepared, surface_cache.as_deref())?;
+        if cache_root.is_none() {
+            stage_records(stage.path(), catalog, prepared, surface_cache.as_deref())?;
+        }
         require_fresh_destination(destination)?;
         fs::rename(stage.path(), destination)?;
         println!(
@@ -253,12 +308,14 @@ fn run() -> Result<(), Box<dyn Error>> {
     } else {
         let forest = options.placement_pages
             && forest_world::stage_settings(&base, stage.path(), provenance.as_ref())?;
-        let mut cache = ProductCache::open(destination.join(".cook-cache"))?;
+        let mut cache = ProductCache::open(product_cache.clone())?;
         options.cook_cached_to(read, write, copy, |product, key, compile| {
             cache.product(product, key, compile)
         })?;
         let vegetation = stage_vegetation(stage.path(), Some(&mut cache), surfaces)?;
-        stage_records(stage.path(), catalog, prepared, surface_cache.as_deref())?;
+        if cache_root.is_none() {
+            stage_records(stage.path(), catalog, prepared, surface_cache.as_deref())?;
+        }
         if let Some(provenance) = provenance {
             let mut provenance = provenance.into_inner();
             for (key, fingerprint) in vegetation.assets {
@@ -294,6 +351,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         );
         // The optional acceleration store has its own atomic publication. The base
         // remains usable if the process exits here, or the cache volume is full.
+        if cache_root.is_some() {
+            return Ok(());
+        }
         let shadow = mesh::shadow::ShadowCache::beside(destination).and_then(|output| {
             let authoring_inputs = std::iter::once(source.as_path())
                 .chain(user_layer.map(PathBuf::as_path))

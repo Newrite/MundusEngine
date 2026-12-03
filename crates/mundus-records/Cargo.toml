@@ -9,3 +9,4 @@ mundus-vfs = { path = "../mundus-vfs" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 tempfile = "3"
+kdl = { version = "6.7.1", default-features = false, features = ["span"] }

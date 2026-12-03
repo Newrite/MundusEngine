@@ -8,12 +8,14 @@ For Records, build the release hosts and the allocation probe before launching t
 cargo build --locked --release --workspace --bins --example record_cost -j 2
 python -B tools/verify_records_slice.py prepare artifacts/records-proof
 python -B tools/verify_records_slice.py native artifacts/records-proof
+python -B tools/verify_records_extensions.py artifacts/records-extensions
+python -B tools/bench/measure_records.py artifacts/records-proof/install artifacts/records-cost
 python -B tools/bench/check_placement_lookup.py --viewer target/release/mundus-viewer.exe --output artifacts/records-placement-check
 ```
 
 | Work | Entry points |
 | --- | --- |
-| Records | [Records acceptance](verify_records_slice.py) prepares matched Portal Lab packs, then runs the packed Game and the Editor transaction using release binaries. Run `prepare` and `native` against the same fresh output directory. |
+| Records | [Portal Lab](verify_records_slice.py) captures focused Game frames with material, GPU, alpha-mode and schema-access receipts, plus the Editor save/reopen transaction. [Extension packages](verify_records_extensions.py) exercise new data types and components using fixed release binaries. [Independent reader](read_mrec.py) interprets MREC in Python. [Definition measurements](bench/measure_records.py) compare the installed six-record profile and a generated workload. |
 | Reproducible scene assets | [Coastal props generator](build_coastal_highlands_assets.py) writes original props, textures and DCC metadata. |
 | Traversal and residency | [Terrain flight](verify_terrain_flight.py) checks motion and coverage under the explicit terrain coverage control. [Frame timeline](verify_frame_timeline.py) joins CPU and GPU observations to original flight rows. [Terrain holds](analyze_terrain_holds.py) replays observed coverage and control holds against coarse publication. [Mesh pipeline](summarize_mesh_pipeline.py) summarizes worker concurrency and publication. |
 | Terrain and editor | [Terrain overview](verify_terrain_overview.py) compares bounded overview against its disabled control. [Large terrain edit](verify_large_terrain_edit.py) checks projected edits, GPU lifecycle and atomic coverage changes. [Authoring residency](verify_authoring_residency.py) checks live, reopened and cooked editor content. |

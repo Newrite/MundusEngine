@@ -1,4 +1,3 @@
-use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 use mundus_vfs::{Mount, Vfs, publish};
@@ -6,7 +5,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tempfile::tempdir;
 
-use crate::{Field, FieldKind, RecordType, Schema};
+use crate::{RecordType, parse_schemas};
 
 use super::*;
 
@@ -15,31 +14,23 @@ const OTHER: &str = "test.other";
 const REF: &str = "test.link";
 
 fn registry() -> Registry {
+    let source = r#"
+record "test.number" 1 {
+    field 1 "number" "u16"
+}
+record "test.other" 1 {
+    field 1 "number" "u16"
+}
+record "test.link" 1 {
+    field 1 "target" "ref" target="test.number"
+}
+record "test.factor" 1 {
+    field 1 "factor" "f32" optional=#true default=0.1
+}
+"#;
     let mut registry = Registry::new();
-    for schema in [TARGET, OTHER, REF] {
-        let fields = if schema == REF {
-            &[Field {
-                id: 1,
-                name: "target",
-                kind: FieldKind::Reference(TARGET),
-                optional: false,
-            }]
-        } else {
-            &[Field {
-                id: 1,
-                name: "number",
-                kind: FieldKind::U16,
-                optional: false,
-            }]
-        };
-        registry
-            .register(Schema {
-                id: schema,
-                version: 1,
-                fields,
-                validate: |_| Ok(()),
-            })
-            .unwrap();
+    for schema in parse_schemas(&"test.base".parse().unwrap(), source).unwrap() {
+        registry.register(schema).unwrap();
     }
     registry
 }
@@ -72,8 +63,12 @@ fn write(root: &Path, key: &str, bytes: &[u8]) {
     std::fs::write(path, bytes).unwrap();
 }
 
-fn write_package(root: &Path, package: &PackageDocument) {
-    write(root, PACKAGE_KEY, &serde_json::to_vec(package).unwrap());
+fn write_authoring(root: &Path, package: &PackageDocument) {
+    write(
+        root,
+        AUTHORING_KEY,
+        crate::authoring::render(package).as_bytes(),
+    );
 }
 
 fn loose(root: &Path) -> Mount {
@@ -82,17 +77,6 @@ fn loose(root: &Path) -> Mount {
 
 fn packed(root: &Path) -> Mount {
     Mount::packed(root).unwrap()
-}
-
-fn open(vfs: &Vfs, registry: &Registry) -> RecordStore {
-    RecordStore::open(vfs, registry).unwrap().unwrap()
-}
-
-fn failure(result: Result<Option<RecordStore>, StorageError>) -> String {
-    result
-        .err()
-        .expect("expected failed publication")
-        .to_string()
 }
 
 fn winner<'a>(store: &'a RecordStore, key: &RecordKey) -> &'a Winner {
@@ -113,43 +97,50 @@ impl RecordType for Unrelated {
 }
 
 #[test]
-fn cooked_catalog_uses_layer_local_slots_and_read_checks_types() {
+fn repeated_reference_paths_share_their_allocation_in_the_resident_index() {
+    let registry = registry();
+    let (mut package, number, first) = base();
+    let second = package.allocate_key().unwrap();
+    package
+        .records
+        .push(put(second.clone(), REF, json!({ "target": number })));
+    let bytes = format::encode_document(&package, &registry).unwrap();
+    let store = RecordStore::from_packed(vec![("Paths.mrec".into(), bytes)]).unwrap();
+    assert!(Arc::ptr_eq(
+        &winner(&store, &first).references[0].path,
+        &winner(&store, &second).references[0].path,
+    ));
+}
+
+#[test]
+fn cooked_bundle_opens_embedded_descriptors_after_pack_rename() {
     let root = tempdir().unwrap();
     let source = tempdir().unwrap();
     let stage = tempdir().unwrap();
-    let overlay_stage = tempdir().unwrap();
     let registry = registry();
     let (base, number, link) = base();
-    write_package(source.path(), &base);
+    write_authoring(source.path(), &base);
     let source_vfs = Vfs::new(vec![loose(source.path())]);
-    let authored = open(&source_vfs, &registry);
+    assert!(RecordStore::open(&source_vfs, &registry).unwrap().is_none());
+    let authored = RecordStore::open_for_cooking(&source_vfs, &registry)
+        .unwrap()
+        .unwrap();
     authored.stage(&registry, stage.path()).unwrap();
-
-    let packed_catalog = std::fs::read_to_string(stage.path().join(CATALOG_KEY)).unwrap();
-    let catalog: Value = serde_json::from_str(&packed_catalog).unwrap();
-    assert_eq!(catalog["names"], json!(["test.base"]));
-    assert_eq!(catalog["packages"][0]["records"][0]["key"], json!([0, 1]));
-    assert_eq!(
-        catalog["packages"][0]["records"][1]["refs"],
-        json!([[1, [0, 1]]])
-    );
-    let raw = std::fs::read_to_string(stage.path().join("records/packed/00000000.bin")).unwrap();
-    assert!(raw.contains(r#""target":[0,1]"#));
 
     let old_name = root.path().join("pack");
     publish(&Vfs::new(vec![loose(stage.path())]), &old_name).unwrap();
     let renamed = root.path().join("renamed");
     std::fs::rename(old_name, &renamed).unwrap();
-    let base_mount = packed(&renamed);
-    let cooked = open(&Vfs::new(vec![base_mount.clone()]), &registry);
+    let vfs = Vfs::new(vec![packed(&renamed)]);
+    let cooked = RecordStore::open(&vfs, &Registry::default())
+        .unwrap()
+        .unwrap();
     let (loaded, metrics) = cooked.read_measured(&link, &registry).unwrap().unwrap();
     assert_eq!(loaded, json!({ "target": number }));
-    assert!(metrics.body_bytes <= metrics.payload_bytes_read);
-    let estimate = cooked.read_bound(&link).unwrap();
-    assert!(metrics.payload_bytes_read <= estimate.payload_bytes);
+    assert_eq!(metrics.payload_bytes_read, 0);
     assert_eq!(
         cooked.body_fingerprint(winner(&cooked, &link)).unwrap(),
-        authored.body_fingerprint(winner(&authored, &link)).unwrap()
+        authored.body_fingerprint(winner(&authored, &link)).unwrap(),
     );
     let error = cooked
         .read_typed::<Unrelated>(&number, &registry)
@@ -157,124 +148,132 @@ fn cooked_catalog_uses_layer_local_slots_and_read_checks_types() {
         .unwrap()
         .to_string();
     assert!(error.contains("expected test.other"), "{error}");
+    assert!(cooked.body(winner(&authored, &link)).is_err());
 
-    let mod_root = tempdir().unwrap();
-    let mut overlay = PackageDocument::empty("test.addon".parse().unwrap());
-    overlay.requires.insert(base.id.clone(), 1);
-    overlay
-        .records
-        .push(put(number.clone(), TARGET, json!({ "number": 99 })));
-    write_package(mod_root.path(), &overlay);
-    stage_overlay(
-        &Vfs::new(vec![loose(mod_root.path())]),
-        &registry,
-        overlay_stage.path(),
-    )
-    .unwrap();
-    let overlay_pack = root.path().join("another-pack");
-    publish(&Vfs::new(vec![loose(overlay_stage.path())]), &overlay_pack).unwrap();
-    let vfs = Vfs::new(vec![base_mount, packed(&overlay_pack)]);
-    let with_overlay = open(&vfs, &registry);
-    let result = with_overlay.read(&number, &registry).unwrap().unwrap();
-    assert_eq!(result, json!({ "number": 99 }));
-    let provider = winner(&with_overlay, &number).provider;
-    assert_eq!(with_overlay.snapshot().package(provider), Some(&overlay.id));
-    assert_eq!(
-        with_overlay
-            .snapshot()
-            .chain(winner(&with_overlay, &number).key)
-            .unwrap()
-            .len(),
-        2
-    );
-    // An equal key from a different owner snapshot is insufficient.
-    assert!(
-        with_overlay
-            .read_winner(winner(&cooked, &link), &registry)
-            .is_err()
-    );
-    assert_eq!(
-        cooked.read(&number, &registry).unwrap(),
-        Some(json!({ "number": 41 }))
-    );
+    drop(vfs);
+    drop(root);
+    for _ in 0..3 {
+        assert_eq!(cooked.value(&number), Some(&json!({"number": 41})));
+        assert!(std::ptr::eq(
+            cooked.value(&number).unwrap(),
+            cooked.body(winner(&cooked, &number)).unwrap(),
+        ));
+    }
 }
 
 #[test]
-fn corrupted_packed_winner_is_an_error_on_use() {
-    let source = tempdir().unwrap();
-    let stage = tempdir().unwrap();
-    let output = tempdir().unwrap();
+fn failed_reload_does_not_change_live_definitions() {
     let registry = registry();
     let (base, number, _) = base();
-    write_package(source.path(), &base);
-    open(&Vfs::new(vec![loose(source.path())]), &registry)
-        .stage(&registry, stage.path())
-        .unwrap();
-    publish(&Vfs::new(vec![loose(stage.path())]), output.path()).unwrap();
-
-    let expected = br#"{"number":41}"#;
-    let (shard, offset) = std::fs::read_dir(output.path())
-        .unwrap()
-        .filter_map(|entry| {
-            let path = entry.unwrap().path();
-            if path.extension()?.to_str()? != "raw" {
-                return None;
-            }
-            let bytes = std::fs::read(&path).unwrap();
-            let offset = bytes
-                .windows(expected.len())
-                .position(|candidate| candidate == expected)?;
-            Some((path, offset))
-        })
-        .next()
-        .expect("packed record extent");
-    let mut file = std::fs::OpenOptions::new().write(true).open(shard).unwrap();
-    file.seek(SeekFrom::Start((offset + expected.len() - 3) as u64))
-        .unwrap();
-    file.write_all(b"9").unwrap();
-    file.sync_all().unwrap();
-    drop(file);
-
-    let cooked = open(&Vfs::new(vec![packed(output.path())]), &registry);
-    assert!(cooked.read(&number, &registry).is_err());
-    assert!(matches!(
-        cooked.snapshot().outcome(&number),
-        Lookup::Found(_)
-    ));
+    let source = (
+        "source.mrec".to_owned(),
+        format::encode_document(&base, &registry).unwrap(),
+    );
+    let original = RecordStore::from_packed(vec![source.clone()]).unwrap();
+    let mut truncated = source.clone();
+    truncated.1.pop();
+    assert!(RecordStore::from_packed(vec![truncated]).is_err());
+    let mut corrupt = source;
+    let last = corrupt.1.last_mut().unwrap();
+    *last ^= 1;
+    assert!(RecordStore::from_packed(vec![corrupt]).is_err());
+    assert_eq!(original.value(&number), Some(&json!({"number": 41})));
 }
 
 #[test]
-fn required_capability_and_duplicate_authoring_fields_fail_before_acceptance() {
+fn authoring_and_packed_body_fingerprints_use_the_same_float_semantics() {
     let source = tempdir().unwrap();
     let registry = registry();
-    let (base, _, _) = base();
-    write(
-        source.path(),
-        PROFILE_KEY,
-        br#"{"version":1,"required":["records-v1"]}"#,
-    );
+    let (mut base, _, _) = base();
+    let factor = base.allocate_key().unwrap();
+    base.records.push(put(
+        factor.clone(),
+        "test.factor",
+        json!({"factor": 0.1_f64}),
+    ));
+    write_authoring(source.path(), &base);
     let vfs = Vfs::new(vec![loose(source.path())]);
-    assert!(advertised(&vfs).unwrap());
-    assert!(failure(RecordStore::open(&vfs, &registry)).contains("companion"));
-    write_package(source.path(), &base);
-    assert!(RecordStore::open(&vfs, &registry).is_ok());
-    let authored = std::fs::read_to_string(source.path().join(PACKAGE_KEY)).unwrap();
-    let dup = authored.replace(r#""number":41"#, r#""number":42,"number":41"#);
+    let authored = RecordStore::open_for_editing(&vfs, &registry)
+        .unwrap()
+        .unwrap();
+    let bytes = format::encode_document(&base, &registry).unwrap();
+    let packed = RecordStore::from_packed(vec![("factor.mrec".to_owned(), bytes)]).unwrap();
+    assert_eq!(packed.value(&factor), authored.value(&factor));
+    assert_eq!(
+        packed.body_fingerprint(winner(&packed, &factor)).unwrap(),
+        authored
+            .body_fingerprint(winner(&authored, &factor))
+            .unwrap(),
+    );
+}
+
+#[test]
+fn tombstone_rejects_live_inbound_reference_and_later_put_restores() {
+    let registry = registry();
+    let (base, number, _) = base();
+    let mut drop_definition = PackageDocument::empty("test.drop".parse().unwrap());
+    drop_definition.requires.insert(base.id.clone(), 1);
+    drop_definition.records.push(OperationDocument {
+        key: number.clone(),
+        schema: TARGET.parse().unwrap(),
+        version: 1,
+        editor_id: None,
+        op: Operation::Remove,
+        value: None,
+    });
+    let mut restore = PackageDocument::empty("test.restore".parse().unwrap());
+    restore.requires.insert(base.id.clone(), 1);
+    restore
+        .records
+        .push(put(number.clone(), TARGET, json!({"number": 99})));
+    let bytes = |name: &str, document: &PackageDocument| {
+        (
+            name.to_owned(),
+            format::encode_document(document, &registry).unwrap(),
+        )
+    };
+    let before = bytes("base.mrec", &base);
+    let tombstone = bytes("drop.mrec", &drop_definition);
+    let replacement = bytes("restore.mrec", &restore);
+    let original = RecordStore::from_packed(vec![before.clone()]).unwrap();
+    assert!(
+        RecordStore::from_packed(vec![before.clone(), replacement.clone(), tombstone.clone()])
+            .is_err()
+    );
+    let resolved = RecordStore::from_packed(vec![before, tombstone, replacement]).unwrap();
+    assert_eq!(original.value(&number), Some(&json!({"number": 41})));
+    assert_eq!(resolved.value(&number), Some(&json!({"number": 99})));
+    assert_eq!(
+        resolved.snapshot().key(winner(&resolved, &number).key),
+        Some(number)
+    );
+}
+
+#[test]
+fn json_authoring_is_only_available_through_explicit_migration() {
+    let source = tempdir().unwrap();
+    let registry = registry();
+    let (base, number, _) = base();
+    let legacy = serde_json::to_string(&base).unwrap();
+    write(source.path(), PACKAGE_KEY, legacy.as_bytes());
+    let vfs = Vfs::new(vec![loose(source.path())]);
+    assert!(RecordStore::open(&vfs, &registry).unwrap().is_none());
+    assert!(
+        RecordStore::open_for_cooking(&vfs, &registry)
+            .unwrap()
+            .is_none()
+    );
+    let migrated = RecordStore::import_legacy_json(&vfs, &registry)
+        .unwrap()
+        .unwrap();
+    assert_eq!(migrated.value(&number), Some(&json!({"number": 41})));
+    let dup = legacy.replace(r#""number":41"#, r#""number":42,"number":41"#);
     write(source.path(), PACKAGE_KEY, dup.as_bytes());
-    assert!(failure(RecordStore::open(&vfs, &registry)).contains("duplicate JSON field"));
-    let dup_requires = authored.replacen(
-        r#""release":1,"#,
-        r#""release":1,"requires":{"test.dep":1,"test.dep":2},"#,
-        1,
-    );
-    write(source.path(), PACKAGE_KEY, dup_requires.as_bytes());
-    assert!(failure(RecordStore::open(&vfs, &registry)).contains("duplicate required package"));
-    write(
-        source.path(),
-        PACKAGE_KEY,
-        br#"{"version":0,"legacy":{"integerIds":true}}"#,
-    );
-    assert!(failure(RecordStore::open(&vfs, &registry)).contains("version 0 is unsupported"));
+    let message = RecordStore::import_legacy_json(&vfs, &registry)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(message.contains("duplicate JSON field"), "{message}");
 }
 
 #[test]
@@ -282,9 +281,11 @@ fn writer_predecessor_and_ledger_prevent_reuse() {
     let source = tempdir().unwrap();
     let registry = registry();
     let id: PackageId = "test.writer".parse().unwrap();
-    let mut active = WritablePackage::open(source.path(), id.clone()).unwrap();
+    let mut active =
+        WritablePackage::open_with_registry(source.path(), id.clone(), &registry).unwrap();
     let mut stale = active.clone();
     let mut doc = active.document().clone();
+    doc.requires.insert("test.base".parse().unwrap(), 1);
     let key = doc.allocate_key().unwrap();
     doc.records
         .push(put(key.clone(), TARGET, json!({ "number": 70 })));
@@ -296,8 +297,9 @@ fn writer_predecessor_and_ledger_prevent_reuse() {
             .to_string()
             .contains("predecessor changed")
     );
+    assert!(source.path().join(WRITABLE_KEY).is_file());
 
-    let mut reopened = WritablePackage::open(source.path(), id).unwrap();
+    let mut reopened = WritablePackage::open_with_registry(source.path(), id, &registry).unwrap();
     assert_eq!(reopened.document(), &doc);
     let mut missing = doc.clone();
     missing.records.clear();
@@ -319,64 +321,20 @@ fn writer_predecessor_and_ledger_prevent_reuse() {
         .push(put(new_key, TARGET, json!({ "number": 71 })));
     let denied = reopened.save_checked(&doc, &registry, || Err(invalid("stale host generation")));
     assert!(denied.is_err());
-    let reread = WritablePackage::open(source.path(), doc.id.clone()).unwrap();
+    let reread =
+        WritablePackage::open_with_registry(source.path(), doc.id.clone(), &registry).unwrap();
     assert!(reread.document().records.is_empty());
 }
 
 #[test]
-fn save_and_pack_round_trip_precise_record_numbers() {
-    let source = tempdir().unwrap();
-    let stage = tempdir().unwrap();
-    let output = tempdir().unwrap();
-    let mut registry = registry();
-    let schema = "test.precise";
-    registry
-        .register(Schema {
-            id: schema,
-            version: 1,
-            fields: &[Field {
-                id: 1,
-                name: "values",
-                kind: FieldKind::Json,
-                optional: false,
-            }],
-            validate: |_| Ok(()),
-        })
-        .unwrap();
-    let id: PackageId = "test.writer".parse().unwrap();
-    let mut writer = WritablePackage::open(source.path(), id.clone()).unwrap();
-    let mut doc = writer.document().clone();
-    let key = doc.allocate_key().unwrap();
-    let precise = 51.248_178_375_505_404_f64;
-    let body = json!({ "values": [{
-        "precise": precise, "tiny": 2.003_039_774_426_776_2e-253_f64,
-        "negativeZero": -0.0_f64, "max": u64::MAX, "text": "quote \" and slash \\",
-    }] });
-    doc.records.push(put(key.clone(), schema, body.clone()));
-    writer.save(&doc, &registry).unwrap();
-    let reopened = WritablePackage::open(source.path(), id).unwrap();
-    assert_eq!(reopened.document(), &doc);
-    let authored = open(&Vfs::new(vec![loose(source.path())]), &registry);
-    authored.stage(&registry, stage.path()).unwrap();
-    publish(&Vfs::new(vec![loose(stage.path())]), output.path()).unwrap();
-    let cooked = open(&Vfs::new(vec![packed(output.path())]), &registry);
-    let value = cooked.read(&key, &registry).unwrap().unwrap();
-    assert_eq!(value, body);
-    assert_eq!(
-        value["values"][0]["precise"].as_f64().unwrap().to_bits(),
-        precise.to_bits()
-    );
-    assert_eq!(
-        value["values"][0]["negativeZero"]
-            .as_f64()
-            .unwrap()
-            .to_bits(),
-        (-0.0_f64).to_bits()
-    );
-    assert_eq!(
-        cooked.body_fingerprint(winner(&cooked, &key)).unwrap(),
-        authored.body_fingerprint(winner(&authored, &key)).unwrap()
-    );
+fn publication_cannot_reassign_old_ledger_holes() {
+    let mut old = PackageDocument::empty("test.base".parse().unwrap());
+    let previously_issued = old.allocate_key().unwrap();
+    let mut candidate = old.clone();
+    candidate
+        .records
+        .push(put(previously_issued, TARGET, json!({"number": 70})));
+    assert!(check_publication_history(&old, &candidate).is_err());
 }
 
 #[test]

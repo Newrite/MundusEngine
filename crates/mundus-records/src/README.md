@@ -1,6 +1,8 @@
 # Records implementation
 
-- [Identity](identity.rs) owns wire names, local numbers, ledger high-water and retirement checks, and package symbols. Duplicate active claims on one package name fail before override resolution.
-- [Schemas](schema.rs) declares the shared descriptors, typed record links, and deterministic descriptor fingerprints. A native subsystem or game module registers its schema, validator, and current version.
-- [Resolution](resolution.rs) checks the selected profile, computes whole-record winners, and verifies the effective graph. Each snapshot owns one package-name table, a dense list of candidate metadata, and a sorted exact-key directory into the candidate list. Bodies remain with the source. A handle holds a weak generation association and a packed key. An interned symbol or packed key is meaningful only in its owning table.
-- [Storage](storage.rs) opens and verifies per-package catalogs and record bodies through VFS, and persists package edits and prepared data. [Inspection](storage/inspection.rs) marks unsupported loose source records for read-only inspection and prevents incomplete editor snapshots from serving dependent records.
+- [Identity](identity.rs) owns wire names, u32 local numbers, ledger exhaustion/retirement and package slots.
+- [Schema registry](schema.rs) owns field types, limits, component composition, revision pins and generic traversal of references. [KDL schema files](schema/kdl.rs) compile to the same descriptors that are embedded in packed packages.
+- [Authoring](authoring.rs) imports and exports package operations and values in KDL.
+- [Binary format](mrec.rs) reads the section directory and typed values and writes deterministic packages. [Wire specification](../../../docs/records-binary.md)
+- [Resolution](resolution.rs) applies package ordering and whole-operation precedence and checks the winning reference graph. Handles carry a weak generation association and a packed key.
+- [Storage](storage.rs) assembles a complete resident generation, exposes borrowed values and stages an Editor publication. An old generation remains accessible to its readers during a replacement.

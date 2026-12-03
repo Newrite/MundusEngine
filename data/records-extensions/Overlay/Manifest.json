@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "id": "example.overlay",
+  "release": 1,
+  "requires": {"example.extension": 1, "example.loadout": 1},
+  "records": "Records.mrec"
+}

@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "id": "example.loadout",
+  "release": 1,
+  "requires": {"example.extension": 1},
+  "schemas": ["Schemas/imports.kdl"],
+  "records": "Records.mrec"
+}

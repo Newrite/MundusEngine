@@ -1,24 +1,29 @@
-use super::{BTreeMap, BTreeSet, BoundMaterial, LodMaterial, SurfaceTable, WorldIndex};
+use super::{
+    BTreeMap, BTreeSet, BoundMaterial, LodMaterial, PreparedMaterial, SurfaceTable, TextureVersion,
+    WorldIndex,
+};
 use mundus_records::{LocalId, PackageId, RecordKey};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Prepared {
     version: u32,
     packages: Vec<PackageId>,
-    materials: Vec<(Key, LodMaterial)>,
+    recipes: Vec<LodMaterial>,
+    materials: Vec<(Key, u32)>,
     bases: Vec<(u32, Vec<(u32, u32)>)>,
     exports: Vec<(Key, u32)>,
+    textures: Vec<(u32, TextureVersion)>,
 }
 
 // Package table position and LocalId wire value. Section and material positions
 // are separate indices belonging only to this prepared projection.
 #[derive(Serialize, Deserialize)]
-struct Key(u32, u64);
+struct Key(u32, u32);
 
 fn narrow(value: usize) -> Result<u32, String> {
     u32::try_from(value).map_err(|_| "prepared surface index exceeds u32".into())
@@ -45,7 +50,7 @@ impl SurfaceTable {
             .bases
             .values()
             .flatten()
-            .map(|(_, material)| (&material.key, material.surface.as_ref()))
+            .map(|(_, material)| (&material.key, &material.recipe))
             .collect();
         let packages: Vec<_> = materials
             .keys()
@@ -72,16 +77,31 @@ impl SurfaceTable {
             .iter()
             .map(|(key, &slot)| Ok((prepared_key(key, &packages)?, narrow(slot)?)))
             .collect::<Result<_, String>>()?;
+        let mut recipes = Vec::new();
+        let mut recipe_slots = BTreeMap::new();
         let materials = materials
             .into_iter()
-            .map(|(key, surface)| Ok((prepared_key(key, &packages)?, surface.clone())))
+            .map(|(key, recipe)| {
+                let slot = *recipe_slots.entry(Arc::as_ptr(recipe)).or_insert_with(|| {
+                    let slot = recipes.len();
+                    recipes.push(recipe.surface().clone());
+                    slot
+                });
+                Ok((prepared_key(key, &packages)?, narrow(slot)?))
+            })
+            .collect::<Result<_, String>>()?;
+        let textures = self
+            .texture_versions()
+            .map(|(slot, version)| Ok((narrow(slot)?, version)))
             .collect::<Result<_, String>>()?;
         serde_json::to_vec(&Prepared {
             version: VERSION,
             packages,
+            recipes,
             materials,
             bases,
             exports,
+            textures,
         })
         .map_err(|error| error.to_string())
     }
@@ -100,13 +120,55 @@ impl SurfaceTable {
         if prepared.packages.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err("duplicate or unordered prepared surface package slot".into());
         }
+        let mut table = Self::default();
+        for (slot, version) in prepared.textures {
+            let slot = slot as usize;
+            if slot >= world.textures.len()
+                || table.texture_versions.insert(slot, version).is_some()
+            {
+                return Err("invalid or duplicate prepared texture slot".into());
+            }
+        }
+        let texture_slots: BTreeMap<_, _> = world
+            .textures
+            .iter()
+            .enumerate()
+            .map(|(slot, asset)| (asset.id.as_str(), slot))
+            .collect();
+        let mut used_textures = BTreeSet::new();
+        let recipes = prepared
+            .recipes
+            .into_iter()
+            .map(|surface| {
+                let textures = super::surface_texture_versions(&surface, |name| {
+                    let slot = texture_slots
+                        .get(name)
+                        .ok_or("unknown prepared texture ID")?;
+                    used_textures.insert(*slot);
+                    table
+                        .texture_versions
+                        .get(slot)
+                        .copied()
+                        .ok_or_else(|| format!("missing version for prepared texture {name}"))
+                })?;
+                Ok(table
+                    .materials
+                    .intern(PreparedMaterial { surface, textures }))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        if used_textures.len() != table.texture_versions.len() {
+            return Err("unused prepared texture slot".into());
+        }
         let materials = prepared
             .materials
             .into_iter()
-            .map(|(key, surface)| {
+            .map(|(key, slot)| {
                 Ok(BoundMaterial {
                     key: stable_key(key, &prepared.packages)?,
-                    surface: Arc::new(surface),
+                    recipe: recipes
+                        .get(slot as usize)
+                        .ok_or("invalid prepared recipe slot")?
+                        .clone(),
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -114,7 +176,6 @@ impl SurfaceTable {
             return Err("duplicate or unordered prepared material ID".into());
         }
 
-        let mut table = Self::default();
         let mut claimed = BTreeSet::new();
         for (key, slot) in prepared.exports {
             let slot = slot as usize;

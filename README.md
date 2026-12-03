@@ -19,11 +19,13 @@ cargo run --locked -p mundus-viewer -- --loose data/portal-lab --editor local-da
 cargo run --locked -p mundus-cook -- data/portal-lab local-data/portal-lab local-data/portal-lab-edits
 ```
 
-Portal Lab also publishes a shared Material and a game-owned WeaponDefinition. Open the **Records** panel in the Editor to inspect their fields, follow a reference or save a full override. In Game, F10 opens the definition card. To mount the example mod over a cooked world and print the weapon lookup before the first room request, run:
+Portal Lab ships Core's Material schema and a game-owned WeaponDefinition. The installer uses a built viewer and cooker, writes the installation to GameRoot and produces one Records file per package. Game and the Records Editor open those packages with their embedded schemas. F10 opens the weapon card. [Installed files and profiles](docs/records-installation.md) · [Records authoring](docs/records-authoring.md)
 
 ```powershell
-cargo run --locked -p mundus-cook -- records-pack data/portal-lab-records-mod local-data/records-mod
-cargo run --locked -p mundus-viewer -- --config config/viewer.json --pack local-data/portal-lab --records-overlay local-data/records-mod --lookup-weapon mundus.base:0x2
+cargo build --release --locked -j 2 -p mundus-cook -p mundus-viewer
+target/release/mundus-cook records-install F:/Games/PortalLab data/portal-lab data/portal-lab-records-mod
+F:/Games/PortalLab/Game.exe --lookup-weapon mundus.base:0x2
+F:/Games/PortalLab/Game.exe --editor Data/Mods/Editor
 ```
 
 ## Find your subsystem

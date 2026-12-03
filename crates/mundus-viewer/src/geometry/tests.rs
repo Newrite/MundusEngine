@@ -65,6 +65,82 @@ fn publish(stream: &mut MeshStream, assets: &mut Assets<Mesh>, level: usize) {
 }
 
 #[test]
+fn records_lod_override_reaches_ordinary_mesh_and_shadow_classification() {
+    use mundus_records::{
+        Registry, authoring,
+        storage::{AUTHORING_KEY, RecordStore},
+    };
+    use mundus_vfs::Mount;
+    use mundus_world::{
+        WORLD_INDEX_KEY,
+        records_native::{self, SurfaceTable},
+    };
+    use serde_json::{Value, json};
+
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+    let assets = Arc::new(Vfs::new(vec![Mount::loose(&source).unwrap()]));
+    let canonical =
+        Arc::new(WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let root = tempfile::tempdir().unwrap();
+    let source = fs::read_to_string(source.join(AUTHORING_KEY)).unwrap();
+    let mut document = authoring::parse(&source).unwrap();
+    let mut update = |id: &str, value: &dyn Fn(&mut Value)| {
+        let key = id.parse().unwrap();
+        let row = document
+            .records
+            .iter_mut()
+            .find(|row| row.key == key)
+            .unwrap();
+        value(row.value.as_mut().unwrap());
+    };
+    update("mundus.base:0x1", &|value| {
+        value["alpha"] = json!({"mode":"mask","cutoff":0.35})
+    });
+    update("mundus.base:0x10", &|value| {
+        *value = json!({
+            "world": "portal-lab", "legacyId": "sculpture",
+            "tierNumbers": [1], "tierMaterials": ["mundus.base:0x1"]
+        })
+    });
+    document
+        .records
+        .retain(|row| row.schema.as_str() != mundus_game::WEAPON_SCHEMA);
+    fs::create_dir(root.path().join("records")).unwrap();
+    fs::write(
+        root.path().join(AUTHORING_KEY),
+        authoring::render(&document),
+    )
+    .unwrap();
+    let mut registry = Registry::default();
+    records_native::register(&mut registry).unwrap();
+    let records = Vfs::new(vec![Mount::loose(root.path()).unwrap()]);
+    let store = RecordStore::open_for_cooking(&records, &registry)
+        .unwrap()
+        .unwrap();
+    let surfaces =
+        Arc::new(SurfaceTable::build(&canonical, &store, &registry, &assets, None).unwrap());
+    let scene = crate::SceneIndex::with_surfaces(canonical.clone(), surfaces);
+    let mesh_slot = scene.2.meshes["sculpture"];
+    let base_slot = scene.2.bases["sculpture"];
+
+    assert!(Arc::ptr_eq(&scene.3, &canonical));
+    assert!(canonical.base_objects[base_slot].lod_materials.is_empty());
+    let mut meshes =
+        MeshStream::for_scene(assets, &scene, default(), Duration::ZERO, None).unwrap();
+    assert!(Arc::ptr_eq(&meshes.index, &scene.0));
+    assert!(meshes.has_binding_materials(mesh_slot));
+    meshes.install_shadow_materials();
+    assert_eq!(
+        meshes.shadow_materials("sculpture"),
+        [
+            shadow::TierShadowMaterial::Opaque,
+            shadow::TierShadowMaterial::Mask(0),
+            shadow::TierShadowMaterial::Opaque
+        ]
+    );
+}
+
+#[test]
 fn visible_work_tracks_demand_publication_fallback_and_withdrawal() {
     let mut stream = stream();
     let mut meshes = Assets::default();

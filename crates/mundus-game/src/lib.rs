@@ -1,16 +1,16 @@
-//! The Portal Lab game module and the headless registration profile shared by its hosts.
+//! The Portal Lab game module projects accepted records into gameplay definitions.
+
 use mundus_records::{
-    Field, FieldKind, Lookup, RecordKey, RecordRef, RecordType, Registry, Schema,
+    Lookup, RecordKey, RecordRef, RecordType, Registry, parse_schemas,
     storage::{ReadMetrics, RecordStore},
 };
 use mundus_world::records_native::{self, BaseObjectExport};
 use serde::Deserialize;
-use serde_json::Value;
 
 pub const WEAPON_SCHEMA: &str = "mundus.game.weapon-definition";
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct WeaponDefinition {
     pub visual_base: RecordRef<BaseObjectExport>,
     pub damage: u16,
@@ -19,46 +19,28 @@ pub struct WeaponDefinition {
 
 impl RecordType for WeaponDefinition {
     const SCHEMA: &'static str = WEAPON_SCHEMA;
+    const OWNER: Option<&'static str> = Some("mundus.base");
 }
 
-const WEAPON_FIELDS: &[Field] = &[
-    Field {
-        id: 1,
-        name: "visualBase",
-        kind: FieldKind::Reference(BaseObjectExport::SCHEMA),
-        optional: false,
-    },
-    Field {
-        id: 2,
-        name: "damage",
-        kind: FieldKind::U16,
-        optional: false,
-    },
-    Field {
-        id: 3,
-        name: "massGrams",
-        kind: FieldKind::U32,
-        optional: false,
-    },
-];
-
-fn validate_weapon(body: &Value) -> Result<(), String> {
-    if body.get("massGrams").and_then(Value::as_u64) == Some(0) {
-        return Err("massGrams must be positive".into());
-    }
-    Ok(())
-}
-
+/// Schema sources for tools importing an old single-package Portal Lab project.
 pub fn registry() -> Result<Registry, String> {
     let mut registry = Registry::new();
     records_native::register(&mut registry)?;
+    let owner = "mundus.base"
+        .parse()
+        .map_err(|error: mundus_records::Error| error.to_string())?;
+    for schema in parse_schemas(
+        &owner,
+        include_str!("../../../data/portal-lab/schemas/game.kdl"),
+    )
+    .map_err(|error| error.to_string())?
+    {
+        registry
+            .register(schema)
+            .map_err(|error| error.to_string())?;
+    }
     registry
-        .register(Schema {
-            id: WEAPON_SCHEMA,
-            version: 1,
-            fields: WEAPON_FIELDS,
-            validate: validate_weapon,
-        })
+        .validate_links()
         .map_err(|error| error.to_string())?;
     Ok(registry)
 }
@@ -72,27 +54,13 @@ pub struct WeaponCard {
     pub mass_grams: u32,
 }
 
-impl WeaponCard {
-    /// Called after the catalog has validated the schema and linked the visual base export.
-    pub fn from_body(key: RecordKey, body: Value) -> Result<Self, String> {
-        let weapon: WeaponDefinition =
-            serde_json::from_value(body).map_err(|error| format!("weapon {key}: {error}"))?;
-        Ok(Self {
-            key,
-            visual_base: weapon.visual_base.key().clone(),
-            damage: weapon.damage,
-            mass_grams: weapon.mass_grams,
-        })
-    }
-}
-
 pub enum WeaponLookup {
     Found(WeaponCard, ReadMetrics),
     Removed,
     Missing,
 }
 
-/// Read one definition from a single pinned snapshot; callers control I/O admission.
+/// Project one definition from the accepted resident store.
 pub fn read_weapon(
     store: &RecordStore,
     registry: &Registry,
@@ -102,21 +70,43 @@ pub fn read_weapon(
         Lookup::Found(winner) | Lookup::Removed(winner) => winner,
         Lookup::Missing => return Ok(WeaponLookup::Missing),
     };
-    if winner.schema.as_str() != WeaponDefinition::SCHEMA {
+    if winner.schema.as_str() != WeaponDefinition::SCHEMA
+        || winner.version != WeaponDefinition::VERSION
+    {
         return Err(format!(
-            "{key} has type {}, expected {WEAPON_SCHEMA}",
-            winner.schema
+            "{key} has type {} version {}, expected {WEAPON_SCHEMA} version {}",
+            winner.schema,
+            winner.version,
+            WeaponDefinition::VERSION,
         ));
     }
+    store
+        .registry()
+        .require_binding::<WeaponDefinition>()
+        .map_err(|error| error.to_string())?;
     if winner.op == mundus_records::Operation::Remove {
         return Ok(WeaponLookup::Removed);
     }
-    let (body, metrics) = store
-        .read_measured(key, registry)
+    let weapon: WeaponDefinition = store
+        .read_typed(key, registry)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("{key}: winner body unavailable"))?;
+    if weapon.mass_grams == 0 {
+        return Err(format!("weapon {key} must have positive massGrams"));
+    }
     Ok(WeaponLookup::Found(
-        WeaponCard::from_body(key.clone(), body)?,
-        metrics,
+        WeaponCard {
+            key: key.clone(),
+            visual_base: weapon.visual_base.key().clone(),
+            damage: weapon.damage,
+            mass_grams: weapon.mass_grams,
+        },
+        ReadMetrics {
+            body_bytes: store
+                .body_fingerprint(winner)
+                .map_err(|error| error.to_string())?
+                .len,
+            payload_bytes_read: 0,
+        },
     ))
 }

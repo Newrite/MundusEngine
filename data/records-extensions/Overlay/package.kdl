@@ -1,0 +1,18 @@
+package "example.overlay" version=1 release=1 next="0x1" {
+    requires "example.extension" 1
+    requires "example.loadout" 1
+    put "example.loadout:0x1" "example.extension.rule" version=1 editor-id="ObservatoryGate" {
+        field "name" "Observatory Gate"
+        field "shared" "example.extension:0x1"
+        list "steps" {
+            struct {
+                field "kind" "unlock"
+                field "enabled" #false
+            }
+        }
+        component "example.extension.gate" {
+            field "threshold" 40
+            field "target" "example.extension:0x1"
+        }
+    }
+}

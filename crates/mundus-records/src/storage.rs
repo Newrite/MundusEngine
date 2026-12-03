@@ -1,19 +1,21 @@
 //! Package documents, authored mount discovery, and readers for cooked record bodies.
 
 mod format;
-mod inspection;
 #[cfg(test)]
 mod tests;
 mod value;
 mod writable;
 
-pub use inspection::OpaqueDocument;
-pub use writable::WritablePackage;
+pub use writable::{
+    WritablePackage, check_packed_publication_history, check_publication_history,
+    publish_package_file,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use mundus_vfs::{ResourceFingerprint, Vfs};
 use serde::de::DeserializeOwned;
@@ -22,14 +24,17 @@ use serde_json::Value;
 
 use crate::IdLedger;
 use crate::{
-    Declaration, Lookup, Operation, Package, PackageId, RecordKey, RecordType, Registry, SchemaId,
-    Snapshot, Winner,
+    Declaration, DeclaredReference, Lookup, Operation, Package, PackageId, PackedKey, RecordKey,
+    RecordType, Registry, SchemaId, Snapshot, Winner, mrec,
 };
 
 pub const PACKAGE_KEY: &str = "records/package.json";
+pub const AUTHORING_KEY: &str = "records/package.kdl";
 pub const PROFILE_KEY: &str = "records/profile.json";
 pub const VERSION: u32 = 1;
 pub const CATALOG_KEY: &str = format::CATALOG_KEY;
+pub const WRITABLE_KEY: &str = "Records.mrec";
+const VFS_WRITABLE_KEY: &str = "records.mrec";
 
 /// Parse a field in the inspector with the same numeric and duplicate-key
 /// rules as a complete authoring document or a checked packed body.
@@ -174,7 +179,13 @@ impl PackageDocument {
         Ok(())
     }
 
-    fn layer(self, registry: &Registry, stamp: ResourceFingerprint) -> Result<Layer, StorageError> {
+    fn layer(
+        self,
+        registry: &Registry,
+        stamp: ResourceFingerprint,
+        source: Arc<str>,
+        checked_references: Option<Vec<Vec<DeclaredReference>>>,
+    ) -> Result<Layer, StorageError> {
         if self.version != VERSION {
             return Err(invalid(format!(
                 "{} uses records document version {}, expected {VERSION}",
@@ -182,10 +193,13 @@ impl PackageDocument {
             )));
         }
         let mut rows = Vec::with_capacity(self.records.len());
+        let mut reference_paths = BTreeSet::new();
         let mut declarations = Vec::with_capacity(self.records.len());
         let mut operations = self.records;
-        operations.sort_by(|a, b| a.key.cmp(&b.key));
-        let source: Arc<str> = PACKAGE_KEY.into();
+        let mut checked_references = checked_references.map(Vec::into_iter);
+        if checked_references.is_none() {
+            operations.sort_by(|a, b| a.key.cmp(&b.key));
+        }
         for mut operation in operations {
             let at = || format!("{} {source} for {}", self.id, operation.key);
             let (schema, _) = registry
@@ -194,14 +208,24 @@ impl PackageDocument {
             let mut references = match (operation.op, &mut operation.value) {
                 (Operation::Put, Some(value)) => {
                     value.sort_all_objects();
-                    registry
-                        .references(operation.schema.as_str(), operation.version, value)
-                        .map_err(|error| invalid(format!("{}: {error}", at())))?
+                    if let Some(references) = checked_references.as_mut() {
+                        references
+                            .next()
+                            .expect("decoded references accompany every operation")
+                    } else {
+                        registry
+                            .normalize_body(operation.schema.as_str(), operation.version, value)
+                            .map_err(|error| invalid(format!("{}: {error}", at())))?
+                    }
                 }
-                (Operation::Remove, None) => Vec::new(),
+                (Operation::Remove, None) => checked_references
+                    .as_mut()
+                    .and_then(Iterator::next)
+                    .unwrap_or_default(),
                 _ => return Err(invalid(format!("{}: invalid operation payload", at()))),
             };
             for reference in &mut references {
+                crate::identity::intern_name(&mut reference.path, &mut reference_paths);
                 reference.target =
                     intern_origin(reference.target.clone(), &self.id, &self.requires)?;
             }
@@ -214,7 +238,7 @@ impl PackageDocument {
                 source: Arc::clone(&source),
                 references,
             });
-            rows.push(operation.value.map(LooseBody::from_value).transpose()?);
+            rows.push(operation.value.map(ResidentBody::from_value).map(Arc::new));
         }
         let package = Package {
             id: self.id,
@@ -228,7 +252,7 @@ impl PackageDocument {
         validate_isolated(&package)?;
         Ok(Layer {
             package,
-            bodies: Bodies::Loose(rows),
+            bodies: rows,
             stamp,
         })
     }
@@ -302,7 +326,7 @@ fn validate_isolated(package: &Package) -> Result<(), StorageError> {
 /// Detect a records namespace without reading a catalog or any record bodies.
 pub fn advertised(vfs: &Vfs) -> io::Result<bool> {
     for layer in vfs.authored_layers() {
-        for key in [PROFILE_KEY, PACKAGE_KEY, CATALOG_KEY] {
+        for key in [PROFILE_KEY, AUTHORING_KEY, CATALOG_KEY, VFS_WRITABLE_KEY] {
             match layer.resource_len(key) {
                 Ok(_) => return Ok(true),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -349,42 +373,83 @@ impl Profile {
 
 struct Layer {
     package: Package,
-    bodies: Bodies,
+    bodies: Vec<Option<Arc<ResidentBody>>>,
     stamp: ResourceFingerprint,
 }
 
-enum Bodies {
-    Loose(Vec<Option<LooseBody>>),
-    Packed(format::PackedBodies),
-}
-
-struct LooseBody {
+struct ResidentBody {
     value: Value,
     fingerprint: ResourceFingerprint,
 }
 
-impl LooseBody {
-    fn from_value(value: Value) -> Result<Self, StorageError> {
-        let fingerprint = body_fingerprint(&value)?;
-        Ok(Self { value, fingerprint })
+impl ResidentBody {
+    fn from_value(value: Value) -> Self {
+        let mut hash = blake3::Hasher::new_derive_key("mundus.records/resident-value/v1");
+        let len = fingerprint_value(&mut hash, &value);
+        Self {
+            value,
+            fingerprint: ResourceFingerprint {
+                len,
+                digest: *hash.finalize().as_bytes(),
+            },
+        }
     }
 }
 
-fn body_fingerprint(canonical_value: &Value) -> Result<ResourceFingerprint, StorageError> {
-    let bytes =
-        serde_json::to_vec(canonical_value).map_err(|e| StorageError::json("record body", e))?;
-    Ok(ResourceFingerprint::from_bytes(&bytes))
-}
-
-impl Layer {
-    fn read_at(&self, row: usize, registry: &Registry) -> Result<(Value, u64), StorageError> {
-        match &self.bodies {
-            Bodies::Loose(rows) => rows
-                .get(row)
-                .and_then(Option::as_ref)
-                .map(|body| (body.value.clone(), 0))
-                .ok_or_else(|| invalid("missing loose record body")),
-            Bodies::Packed(source) => source.read(row, &self.package.records[row], registry),
+fn fingerprint_value(hash: &mut blake3::Hasher, value: &Value) -> u64 {
+    fn text(hash: &mut blake3::Hasher, string: &str) -> u64 {
+        let len = string.len() as u64;
+        hash.update(&len.to_le_bytes());
+        hash.update(string.as_bytes());
+        8 + len
+    }
+    match value {
+        Value::Null => {
+            hash.update(&[0]);
+            1
+        }
+        Value::Bool(value) => {
+            hash.update(&[1, u8::from(*value)]);
+            2
+        }
+        Value::Number(number) => {
+            let (tag, bits) = if let Some(value) = number.as_u64() {
+                (2, value.to_le_bytes())
+            } else if let Some(value) = number.as_i64() {
+                (3, value.to_le_bytes())
+            } else {
+                (
+                    4,
+                    number
+                        .as_f64()
+                        .expect("validated finite number")
+                        .to_bits()
+                        .to_le_bytes(),
+                )
+            };
+            hash.update(&[tag]);
+            hash.update(&bits);
+            9
+        }
+        Value::String(value) => {
+            hash.update(&[5]);
+            1 + text(hash, value)
+        }
+        Value::Array(values) => {
+            hash.update(&[6]);
+            hash.update(&(values.len() as u64).to_le_bytes());
+            9 + values
+                .iter()
+                .map(|value| fingerprint_value(hash, value))
+                .sum::<u64>()
+        }
+        Value::Object(fields) => {
+            hash.update(&[7]);
+            hash.update(&(fields.len() as u64).to_le_bytes());
+            9 + fields
+                .iter()
+                .map(|(key, value)| text(hash, key) + fingerprint_value(hash, value))
+                .sum::<u64>()
         }
     }
 }
@@ -394,18 +459,27 @@ struct Inputs {
     profile: Profile,
     layers: Vec<Arc<Layer>>,
     catalog_bytes: u64,
-    opaque: Vec<OpaqueDocument>,
+    registry: Registry,
+    open_and_decode: Duration,
+}
+
+enum Source {
+    Packed(String, Vec<u8>),
+    Authored(String, Vec<u8>),
+    Legacy(usize, Vec<u8>),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum OpenMode {
-    Strict,
+    Runtime,
     Editor,
+    Cooker,
+    LegacyImport,
 }
 
 impl Inputs {
     fn load(vfs: &Vfs, registry: &Registry) -> Result<Self, StorageError> {
-        Self::load_with_mode(vfs, registry, OpenMode::Strict)
+        Self::load_with_mode(vfs, registry, OpenMode::Cooker)
     }
 
     fn load_with_mode(
@@ -413,56 +487,166 @@ impl Inputs {
         registry: &Registry,
         mode: OpenMode,
     ) -> Result<Self, StorageError> {
-        let mut result = Self::default();
+        let start = Instant::now();
+        let mut profile = Profile::default();
+        let mut metadata_bytes = 0;
+        let mut inputs = Vec::new();
         for (index, vfs) in vfs.authored_layers().enumerate() {
-            result
-                .discover(vfs, registry, mode, index + 1)
-                .map_err(|error| invalid(format!("records mount {}: {error}", index + 1)))?;
+            let mount = index + 1;
+            if let Some(bytes) = optional_resource(&vfs, PROFILE_KEY)? {
+                metadata_bytes += bytes.len() as u64;
+                profile.merge(decode_json(PROFILE_KEY, &bytes)?)?;
+            }
+            let manifest = optional_resource(&vfs, CATALOG_KEY)?;
+            let writable = optional_resource(&vfs, VFS_WRITABLE_KEY)?;
+            if let Some(bytes) = manifest {
+                if writable.is_some() {
+                    return Err(invalid(format!(
+                        "records mount {mount} has two packed sources"
+                    )));
+                }
+                metadata_bytes += bytes.len() as u64;
+                let files = format::read_bundle(&vfs, &bytes)?;
+                inputs.extend(
+                    files
+                        .into_iter()
+                        .map(|(key, bytes)| Source::Packed(format!("mount {mount}/{key}"), bytes)),
+                );
+            } else if let Some(bytes) = writable {
+                inputs.push(Source::Packed(
+                    format!("mount {mount}/{VFS_WRITABLE_KEY}"),
+                    bytes,
+                ));
+            } else if mode == OpenMode::LegacyImport {
+                if let Some(bytes) = optional_resource(&vfs, PACKAGE_KEY)? {
+                    inputs.push(Source::Legacy(mount, bytes));
+                }
+            } else if mode != OpenMode::Runtime
+                && let Some(bytes) = optional_resource(&vfs, AUTHORING_KEY)?
+            {
+                inputs.push(Source::Authored(
+                    format!("mount {mount}/{AUTHORING_KEY}"),
+                    bytes,
+                ));
+            }
         }
+        let mut result = Self::decode(inputs, registry)?;
+        result.profile = profile;
+        result.catalog_bytes += metadata_bytes;
+        result.open_and_decode = start.elapsed();
         Ok(result)
     }
 
-    fn discover(
-        &mut self,
-        vfs: Vfs,
-        registry: &Registry,
-        mode: OpenMode,
-        mount: usize,
-    ) -> Result<(), StorageError> {
-        if let Some(bytes) = optional_resource(&vfs, PROFILE_KEY)? {
-            self.catalog_bytes += bytes.len() as u64;
-            let profile = decode_json(PROFILE_KEY, &bytes)?;
-            self.profile.merge(profile)?;
-        }
-        let authored = optional_resource(&vfs, PACKAGE_KEY)?;
-        let packed = optional_resource(&vfs, format::CATALOG_KEY)?;
-        match (authored, packed) {
-            (Some(_), Some(_)) => Err(invalid(
-                "a mount has both an authored records document and a cooked catalog",
-            )),
-            (Some(bytes), None) => {
-                self.catalog_bytes += bytes.len() as u64;
-                let mut doc = decode_doc(&bytes)?;
-                if mode == OpenMode::Editor && !vfs.is_packed_snapshot() {
-                    self.opaque
-                        .extend(inspection::separate(&mut doc, mount, registry)?);
+    fn decode(sources: Vec<Source>, seed: &Registry) -> Result<Self, StorageError> {
+        Self::decode_checked(sources, seed, |_, _| Ok(()))
+    }
+
+    fn decode_checked(
+        sources: Vec<Source>,
+        seed: &Registry,
+        mut check: impl FnMut(&str, &mrec::Metadata<'_>) -> Result<(), StorageError>,
+    ) -> Result<Self, StorageError> {
+        let packed = sources
+            .iter()
+            .map(|source| -> Result<_, StorageError> {
+                match source {
+                    Source::Packed(name, bytes) => {
+                        let metadata = mrec::inspect(bytes)
+                            .map_err(|error| invalid(format!("{name}: {error}")))?;
+                        check(name, &metadata)?;
+                        Ok(Some(metadata))
+                    }
+                    Source::Legacy(..) | Source::Authored(..) => Ok(None),
                 }
-                self.layers.push(Arc::new(
-                    doc.layer(registry, ResourceFingerprint::from_bytes(&bytes))?,
-                ));
-                Ok(())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let has_authoring = packed.iter().any(Option::is_none);
+        let mut registry = if has_authoring {
+            seed.clone()
+        } else {
+            Registry::default()
+        };
+        for metadata in packed.iter().flatten() {
+            for schema in &metadata.schemas {
+                if schema.owner != metadata.id {
+                    return Err(invalid(format!(
+                        "{} cannot declare schema {} owned by {}",
+                        metadata.id, schema.id, schema.owner
+                    )));
+                }
+                if has_authoring
+                    && registry.get(schema.id.as_str()).is_some_and(|existing| {
+                        existing.owner == schema.owner
+                            && existing.fingerprint() == schema.fingerprint()
+                    })
+                {
+                    continue;
+                }
+                registry.register(schema.clone())?;
             }
-            (None, Some(bytes)) => {
-                self.catalog_bytes += bytes.len() as u64;
-                self.layers.extend(
-                    format::load(vfs, &bytes, registry)?
-                        .into_iter()
-                        .map(Arc::new),
-                );
-                Ok(())
-            }
-            (None, None) => Ok(()),
         }
+        registry.validate_links()?;
+        let mut result = Self::default();
+        let mut synthetic_core = false;
+        let core: PackageId = "mundus.core".parse()?;
+        let has_core = packed.iter().flatten().any(|metadata| metadata.id == core);
+        for (input, packed) in sources.iter().zip(packed) {
+            let (document, source, stamp, len, references) = match (input, packed) {
+                (Source::Packed(name, bytes), Some(metadata)) => {
+                    let (document, references) = metadata
+                        .decode_with_references(&registry)
+                        .map_err(|error| invalid(format!("{name}: {error}")))?;
+                    (
+                        document,
+                        Arc::<str>::from(name.as_str()),
+                        metadata.payload_fingerprint(),
+                        bytes.len(),
+                        Some(references),
+                    )
+                }
+                (Source::Authored(name, bytes), None) => {
+                    let document = decode_authoring(name, bytes)?;
+                    // This adapter brings the schema-only Core package into the old
+                    // World V8 cooker. The installed layout lists Core explicitly.
+                    synthetic_core |= !has_core
+                        && document.id.as_str() == "mundus.base"
+                        && document.requires.contains_key(&core)
+                        && registry.descriptors().any(|schema| schema.owner == core);
+                    (
+                        document,
+                        Arc::<str>::from(name.as_str()),
+                        ResourceFingerprint::from_bytes(bytes),
+                        bytes.len(),
+                        None,
+                    )
+                }
+                (Source::Legacy(mount, bytes), None) => {
+                    let document = parse_legacy_json(bytes)?;
+                    synthetic_core |= !has_core
+                        && document.id.as_str() == "mundus.base"
+                        && document.requires.contains_key(&core)
+                        && registry.descriptors().any(|schema| schema.owner == core);
+                    (
+                        document,
+                        format!("mount {mount}/{PACKAGE_KEY}").into(),
+                        ResourceFingerprint::from_bytes(bytes),
+                        bytes.len(),
+                        None,
+                    )
+                }
+                _ => unreachable!("input metadata was constructed from the input variant"),
+            };
+            result.catalog_bytes += len as u64;
+            result.layers.push(Arc::new(
+                document.layer(&registry, stamp, source, references)?,
+            ));
+        }
+        if synthetic_core {
+            let doc = PackageDocument::empty(core);
+            result.layers.insert(0, writable_layer(&doc, &registry)?);
+        }
+        result.registry = registry;
+        Ok(result)
     }
 
     fn check_profile(&self) -> Result<(), StorageError> {
@@ -493,8 +677,44 @@ fn optional_resource(vfs: &Vfs, key: &str) -> Result<Option<Vec<u8>>, StorageErr
     }
 }
 
-fn decode_doc(bytes: &[u8]) -> Result<PackageDocument, StorageError> {
-    decode_json(PACKAGE_KEY, bytes)
+/// Convert the first slice's inline JSON source to the current authoring model.
+/// This import keeps keys and the ledger, and supplies the Portal Lab Core
+/// dependency after the native schemas moved into their own package.
+pub fn parse_legacy_json(bytes: &[u8]) -> Result<PackageDocument, StorageError> {
+    let mut document: PackageDocument = decode_json(PACKAGE_KEY, bytes)?;
+    if document.version != VERSION || document.release == 0 {
+        return Err(invalid(format!(
+            "{} has unsupported legacy source version {} or zero release",
+            document.id, document.version
+        )));
+    }
+    document.ledger.validate()?;
+    for row in &document.records {
+        if !matches!(
+            (row.op, &row.value),
+            (Operation::Put, Some(Value::Object(_))) | (Operation::Remove, None)
+        ) {
+            return Err(invalid(format!(
+                "{} has an invalid legacy operation payload",
+                row.key
+            )));
+        }
+    }
+    if document.id.as_str() != "mundus.core"
+        && document.records.iter().any(|row| {
+            let schema = row.schema.as_str();
+            schema.starts_with("mundus.native.") || schema == "mundus.game.weapon-definition"
+        })
+    {
+        document.requires.entry("mundus.core".parse()?).or_insert(1);
+    }
+    Ok(document)
+}
+
+fn decode_authoring(resource: &str, bytes: &[u8]) -> Result<PackageDocument, StorageError> {
+    let text =
+        std::str::from_utf8(bytes).map_err(|error| invalid(format!("{resource}: {error}")))?;
+    crate::authoring::parse(text).map_err(|error| invalid(format!("{resource}: {error}")))
 }
 
 fn decode_json<T: DeserializeOwned>(resource: &str, bytes: &[u8]) -> Result<T, StorageError> {
@@ -527,13 +747,6 @@ pub struct ReadMetrics {
     pub payload_bytes_read: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ReadBound {
-    pub body_bytes: u64,
-    pub payload_bytes: u64,
-    pub working_memory: u64,
-}
-
 /// Logical size of record-store entries. Excludes allocator overhead and VFS
 /// verification blocks. Package names are counted once per active package.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -542,89 +755,155 @@ pub struct LayoutStats {
     pub package_name_bytes: usize,
     pub records: usize,
     pub body_bytes: u64,
+    pub schemas: usize,
+    pub component_values: usize,
+    pub record_references: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OpenTimings {
+    pub open_and_decode: Duration,
+    pub resolve_and_validate: Duration,
+    pub prepare_resident_store: Duration,
 }
 
 #[derive(Clone)]
 pub struct RecordStore {
-    layers: Arc<[Arc<Layer>]>,
-    snapshot: Arc<Snapshot>,
-    by_provider: Arc<BTreeMap<PackageId, usize>>,
+    source_layers: Option<Arc<[Arc<Layer>]>>,
+    snapshot: Snapshot,
+    bodies: Arc<[(PackedKey, Arc<ResidentBody>)]>,
+    registry: Arc<Registry>,
     profile: Arc<Profile>,
     stamp: [u8; 32],
     catalog_bytes: u64,
     writable: Option<usize>,
-    opaque: Arc<[OpaqueDocument]>,
+    timings: OpenTimings,
 }
 
 impl RecordStore {
-    pub fn open(vfs: &Vfs, registry: &Registry) -> Result<Option<Self>, StorageError> {
-        Self::open_with_writable(vfs, None, registry)
+    /// Open an installed profile with source files already selected by its manifest.
+    /// Sources are in profile order. Packed descriptors are the sole schema authority.
+    pub fn from_packed(sources: Vec<(String, Vec<u8>)>) -> Result<Self, StorageError> {
+        Self::from_packed_checked(sources, false, |_, _| Ok(()))
     }
 
-    pub fn open_with_writable(
+    /// Preserve source bodies for full-operation edits and tools that inspect older layers.
+    pub fn from_packed_for_editing(sources: Vec<(String, Vec<u8>)>) -> Result<Self, StorageError> {
+        Self::from_packed_checked(sources, true, |_, _| Ok(()))
+    }
+
+    /// Let the owner of the file layout check manifest agreement while the
+    /// package header and descriptor table are already verified and open.
+    pub fn from_packed_checked(
+        sources: Vec<(String, Vec<u8>)>,
+        editing: bool,
+        check: impl FnMut(&str, &mrec::Metadata<'_>) -> Result<(), StorageError>,
+    ) -> Result<Self, StorageError> {
+        let start = Instant::now();
+        let mut inputs = Inputs::decode_checked(
+            sources
+                .into_iter()
+                .map(|(name, bytes)| Source::Packed(name, bytes))
+                .collect(),
+            &Registry::default(),
+            check,
+        )?;
+        inputs.open_and_decode = start.elapsed();
+        let mode = if editing {
+            OpenMode::Editor
+        } else {
+            OpenMode::Runtime
+        };
+        Self::resolve(inputs, None, mode)
+    }
+
+    pub fn open(vfs: &Vfs, registry: &Registry) -> Result<Option<Self>, StorageError> {
+        Self::open_with_mode(vfs, registry, OpenMode::Runtime)
+    }
+
+    /// Open World V8 sources for cooking using KDL or packed packages.
+    pub fn open_for_cooking(vfs: &Vfs, registry: &Registry) -> Result<Option<Self>, StorageError> {
+        Self::open_with_mode(vfs, registry, OpenMode::Cooker)
+    }
+
+    /// Explicit conversion of the abandoned inline JSON authoring document.
+    pub fn import_legacy_json(
         vfs: &Vfs,
-        writable: Option<&PackageDocument>,
         registry: &Registry,
     ) -> Result<Option<Self>, StorageError> {
-        Self::open_with_mode(vfs, writable, registry, OpenMode::Strict)
+        Self::open_with_mode(vfs, registry, OpenMode::LegacyImport)
     }
 
-    /// Open an independent editable view of a loose authoring profile with
-    /// unavailable records represented as read-only diagnostics.
+    /// Open an independent editable view of a checked authoring or packed profile.
     pub fn open_for_editing(vfs: &Vfs, registry: &Registry) -> Result<Option<Self>, StorageError> {
-        Self::open_with_mode(vfs, None, registry, OpenMode::Editor)
+        Self::open_with_mode(vfs, registry, OpenMode::Editor)
     }
 
     fn open_with_mode(
         vfs: &Vfs,
-        writable: Option<&PackageDocument>,
         registry: &Registry,
         mode: OpenMode,
     ) -> Result<Option<Self>, StorageError> {
-        let mut inputs = Inputs::load_with_mode(vfs, registry, mode)?;
+        let inputs = Inputs::load_with_mode(vfs, registry, mode)?;
         inputs.check_profile()?;
-        let edit_index = writable.map(|_| inputs.layers.len());
-        if let Some(doc) = writable {
-            inputs.layers.push(writable_layer(doc, registry)?);
-        }
         if inputs.layers.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Self::resolve(inputs, registry, edit_index)?))
+        Ok(Some(Self::resolve(inputs, None, mode)?))
     }
 
     fn resolve(
         inputs: Inputs,
-        registry: &Registry,
         writable: Option<usize>,
+        mode: OpenMode,
     ) -> Result<Self, StorageError> {
-        inspection::check_separation(&inputs.opaque, inputs.layers.iter().map(Arc::as_ref))?;
-        let snapshot =
-            Snapshot::resolve(inputs.layers.iter().map(|layer| &layer.package), registry)?;
-        let by_provider = inputs
+        let resolve_start = Instant::now();
+        let snapshot = Snapshot::resolve(
+            inputs.layers.iter().map(|layer| &layer.package),
+            &inputs.registry,
+        )?;
+        let resolve_and_validate = resolve_start.elapsed();
+        let residency_start = Instant::now();
+        let by_provider: BTreeMap<_, _> = inputs
             .layers
             .iter()
             .enumerate()
             .map(|(i, layer)| (layer.package.id.clone(), i))
             .collect();
-        let mut stamp = blake3::Hasher::new_derive_key("mundus.records/snapshot-source/v1");
-        stamp.update(&registry.fingerprint());
-        stamp.update(
-            &serde_json::to_vec(&inputs.profile).map_err(|e| StorageError::json(PROFILE_KEY, e))?,
-        );
-        for layer in &inputs.layers {
-            stamp.update(&layer.stamp.len.to_le_bytes());
-            stamp.update(&layer.stamp.digest);
+        let mut bodies = Vec::with_capacity(snapshot.entries().len());
+        for winner in snapshot
+            .entries()
+            .filter(|winner| winner.op == Operation::Put)
+        {
+            let provider = snapshot.package(winner.provider).expect("indexed provider");
+            let layer = &inputs.layers[by_provider[provider]];
+            let key = snapshot.key(winner.key).expect("indexed origin");
+            let row = layer
+                .package
+                .records
+                .binary_search_by(|row| row.key.cmp(&key))
+                .expect("winner metadata came from this layer");
+            let body = layer.bodies[row]
+                .as_ref()
+                .expect("validated Put has a body");
+            bodies.push((winner.key, Arc::clone(body)));
         }
+        let stamp = profile_stamp(&inputs.registry, &inputs.profile, &inputs.layers, None)?;
+        let source_layers = (mode != OpenMode::Runtime).then(|| inputs.layers.into());
         Ok(Self {
-            layers: inputs.layers.into(),
-            snapshot: Arc::new(snapshot),
-            by_provider: Arc::new(by_provider),
+            source_layers,
+            snapshot,
+            bodies: bodies.into(),
+            registry: Arc::new(inputs.registry),
             profile: Arc::new(inputs.profile),
-            stamp: *stamp.finalize().as_bytes(),
+            stamp,
             catalog_bytes: inputs.catalog_bytes,
             writable,
-            opaque: inputs.opaque.into(),
+            timings: OpenTimings {
+                open_and_decode: inputs.open_and_decode,
+                resolve_and_validate,
+                prepare_resident_store: residency_start.elapsed(),
+            },
         })
     }
 
@@ -632,60 +911,97 @@ impl RecordStore {
         &self.snapshot
     }
 
-    pub fn opaque_documents(&self) -> &[OpaqueDocument] {
-        &self.opaque
+    pub fn registry(&self) -> &Registry {
+        &self.registry
     }
 
-    fn check_unavailable_key(&self, key: &RecordKey) -> Result<(), StorageError> {
-        if let Some(record) = self.opaque.iter().find(|row| row.key == *key) {
-            return Err(invalid(format!("record unavailable: {record}")));
-        }
-        Ok(())
+    pub fn shared_registry(&self) -> Arc<Registry> {
+        Arc::clone(&self.registry)
+    }
+
+    pub fn open_timings(&self) -> OpenTimings {
+        self.timings
     }
 
     pub fn stamp(&self) -> [u8; 32] {
         self.stamp
     }
 
-    /// Verified serialized metadata bytes opened for the profile. For loose packages
-    /// this includes their inline authored bodies. Allocator memory is measured separately.
+    /// Guard the profile while a separate predecessor receipt guards the writable
+    /// package bytes. Its presence and position still participate in the stamp.
+    pub fn stamp_excluding_package_payload(
+        &self,
+        writable: &PackageId,
+    ) -> Result<[u8; 32], StorageError> {
+        let layers = self
+            .source_layers
+            .as_ref()
+            .ok_or_else(|| invalid("the profile must be open for editing"))?;
+        profile_stamp(&self.registry, &self.profile, layers, Some(writable))
+    }
+
+    /// Serialized package and profile bytes loaded to prepare this snapshot.
+    /// Allocator memory is measured separately.
     pub fn catalog_bytes(&self) -> u64 {
         self.catalog_bytes
     }
 
     pub fn layout_stats(&self) -> LayoutStats {
         LayoutStats {
-            package_names: self.layers.len(),
+            package_names: self.snapshot.load_order().len(),
             package_name_bytes: self
-                .layers
+                .snapshot
+                .load_order()
                 .iter()
-                .map(|layer| layer.package.id.as_str().len())
+                .filter_map(|&symbol| self.snapshot.package(symbol))
+                .map(|id| id.as_str().len())
                 .sum(),
-            records: self
-                .layers
-                .iter()
-                .map(|layer| layer.package.records.len())
-                .sum(),
+            records: self.bodies.len(),
             body_bytes: self
-                .layers
+                .bodies
                 .iter()
-                .map(|layer| layer.bodies_body_len())
+                .map(|(_, body)| body.fingerprint.len)
+                .sum(),
+            schemas: self.registry.descriptors().count(),
+            component_values: self
+                .bodies
+                .iter()
+                .map(|(_, body)| {
+                    body.value
+                        .get(crate::COMPONENTS_FIELD)
+                        .and_then(Value::as_object)
+                        .map_or(0, serde_json::Map::len)
+                })
+                .sum(),
+            record_references: self
+                .snapshot
+                .entries()
+                .map(|winner| winner.references.len())
                 .sum(),
         }
     }
 
     pub fn package_release(&self, id: &PackageId) -> Option<u32> {
-        Some(self.layers[*self.by_provider.get(id)?].package.release)
+        self.snapshot.release_of(id)
     }
 
     pub fn with_writable(
         &self,
         document: &PackageDocument,
-        registry: &Registry,
+        _registry: &Registry,
     ) -> Result<Self, StorageError> {
-        let mut layers = self.layers.to_vec();
-        let layer = writable_layer(document, registry)?;
-        let slot = if let Some(index) = self.writable {
+        let mut layers = self
+            .source_layers
+            .as_ref()
+            .ok_or_else(|| {
+                invalid("open the profile for editing before applying a writable package")
+            })?
+            .to_vec();
+        let layer = writable_layer(document, &self.registry)?;
+        let previous = self
+            .writable
+            .or_else(|| layers.iter().position(|old| old.package.id == document.id));
+        let slot = if let Some(index) = previous {
             if layer.package.id != layers[index].package.id {
                 return Err(invalid(
                     "the writable records package changed its PackageId",
@@ -701,12 +1017,14 @@ impl RecordStore {
             layers,
             profile: self.profile.as_ref().clone(),
             catalog_bytes: self.catalog_bytes,
-            opaque: self.opaque.to_vec(),
+            registry: self.registry.as_ref().clone(),
+            open_and_decode: Duration::ZERO,
         };
-        Self::resolve(inputs, registry, Some(slot))
+        Self::resolve(inputs, Some(slot), OpenMode::Editor)
     }
 
-    /// Resolve and verify one body. Use the snapshot outcome to distinguish tombstones from absence.
+    /// Read one accepted definition. Use the snapshot outcome to distinguish
+    /// tombstones from absence.
     pub fn read(
         &self,
         key: &RecordKey,
@@ -722,161 +1040,123 @@ impl RecordStore {
     ) -> Result<Option<(Value, ReadMetrics)>, StorageError> {
         match self.snapshot.outcome(key) {
             Lookup::Found(winner) => self.read_winner_measured(winner, registry).map(Some),
-            Lookup::Removed(_) => Ok(None),
-            Lookup::Missing => {
-                self.check_unavailable_key(key)?;
-                Ok(None)
-            }
-        }
-    }
-
-    pub fn read_bound(&self, key: &RecordKey) -> Option<ReadBound> {
-        let Lookup::Found(winner) = self.snapshot.outcome(key) else {
-            return None;
-        };
-        let (layer, row) = self.locate(winner).ok()?;
-        match &layer.bodies {
-            Bodies::Packed(source) => source.bound(row),
-            Bodies::Loose(bodies) => {
-                let body_bytes = bodies.get(row)?.as_ref()?.fingerprint.len;
-                Some(ReadBound {
-                    body_bytes,
-                    payload_bytes: 0,
-                    working_memory: body_bytes.checked_mul(96)?,
-                })
-            }
+            Lookup::Removed(_) | Lookup::Missing => Ok(None),
         }
     }
 
     pub fn read_typed<T: RecordType + DeserializeOwned>(
         &self,
         key: &RecordKey,
-        registry: &Registry,
+        _registry: &Registry,
     ) -> Result<Option<T>, StorageError> {
         let Lookup::Found(winner) = self.snapshot.outcome(key) else {
-            self.check_unavailable_key(key)?;
             return Ok(None);
         };
-        if winner.schema.as_str() != T::SCHEMA {
+        if winner.schema.as_str() != T::SCHEMA || winner.version != T::VERSION {
             return Err(invalid(format!(
-                "{key} has schema {}, expected {}",
+                "{key} has schema {} v{}, expected {} v{}",
                 winner.schema,
-                T::SCHEMA
+                winner.version,
+                T::SCHEMA,
+                T::VERSION
             )));
         }
-        let body = self.read_winner(winner, registry)?;
-        serde_json::from_value(body)
+        self.registry.require_binding::<T>()?;
+        T::deserialize(self.body(winner)?)
             .map(Some)
             .map_err(|e| StorageError::json(key.to_string(), e))
     }
 
-    pub fn read_winner(&self, winner: &Winner, registry: &Registry) -> Result<Value, StorageError> {
-        Ok(self.read_winner_measured(winner, registry)?.0)
+    pub fn read_winner(
+        &self,
+        winner: &Winner,
+        _registry: &Registry,
+    ) -> Result<Value, StorageError> {
+        self.body(winner).cloned()
+    }
+
+    /// Immutable view valid while the accepted store is alive.
+    pub fn body(&self, winner: &Winner) -> Result<&Value, StorageError> {
+        Ok(&self.locate(winner)?.value)
+    }
+
+    /// Borrow an effective definition by its persistent key without I/O or parsing.
+    pub fn value(&self, key: &RecordKey) -> Option<&Value> {
+        let packed = self.snapshot.packed_key(key)?;
+        self.resident_body(packed).map(|body| &body.value)
     }
 
     fn read_winner_measured(
         &self,
         winner: &Winner,
-        registry: &Registry,
+        _registry: &Registry,
     ) -> Result<(Value, ReadMetrics), StorageError> {
-        let (layer, row) = self.locate(winner)?;
-        let provider = &layer.package.id;
-        let (body, payload_bytes_read) = layer
-            .read_at(row, registry)
-            .map_err(|error| invalid(format!("{provider} {}: {error}", winner.source)))?;
-        self.snapshot.validate_body(winner, &body, registry)?;
-        let body_bytes = layer.row_len(row);
+        let body = self.locate(winner)?;
         Ok((
-            body,
+            body.value.clone(),
             ReadMetrics {
-                body_bytes,
-                payload_bytes_read,
+                body_bytes: body.fingerprint.len,
+                payload_bytes_read: 0,
             },
         ))
     }
 
     /// Identity of the canonical typed body, independent of the packed address
-    /// tables and the current author/provider. Point reads verify the receipt.
+    /// tables and the current author/provider. Computed on admission of the snapshot.
     pub fn body_fingerprint(&self, winner: &Winner) -> Result<ResourceFingerprint, StorageError> {
-        let (layer, row) = self.locate(winner)?;
-        layer
-            .semantic_fingerprint(row)
-            .ok_or_else(|| invalid("record body fingerprint is missing"))
+        Ok(self.locate(winner)?.fingerprint)
     }
 
-    /// Check that the selected packed extent still contains its declared
-    /// bytes before using a previously prepared consumer product.
-    pub fn verify_winner(&self, winner: &Winner) -> Result<(), StorageError> {
-        let (layer, row) = self.locate(winner)?;
-        match &layer.bodies {
-            Bodies::Packed(source) => source.verify(row).map_err(|error| {
-                invalid(format!(
-                    "{} {} for {}: {error}",
-                    layer.package.id, winner.source, layer.package.records[row].key
-                ))
-            }),
-            Bodies::Loose(_) => Ok(()),
-        }
-    }
-
-    fn locate(&self, winner: &Winner) -> Result<(&Layer, usize), StorageError> {
-        let key = self
-            .snapshot
-            .key(winner.key)
-            .ok_or_else(|| invalid("record key outside snapshot"))?;
-        if !matches!(self.snapshot.outcome(&key), Lookup::Found(active) if std::ptr::eq(active, winner))
+    fn locate(&self, winner: &Winner) -> Result<&ResidentBody, StorageError> {
+        if !matches!(self.snapshot.outcome_packed(winner.key), Lookup::Found(active) if std::ptr::eq(active, winner))
         {
-            return Err(invalid(format!(
-                "{key} winner belongs to a different snapshot"
-            )));
+            return Err(invalid("winner belongs to a different snapshot"));
         }
-        let provider = self
-            .snapshot
-            .package(winner.provider)
-            .ok_or_else(|| invalid("record provider outside snapshot"))?;
-        let index = self
-            .by_provider
-            .get(provider)
-            .ok_or_else(|| invalid("record provider is absent"))?;
-        let layer = &self.layers[*index];
-        let row = layer
-            .package
-            .records
-            .binary_search_by(|row| row.key.cmp(&key))
-            .map_err(|_| invalid(format!("record {key} has no body locator in {provider}")))?;
-        Ok((layer, row))
+        self.resident_body(winner.key)
+            .ok_or_else(|| invalid("winner has no resident body"))
     }
 
-    pub fn stage(&self, registry: &Registry, stage: &Path) -> Result<(), StorageError> {
-        if let Some(record) = self.opaque.first() {
-            return Err(invalid(format!(
-                "cannot stage an incomplete editor preview: {record}"
-            )));
-        }
-        format::stage(&self.layers, &self.profile, registry, stage)
+    fn resident_body(&self, key: PackedKey) -> Option<&ResidentBody> {
+        let index = self
+            .bodies
+            .binary_search_by_key(&key, |(packed, _)| *packed)
+            .ok()?;
+        Some(&self.bodies[index].1)
+    }
+
+    pub fn stage(&self, _registry: &Registry, stage: &Path) -> Result<(), StorageError> {
+        let layers = self
+            .source_layers
+            .as_ref()
+            .ok_or_else(|| invalid("open the source for cooking before staging"))?;
+        format::stage(layers, &self.profile, &self.registry, stage)
     }
 }
 
-impl Layer {
-    fn row_len(&self, idx: usize) -> u64 {
-        match &self.bodies {
-            Bodies::Loose(rows) => rows[idx].as_ref().map_or(0, |row| row.fingerprint.len),
-            Bodies::Packed(bodies) => bodies.body_len(idx),
+fn profile_stamp(
+    registry: &Registry,
+    profile: &Profile,
+    layers: &[Arc<Layer>],
+    writable: Option<&PackageId>,
+) -> Result<[u8; 32], StorageError> {
+    let mut stamp = blake3::Hasher::new_derive_key("mundus.records/snapshot-source/v3");
+    stamp.update(&registry.fingerprint());
+    stamp.update(
+        &serde_json::to_vec(profile).map_err(|error| StorageError::json(PROFILE_KEY, error))?,
+    );
+    for layer in layers {
+        if writable == Some(&layer.package.id) {
+            stamp.update(&[0]);
+            let id = layer.package.id.as_str().as_bytes();
+            stamp.update(&(id.len() as u64).to_le_bytes());
+            stamp.update(id);
+        } else {
+            stamp.update(&[1]);
+            stamp.update(&layer.stamp.len.to_le_bytes());
+            stamp.update(&layer.stamp.digest);
         }
     }
-
-    fn bodies_body_len(&self) -> u64 {
-        (0..self.package.records.len())
-            .map(|idx| self.row_len(idx))
-            .sum()
-    }
-
-    fn semantic_fingerprint(&self, idx: usize) -> Option<ResourceFingerprint> {
-        match &self.bodies {
-            Bodies::Loose(rows) => rows.get(idx)?.as_ref().map(|row| row.fingerprint),
-            Bodies::Packed(rows) => rows.body_fingerprint(idx),
-        }
-    }
+    Ok(*stamp.finalize().as_bytes())
 }
 
 fn writable_layer(doc: &PackageDocument, registry: &Registry) -> Result<Arc<Layer>, StorageError> {
@@ -884,13 +1164,15 @@ fn writable_layer(doc: &PackageDocument, registry: &Registry) -> Result<Arc<Laye
     Ok(Arc::new(doc.clone().layer(
         registry,
         ResourceFingerprint::from_bytes(&bytes),
+        WRITABLE_KEY.into(),
+        None,
     )?))
 }
 
 /// Cook a separately distributed overlay. References to its requirements are
 /// verified once the overlay is mounted with its dependencies in a host profile.
 pub fn stage_overlay(vfs: &Vfs, registry: &Registry, stage: &Path) -> Result<(), StorageError> {
-    stage_overlay_inputs(Inputs::load(vfs, registry)?, registry, stage)
+    stage_overlay_inputs(Inputs::load(vfs, registry)?, stage)
 }
 
 /// Cook one authored package document selected by its logical name in a loose
@@ -905,22 +1187,17 @@ pub fn stage_overlay_document(
     let bytes = vfs
         .read(document)
         .map_err(|error| StorageError::io(document, error))?;
-    let package = decode_doc(&bytes)?.layer(registry, ResourceFingerprint::from_bytes(&bytes))?;
-    stage_overlay_inputs(
-        Inputs {
-            layers: vec![Arc::new(package)],
-            ..Default::default()
-        },
-        registry,
-        stage,
-    )
+    let source = if document.ends_with(".kdl") {
+        Source::Authored(document.to_owned(), bytes)
+    } else {
+        return Err(invalid(format!(
+            "{document}: expected a KDL authoring document"
+        )));
+    };
+    stage_overlay_inputs(Inputs::decode(vec![source], registry)?, stage)
 }
 
-fn stage_overlay_inputs(
-    inputs: Inputs,
-    registry: &Registry,
-    stage: &Path,
-) -> Result<(), StorageError> {
+fn stage_overlay_inputs(inputs: Inputs, stage: &Path) -> Result<(), StorageError> {
     if inputs.layers.is_empty() {
         return Err(invalid("no records package found in overlay source"));
     }
@@ -930,5 +1207,5 @@ fn stage_overlay_inputs(
             return Err(invalid(format!("duplicate PackageId {}", layer.package.id)));
         }
     }
-    format::stage(&inputs.layers, &inputs.profile, registry, stage)
+    format::stage(&inputs.layers, &inputs.profile, &inputs.registry, stage)
 }

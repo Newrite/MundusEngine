@@ -1,4 +1,5 @@
 use crate::{config, editor, route, spawn_capture};
+use mundus_cook::records::installation::{DEFAULT_PROFILE, GameRoot, InstalledProfile};
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
     LodCategories, USER_LAYER_KEY, WorldEditor, WorldIndex, records_native::SurfaceTable,
@@ -14,7 +15,8 @@ use std::{
 
 pub(super) const DEFAULT_PACK: &str = "local-data/portal-lab";
 
-const USAGE: &str = r#"mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]
+const USAGE: &str = r#"mundus-viewer --game-root DIR [--profile Default] [--editor Data/Mods/Editor]
+mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]
 mundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR | --ray-editor-route OUTPUT_DIR]
 Use --ray-sun-cost-route OUTPUT_DIR to measure held packed RT sun and reference arms.
 Use --ray-sun-route OUTPUT_DIR with the packed RT sun segment fixture to verify hardware blocker, clear and live source withdrawal.
@@ -120,6 +122,7 @@ pub(super) fn restore_packed_vegetation(
     sources: &[Source],
     vfs: &Vfs,
     surfaces: Option<&SurfaceTable>,
+    portable_cache: Option<&Path>,
 ) -> Result<Option<RestoredVegetation>, Box<dyn Error>> {
     if sources.len() < 2 && surfaces.is_none() {
         return Ok(None);
@@ -128,8 +131,16 @@ pub(super) fn restore_packed_vegetation(
     else {
         return Ok(None);
     };
-    let authored: Vec<_> = sources.iter().map(Source::path).collect();
-    let cache = crate::placement_startup::native_cache_root(&authored)?;
+    let cache = match portable_cache {
+        Some(path) => {
+            fs::create_dir_all(path)?;
+            path.to_owned()
+        }
+        None => {
+            let authored: Vec<_> = sources.iter().map(Source::path).collect();
+            crate::placement_startup::native_cache_root(&authored)?
+        }
+    };
     let products = tempfile::Builder::new()
         .prefix("vegetation-source-")
         .tempdir_in(cache)?;
@@ -189,6 +200,8 @@ pub(super) fn prepare_editor_vegetation(
 
 #[derive(Default)]
 pub(super) struct LaunchOptions {
+    pub(super) game_root: Option<PathBuf>,
+    pub(super) profile: Option<String>,
     pub(super) sources: Vec<Source>,
     pub(super) placement_lookups: Vec<(String, String)>,
     pub(super) records_overlays: Vec<PathBuf>,
@@ -238,6 +251,72 @@ pub(super) struct LaunchOptions {
     pub(super) hlod_editor_base: Option<PathBuf>,
     pub(super) hlod_recipe_root: Option<PathBuf>,
     pub(super) overrides: config::Overrides,
+}
+
+impl LaunchOptions {
+    /// Installed launches resolve everything relative to the executable or an explicit GameRoot.
+    /// The detached world-development CLI still accepts explicit --pack/--loose inputs.
+    pub(super) fn installed(&mut self) -> io::Result<Option<InstalledProfile>> {
+        let explicit = self.game_root.is_some() || self.profile.is_some();
+        let executable_root = GameRoot::resolve(self.game_root.as_deref())?;
+        let installed_binary =
+            std::env::current_exe()?.file_stem() == Some(std::ffi::OsStr::new("Game"));
+        if !explicit
+            && !installed_binary
+            && (!self.sources.is_empty() || !self.records_overlays.is_empty())
+        {
+            return Ok(None);
+        }
+        let profile_name = self.profile.as_deref().unwrap_or(DEFAULT_PROFILE);
+        let installed = match executable_root.read_profile(profile_name) {
+            Ok(profile) => profile,
+            Err(error)
+                if !explicit && error.kind() == io::ErrorKind::NotFound && !installed_binary =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        if !self.sources.is_empty() || !self.records_overlays.is_empty() {
+            return Err(io::Error::other(
+                "installed package precedence comes from Profile.json; remove --pack, --loose and --records-overlay",
+            ));
+        }
+        if let Some(path) = self.user_dir.as_mut() {
+            *path = executable_root
+                .writable_mod(path, "mundus.editor".parse().map_err(io::Error::other)?)?;
+        }
+        if self.config_path.is_none() {
+            self.config_path.clone_from(&installed.profile.config);
+        }
+        for path in [
+            &mut self.config_path,
+            &mut self.records_cache,
+            &mut self.records_editor_proof,
+            &mut self.evidence,
+            &mut self.capture_spawn,
+            &mut self.capture_spawn_fixture,
+            &mut self.edit_evidence,
+            &mut self.flight_evidence,
+            &mut self.shadow_atlas_export,
+            &mut self.large_edit_evidence,
+            &mut self.authoring_evidence,
+            &mut self.ray_editor_evidence,
+            &mut self.ray_sun_evidence,
+            &mut self.lighting_profile_evidence,
+            &mut self.local_shadow_motion_evidence,
+            &mut self.local_shadow_motion_fixture,
+            &mut self.hlod_cache,
+            &mut self.hlod_editor_base,
+            &mut self.hlod_recipe_root,
+        ]
+        .into_iter()
+        .filter_map(Option::as_mut)
+        {
+            *path = executable_root.checked_path(path)?;
+        }
+        Ok(Some(installed))
+    }
 }
 
 pub(super) fn parse_args(
@@ -299,6 +378,8 @@ pub(super) fn parse_args(
         let value = args.next().ok_or(USAGE)?;
         let text = || value.to_str().ok_or(USAGE);
         match flag {
+            "--game-root" => options.game_root = Some(PathBuf::from(value)),
+            "--profile" => options.profile = Some(text()?.to_owned()),
             "--loose" => options.sources.push(Source::Loose(PathBuf::from(value))),
             "--pack" => options.sources.push(Source::Packed(PathBuf::from(value))),
             "--editor" => options.user_dir = Some(PathBuf::from(value)),

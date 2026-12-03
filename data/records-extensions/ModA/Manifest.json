@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "id": "example.extension",
+  "release": 1,
+  "records": "Records.mrec",
+  "schemas": ["Schemas/rule.kdl"]
+}

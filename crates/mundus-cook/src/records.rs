@@ -6,15 +6,17 @@ use mundus_records::{Registry, storage::RecordStore};
 use mundus_vfs::Vfs;
 use mundus_world::WorldIndex;
 
+pub mod installation;
 mod surfaces;
 
-pub use surfaces::{PreparedSurfaces, SurfaceCacheStatus, prepare_surfaces};
+pub use surfaces::{
+    PreparedSurfaces, SurfaceCacheStatus, prepare_surface_preview, prepare_surfaces,
+};
 
 /// Open the checked catalog before selecting or validating a native view.
 pub fn open_catalog(records: &Vfs) -> io::Result<Option<(Registry, RecordStore)>> {
-    let registry = registry()?;
-    let store = RecordStore::open(records, &registry).map_err(io::Error::other)?;
-    Ok(store.map(|store| (registry, store)))
+    let store = RecordStore::open(records, &Registry::default()).map_err(io::Error::other)?;
+    Ok(store.map(|store| (store.registry().clone(), store)))
 }
 
 pub fn registry() -> io::Result<Registry> {

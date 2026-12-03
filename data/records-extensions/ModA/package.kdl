@@ -1,0 +1,11 @@
+package "example.extension" version=1 release=1 next="0x2" {
+    put "example.extension:0x1" "example.extension.rule" version=1 editor-id="CommonGate" {
+        field "name" "Common Gate"
+        list "steps" {
+            struct {
+                field "kind" "listen"
+                field "enabled" #true
+            }
+        }
+    }
+}

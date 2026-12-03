@@ -1,12 +1,20 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::num::NonZeroU64;
+use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::Error;
+
+pub(crate) fn intern_name(name: &mut Arc<str>, names: &mut BTreeSet<Arc<str>>) {
+    if let Some(existing) = names.get(name.as_ref()) {
+        *name = Arc::clone(existing);
+    } else {
+        names.insert(Arc::clone(name));
+    }
+}
 
 // These identifiers are wire names. VFS paths and display names use their own rules.
 fn valid_name(name: &str) -> bool {
@@ -32,10 +40,20 @@ macro_rules! namespaced_id {
             pub fn as_str(&self) -> &str {
                 &self.0
             }
+
+            pub(crate) fn interned(&mut self, names: &mut BTreeSet<Arc<str>>) {
+                intern_name(&mut self.0, names);
+            }
         }
 
         impl AsRef<str> for $name {
             fn as_ref(&self) -> &str {
+                self.as_str()
+            }
+        }
+
+        impl std::borrow::Borrow<str> for $name {
+            fn borrow(&self) -> &str {
                 self.as_str()
             }
         }
@@ -100,14 +118,14 @@ impl SchemaId {
 
 /// Number issued by the origin package, shared by all types in that package.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct LocalId(NonZeroU64);
+pub struct LocalId(NonZeroU32);
 
 impl LocalId {
-    pub fn new(value: u64) -> Option<Self> {
-        NonZeroU64::new(value).map(Self)
+    pub fn new(value: u32) -> Option<Self> {
+        NonZeroU32::new(value).map(Self)
     }
 
-    pub fn get(self) -> u64 {
+    pub fn get(self) -> u32 {
         self.0.get()
     }
 
@@ -128,9 +146,9 @@ impl FromStr for LocalId {
             {
                 return None;
             }
-            Self::new(u64::from_str_radix(digits, 16).ok()?)
+            Self::new(u32::from_str_radix(digits, 16).ok()?)
         });
-        id.ok_or_else(|| Error::new(format!("invalid local ID {value:?}")))
+        id.ok_or_else(|| Error::new(format!("invalid nonzero u32 local ID {value:?}")))
     }
 }
 
@@ -192,7 +210,7 @@ fn is_false(value: &bool) -> bool {
 impl Default for IdLedger {
     fn default() -> Self {
         Self {
-            next: LocalId(NonZeroU64::MIN),
+            next: LocalId(NonZeroU32::MIN),
             exhausted: false,
             retired: BTreeSet::new(),
         }
@@ -200,6 +218,32 @@ impl Default for IdLedger {
 }
 
 impl IdLedger {
+    pub fn next(&self) -> LocalId {
+        self.next
+    }
+
+    pub fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    pub fn retired(&self) -> &BTreeSet<LocalId> {
+        &self.retired
+    }
+
+    pub fn from_parts(
+        next: LocalId,
+        exhausted: bool,
+        retired: BTreeSet<LocalId>,
+    ) -> Result<Self, Error> {
+        let ledger = Self {
+            next,
+            exhausted,
+            retired,
+        };
+        ledger.validate()?;
+        Ok(ledger)
+    }
+
     pub fn allocate(&mut self) -> Result<LocalId, Error> {
         self.validate()?;
         if self.exhausted {
@@ -251,7 +295,7 @@ impl IdLedger {
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        if self.exhausted && self.next.get() != u64::MAX {
+        if self.exhausted && self.next.get() != u32::MAX {
             return Err(Error::new("exhausted ledger must record the last local ID"));
         }
         if let Some(id) = self.retired.last()

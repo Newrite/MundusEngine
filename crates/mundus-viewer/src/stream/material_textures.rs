@@ -77,6 +77,10 @@ impl MaterialTextures {
             .filter_map(|(role, slot)| Some((role, Self::slot(slot)?)))
     }
 
+    pub(super) fn versions(self, mut version: impl FnMut(usize) -> u64) -> [u64; 3] {
+        self.0.map(|slot| Self::slot(slot).map_or(0, &mut version))
+    }
+
     fn slot(slot: Option<NonZeroUsize>) -> Option<usize> {
         slot.map(|slot| slot.get() - 1)
     }

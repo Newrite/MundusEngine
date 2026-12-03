@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use mundus_records::{
-    Declaration, Field, FieldKind, IdLedger, Lookup, Operation, Package, RecordKey, RecordType,
-    Registry, Schema, Snapshot,
+    Declaration, IdLedger, Lookup, Operation, Package, RecordKey, RecordType, Registry, Snapshot,
+    parse_schemas,
 };
 use serde_json::json;
 
@@ -17,39 +17,19 @@ impl RecordType for Definition {
 }
 
 fn registry() -> Registry {
+    let source = r#"
+        record "test.game.definition" 1 {
+            field 1 "target" "ref" target="test.native.base" optional=#true
+            field 2 "amount" "u16"
+        }
+        record "test.native.base" 1
+    "#;
     let mut registry = Registry::default();
-    registry
-        .register(Schema {
-            id: DEFINITION,
-            version: 1,
-            fields: &[
-                Field {
-                    id: 1,
-                    name: "target",
-                    kind: FieldKind::Reference(BASE),
-                    optional: true,
-                },
-                Field {
-                    id: 2,
-                    name: "amount",
-                    kind: FieldKind::U16,
-                    optional: false,
-                },
-            ],
-            validate: |_| Ok(()),
-        })
-        .unwrap();
-    registry
-        .register(Schema {
-            id: BASE,
-            version: 1,
-            fields: &[],
-            validate: |_| Ok(()),
-        })
-        .unwrap();
+    for schema in parse_schemas(&"test.core".parse().unwrap(), source).unwrap() {
+        registry.register(schema).unwrap();
+    }
     registry
 }
-
 fn package(id: &str, requires: &[&str], records: Vec<Declaration>) -> Package {
     Package {
         id: id.parse().unwrap(),
@@ -251,38 +231,34 @@ fn dependency_cycle_reports_an_actual_cycle() {
 
 #[test]
 fn descriptor_fingerprint_depends_on_field_meaning_and_ignores_declaration_order() {
-    const AMOUNT: Field = Field {
-        id: 2,
-        name: "amount",
-        kind: FieldKind::U16,
-        optional: false,
-    };
-    const NAME: Field = Field {
-        id: 1,
-        name: "name",
-        kind: FieldKind::Text,
-        optional: true,
-    };
-    let original = Schema {
-        id: DEFINITION,
-        version: 1,
-        fields: &[NAME, AMOUNT],
-        validate: |_| Ok(()),
-    };
-    let reordered = Schema {
-        fields: &[AMOUNT, NAME],
-        ..original
-    };
-    let changed = Schema {
-        fields: &[
-            NAME,
-            Field {
-                kind: FieldKind::U32,
-                ..AMOUNT
-            },
-        ],
-        ..original
-    };
-    assert_eq!(original.fingerprint(), reordered.fingerprint());
-    assert_ne!(original.fingerprint(), changed.fingerprint());
+    let owner = "test.core".parse().unwrap();
+    let source =
+        r#"record "test.game.definition" 1 { field 1 "name" "text"; field 2 "amount" "u16"; }"#;
+    let reordered =
+        r#"record "test.game.definition" 1 { field 2 "amount" "u16"; field 1 "name" "text"; }"#;
+    let changed = source.replace("u16", "u32");
+    let fingerprint = |text| parse_schemas(&owner, text).unwrap()[0].fingerprint();
+    assert_eq!(fingerprint(source), fingerprint(reordered));
+    assert_ne!(fingerprint(source), fingerprint(&changed));
+}
+
+#[test]
+fn published_local_ids_fill_u32_without_truncating_legacy_keys() {
+    let key: RecordKey = "test.core:0xffffffff".parse().unwrap();
+    assert_eq!(key.local().get(), u32::MAX);
+    for legacy in ["test.core:0x100000000", "test.core:0xffffffffffffffff"] {
+        let diagnostic = legacy.parse::<RecordKey>().unwrap_err().to_string();
+        assert!(diagnostic.contains("u32"), "{diagnostic}");
+    }
+    assert!(serde_json::from_value::<IdLedger>(json!({"next":"0x100000000"})).is_err());
+
+    let mut ledger: IdLedger = serde_json::from_value(json!({"next":"0xffffffff"})).unwrap();
+    let last = ledger.allocate().unwrap();
+    assert_eq!(last, key.local());
+    ledger.validate_live(last).unwrap();
+    assert!(ledger.allocate().is_err());
+    let mut reopened: IdLedger =
+        serde_json::from_value(serde_json::to_value(&ledger).unwrap()).unwrap();
+    reopened.validate_live(last).unwrap();
+    assert!(reopened.allocate().is_err());
 }

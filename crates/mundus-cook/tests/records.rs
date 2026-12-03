@@ -5,26 +5,29 @@ use std::process::Command;
 
 use mundus_cook::records::{SurfaceCacheStatus, open_catalog, prepare_surfaces};
 use mundus_game::WeaponDefinition;
-use mundus_records::{RecordKey, storage::PACKAGE_KEY};
+use mundus_records::{RecordKey, storage::AUTHORING_KEY};
 use mundus_vfs::{Mount, Vfs, publish};
 use mundus_world::{WORLD_INDEX_KEY, WorldIndex};
 use serde_json::{Value, json};
 
-const PRODUCT_KEY: &str = "derived/records/native-surfaces-v1.bin";
+const PRODUCT_KEY: &str = "derived/records/native-surfaces-v2.bin";
 
 #[test]
 fn records_pack_preserves_identity_when_the_manifest_file_is_renamed() {
     let scratch = tempfile::tempdir().unwrap();
-    let input = scratch.path().join("first-name.json");
-    let renamed = scratch.path().join("different-name.json");
+    let input = scratch.path().join("first-name.kdl");
+    let renamed = scratch.path().join("different-name.kdl");
     let first = scratch.path().join("first-pack");
     let second = scratch.path().join("second-pack");
-    fs::copy(fixture("portal-lab-records-mod").join(PACKAGE_KEY), &input).unwrap();
+    let source = fs::read_to_string(fixture("portal-lab-records-mod").join(AUTHORING_KEY)).unwrap();
+    fs::write(&input, source).unwrap();
     cook(&[Path::new("records-pack"), &input, &first]);
     fs::rename(&input, &renamed).unwrap();
     cook(&[Path::new("records-pack"), &renamed, &second]);
 
-    let base = Mount::loose(&fixture("portal-lab")).unwrap();
+    let base_pack = scratch.path().join("base");
+    cook(&[&fixture("portal-lab"), &base_pack]);
+    let base = Mount::packed(&base_pack).unwrap();
     let key = "mundus.base:0x2".parse::<RecordKey>().unwrap();
     let mut bodies = Vec::new();
     for path in [first, second] {
@@ -229,7 +232,22 @@ fn packed_overlay_and_replaced_texture_invalidate_only_the_surface_product() {
     );
     let changed = prepare_surfaces(&updated, &world, &store, &registry, Some(&cache)).unwrap();
     assert_eq!(changed.status, SurfaceCacheStatus::Built);
-    assert_eq!(changed.table, prepared.table);
+    assert_ne!(
+        changed.table.texture_versions().collect::<Vec<_>>(),
+        prepared.table.texture_versions().collect::<Vec<_>>()
+    );
+    let affected = changed.table.changed_base_slots(&prepared.table, &world);
+    let names = affected
+        .iter()
+        .map(|&slot| world.base_objects[slot].id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["sculpture", "obelisk"]);
+    for slot in affected {
+        assert_eq!(
+            changed.table.base(slot, &world),
+            prepared.table.base(slot, &world)
+        );
+    }
     assert_eq!(
         prepare_surfaces(&updated, &world, &store, &registry, Some(&cache))
             .unwrap()
@@ -261,7 +279,7 @@ fn corrupt_shipped_projection_rebuilds_from_the_required_records() {
 }
 
 #[test]
-fn corrupt_required_native_winner_fails_even_with_a_warm_projection() {
+fn corrupt_mrec_rejects_reopen_without_changing_the_accepted_snapshot() {
     let scratch = tempfile::tempdir().unwrap();
     let destination = scratch.path().join("world");
     cook(&[&fixture("portal-lab"), &destination]);
@@ -275,7 +293,7 @@ fn corrupt_required_native_winner_fails_even_with_a_warm_projection() {
         SurfaceCacheStatus::Shipped
     );
 
-    let blob = assets.read("records/packed/00000000.bin").unwrap();
+    let blob = assets.read("records/packed/00000000.mrec").unwrap();
     let (shard, offset) = fs::read_dir(&destination)
         .unwrap()
         .filter_map(|entry| {
@@ -297,10 +315,14 @@ fn corrupt_required_native_winner_fails_even_with_a_warm_projection() {
     file.sync_all().unwrap();
     drop(file);
 
-    let error = prepare_surfaces(&assets, &world, &store, &registry, None)
+    let reopened = Vfs::new(vec![Mount::packed(&destination).unwrap()]);
+    let error = open_catalog(&reopened)
         .err()
-        .expect("damaged native winner must reject a warm projection");
-    assert!(error.to_string().contains("mundus.base:0x1"), "{error}");
+        .expect("damaged MREC must reject profile opening");
+    assert!(error.to_string().contains(".mrec"), "{error}");
+    let key = "mundus.base:0x2".parse::<RecordKey>().unwrap();
+    let value = store.read(&key, &registry).unwrap().unwrap();
+    assert_eq!(value["damage"], 10);
 }
 
 fn fixture(name: &str) -> PathBuf {
@@ -310,17 +332,18 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 fn write_package(root: &Path, records: Value) {
-    let path = root.join(PACKAGE_KEY);
+    let path = root.join(mundus_records::storage::AUTHORING_KEY);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let body = json!({
         "version":1,
         "id":"acceptance.writable",
         "release":1,
-        "requires":{"mundus.base":1},
+        "requires":{"mundus.base":1,"mundus.core":1},
         "ledger":{"next":"0x1"},
         "records":records
     });
-    fs::write(path, serde_json::to_vec(&body).unwrap()).unwrap();
+    let document = serde_json::from_value(body).unwrap();
+    fs::write(path, mundus_records::authoring::render(&document)).unwrap();
 }
 
 fn command() -> Command {
@@ -335,4 +358,281 @@ fn cook(arguments: &[&Path]) -> String {
         String::from_utf8_lossy(&result.stderr)
     );
     String::from_utf8(result.stdout).unwrap()
+}
+
+#[test]
+fn installed_compile_preserves_publication_history_and_uses_embedded_schemas() {
+    use mundus_cook::records::installation::{
+        GameRoot, MANIFEST, PackageManifest, Profile, write_json,
+    };
+    use mundus_records::{Registry, mrec, storage::PackageDocument};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let root = GameRoot::resolve(Some(scratch.path())).unwrap();
+    let root_path = root.path();
+    let profiles = root_path.join("Profiles/Default");
+    let mut profile = Profile {
+        version: 1,
+        packages: vec!["Data/Core".into(), "Data/Game".into()],
+        config: None,
+    };
+    write_json(&profiles.join("Profile.json"), &profile).unwrap();
+    for (folder, id) in [("Core", "mundus.core"), ("Game", "mundus.base")] {
+        let folder = root_path.join("Data").join(folder);
+        let document = PackageDocument::empty(id.parse().unwrap());
+        let manifest = PackageManifest {
+            version: 1,
+            id: document.id.clone(),
+            release: 1,
+            records: "Records.mrec".into(),
+            requires: None,
+            imports: None,
+            schemas: vec![],
+            assets: vec![],
+        };
+        write_json(&folder.join(MANIFEST), &manifest).unwrap();
+        fs::write(
+            folder.join("Records.mrec"),
+            mrec::encode(&document, &[], &[], &Registry::new()).unwrap(),
+        )
+        .unwrap();
+    }
+    let package = "Data/Mods/Example";
+    let paths = root_path.join(package);
+    let schemas = paths.join("Schemas");
+    let schema = schemas.join("Example.kdl");
+    fs::create_dir_all(&schemas).unwrap();
+    fs::write(
+        &schema,
+        r#"
+record "acceptance.entry" 1 {
+    field 1 "cost" "u32"
+}
+record "acceptance.other" 1 {
+    field 1 "cost" "u32"
+}
+"#,
+    )
+    .unwrap();
+    let mut manifest = PackageManifest {
+        version: 1,
+        id: "acceptance.mod".parse().unwrap(),
+        release: 1,
+        records: "Records.mrec".into(),
+        requires: None,
+        imports: None,
+        schemas: vec!["Schemas/Example.kdl".into()],
+        assets: vec![],
+    };
+    write_json(&paths.join(MANIFEST), &manifest).unwrap();
+    let source = "Projects/Test.kdl";
+    fs::create_dir_all(root_path.join("Projects")).unwrap();
+    let source_body = r#"
+package "acceptance.mod" version=1 release=1 next="0x2" {
+    put "acceptance.mod:0x1" "acceptance.entry" version=1 {
+        field "cost" 11
+    }
+}
+"#;
+    let source_path = root_path.join(source);
+    fs::write(&source_path, source_body).unwrap();
+    let args = [
+        Path::new("records-compile"),
+        root_path,
+        Path::new(package),
+        Path::new(source),
+    ];
+    cook(&args);
+    let original = paths.join(&manifest.records);
+    let expected = fs::read(&original).unwrap();
+    manifest.records = "Renamed.mrec".into();
+    let renamed = paths.join(&manifest.records);
+    fs::rename(&original, &renamed).unwrap();
+    write_json(&paths.join(MANIFEST), &manifest).unwrap();
+    profile.packages.push(package.into());
+    write_json(&profiles.join("Profile.json"), &profile).unwrap();
+
+    fs::write(
+        &source_path,
+        source_body.replace("acceptance.entry", "acceptance.other"),
+    )
+    .unwrap();
+    let rejected = command().args(args).output().unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("cannot change record type"));
+    assert_eq!(fs::read(&renamed).unwrap(), expected);
+
+    fs::remove_file(schema).unwrap();
+    let prepared = root.read_profile("Default").unwrap().open(None).unwrap();
+    let key = "acceptance.mod:0x1".parse::<RecordKey>().unwrap();
+    let store = prepared.records;
+    let value = store.read(&key, store.registry()).unwrap().unwrap();
+    assert_eq!(value["cost"], 11);
+}
+
+#[test]
+fn installed_editor_keeps_writable_profile_slot_and_dependents() {
+    use mundus_cook::records::installation::{
+        GameRoot, MANIFEST, PackageManifest, Profile, write_json,
+    };
+    use mundus_records::{
+        Operation, Registry, mrec, parse_schemas,
+        storage::{OperationDocument, PackageDocument, WritablePackage},
+    };
+
+    let scratch = tempfile::tempdir().unwrap();
+    let root = GameRoot::resolve(Some(scratch.path())).unwrap();
+    let game_id = "test.game".parse().unwrap();
+    let writer_id = "mundus.editor".parse().unwrap();
+    let addon_id = "test.addon".parse().unwrap();
+    let source = r#"
+record "test.game.entry" 1 {
+    field 1 "cost" "u32"
+    field 2 "partner" "ref" target="test.game.entry" optional=#true
+}
+"#;
+    let schemas = parse_schemas(&game_id, source).unwrap();
+    let schema = &schemas[0];
+    let mut registry = Registry::new();
+    registry.register(schema.clone()).unwrap();
+    let put = |key, value| OperationDocument {
+        key,
+        value: Some(value),
+        schema: schema.id.clone(),
+        version: 1,
+        editor_id: None,
+        op: Operation::Put,
+    };
+    let core = PackageDocument::empty("test.core".parse().unwrap());
+    let mut game = PackageDocument::empty(game_id);
+    let key = game.allocate_key().unwrap();
+    game.records.push(put(key.clone(), json!({"cost": 10})));
+    let mut writer = PackageDocument::empty(writer_id);
+    writer.requires.insert(game.id.clone(), 1);
+    let writer_key = writer.allocate_key().unwrap();
+    writer
+        .records
+        .push(put(writer_key.clone(), json!({"cost": 21})));
+    writer.records.push(put(key.clone(), json!({"cost": 20})));
+    let mut addon = PackageDocument::empty(addon_id);
+    addon
+        .requires
+        .extend([(game.id.clone(), 1), (writer.id.clone(), 1)]);
+    addon
+        .records
+        .push(put(key.clone(), json!({"cost": 30, "partner": writer_key})));
+
+    let writer_path = root.path().join("Data/Mods/Writer");
+    let imports = [schema.import()];
+    let packages = [
+        ("Data/Core", &core, &[][..], &[][..]),
+        ("Data/Game", &game, schemas.as_slice(), &[][..]),
+        ("Data/Mods/Writer", &writer, &[][..], imports.as_slice()),
+        ("Data/Mods/Addon", &addon, &[][..], imports.as_slice()),
+    ];
+    for (folder, document, schemas, imports) in packages {
+        let dir = root.path().join(folder);
+        let manifest = PackageManifest {
+            version: 1,
+            id: document.id.clone(),
+            release: 1,
+            records: "Records.mrec".into(),
+            requires: None,
+            imports: None,
+            schemas: vec![],
+            assets: (document.id == writer.id || document.id == addon.id)
+                .then(|| "Assets".into())
+                .into_iter()
+                .collect(),
+        };
+        write_json(&dir.join(MANIFEST), &manifest).unwrap();
+        fs::write(
+            dir.join(&manifest.records),
+            mrec::encode(document, schemas, imports, &registry).unwrap(),
+        )
+        .unwrap();
+        if !manifest.assets.is_empty() {
+            let asset_source = tempfile::tempdir().unwrap();
+            fs::write(asset_source.path().join("shared.bin"), folder).unwrap();
+            mundus_vfs::publish(
+                &Vfs::new(vec![Mount::loose(asset_source.path()).unwrap()]),
+                &dir.join("Assets"),
+            )
+            .unwrap();
+        }
+    }
+    let mut profile = Profile {
+        version: 1,
+        config: None,
+        packages: packages
+            .iter()
+            .map(|(folder, ..)| PathBuf::from(*folder))
+            .collect(),
+    };
+    let profile_path = root.path().join("Profiles/Default/Profile.json");
+    write_json(&profile_path, &profile).unwrap();
+    let open_editor = || {
+        root.read_profile("Default")
+            .unwrap()
+            .open(Some(&writer_path))
+            .unwrap()
+    };
+    let initial = open_editor();
+    assert_eq!(initial.records.value(&key).unwrap()["cost"], 30);
+    assert_eq!(initial.records.value(&writer_key).unwrap()["cost"], 21);
+    assert_eq!(
+        initial.asset_paths,
+        [
+            writer_path.join("Assets"),
+            root.path().join("Data/Mods/Addon/Assets")
+        ]
+    );
+    let assets = Vfs::new(initial.asset_mounts);
+    assert_eq!(assets.read("shared.bin").unwrap(), b"Data/Mods/Addon");
+    let stamp = initial
+        .records
+        .stamp_excluding_package_payload(&writer.id)
+        .unwrap();
+
+    let mut writable =
+        WritablePackage::open_with_registry(&writer_path, writer.id.clone(), &registry).unwrap();
+    let mut edit = writable.document().clone();
+    edit.records
+        .iter_mut()
+        .find(|row| row.key == writer_key)
+        .unwrap()
+        .value = Some(json!({"cost": 22}));
+    let preview = initial.records.with_writable(&edit, &registry).unwrap();
+    assert_eq!(preview.value(&key).unwrap()["cost"], 30);
+    assert_eq!(preview.value(&writer_key).unwrap()["cost"], 22);
+    writable.save(&edit, &registry).unwrap();
+    let reopened = open_editor();
+    assert_eq!(
+        reopened
+            .records
+            .stamp_excluding_package_payload(&writer.id)
+            .unwrap(),
+        stamp
+    );
+    assert_eq!(reopened.records.value(&writer_key).unwrap()["cost"], 22);
+    assert_eq!(
+        root.read_profile("Default")
+            .unwrap()
+            .open(None)
+            .unwrap()
+            .records
+            .value(&key)
+            .unwrap()["cost"],
+        30
+    );
+
+    profile.packages.swap(1, 2);
+    write_json(&profile_path, &profile).unwrap();
+    assert_ne!(
+        open_editor()
+            .records
+            .stamp_excluding_package_payload(&writer.id)
+            .unwrap(),
+        stamp
+    );
 }

@@ -1,0 +1,37 @@
+package "mundus.base" version=1 release=1 next="0x22" {
+    requires "mundus.core" 1
+    put "mundus.base:0x1" "mundus.native.material" version=1 {
+        list "color" {
+            item 0.8
+            item 0.6
+            item 0.4
+        }
+        struct "alpha" {
+            field "mode" "opaque"
+        }
+        field "baseColorTexture" "mundus.base:0x20"
+    }
+    put "mundus.base:0x2" "mundus.game.weapon-definition" version=1 {
+        field "visualBase" "mundus.base:0x10"
+        field "damage" 10
+        field "massGrams" 800
+    }
+    put "mundus.base:0x10" "mundus.native.base-object" version=1 {
+        field "world" "portal-lab"
+        field "legacyId" "sculpture"
+        field "material" "mundus.base:0x1"
+    }
+    put "mundus.base:0x11" "mundus.native.base-object" version=1 {
+        field "world" "portal-lab"
+        field "legacyId" "obelisk"
+        field "material" "mundus.base:0x1"
+    }
+    put "mundus.base:0x20" "mundus.native.texture" version=1 {
+        field "world" "portal-lab"
+        field "legacyId" "mosaic"
+    }
+    put "mundus.base:0x21" "mundus.native.texture" version=1 {
+        field "world" "portal-lab"
+        field "legacyId" "solar"
+    }
+}

@@ -483,6 +483,7 @@ enum StaleReason {
     ReplacementBytesChanged,
     GpuDescriptorInvalid,
     Withdrawn,
+    SourceReplaced,
 }
 
 impl StaleReason {
@@ -499,6 +500,7 @@ impl StaleReason {
             Self::ReplacementBytesChanged => "replacement_bytes_changed",
             Self::GpuDescriptorInvalid => "gpu_descriptor_invalid",
             Self::Withdrawn => "withdrawn",
+            Self::SourceReplaced => "source_replaced",
         }
     }
 }
@@ -590,6 +592,7 @@ enum Retire {
     StandbyPressure,
     StandbyDiscard,
     StandbyInvalid,
+    SourceReplaced,
 }
 
 impl Retire {
@@ -603,6 +606,7 @@ impl Retire {
             Self::StandbyPressure => "texture_standby_release_pressure",
             Self::StandbyDiscard => "texture_standby_discard",
             Self::StandbyInvalid => "texture_standby_invalid",
+            Self::SourceReplaced => "texture_source_replaced",
         }
     }
 }
@@ -846,6 +850,47 @@ impl TextureStream {
 
     pub(crate) fn asset_descriptor(&self, slot: usize) -> Option<&TextureAsset> {
         self.metadata.get(slot).map(|metadata| &metadata.asset)
+    }
+
+    /// A validated Records publication changed the backing of this world
+    /// slot. Nothing prepared against the earlier bytes may be rebound.
+    pub(crate) fn invalidate_source(&mut self, slot: usize) {
+        if let Some(read) = self.reads.get_mut(&slot) {
+            read.stale = Some(StaleReason::SourceReplaced);
+        }
+        if let Some(upload) = self.uploads.get_mut(&slot) {
+            upload.stale = Some(StaleReason::SourceReplaced);
+            upload.stage.discard_backing = true;
+        }
+        if let Some(index) = self
+            .held_textures
+            .slots
+            .iter()
+            .position(|&(held, _)| held == slot)
+        {
+            self.release_held_texture(index, Retire::SourceReplaced);
+        } else if let Some(old) = self.resident.remove(&slot) {
+            if let Ok(index) = self.idle_shadow_tails.slots.binary_search(&slot) {
+                self.idle_shadow_tails.slots.remove(index);
+                self.idle_shadow_tails.bytes -= old.tier.bytes;
+                self.idle_shadow_tails.nonterminal -= usize::from(!old.tier.terminal);
+            }
+            self.retire(old, Retire::SourceReplaced);
+        }
+        while let Some(mip) = self.standby.first_mip(slot) {
+            let old = self
+                .standby
+                .remove(slot, mip)
+                .expect("indexed standby tail");
+            self.retire(old, Retire::StandbyInvalid);
+        }
+        self.reuse.remove(&slot);
+        self.pressure_deferred_reuse.remove(&slot);
+        self.blocked.remove(&slot);
+        self.pressure_scan.rescan();
+        self.bindings.dirty.insert(slot);
+        self.authored_shadow_revision += 1;
+        self.lod_texture_revision += 1;
     }
 
     pub(crate) fn lod_material_textures_ready(&self, textures: MaterialTextures) -> bool {
@@ -1423,7 +1468,11 @@ impl TextureStream {
         let (slot, mip) = (tier.slot, tier.mip);
         if matches!(
             reason,
-            Retire::Evict | Retire::Superseded | Retire::OrdinaryPressure | Retire::ShadowPressure
+            Retire::Evict
+                | Retire::Superseded
+                | Retire::OrdinaryPressure
+                | Retire::ShadowPressure
+                | Retire::SourceReplaced
         ) {
             self.bindings.dirty.insert(slot);
         }

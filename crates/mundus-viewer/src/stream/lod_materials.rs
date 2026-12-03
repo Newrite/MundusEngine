@@ -15,12 +15,6 @@ pub(crate) fn lod_material_profile_ids(
     bases: &[BaseObject],
     slots: &ModelSlots,
 ) -> HashMap<usize, usize> {
-    let key = |surface: BaseMaterial<'_>| MaterialKey {
-        color: surface.color.map(f32::to_bits),
-        textures: MaterialTextures::for_material(surface, slots),
-        alpha: surface.alpha.into(),
-        deferred: false,
-    };
     let mut canonical = HashMap::new();
     bases
         .iter()
@@ -29,19 +23,42 @@ pub(crate) fn lod_material_profile_ids(
             if base.lod_materials.is_empty() {
                 return None;
             }
-            let stock = key(base.material_at(0));
-            let alternates: Vec<_> = base
-                .lod_materials
-                .keys()
-                .filter_map(|&level| {
-                    let material = key(base.material_at(level));
-                    (material != stock).then_some((level, material))
-                })
-                .collect();
-            let id = *canonical.entry((stock, alternates)).or_insert(base_slot);
+            let profile = MaterialProfileKey::new(base, slots, |color, alpha, textures| {
+                MaterialKey::new(color, alpha, textures, false, [0; 3])
+            });
+            let id = *canonical.entry(profile).or_insert(base_slot);
             Some((base_slot, id))
         })
         .collect()
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct MaterialProfileKey {
+    stock: MaterialKey,
+    alternates: Vec<(usize, MaterialKey)>,
+}
+
+impl MaterialProfileKey {
+    pub(super) fn new(
+        base: &BaseObject,
+        slots: &ModelSlots,
+        material_key: impl Fn([f32; 3], BaseAlpha, MaterialTextures) -> MaterialKey,
+    ) -> Self {
+        let key = |surface: BaseMaterial<'_>| {
+            let textures = MaterialTextures::for_material(surface, slots);
+            material_key(surface.color, surface.alpha, textures)
+        };
+        let stock = key(base.material_at(0));
+        let alternates = base
+            .lod_materials
+            .keys()
+            .filter_map(|&level| {
+                let material = key(base.material_at(level));
+                (material != stock).then_some((level, material))
+            })
+            .collect();
+        Self { stock, alternates }
+    }
 }
 
 pub(super) struct MaterialProfile {

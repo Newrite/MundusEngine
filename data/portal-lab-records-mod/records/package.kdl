@@ -1,0 +1,20 @@
+package "newrite.weapons" version=1 release=1 next="0x1" {
+    requires "mundus.base" 1
+    requires "mundus.core" 1
+    put "mundus.base:0x1" "mundus.native.material" version=1 {
+        list "color" {
+            item 0.2
+            item 0.7
+            item 0.9
+        }
+        struct "alpha" {
+            field "mode" "opaque"
+        }
+        field "baseColorTexture" "mundus.base:0x21"
+    }
+    put "mundus.base:0x2" "mundus.game.weapon-definition" version=1 {
+        field "visualBase" "mundus.base:0x10"
+        field "damage" 12
+        field "massGrams" 800
+    }
+}

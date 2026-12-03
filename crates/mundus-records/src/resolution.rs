@@ -9,8 +9,8 @@ use serde_json::Value;
 
 use crate::identity::PackageTable;
 use crate::{
-    DeclaredReference, Error, FieldKind, IdLedger, PackageId, PackedKey, RecordKey, RecordRef,
-    RecordType, Registry, Schema, SchemaId, SymbolId,
+    DeclaredReference, Error, IdLedger, PackageId, PackedKey, RecordKey, RecordRef, RecordType,
+    Registry, SchemaId, SymbolId,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -44,9 +44,11 @@ pub struct Package {
     pub records: Vec<Declaration>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PackedReference {
     pub field: u16,
+    pub target_schema: SchemaId,
+    pub path: Arc<str>,
     pub target: PackedKey,
 }
 
@@ -146,7 +148,7 @@ impl Snapshot {
             snapshot.add_package(packages[index], registry)?;
         }
         snapshot.index_chains()?;
-        snapshot.validate_targets(registry)?;
+        snapshot.validate_targets()?;
         Ok(Self(Arc::new(snapshot)))
     }
 
@@ -169,6 +171,10 @@ impl Snapshot {
 
     pub fn package_release(&self, provider: SymbolId) -> Option<u32> {
         self.0.releases.get(provider.get() as usize).copied()
+    }
+
+    pub(crate) fn release_of(&self, id: &PackageId) -> Option<u32> {
+        self.package_release(self.0.packages.symbol(id)?)
     }
 
     pub fn load_order(&self) -> &[SymbolId] {
@@ -203,15 +209,21 @@ impl Snapshot {
     pub fn bind<T: RecordType>(&self, link: &RecordRef<T>) -> Result<RecordHandle<T>, Error> {
         let key = link.key();
         match self.outcome(key) {
-            Lookup::Found(winner) if winner.schema.as_str() == T::SCHEMA => Ok(RecordHandle {
-                snapshot: Arc::downgrade(&self.0),
-                key: winner.key,
-                marker: PhantomData,
-            }),
+            Lookup::Found(winner)
+                if winner.schema.as_str() == T::SCHEMA && winner.version == T::VERSION =>
+            {
+                Ok(RecordHandle {
+                    snapshot: Arc::downgrade(&self.0),
+                    key: winner.key,
+                    marker: PhantomData,
+                })
+            }
             Lookup::Found(winner) => Err(Error::new(format!(
-                "{key} has schema {}, expected {}",
+                "{key} has schema {} v{}, expected {} v{}",
                 winner.schema,
-                T::SCHEMA
+                winner.version,
+                T::SCHEMA,
+                T::VERSION
             ))),
             Lookup::Removed(_) => Err(Error::new(format!("{key} was removed"))),
             Lookup::Missing => Err(Error::new(format!("{key} is missing"))),
@@ -247,6 +259,8 @@ impl Snapshot {
                 .zip(&winner.references)
                 .all(|(from_body, from_catalog)| {
                     from_body.field == from_catalog.field
+                        && from_body.path == from_catalog.path
+                        && from_body.target_schema == from_catalog.target_schema
                         && self.packed_key(&from_body.target) == Some(from_catalog.target)
                 });
         if !matches {
@@ -300,7 +314,7 @@ impl SnapshotData {
         registry: &Registry,
         records: &mut HashSet<PackedKey>,
     ) -> Result<(), Error> {
-        let (schema_id, schema) = registry.require(record.schema.as_str(), record.version)?;
+        let (schema_id, _) = registry.require(record.schema.as_str(), record.version)?;
         require_visible(package, record.key.origin())?;
         let key = self
             .packages
@@ -317,7 +331,7 @@ impl SnapshotData {
             }
             package.ledger.validate_live(key.local)?;
         }
-        let references = self.pack_references(package, record, schema)?;
+        let references = self.pack_references(package, record)?;
         self.candidates.push(Candidate {
             key,
             schema: schema_id.clone(),
@@ -347,12 +361,12 @@ impl SnapshotData {
                 );
             }
             for entry in &group[1..] {
-                if original.schema != entry.schema {
+                if original.schema != entry.schema || original.version != entry.version {
                     return Err(self.winner_error(
                         entry,
                         format!(
-                            "override changes the schema from {} to {}",
-                            original.schema, entry.schema
+                            "override changes the schema from {} v{} to {} v{}",
+                            original.schema, original.version, entry.schema, entry.version
                         ),
                     ));
                 }
@@ -371,7 +385,6 @@ impl SnapshotData {
         &self,
         package: &Package,
         record: &Declaration,
-        schema: &Schema,
     ) -> Result<Vec<PackedReference>, Error> {
         if record.op == Operation::Remove {
             if record.references.is_empty() {
@@ -379,59 +392,30 @@ impl SnapshotData {
             }
             return Err(Error::new("removed record declares body references"));
         }
-        let mut seen = BTreeSet::new();
-        let mut packed = Vec::with_capacity(record.references.len());
-        for reference in &record.references {
-            let field = schema.field(reference.field).ok_or_else(|| {
-                Error::new(format!("unknown reference field {}", reference.field))
-            })?;
-            if field.kind.target_schema().is_none() {
-                return Err(Error::new(format!(
-                    "field {} is not a reference",
-                    field.name
-                )));
-            }
-            if !seen.insert(reference.field) && matches!(field.kind, FieldKind::Reference(_)) {
-                return Err(Error::new(format!(
-                    "duplicate reference for field {}",
-                    field.name
-                )));
-            }
-            require_visible(package, reference.target.origin())?;
-            let target = self.packages.pack(&reference.target).ok_or_else(|| {
-                Error::new(format!(
-                    "field {} target {} is outside the profile",
-                    field.name, reference.target
-                ))
-            })?;
-            packed.push(PackedReference {
-                field: reference.field,
-                target,
-            });
-        }
-        for field in schema.fields {
-            if !field.optional
-                && matches!(field.kind, FieldKind::Reference(_))
-                && !seen.contains(&field.id)
-            {
-                return Err(Error::new(format!(
-                    "missing required reference for field {}",
-                    field.name
-                )));
-            }
-        }
-        // List order is semantic within one field. Metadata order across fields is not.
-        packed.sort_by_key(|edge| edge.field);
-        Ok(packed)
+        record
+            .references
+            .iter()
+            .map(|reference| {
+                require_visible(package, reference.target.origin())?;
+                let target = self.packages.pack(&reference.target).ok_or_else(|| {
+                    Error::new(format!(
+                        "field {} target {} is outside the profile",
+                        reference.path, reference.target
+                    ))
+                })?;
+                Ok(PackedReference {
+                    field: reference.field,
+                    target_schema: reference.target_schema.clone(),
+                    path: reference.path.clone(),
+                    target,
+                })
+            })
+            .collect()
     }
 
-    fn validate_targets(&self, registry: &Registry) -> Result<(), Error> {
+    fn validate_targets(&self) -> Result<(), Error> {
         for entry in self.entries() {
-            let (_, schema) = registry.require(entry.schema.as_str(), entry.version)?;
             for edge in &entry.references {
-                let field = schema
-                    .field(edge.field)
-                    .expect("reference field was checked");
                 let target_key = self
                     .packages
                     .unpack(edge.target)
@@ -439,21 +423,21 @@ impl SnapshotData {
                 let target = self.winner(edge.target).ok_or_else(|| {
                     self.winner_error(
                         entry,
-                        format!("field {} targets missing {target_key}", field.name),
+                        format!("field {} targets missing {target_key}", edge.path),
                     )
                 })?;
                 if target.op != Operation::Put {
                     return Err(self.winner_error(
                         entry,
-                        format!("field {} targets removed {target_key}", field.name),
+                        format!("field {} targets removed {target_key}", edge.path),
                     ));
                 }
-                if field.kind.target_schema() != Some(target.schema.as_str()) {
+                if edge.target_schema != target.schema {
                     return Err(self.winner_error(
                         entry,
                         format!(
                             "field {} targets {} with incompatible schema {}",
-                            field.name, target_key, target.schema
+                            edge.path, target_key, target.schema
                         ),
                     ));
                 }

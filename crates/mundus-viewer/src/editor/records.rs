@@ -1,4 +1,4 @@
-use std::{io, sync::Arc};
+use std::{collections::BTreeSet, sync::Arc};
 
 use bevy::{
     prelude::*,
@@ -6,17 +6,22 @@ use bevy::{
 };
 use bevy_egui::{EguiContexts, egui};
 use mundus_records::{
-    Field, FieldKind, Lookup, Operation, RecordKey, Registry,
+    COMPONENTS_FIELD, Lookup, Operation, RecordKey, Registry, SchemaKind, authoring,
     storage::{OperationDocument, PackageDocument, RecordStore, StorageError, WritablePackage},
 };
 use mundus_vfs::Vfs;
 use mundus_world::records_native::{SurfaceTable, is_native_schema};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::Editor;
-use crate::{Pilot, SceneIndex, geometry::MeshStream, stream::Stream, texture::TextureStream};
+use crate::{
+    Pilot, SceneIndex, geometry::MeshStream, records_host::SessionRecords, stream::Stream,
+    texture::TextureStream,
+};
 
+mod draft;
 pub(crate) mod proof;
+use draft::RecordDetail;
 
 #[derive(Resource)]
 pub(crate) struct Workspace {
@@ -25,7 +30,7 @@ pub(crate) struct Workspace {
     registry: Arc<Registry>,
     writable: Arc<WritablePackage>,
     assets: Arc<Vfs>,
-    open_profile: Arc<dyn Fn() -> io::Result<Vfs> + Send + Sync>,
+    open_profile: Arc<dyn Fn() -> Result<Arc<RecordStore>, StorageError> + Send + Sync>,
     document: Arc<PackageDocument>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
@@ -33,6 +38,9 @@ pub(crate) struct Workspace {
     transaction: Option<Task<Finished>>,
     selection: Option<Selection>,
     key_input: String,
+    placement_input: String,
+    type_input: String,
+    kdl_input: String,
     status: String,
     dirty: bool,
 }
@@ -79,7 +87,7 @@ impl Workspace {
         registry: Arc<Registry>,
         writable: WritablePackage,
         assets: Arc<Vfs>,
-        open_profile: impl Fn() -> io::Result<Vfs> + Send + Sync + 'static,
+        open_profile: impl Fn() -> Result<Arc<RecordStore>, StorageError> + Send + Sync + 'static,
     ) -> Self {
         Self {
             base,
@@ -95,6 +103,9 @@ impl Workspace {
             transaction: None,
             selection: None,
             key_input: String::new(),
+            placement_input: String::new(),
+            type_input: String::new(),
+            kdl_input: String::new(),
             status: String::new(),
             dirty: false,
         }
@@ -103,10 +114,9 @@ impl Workspace {
     fn select(&mut self, key: RecordKey) {
         self.key_input = key.to_string();
         let store = self.visible.clone();
-        let registry = self.registry.clone();
         let requested = key.clone();
-        let pending = IoTaskPool::get()
-            .spawn(async move { RecordDetail::open(&store, &registry, &requested) });
+        let pending =
+            IoTaskPool::get().spawn(async move { RecordDetail::open(&store, &requested) });
         self.selection = Some(Selection {
             key,
             pending: Some(pending),
@@ -123,12 +133,6 @@ impl Workspace {
         let Lookup::Found(winner) = self.visible.snapshot().outcome(&key) else {
             return Err(format!("{key} has no editable definition"));
         };
-        let before = self
-            .document
-            .records
-            .iter()
-            .find(|entry| entry.key == key)
-            .cloned();
         let after = OperationDocument {
             key: key.clone(),
             schema: winner.schema.clone(),
@@ -137,7 +141,65 @@ impl Workspace {
             op: Operation::Put,
             value: Some(value),
         };
+        self.preview_operation(index, after)
+    }
+
+    fn preview_operation(
+        &mut self,
+        index: &SceneIndex,
+        after: OperationDocument,
+    ) -> Result<(), String> {
+        let before = self
+            .document
+            .records
+            .iter()
+            .find(|row| row.key == after.key)
+            .cloned();
+        match self.visible.snapshot().outcome(&after.key) {
+            Lookup::Found(winner) | Lookup::Removed(winner) if winner.schema != after.schema => {
+                return Err(format!(
+                    "{} is already published as {}",
+                    after.key, winner.schema
+                ));
+            }
+            Lookup::Missing
+                if after.key.origin() != &self.document.id
+                    || after.key.local() != self.document.ledger.next()
+                    || self.document.ledger.exhausted()
+                    || after.op != Operation::Put =>
+            {
+                return Err(format!(
+                    "new definitions must use the next key of {}",
+                    self.document.id
+                ));
+            }
+            _ => {}
+        }
+        if after.op == Operation::Remove && after.key.origin() == &self.document.id {
+            return Err(
+                "Removing a definition owned by this package requires retiring its key".into(),
+            );
+        }
         self.prepare(index, Action::Apply(Box::new(Edit { before, after })))
+    }
+
+    fn new_template(&self) -> Result<String, String> {
+        let schema = self
+            .registry
+            .get(&self.type_input)
+            .ok_or("Select a record type")?;
+        if self.document.ledger.exhausted() {
+            return Err("The writable package has exhausted its local ID range".into());
+        }
+        let value = draft::template(&self.registry, schema)?;
+        Ok(authoring::render_record(&OperationDocument {
+            key: RecordKey::new(self.document.id.clone(), self.document.ledger.next()),
+            schema: schema.id.clone(),
+            version: schema.version,
+            editor_id: None,
+            op: Operation::Put,
+            value: Some(value),
+        }))
     }
 
     fn prepare(&mut self, index: &SceneIndex, action: Action) -> Result<(), String> {
@@ -158,7 +220,7 @@ impl Workspace {
         let key = edit.after.key.clone();
         let surface_change = is_native_schema(edit.after.schema.as_ref());
         let next = next.cloned();
-        let writes_record = next.is_some();
+        let operation = next.as_ref().map(|op| op.op);
         let current = self.document.clone();
         let writable = self.writable.clone();
         let base = self.base.clone();
@@ -171,6 +233,13 @@ impl Workspace {
         self.transaction = Some(IoTaskPool::get().spawn(async move {
             let result = (|| {
                 let mut document = (*current).clone();
+                if key.origin() == &document.id
+                    && key.local() == document.ledger.next()
+                    && !document.ledger.exhausted()
+                    && operation == Some(Operation::Put)
+                {
+                    document.allocate_key().map_err(|error| error.to_string())?;
+                }
                 let mut requires = writable.document().requires.clone();
                 document.records.retain(|entry| entry.key != key);
                 document.records.extend(next);
@@ -185,9 +254,34 @@ impl Workspace {
                         .transpose()
                         .map_err(|error| error.to_string())?
                         .unwrap_or_default();
-                    for origin in std::iter::once(&entry.key)
-                        .chain(references.iter().map(|reference| &reference.target))
-                        .map(RecordKey::origin)
+                    let schema = registry
+                        .get(entry.schema.as_ref())
+                        .ok_or_else(|| format!("Unknown schema {}", entry.schema))?;
+                    let components = entry
+                        .value
+                        .as_ref()
+                        .and_then(|value| value.get(COMPONENTS_FIELD))
+                        .and_then(Value::as_object)
+                        .into_iter()
+                        .flat_map(|components| components.keys())
+                        .filter_map(|component| registry.get(component));
+                    let mut schemas: Vec<_> = std::iter::once(schema).chain(components).collect();
+                    let mut visited = BTreeSet::new();
+                    let mut owners = BTreeSet::new();
+                    while let Some(schema) = schemas.pop() {
+                        if visited.insert(&schema.id) {
+                            owners.insert(&schema.owner);
+                            schemas.extend(
+                                schema
+                                    .referenced_types()
+                                    .into_iter()
+                                    .filter_map(|id| registry.get(id.as_ref())),
+                            );
+                        }
+                    }
+                    for origin in std::iter::once(entry.key.origin())
+                        .chain(references.iter().map(|reference| reference.target.origin()))
+                        .chain(owners)
                         .filter(|origin| *origin != &document.id)
                     {
                         let release = base.package_release(origin).ok_or_else(|| {
@@ -202,21 +296,28 @@ impl Workspace {
                         .map_err(|error| error.to_string())?,
                 );
                 let snapshot = visible.snapshot();
-                if writes_record
-                    && !matches!(
-                        snapshot.outcome(&key),
-                        Lookup::Found(winner)
-                            if snapshot.package(winner.provider) == Some(&document.id)
-                    )
-                {
-                    return Err(format!("Writable package did not win record {key}"));
+                if let Some(operation) = operation {
+                    let winner = match (operation, snapshot.outcome(&key)) {
+                        (Operation::Put, Lookup::Found(winner))
+                        | (Operation::Remove, Lookup::Removed(winner)) => Some(winner),
+                        _ => None,
+                    };
+                    if !winner.is_some_and(|winner| {
+                        snapshot.package(winner.provider) == Some(&document.id)
+                    }) {
+                        return Err(format!("Writable package did not win record {key}"));
+                    }
                 }
                 let surfaces = surface_change
                     .then(|| {
-                        mundus_cook::records::prepare_surfaces(
-                            &assets, &world, &visible, &registry, None,
+                        mundus_cook::records::prepare_surface_preview(
+                            &assets,
+                            &world,
+                            &visible,
+                            &registry,
+                            &active_surfaces,
                         )
-                        .map(|prepared| Arc::new(prepared.table))
+                        .map(Arc::new)
                         .map_err(|error| error.to_string())
                     })
                     .transpose()?
@@ -243,7 +344,10 @@ impl Workspace {
         let document = self.document.clone();
         let registry = self.registry.clone();
         let open_profile = self.open_profile.clone();
-        let predecessor = self.base.stamp();
+        let predecessor = self
+            .base
+            .stamp_excluding_package_payload(&document.id)
+            .map_err(|error| error.to_string())?;
         let generation = self.generation;
         self.status = "Saving record edits".into();
         self.transaction = Some(IoTaskPool::get().spawn(async move {
@@ -251,14 +355,10 @@ impl Workspace {
                 let mut writable = (*writable).clone();
                 writable
                     .save_checked(&document, &registry, || {
-                        let profile = open_profile().map_err(|error| {
+                        let current = open_profile().map_err(|error| {
                             StorageError::Invalid(format!("Open records baseline · {error}"))
                         })?;
-                        let current = RecordStore::open_for_editing(&profile, &registry)?
-                            .ok_or_else(|| {
-                                StorageError::Invalid("Records baseline is unavailable".into())
-                            })?;
-                        if current.stamp() != predecessor {
+                        if current.stamp_excluding_package_payload(&document.id)? != predecessor {
                             return Err(StorageError::Invalid(
                                 "Records baseline changed. Reopen the editor before saving.".into(),
                             ));
@@ -298,6 +398,13 @@ impl Workspace {
     }
 
     fn finish_preview(&mut self, preview: Preview) {
+        let selected = match &preview.action {
+            Action::Apply(edit) => Some(edit.after.key.clone()),
+            _ => self
+                .selection
+                .as_ref()
+                .map(|selection| selection.key.clone()),
+        };
         match preview.action {
             Action::Apply(edit) => {
                 self.undo.push(*edit);
@@ -323,8 +430,8 @@ impl Workspace {
         } else {
             "Preview matches the saved records layer".into()
         };
-        if let Some(selection) = &self.selection {
-            self.select(selection.key.clone());
+        if let Some(key) = selected {
+            self.select(key);
         }
     }
 
@@ -333,16 +440,32 @@ impl Workspace {
             self.status = error;
         }
     }
+
+    fn finish_save(&mut self, writable: Arc<WritablePackage>) {
+        let owner = &writable.document().id;
+        let introduces_key =
+            |edit: &Edit| edit.before.is_none() && edit.after.key.origin() == owner;
+        if let Some(position) = self.undo.iter().rposition(introduces_key) {
+            self.undo.drain(..=position);
+        }
+        if let Some(position) = self.redo.iter().rposition(introduces_key) {
+            self.redo.drain(..=position);
+        }
+        self.writable = writable;
+        self.dirty = false;
+        self.status = "Saved record edits".into();
+    }
 }
 
 pub(crate) fn poll(
     workspace: Option<ResMut<Workspace>>,
+    session: Option<ResMut<SessionRecords>>,
     mut index: ResMut<SceneIndex>,
     mut stream: ResMut<Stream>,
     mut textures: ResMut<TextureStream>,
     mut meshes: ResMut<MeshStream>,
 ) {
-    let Some(mut workspace) = workspace else {
+    let (Some(mut workspace), Some(mut session)) = (workspace, session) else {
         return;
     };
     workspace.poll_selection();
@@ -364,233 +487,11 @@ pub(crate) fn poll(
                 );
             }
             workspace.finish_preview(*preview);
+            session.publish(workspace.visible.clone());
         }
-        Ok(Work::Save(writable)) => {
-            workspace.writable = writable;
-            workspace.dirty = false;
-            workspace.status = "Saved record edits".into();
-        }
+        Ok(Work::Save(writable)) => workspace.finish_save(writable),
         Err(error) => workspace.status = error,
     }
-}
-
-struct Contributor {
-    package: String,
-    release: Option<u32>,
-    source: String,
-    operation: Operation,
-}
-
-struct RecordDetail {
-    contributors: Vec<Contributor>,
-    unavailable: Vec<String>,
-    op: Option<Operation>,
-    schema: Option<String>,
-    version: u32,
-    editor_id: Option<String>,
-    fields: Option<Vec<FieldDraft>>,
-}
-
-impl RecordDetail {
-    fn open(store: &RecordStore, registry: &Registry, key: &RecordKey) -> Result<Self, String> {
-        let snapshot = store.snapshot();
-        let mut detail = Self {
-            contributors: Vec::new(),
-            unavailable: store
-                .opaque_documents()
-                .iter()
-                .filter(|opaque| &opaque.key == key)
-                .map(|opaque| format!("{} · {opaque}", opaque.package))
-                .collect(),
-            op: None,
-            schema: None,
-            version: 0,
-            editor_id: None,
-            fields: None,
-        };
-        let winner = match snapshot.outcome(key) {
-            Lookup::Found(winner) | Lookup::Removed(winner) => winner,
-            Lookup::Missing => return Ok(detail),
-        };
-        if let Some(chain) = snapshot.chain(winner.key) {
-            detail.contributors.extend(chain.iter().map(|candidate| {
-                Contributor {
-                    package: snapshot
-                        .package(candidate.provider)
-                        .map(ToString::to_string)
-                        .unwrap_or_default(),
-                    release: snapshot.package_release(candidate.provider),
-                    source: candidate.source.to_string(),
-                    operation: candidate.op,
-                }
-            }));
-        }
-        detail.op = Some(winner.op);
-        detail.schema = Some(winner.schema.to_string());
-        detail.version = winner.version;
-        detail.editor_id = winner.editor_id.clone();
-        if winner.op == Operation::Put
-            && let Some(schema) = registry.get(winner.schema.as_ref())
-        {
-            let body = store
-                .read_winner(winner, registry)
-                .map_err(|error| error.to_string())?;
-            detail.fields = Some(
-                schema
-                    .fields
-                    .iter()
-                    .map(|field| FieldDraft::new(*field, body.get(field.name)))
-                    .collect(),
-            );
-        }
-        Ok(detail)
-    }
-
-    fn draft_value(&self) -> Result<Value, String> {
-        let fields = self
-            .fields
-            .as_ref()
-            .ok_or("Record has no editable fields")?;
-        let mut object = Map::new();
-        for field in fields {
-            if let Some(value) = field.value()? {
-                object.insert(field.field.name.to_owned(), value);
-            }
-        }
-        Ok(Value::Object(object))
-    }
-}
-
-struct FieldDraft {
-    field: Field,
-    before: Option<Value>,
-    text: String,
-    included: bool,
-    null: bool,
-}
-
-impl FieldDraft {
-    fn new(field: Field, current: Option<&Value>) -> Self {
-        let text = match current {
-            Some(Value::String(value)) if field_is_text(field.kind) => value.clone(),
-            Some(value) => value.to_string(),
-            None => String::new(),
-        };
-        Self {
-            field,
-            before: current.cloned(),
-            text,
-            included: current.is_some() || !field.optional,
-            null: current.is_some_and(Value::is_null),
-        }
-    }
-
-    fn value(&self) -> Result<Option<Value>, String> {
-        if !self.included {
-            return Ok(None);
-        }
-        if self.null {
-            return Ok(Some(Value::Null));
-        }
-        if field_is_text(self.field.kind) {
-            return Ok(Some(Value::String(self.text.clone())));
-        }
-        mundus_records::storage::parse_field_value(&self.text)
-            .map(Some)
-            .map_err(|error| format!("{} · {error}", self.field.name))
-    }
-
-    fn changed(&self) -> bool {
-        self.value().ok().is_none_or(|value| value != self.before)
-    }
-
-    fn show(&mut self, ui: &mut egui::Ui) -> Option<RecordKey> {
-        ui.push_id(self.field.id, |ui| {
-            let mut reference = None;
-            ui.horizontal(|ui| {
-                ui.label(self.field.name);
-                if self.field.optional {
-                    ui.checkbox(&mut self.included, "Set");
-                    if self.included {
-                        ui.checkbox(&mut self.null, "Null");
-                    }
-                }
-            });
-            if self.included && !self.null {
-                match self.field.kind {
-                    FieldKind::Bool => {
-                        let mut on = self.text == "true";
-                        if ui.checkbox(&mut on, "Enabled").changed() || self.text.is_empty() {
-                            self.text = on.to_string();
-                        }
-                    }
-                    FieldKind::Color => {
-                        let mut components =
-                            serde_json::from_str::<[f32; 3]>(&self.text).unwrap_or_default();
-                        let previous = components;
-                        super::coordinates(ui, &mut components, &["R", "G", "B"]);
-                        if components != previous {
-                            self.text = serde_json::json!(components).to_string();
-                        }
-                    }
-                    FieldKind::Json | FieldKind::ReferenceList(_) => {
-                        ui.text_edit_multiline(&mut self.text);
-                    }
-                    _ => {
-                        ui.text_edit_singleline(&mut self.text);
-                    }
-                }
-                if let FieldKind::Reference(target) = self.field.kind
-                    && ui.small_button(format!("Inspect {target}")).clicked()
-                {
-                    reference = self.text.parse().ok();
-                }
-            }
-            reference
-        })
-        .inner
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn optional_reference_drafts_preserve_omission_null_and_key() {
-        let field = Field {
-            id: 1,
-            name: "target",
-            kind: FieldKind::Reference("test.target"),
-            optional: true,
-        };
-        let key = Value::String("test.package:0x1".into());
-        for value in [None, Some(&Value::Null), Some(&key)] {
-            let draft = FieldDraft::new(field, value);
-            assert_eq!(draft.value().unwrap().as_ref(), value);
-            assert!(!draft.changed());
-        }
-    }
-
-    #[test]
-    fn invalid_number_draft_reports_the_field_without_changing_original_value() {
-        let field = Field {
-            id: 7,
-            name: "damage",
-            kind: FieldKind::U16,
-            optional: false,
-        };
-        let value = Value::from(10);
-        let mut draft = FieldDraft::new(field, Some(&value));
-        draft.text = "invalid".into();
-        assert!(draft.value().unwrap_err().starts_with("damage"));
-        assert!(draft.changed());
-        assert_eq!(draft.before, Some(value));
-    }
-}
-
-fn field_is_text(kind: FieldKind) -> bool {
-    matches!(kind, FieldKind::Text | FieldKind::Reference(_))
 }
 
 fn selected_material<'a>(
@@ -598,14 +499,31 @@ fn selected_material<'a>(
     space: &str,
     index: &'a SceneIndex,
 ) -> Option<&'a RecordKey> {
-    let base = editor.selected_base(space)?;
+    material_for_base(index, editor.selected_base(space)?)
+}
+
+fn material_for_base<'a>(index: &'a SceneIndex, base: &str) -> Option<&'a RecordKey> {
     let slot = *index.2.bases.get(base)?;
     index.4.material_key(slot, 0)
+}
+
+/// Inspect a visible native mesh by its authored ID through the admitted draws.
+fn packed_placement_material<'a>(
+    stream: &Stream,
+    space: &str,
+    placement: &str,
+    index: &'a SceneIndex,
+) -> Option<Option<&'a RecordKey>> {
+    let placement = stream.mesh_placement(space, placement)?;
+    Some(material_for_base(index, &placement.record.base))
 }
 
 enum UiAction {
     Select(RecordKey),
     Apply(RecordKey, Result<Value, String>),
+    Export(Result<OperationDocument, String>),
+    Template,
+    Import,
     Undo,
     Redo,
     Save,
@@ -614,14 +532,17 @@ enum UiAction {
 pub(crate) fn panel(
     mut contexts: EguiContexts,
     workspace: Option<ResMut<Workspace>>,
-    editor: Res<Editor>,
+    editor: Option<Res<Editor>>,
+    stream: Res<Stream>,
     pilot: Res<Pilot>,
     index: Res<SceneIndex>,
 ) -> Result {
     let Some(mut workspace) = workspace else {
         return Ok(());
     };
-    let placement_material = selected_material(&editor, &pilot.space, &index);
+    let placement_material = editor
+        .as_deref()
+        .and_then(|editor| selected_material(editor, &pilot.space, &index));
     let mut action = None;
     egui::Window::new("Records")
         .default_pos([316., 20.])
@@ -632,6 +553,30 @@ pub(crate) fn panel(
                 && ui.button("Inspect selected placement material").clicked()
             {
                 action = Some(UiAction::Select(key.clone()));
+            }
+            if editor.is_none() {
+                ui.horizontal(|ui| {
+                    let query = ui.add(
+                        egui::TextEdit::singleline(&mut workspace.placement_input)
+                            .hint_text("Visible placement ID"),
+                    );
+                    if ui.button("Inspect material").clicked()
+                        || (query.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                    {
+                        let placement = workspace.placement_input.trim();
+                        match packed_placement_material(&stream, &pilot.space, placement, &index) {
+                            Some(Some(key)) => action = Some(UiAction::Select(key.clone())),
+                            Some(None) => {
+                                workspace.status = format!("{placement} has an inline surface")
+                            }
+                            None => {
+                                workspace.status =
+                                    format!("{placement} is not a resident mesh in {}", pilot.space)
+                            }
+                        }
+                    }
+                });
             }
             ui.horizontal(|ui| {
                 let query = ui.add(
@@ -669,27 +614,6 @@ pub(crate) fn panel(
                     },
                 );
             });
-            let unavailable = workspace.visible.opaque_documents();
-            if !unavailable.is_empty() {
-                ui.collapsing("Unavailable schemas", |ui| {
-                    let row_height = ui.spacing().interact_size.y;
-                    egui::ScrollArea::vertical().max_height(90.).show_rows(
-                        ui,
-                        row_height,
-                        unavailable.len(),
-                        |ui, rows| {
-                            for opaque in &unavailable[rows] {
-                                if ui
-                                    .small_button(format!("{} · {}", opaque.key, opaque.schema))
-                                    .clicked()
-                                {
-                                    action = Some(UiAction::Select(opaque.key.clone()));
-                                }
-                            }
-                        },
-                    );
-                });
-            }
             let busy = workspace.transaction.is_some();
             if let Some(selection) = workspace.selection.as_mut() {
                 ui.separator();
@@ -700,6 +624,7 @@ pub(crate) fn panel(
                     ui.spinner();
                 }
             }
+            show_interchange(ui, &mut workspace, busy, &mut action);
             ui.separator();
             ui.horizontal(|ui| {
                 if ui
@@ -739,6 +664,15 @@ pub(crate) fn panel(
         Some(UiAction::Apply(key, value)) => {
             value.and_then(|value| workspace.preview_value(&index, key, value))
         }
+        Some(UiAction::Export(operation)) => operation.map(|operation| {
+            workspace.kdl_input = authoring::render_record(&operation);
+        }),
+        Some(UiAction::Template) => workspace.new_template().map(|template| {
+            workspace.kdl_input = template;
+        }),
+        Some(UiAction::Import) => authoring::parse_record(&workspace.kdl_input)
+            .map_err(|error| error.to_string())
+            .and_then(|operation| workspace.preview_operation(&index, operation)),
         Some(UiAction::Undo) => workspace.prepare(&index, Action::Undo),
         Some(UiAction::Redo) => workspace.prepare(&index, Action::Redo),
         Some(UiAction::Save) => workspace.save(),
@@ -748,6 +682,70 @@ pub(crate) fn panel(
     Ok(())
 }
 
+fn show_interchange(
+    ui: &mut egui::Ui,
+    workspace: &mut Workspace,
+    busy: bool,
+    action: &mut Option<UiAction>,
+) {
+    ui.collapsing("KDL import and export", |ui| {
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Export selected").clicked()
+                    && let Some(selection) = &workspace.selection
+                    && let Some(detail) = &selection.detail
+                {
+                    *action = Some(UiAction::Export(
+                        detail.draft_operation(selection.key.clone()),
+                    ));
+                }
+                egui::ComboBox::from_id_salt("new-record-type")
+                    .selected_text(if workspace.type_input.is_empty() {
+                        "Record type"
+                    } else {
+                        &workspace.type_input
+                    })
+                    .show_ui(ui, |ui| {
+                        for schema in workspace
+                            .registry
+                            .descriptors()
+                            .filter(|schema| matches!(schema.kind, SchemaKind::Record { .. }))
+                        {
+                            ui.selectable_value(
+                                &mut workspace.type_input,
+                                schema.id.to_string(),
+                                schema.id.as_ref(),
+                            );
+                        }
+                    });
+                if ui
+                    .add_enabled(
+                        !workspace.type_input.is_empty(),
+                        egui::Button::new("New draft"),
+                    )
+                    .clicked()
+                {
+                    *action = Some(UiAction::Template);
+                }
+            });
+            ui.add(
+                egui::TextEdit::multiline(&mut workspace.kdl_input)
+                    .code_editor()
+                    .desired_rows(6),
+            );
+            if ui
+                .add_enabled(
+                    !workspace.kdl_input.is_empty(),
+                    egui::Button::new("Apply KDL preview"),
+                )
+                .clicked()
+            {
+                *action = Some(UiAction::Import);
+            }
+        });
+    });
+}
+
 fn show_detail(
     ui: &mut egui::Ui,
     key: RecordKey,
@@ -755,12 +753,6 @@ fn show_detail(
     busy: bool,
     action: &mut Option<UiAction>,
 ) {
-    if !detail.unavailable.is_empty() {
-        for source in &detail.unavailable {
-            ui.label(source);
-        }
-        return;
-    }
     if let Some(editor_id) = &detail.editor_id {
         ui.label(editor_id);
     }
@@ -786,7 +778,7 @@ fn show_detail(
             }
         });
     }
-    match (&detail.op, &mut detail.fields) {
+    match (detail.op, &mut detail.fields) {
         (None, _) => {
             ui.label("Missing record");
         }
@@ -796,12 +788,33 @@ fn show_detail(
         (_, Some(fields)) => {
             ui.add_enabled_ui(!busy, |ui| {
                 for field in fields.iter_mut() {
-                    if let Some(target) = field.show(ui) {
-                        *action = Some(UiAction::Select(target));
-                    }
+                    field.show(ui);
+                }
+                if !detail.components.is_empty() {
+                    ui.collapsing("Inline components", |ui| {
+                        for component in &mut detail.components {
+                            component.show(ui);
+                        }
+                    });
+                }
+                if !detail.references.is_empty() {
+                    ui.collapsing("Resolved links", |ui| {
+                        for link in &detail.references {
+                            if ui
+                                .small_button(format!(
+                                    "{} → {} ({})",
+                                    link.path, link.target, link.target_schema
+                                ))
+                                .clicked()
+                            {
+                                *action = Some(UiAction::Select(link.target.clone()));
+                            }
+                        }
+                    });
                 }
             });
-            let edited = fields.iter().any(FieldDraft::changed);
+            let edited = fields.iter().any(draft::FieldDraft::changed)
+                || detail.components.iter().any(draft::ComponentDraft::changed);
             if ui
                 .add_enabled(edited && !busy, egui::Button::new("Apply preview"))
                 .clicked()

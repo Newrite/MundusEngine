@@ -1,6 +1,8 @@
 //! Headless identity, schema, and snapshot resolution for installed content.
 
+pub mod authoring;
 mod identity;
+pub mod mrec;
 mod resolution;
 mod schema;
 pub mod storage;
@@ -10,7 +12,11 @@ pub use resolution::{
     Candidate, Declaration, Lookup, Operation, Package, PackedReference, RecordHandle, Snapshot,
     Winner,
 };
-pub use schema::{DeclaredReference, Field, FieldKind, RecordRef, RecordType, Registry, Schema};
+pub use schema::{
+    COMPONENTS_FIELD, DeclaredReference, Field, FieldKind, RecordRef, RecordType, Registry, Schema,
+    SchemaImport, SchemaKind, parse_schema_file, parse_schemas, render_schema_file, render_schemas,
+    schema_access_count,
+};
 
 /// A checked content or schema error, with context supplied by the caller that owns the input.
 #[derive(Clone, Debug, Eq, PartialEq)]

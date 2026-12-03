@@ -4,7 +4,7 @@ The [workspace map](../crates/README.md) leads to the implementation for each ow
 
 ## Records, publication and runtime
 
-`mundus-records` resolves typed definitions by origin package and permanent local number. Game, Editor and cooker use the same schema registrations, package ordering, tombstones and provenance. The native world module projects referenced surfaces for rendering. The Portal Lab game module reads weapon definitions through the same catalog. [Records](../crates/mundus-records/README.md) · [Game profile](../crates/mundus-game/README.md)
+`mundus-records` resolves typed definitions by origin package and permanent local number. Game, Editor and cooker consume compiled schema descriptors, whole-record winners and provenance. The native world module projects referenced surfaces for rendering. The Portal Lab game module projects weapon definitions from the same resident snapshot. [Records](../crates/mundus-records/README.md) · [Game module](../crates/mundus-game/README.md)
 
 `mundus-world` owns the V8 world index, transforms, placement identity, resource keys and the shared authoring/cooked contract. The placement authority retains its canonical world. World and user-layer versions advance together. Editor operations edit that model and save a sparse user layer. The cooker validates the effective content, converts assets incrementally and publishes the index and addressed products. In Game the packed index and spatial placement pages can be consumed as demand arrives. A cooked loose tree shares the runtime readers. Raw loose world authoring remains an Editor input. An optional authoring-provenance pack can back Editor startup.
 

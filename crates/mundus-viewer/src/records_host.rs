@@ -8,15 +8,30 @@ use std::{
     time::Instant,
 };
 
+use mundus_cook::records::installation::InstalledProfile;
 use mundus_records::{
     RecordKey, Registry,
-    storage::{RecordStore, WritablePackage},
+    storage::{RecordStore, StorageError, WritablePackage},
 };
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{WORLD_INDEX_KEY, WorldIndex, records_native::SurfaceTable};
 
 use crate::{editor, game_definitions};
 
+/// The accepted definitions generation remains resident independently of room and UI lifetime.
+#[derive(bevy::prelude::Resource)]
+pub(crate) struct SessionRecords(Arc<RecordStore>);
+
+impl SessionRecords {
+    /// A reader that spans a publication can retain a single complete generation.
+    pub(crate) fn current(&self) -> Arc<RecordStore> {
+        Arc::clone(&self.0)
+    }
+
+    pub(crate) fn publish(&mut self, store: Arc<RecordStore>) {
+        self.0 = store;
+    }
+}
 pub(super) struct Prepared {
     pub surfaces: Arc<SurfaceTable>,
     pub editor: Option<editor::records::Workspace>,
@@ -27,6 +42,10 @@ pub(super) struct Prepared {
 }
 
 impl Prepared {
+    pub(super) fn install_records(&self, app: &mut bevy::prelude::App) {
+        app.insert_resource(SessionRecords(self.store.clone()));
+    }
+
     /// Vegetation startup can supply or retire geometry tiers while preserving
     /// the layer authority. Recheck the surfaces against the final native inputs.
     pub fn reconcile(&mut self, world: &WorldIndex, assets: &Vfs) -> io::Result<()> {
@@ -45,10 +64,14 @@ impl Prepared {
 }
 
 pub(super) struct Inputs<'a> {
+    pub installed: Option<&'a InstalledProfile>,
+    pub installed_records: Option<(RecordStore, u128)>,
+    pub portable_cache: Option<&'a Path>,
     pub assets: &'a Arc<Vfs>,
     pub base_mounts: &'a [Mount],
     pub overlay_paths: &'a [PathBuf],
-    pub author: Option<(&'a WorldIndex, &'a Path)>,
+    pub author: Option<&'a WorldIndex>,
+    pub writable: Option<&'a Path>,
     pub weapon_queries: &'a [RecordKey],
     pub input_paths: &'a [&'a Path],
     pub cache_override: Option<&'a Path>,
@@ -56,46 +79,83 @@ pub(super) struct Inputs<'a> {
 
 pub(super) fn open(
     inputs: Inputs<'_>,
-    host_budget: impl FnOnce() -> u64,
     current: impl Fn() -> bool,
 ) -> Result<Option<Prepared>, Box<dyn Error>> {
     let Inputs {
+        installed,
+        installed_records,
+        portable_cache,
         assets,
         base_mounts,
         overlay_paths,
         author,
+        writable,
         weapon_queries,
         input_paths,
         cache_override,
     } = inputs;
     crate::startup::require_current(&current)?;
-    let profile = with_overlays(base_mounts, overlay_paths)?;
-    let started = Instant::now();
-    let catalog = if author.is_some() {
-        let registry = mundus_cook::records::registry()?;
-        RecordStore::open_for_editing(&profile, &registry)?.map(|store| (registry, store))
+    let (catalog, catalog_open_us) = if let Some((store, elapsed)) = installed_records {
+        (Some(store), elapsed)
     } else {
-        mundus_cook::records::open_catalog(&profile)?
+        let profile = with_overlays(base_mounts, overlay_paths)?;
+        let started = Instant::now();
+        let catalog = if author.is_some() {
+            let seed = mundus_cook::records::registry()?;
+            RecordStore::open_for_editing(&profile, &seed)?
+        } else {
+            RecordStore::open(&profile, &Registry::default())?
+        };
+        (catalog, started.elapsed().as_micros())
     };
-    let Some((registry, base)) = catalog else {
+    let Some(base) = catalog else {
         if !overlay_paths.is_empty() || !weapon_queries.is_empty() {
             return Err("records profile is unavailable in the supplied mounts".into());
         }
         return Ok(None);
     };
-    let catalog_open_us = started.elapsed().as_micros();
-    let registry = Arc::new(registry);
+    let registry = base.shared_registry();
     let base = Arc::new(base);
     let native_started = Instant::now();
     crate::startup::require_current(&current)?;
-    if let Some((canonical, user_dir)) = author {
+    let packed;
+    let canonical = match author {
+        Some(index) => index,
+        None => {
+            packed = WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY)?)?;
+            &packed
+        }
+    };
+    if let Some(user_dir) = writable {
         let root = input_paths
             .first()
             .ok_or("missing authoring baseline")?
             .to_path_buf();
         let overlays = overlay_paths.to_vec();
-        let open_profile = move || with_overlays(&[Mount::loose(&root)?], &overlays);
-        let editable = WritablePackage::open(user_dir, "mundus.editor".parse()?)?;
+        let installed = installed.map(|profile| (profile.root.clone(), profile.name.clone()));
+        let writable = user_dir.to_path_buf();
+        let seed = registry.clone();
+        let open_profile = move || {
+            let context = |error: io::Error| StorageError::Invalid(error.to_string());
+            if let Some((root, name)) = &installed {
+                let profile = root.read_profile(name).map_err(context)?;
+                Ok(Arc::new(
+                    profile.open(Some(&writable)).map_err(context)?.records,
+                ))
+            } else {
+                let profile = with_overlays(&[Mount::loose(&root).map_err(context)?], &overlays)
+                    .map_err(context)?;
+                RecordStore::open_for_editing(&profile, &seed)?
+                    .map(Arc::new)
+                    .ok_or_else(|| StorageError::Invalid("records profile was removed".into()))
+            }
+        };
+        let id = "mundus.editor".parse()?;
+        let editable = if portable_cache.is_some() {
+            WritablePackage::open_with_registry(user_dir, id, &registry)?
+        } else {
+            WritablePackage::open_vfs_overlay(user_dir, id, &registry)?
+        };
         let visible = Arc::new(base.with_writable(editable.document(), &registry)?);
         let surfaces = Arc::new(prepare_surfaces(
             assets, canonical, &visible, &registry, None,
@@ -118,16 +178,18 @@ pub(super) fn open(
         }));
     }
 
-    let canonical = WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY)?)?;
     let cache = match cache_override {
         Some(path) => mundus_cook::hlod::dedicated_output(path, input_paths.iter().copied())?,
+        None if portable_cache.is_some() => {
+            portable_cache.expect("available").join("RecordsSurfaces")
+        }
         None => {
-            crate::placement_startup::native_cache_root(input_paths)?.join("records-surfaces-v1")
+            crate::placement_startup::native_cache_root(input_paths)?.join("records-surfaces-v2")
         }
     };
     let surfaces = Arc::new(prepare_surfaces(
         assets,
-        &canonical,
+        canonical,
         &base,
         &registry,
         Some(&cache),
@@ -135,14 +197,13 @@ pub(super) fn open(
     let native_prepare_us = native_started.elapsed().as_micros();
     crate::startup::require_current(&current)?;
     let game = game_definitions::Panel::open(
-        base.clone(),
-        registry.clone(),
+        &base,
+        &registry,
         surfaces.clone(),
         weapon_queries,
         game_definitions::StartupReceipt {
             catalog_open_us,
             native_prepare_us,
-            host_budget_bytes: host_budget(),
         },
         &current,
     )?;
@@ -186,4 +247,135 @@ fn with_overlays(base: &[Mount], overlays: &[PathBuf]) -> io::Result<Vfs> {
         mounts.push(mount);
     }
     Ok(Vfs::new(mounts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mundus_records::{
+        Operation, mrec, parse_schema_file,
+        storage::{OperationDocument, PackageDocument},
+    };
+
+    fn data_only_store(amount: u32, editing: bool) -> (RecordStore, RecordKey) {
+        let mut package = PackageDocument::empty("test.session".parse().unwrap());
+        let schema_text = r#"
+record "test.session.definition" 1 {
+    field 1 "amount" "u32"
+}
+"#;
+        let (schemas, imports) = parse_schema_file(&package.id, schema_text).unwrap();
+        let mut registry = Registry::new();
+        registry.register(schemas[0].clone()).unwrap();
+        let key = package.allocate_key().unwrap();
+        package.records.push(OperationDocument {
+            key: key.clone(),
+            schema: schemas[0].id.clone(),
+            version: 1,
+            editor_id: None,
+            op: Operation::Put,
+            value: Some(serde_json::json!({ "amount": amount })),
+        });
+        let bytes = mrec::encode(&package, &schemas, &imports, &registry).unwrap();
+        let source = vec![("Session.mrec".into(), bytes)];
+        let accepted = if editing {
+            RecordStore::from_packed_for_editing(source)
+        } else {
+            RecordStore::from_packed(source)
+        }
+        .unwrap();
+        (accepted, key)
+    }
+
+    #[test]
+    fn host_keeps_data_only_definitions_without_a_weapon_panel() {
+        let (store, key) = data_only_store(10, false);
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+        let assets = Arc::new(Vfs::new(vec![Mount::loose(&source).unwrap()]));
+        let directory = tempfile::tempdir().unwrap();
+        let prepared = open(
+            Inputs {
+                installed: None,
+                installed_records: Some((store, 0)),
+                portable_cache: Some(directory.path()),
+                assets: &assets,
+                base_mounts: &[],
+                overlay_paths: &[],
+                author: None,
+                writable: None,
+                weapon_queries: &[],
+                input_paths: &[],
+                cache_override: None,
+            },
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(prepared.game.is_none());
+        let mut app = bevy::prelude::App::new();
+        prepared.install_records(&mut app);
+        drop(prepared);
+
+        let previous = app.world().resource::<SessionRecords>().current();
+        assert_eq!(previous.value(&key).unwrap()["amount"], 10);
+        let (updated, same_key) = data_only_store(20, false);
+        assert_eq!(key, same_key);
+        app.world_mut()
+            .resource_mut::<SessionRecords>()
+            .publish(Arc::new(updated));
+        let current = app.world().resource::<SessionRecords>().current();
+        assert_eq!(current.value(&key).unwrap()["amount"], 20);
+        assert_eq!(previous.value(&key).unwrap()["amount"], 10);
+    }
+    #[test]
+    fn packed_world_opens_records_workspace_independently_of_world_authoring() {
+        let (store, _) = data_only_store(10, true);
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+        let source = Vfs::new(vec![Mount::loose(&source).unwrap()]);
+        let staged = tempfile::tempdir().unwrap();
+        let write_file = |key: &str| mundus_cook::staged_file(staged.path(), key);
+        mundus_world::CookOptions {
+            placement_pages: true,
+        }
+        .cook_to(
+            |key| source.read(key),
+            |key, bytes| std::io::Write::write_all(&mut write_file(key)?, bytes),
+            |key, len| source.copy_exact_to(key, len, &mut write_file(key)?),
+        )
+        .unwrap();
+
+        let packed = tempfile::tempdir().unwrap();
+        mundus_vfs::publish(
+            &Vfs::new(vec![Mount::loose(staged.path()).unwrap()]),
+            packed.path(),
+        )
+        .unwrap();
+        let assets = Arc::new(Vfs::new(vec![Mount::packed(packed.path()).unwrap()]));
+        let error = mundus_world::WorldEditor::open_index(|key| assets.read(key))
+            .err()
+            .expect("packed input must remain outside world authoring");
+        assert!(error.to_string().contains("cooked world index"), "{error}");
+
+        let writable = tempfile::tempdir().unwrap();
+        let records = open(
+            Inputs {
+                installed: None,
+                installed_records: Some((store, 0)),
+                portable_cache: Some(writable.path()),
+                assets: &assets,
+                base_mounts: &[],
+                overlay_paths: &[],
+                author: None,
+                writable: Some(writable.path()),
+                weapon_queries: &[],
+                input_paths: &[packed.path()],
+                cache_override: None,
+            },
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(records.editor.is_some());
+        assert!(records.game.is_none());
+    }
 }

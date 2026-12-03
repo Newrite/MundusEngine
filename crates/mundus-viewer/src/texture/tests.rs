@@ -246,6 +246,51 @@ fn typed_tails_bind_their_own_roles_and_revert_under_release() {
 }
 
 #[test]
+fn replaced_texture_key_rejects_resident_and_inflight_backing() {
+    let (dir, mut textures) = scheduler(false, 512, &[1]);
+    let mut images = Assets::<Image>::default();
+    textures.schedule();
+    await_read(&textures);
+    textures.poll_jobs(&mut images, None).unwrap();
+    textures.uploads.get_mut(&0).unwrap().stage.confirmed = Some(TextureId::new());
+    textures.poll_jobs(&mut images, None).unwrap();
+    let old = textures.confirmed_tail(0).unwrap().0;
+
+    textures.demands.insert(0, Demand::default());
+    textures.demands.get_mut(&0).unwrap().add(true, 4, 0);
+    textures.schedule();
+    await_read(&textures);
+    textures.poll_jobs(&mut images, None).unwrap();
+    let old_upload = textures.uploads.get_mut(&0).unwrap();
+    let pending = old_upload.stage.image.id();
+    old_upload.stage.confirmed = Some(TextureId::new());
+
+    let len = textures.metadata[0].layout.byte_len() as usize;
+    fs::write(dir.path().join("texture-0"), vec![113; len]).unwrap();
+    textures.invalidate_source(0);
+    assert!(textures.confirmed_tail(0).is_none());
+    textures.poll_jobs(&mut images, None).unwrap();
+    assert!(textures.confirmed_tail(0).is_none());
+    assert!(textures.standby.first_mip(0).is_none());
+    assert!(textures.retired.iter().any(|tail| tail.image == old));
+    assert!(textures.retired.iter().any(|tail| tail.image == pending));
+
+    textures.schedule();
+    await_read(&textures);
+    textures.poll_jobs(&mut images, None).unwrap();
+    let upload = textures.uploads.get_mut(&0).unwrap();
+    assert_eq!(
+        images.get(&upload.stage.image).unwrap().data.as_deref(),
+        Some(vec![113; len].as_slice())
+    );
+    upload.stage.confirmed = Some(TextureId::new());
+    textures.poll_jobs(&mut images, None).unwrap();
+    let current = textures.confirmed_tail(0).unwrap().0;
+    assert_ne!(current, old);
+    assert_ne!(current, pending);
+}
+
+#[test]
 fn authored_shadow_mask_recognizes_only_its_streamed_base_color_binding() {
     let (_dir, mut textures) = scheduler(false, 112, &[1]);
     let mut stream = Stream::new(textures.vfs.clone(), Duration::ZERO);

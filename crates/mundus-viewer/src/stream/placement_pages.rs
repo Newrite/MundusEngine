@@ -147,12 +147,9 @@ impl Stream {
         color: [f32; 3],
     ) -> [Option<AssetId<StandardMaterial>>; 2] {
         [false, true].map(|deferred| {
-            let key = MaterialKey {
-                color: color.map(f32::to_bits),
-                textures,
-                alpha: AlphaKey::Opaque,
-                deferred,
-            };
+            let key =
+                self.placement_assets
+                    .material_key(color, BaseAlpha::Opaque {}, textures, deferred);
             Some(
                 Handle::<StandardMaterial>::Strong(
                     self.placement_assets.materials.get(&key)?.upgrade()?,
@@ -550,6 +547,7 @@ pub(super) struct PageRoom {
     source: PageSource,
     environment: Option<Arc<crate::rtgi::environment::Environment>>,
     pub resident: BTreeMap<PlacementPageId, PageDraws>,
+    packed_surface_revisions: BTreeMap<PlacementPageId, u64>,
     retained_donors: BTreeMap<PlacementPageId, RetainedDonorPage>,
     pub announced_view: Option<RoomView>,
     pub(super) main_ready_once: bool,
@@ -975,6 +973,14 @@ impl PageWork {
 }
 
 impl PageRoom {
+    fn descriptor(&self, index: usize) -> PageDescriptor {
+        let mut descriptor = self.source.descriptor(index);
+        if let Some(&revision) = self.packed_surface_revisions.get(&descriptor.id) {
+            descriptor.revision = revision;
+        }
+        descriptor
+    }
+
     pub(super) fn authoring_forest_shards<'a>(
         &self,
         members: impl IntoIterator<Item = &'a str>,
@@ -987,12 +993,11 @@ impl PageRoom {
 
     pub(super) fn current_forest_page(&self, id: PlacementPageId) -> Option<&PageDraws> {
         let page = self.resident.get(&id)?;
-        if let PageSource::Authoring(catalog) = &self.source
-            && page.revision != catalog.page(id)?.descriptor.revision
-        {
-            return None;
-        }
-        Some(page)
+        let revision = match &self.source {
+            PageSource::Authoring(catalog) => catalog.page(id)?.descriptor.revision,
+            PageSource::Packed(_) => self.packed_surface_revisions.get(&id).copied().unwrap_or(0),
+        };
+        (page.revision == revision).then_some(page)
     }
 
     pub(super) fn packed_source(&self) -> Option<&Arc<PlacementPages>> {
@@ -1045,10 +1050,47 @@ impl PageRoom {
     pub(super) fn change_record_surfaces(
         &mut self,
         bases: &BTreeSet<usize>,
+        slots: &crate::ModelSlots,
         revision: u64,
+        work: &PageWork,
+        generation: Entity,
     ) -> usize {
-        let PageSource::Authoring(catalog) = &mut self.source else {
-            return 0;
+        let catalog = match &mut self.source {
+            PageSource::Authoring(catalog) => catalog,
+            PageSource::Packed(source) => {
+                let queued = work.queued_ids(generation);
+                self.packed_surface_revisions
+                    .retain(|id, _| self.resident.contains_key(id) || queued.contains(id));
+                let affected: BTreeSet<_> = self
+                    .resident
+                    .keys()
+                    .chain(queued.iter())
+                    .filter(|&&id| {
+                        source
+                            .pages()
+                            .binary_search_by_key(&id, |page| page.id)
+                            .ok()
+                            .is_some_and(|position| {
+                                source.pages()[position].bases.iter().any(|base| {
+                                    slots
+                                        .bases
+                                        .get(base)
+                                        .is_some_and(|slot| bases.contains(slot))
+                                })
+                            })
+                    })
+                    .copied()
+                    .collect();
+                for &id in &affected {
+                    self.packed_surface_revisions.insert(id, revision);
+                    self.spatial.changed(id);
+                    self.retained_donors.remove(&id);
+                }
+                if !affected.is_empty() {
+                    self.advance_shadow_revision();
+                }
+                return affected.len();
+            }
         };
         let affected = catalog.surface_pages(bases);
         if !affected.is_empty() {
@@ -1103,6 +1145,7 @@ impl PageRoom {
             source: prepared.source,
             environment: prepared.environment,
             resident: BTreeMap::new(),
+            packed_surface_revisions: BTreeMap::new(),
             retained_donors: BTreeMap::new(),
             announced_view: None,
             main_ready_once: false,
@@ -1133,7 +1176,7 @@ impl PageRoom {
                 &[bounds],
                 |index| self.source.descriptor(index).bounds,
                 |index| {
-                    let descriptor = self.source.descriptor(index);
+                    let descriptor = self.descriptor(index);
                     self.resident.get(&descriptor.id).is_some_and(|page| {
                         page.revision == descriptor.revision
                             && (page.omission.is_none()
@@ -1529,7 +1572,7 @@ impl PageRoom {
             || self.donor_has_current_hold(id, donor)
             || !matches!(donor.preparation, Preparation::Ready(bound) if bound == view)
             || donor.draws.ray_watch.pending()
-            || page.revision != self.source.descriptor(index).revision
+            || page.revision != self.descriptor(index).revision
             || !self.can_omit_donors(index, omission)
         {
             return None;
@@ -1582,7 +1625,7 @@ impl PageRoom {
     }
 
     fn missing_page(&self, index: usize) -> Option<MissingPage> {
-        let descriptor = self.source.descriptor(index);
+        let descriptor = self.descriptor(index);
         match self.resident.get(&descriptor.id) {
             None => Some(MissingPage::Absent),
             Some(page) if page.revision != descriptor.revision => Some(MissingPage::Stale),
@@ -1637,7 +1680,7 @@ impl PageRoom {
         let volume = coverage::Volume::new(demand.pose, demand.settings, &[]);
         !self.has_pending_edits()
             && demand.required.iter().all(|&index| {
-                let page = self.source.descriptor(index);
+                let page = self.descriptor(index);
                 !volume.sees_main(page.bounds)
                     || self.regional_color.contains(&page.id.cell)
                     || self.resident.get(&page.id).is_some_and(|resident| {
@@ -1853,10 +1896,28 @@ impl PageRoom {
         required_only: bool,
     ) -> impl Iterator<Item = PageDescriptor> + use<'a> {
         let queued = work.queued_ids(generation);
-        let refresh = match &self.source {
+        let refreshing = |id: &PlacementPageId| match &self.source {
+            PageSource::Authoring(catalog) => catalog.refresh_resident.contains(id),
+            PageSource::Packed(_) => self
+                .packed_surface_revisions
+                .get(id)
+                .zip(self.resident.get(id))
+                .is_some_and(|(revision, page)| *revision != page.revision),
+        };
+        let authored = match &self.source {
             PageSource::Authoring(catalog) => Some(&catalog.refresh_resident),
             PageSource::Packed(_) => None,
         };
+        let refresh = authored.into_iter().flatten().copied().chain(
+            self.packed_surface_revisions
+                .iter()
+                .filter_map(|(&id, &revision)| {
+                    self.resident
+                        .get(&id)
+                        .is_some_and(|page| page.revision != revision)
+                        .then_some(id)
+                }),
+        );
         let ranked = self
             .demand
             .iter()
@@ -1868,20 +1929,19 @@ impl PageRoom {
                 };
                 &d.ranked[..len]
             })
-            .map(|&i| self.source.descriptor(i))
-            .filter(move |page| !refresh.is_some_and(|ids| ids.contains(&page.id)));
+            .map(|&i| self.descriptor(i))
+            .filter(move |page| !refreshing(&page.id));
         refresh
-            .into_iter()
-            .flatten()
-            .filter_map(|&id| self.source.index_of(id))
+            .filter_map(|id| self.source.index_of(id))
             .filter(move |index| {
-                !required_only
-                    || self
-                        .demand
-                        .as_ref()
-                        .is_some_and(|d| d.required.binary_search(index).is_ok())
+                self.retains_work(*index)
+                    && (!required_only
+                        || self
+                            .demand
+                            .as_ref()
+                            .is_some_and(|d| d.required.binary_search(index).is_ok()))
             })
-            .map(|i| self.source.descriptor(i))
+            .map(|i| self.descriptor(i))
             .chain(ranked)
             .filter(move |page| {
                 !queued.contains(&page.id)
@@ -1910,7 +1970,11 @@ impl PageRoom {
         let input = match &self.source {
             PageSource::Packed(source) => {
                 let incumbent = self.resident.get(&page.id);
-                let section = if let Some(incumbent) = incumbent
+                let section = if incumbent
+                    .is_some_and(|incumbent| incumbent.revision != page.revision)
+                {
+                    PackedPreparation::Whole
+                } else if let Some(incumbent) = incumbent
                     && let Some(omission) = &incumbent.omission
                 {
                     match self.retained_donor_rows(page, source, generation, incumbent, omission) {
@@ -2889,7 +2953,7 @@ fn owns(
             room.root == request.generation
                 && room.pages.as_ref().is_some_and(|pages| {
                     pages.source.index_of(request.id).is_some_and(|index| {
-                        pages.source.descriptor(index).revision == request.revision
+                        pages.descriptor(index).revision == request.revision
                             && pages.retains_work(index)
                     })
                 })
@@ -3399,7 +3463,7 @@ pub(super) fn retained_donor_input(
     generation: Entity,
 ) -> Option<(usize, usize, u64)> {
     let pages = stream.resident[space].pages.as_ref()?;
-    let page = pages.source.descriptor(pages.source.index_of(id)?);
+    let page = pages.descriptor(pages.source.index_of(id)?);
     match pages.job(page, space, generation, None, None, None)?.input {
         PageInput::Packed {
             section: PackedPreparation::RetainedDonors { retained, .. },
@@ -3430,7 +3494,7 @@ fn prepare_test_page_with_plan(
     let stream = world.resource::<Stream>();
     let room = &stream.resident[space];
     let pages = room.pages.as_ref().unwrap();
-    let descriptor = pages.source.descriptor(pages.source.index_of(id).unwrap());
+    let descriptor = pages.descriptor(pages.source.index_of(id).unwrap());
     let index = world.resource::<SceneIndex>();
     let forest_leaves = match pages.packed_source() {
         Some(source) => stream.forest_leaf_bases(source),
@@ -3492,6 +3556,152 @@ fn prepare_test_page_with_plan(
 mod tests {
     use super::*;
     use bevy::tasks::TaskPool;
+
+    #[test]
+    fn packed_surface_preview_replaces_only_the_affected_pages_and_discards_old_work() {
+        use super::super::placement_page_tests::{cooked_viewer_placements, until};
+        use mundus_records::storage::{AUTHORING_KEY, RecordStore};
+        use mundus_vfs::Mount;
+
+        let (_scratch, mut app, space) =
+            cooked_viewer_placements("sculpture-west", None, |scene, sculpture| {
+                let mut control = scene
+                    .placements
+                    .iter()
+                    .find(|row| row.id == "basin-orb")
+                    .unwrap()
+                    .clone();
+                control.pose.translation[0] = 600.0;
+                vec![sculpture.clone(), control]
+            });
+        until(&mut app, |world| {
+            world
+                .resource::<Stream>()
+                .placement_page_source(&space)
+                .is_some()
+        });
+        let (generation, source) = app
+            .world()
+            .resource::<Stream>()
+            .placement_page_source(&space)
+            .map(|(root, source)| (root, source.clone()))
+            .unwrap();
+        let affected = source
+            .pages()
+            .iter()
+            .find(|page| page.bases.iter().any(|base| base == "sculpture"))
+            .unwrap()
+            .id;
+        let control = source
+            .pages()
+            .iter()
+            .find(|page| page.id != affected)
+            .unwrap()
+            .id;
+        for id in [affected, control] {
+            assert!(publish_test_page(app.world_mut(), &space, id, 0));
+        }
+        let roots = |world: &World| {
+            let stream = world.resource::<Stream>();
+            let pages = &stream.resident[&space].pages.as_ref().unwrap().resident;
+            (pages[&affected].draws.root, pages[&control].draws.root)
+        };
+        let (old, unaffected) = roots(app.world());
+        let pending = prepare_test_page(app.world(), &space, affected, 0);
+        app.world_mut()
+            .resource_mut::<Stream>()
+            .page_work
+            .ready
+            .push_back(pending);
+
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+        let overlay = tempfile::tempdir().unwrap();
+        let path = overlay.path().join(AUTHORING_KEY);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            include_str!("../../../../data/portal-lab-records-mod/records/package.kdl").replace(
+                "field \"mode\" \"opaque\"",
+                "field \"mode\" \"mask\"\n            field \"cutoff\" 0.25",
+            ),
+        )
+        .unwrap();
+        let records = Vfs::new(vec![
+            Mount::loose(&fixture).unwrap(),
+            Mount::loose(overlay.path()).unwrap(),
+        ]);
+        let seed = mundus_game::registry().unwrap();
+        let store = RecordStore::open_for_cooking(&records, &seed)
+            .unwrap()
+            .unwrap();
+        let scene = app.world().resource::<SceneIndex>();
+        let canonical = scene.3.clone();
+        let assets = app.world().resource::<Stream>().vfs.clone();
+        let next = Arc::new(
+            SurfaceTable::build(&canonical, &store, store.registry(), &assets, None).unwrap(),
+        );
+        let mut meshes =
+            MeshStream::for_scene(assets.clone(), scene, default(), Duration::ZERO, None).unwrap();
+        let mut textures = TextureStream::new(
+            assets,
+            &canonical.textures,
+            default(),
+            false,
+            Duration::ZERO,
+            None,
+        )
+        .unwrap();
+        app.world_mut()
+            .resource_scope(|world, mut stream: Mut<Stream>| {
+                let mut scene = world.resource_mut::<SceneIndex>();
+                apply_record_surfaces(&mut scene, &mut stream, &mut textures, &mut meshes, next);
+            });
+        let stale = app
+            .world_mut()
+            .resource_mut::<Stream>()
+            .page_work
+            .ready
+            .pop_back()
+            .unwrap();
+        assert!(
+            !app.world_mut()
+                .run_system_cached_with(publish_page, stale)
+                .unwrap()
+        );
+        assert_eq!(roots(app.world()), (old, unaffected));
+        {
+            let stream = app.world().resource::<Stream>();
+            let pages = stream.resident[&space].pages.as_ref().unwrap();
+            assert!(
+                pages
+                    .candidates(&stream.page_work, generation, false)
+                    .any(|page| page.id == affected && page.revision > 0)
+            );
+        }
+        assert!(publish_test_page(app.world_mut(), &space, affected, 0));
+        let (replacement, retained) = roots(app.world());
+        assert_ne!(replacement, old);
+        assert_eq!(retained, unaffected);
+        let stream = app.world().resource::<Stream>();
+        let (current_generation, current_source) = stream.placement_page_source(&space).unwrap();
+        assert_eq!(current_generation, generation);
+        assert!(Arc::ptr_eq(current_source, &source));
+        assert!(Arc::ptr_eq(current_source.source().1, &canonical));
+        let draws = &stream.resident[&space].pages.as_ref().unwrap().resident[&affected].draws;
+        let draw = draws
+            .mesh_placements
+            .iter()
+            .find(|row| row.record.id == "sculpture-west")
+            .unwrap()
+            .draw;
+        let material = app
+            .world()
+            .resource::<Assets<StandardMaterial>>()
+            .get(draws.assets[draw].2)
+            .unwrap();
+        assert_eq!(material.alpha_mode, AlphaMode::Mask(0.25));
+    }
 
     #[test]
     fn runtime_sun_waits_for_its_own_casters_without_blocking_the_current_eye() {

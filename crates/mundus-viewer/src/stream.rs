@@ -68,7 +68,7 @@ use forest_projection::ForestProjectionVisits;
 use forest_source::ForestPageResidual;
 use mundus_vfs::Vfs;
 use mundus_world::hlod::{HlodNode, donors::geometry::GroupPlacementBases};
-use mundus_world::records_native::SurfaceTable;
+use mundus_world::records_native::{SurfaceTable, TextureVersion};
 use mundus_world::{
     BaseAlpha, BaseGeometry, LoadedAuthoringScene, Placement, PlacementPageId, PlacementPages,
     Primitive, SpaceScene, Sun, TextureFormat,
@@ -88,7 +88,7 @@ mod lod_materials;
 mod motion_deadlines;
 pub(crate) mod placement_lookup;
 pub(crate) use lod_materials::lod_material_profile_ids;
-use lod_materials::{MaterialLodDraw, MaterialProfile};
+use lod_materials::{MaterialLodDraw, MaterialProfile, MaterialProfileKey};
 pub(crate) mod material_textures;
 use material_textures::MaterialTextures;
 mod records_materials;
@@ -1823,15 +1823,29 @@ impl Stream {
     }
 
     pub(crate) fn mesh_placement(&self, space: &str, id: &str) -> Option<BoundPlacement<'_>> {
+        self.find_mesh_placement(space, |placement| placement.id == id)
+    }
+
+    pub(crate) fn mesh_placement_for_base(
+        &self,
+        space: &str,
+        base: &str,
+    ) -> Option<BoundPlacement<'_>> {
+        self.find_mesh_placement(space, |placement| placement.base == base)
+    }
+
+    fn find_mesh_placement(
+        &self,
+        space: &str,
+        matches: impl Fn(&Placement) -> bool,
+    ) -> Option<BoundPlacement<'_>> {
         let room = self.resident.get(space)?;
         let (draws, index) = room.draw_sets().find_map(|draws| {
-            Some((
-                draws,
-                draws
-                    .mesh_placements
-                    .iter()
-                    .position(|p| p.record.id == id)?,
-            ))
+            let index = draws
+                .mesh_placements
+                .iter()
+                .position(|p| matches(&p.record))?;
+            Some((draws, index))
         })?;
         Self::bound_mesh_placement(draws, index)
     }
@@ -2723,6 +2737,14 @@ impl Stream {
             }
         }
         material
+    }
+
+    pub(crate) fn initialize_record_texture_versions(&mut self, surfaces: &SurfaceTable) {
+        self.placement_assets.texture_versions.extend(
+            surfaces
+                .texture_versions()
+                .map(|(slot, version)| (slot, (version, 0))),
+        );
     }
 
     pub(crate) fn configure_forest_deferred_singletons(
@@ -5231,7 +5253,7 @@ fn spawn_placements(
                 let id = index.2.lod_material_profiles[&base_slot];
                 let (profile, _) = material_profiles.entry((id, deferred)).or_insert_with(|| {
                     (
-                        shared.lod_material_profile(id, base, deferred, &index.2, materials),
+                        shared.lod_material_profile(base, deferred, &index.2, materials),
                         ordinal,
                     )
                 });
@@ -5756,7 +5778,7 @@ fn prepare(
     })
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum AlphaKey {
     Opaque,
     Mask(u32),
@@ -5767,18 +5789,41 @@ impl From<BaseAlpha> for AlphaKey {
     fn from(alpha: BaseAlpha) -> Self {
         match alpha {
             BaseAlpha::Opaque {} => Self::Opaque,
-            BaseAlpha::Mask { cutoff } => Self::Mask(cutoff.to_bits()),
-            BaseAlpha::Blend { opacity } => Self::Blend(opacity.to_bits()),
+            BaseAlpha::Mask { cutoff } => Self::Mask(material_float_bits(cutoff)),
+            BaseAlpha::Blend { opacity } => Self::Blend(material_float_bits(opacity)),
         }
     }
+}
+
+fn material_float_bits(value: f32) -> u32 {
+    if value == 0.0 { 0 } else { value.to_bits() }
 }
 
 #[derive(PartialEq, Eq, Hash)]
 struct MaterialKey {
     color: [u32; 3],
     textures: MaterialTextures,
+    backing_versions: [u64; 3],
     alpha: AlphaKey,
     deferred: bool,
+}
+
+impl MaterialKey {
+    fn new(
+        color: [f32; 3],
+        alpha: BaseAlpha,
+        textures: MaterialTextures,
+        deferred: bool,
+        backing_versions: [u64; 3],
+    ) -> Self {
+        Self {
+            color: color.map(material_float_bits),
+            textures,
+            backing_versions,
+            alpha: alpha.into(),
+            deferred: deferred && !matches!(alpha, BaseAlpha::Blend { .. }),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -5795,7 +5840,8 @@ struct LodMaterialReadiness<'a> {
 pub struct PlacementAssets {
     primitives: HashMap<usize, Weak<StrongHandle>>,
     materials: HashMap<MaterialKey, Weak<StrongHandle>>,
-    lod_material_profiles: HashMap<(usize, bool), Weak<MaterialProfile>>,
+    lod_material_profiles: HashMap<MaterialProfileKey, Weak<MaterialProfile>>,
+    texture_versions: HashMap<usize, (TextureVersion, u64)>,
     lod_materials: HashMap<AssetId<StandardMaterial>, (Weak<StrongHandle>, MaterialTextures)>,
     lod_material_watch_changed: bool,
     ready_lod_materials: HashSet<AssetId<StandardMaterial>>,
@@ -5829,15 +5875,31 @@ pub(crate) fn shared_asset<K: Eq + std::hash::Hash, A: Asset>(
 }
 
 impl PlacementAssets {
+    fn material_key(
+        &self,
+        color: [f32; 3],
+        alpha: BaseAlpha,
+        textures: MaterialTextures,
+        deferred: bool,
+    ) -> MaterialKey {
+        let backing_versions = textures.versions(|slot| {
+            self.texture_versions
+                .get(&slot)
+                .map_or(0, |(_, revision)| *revision)
+        });
+        MaterialKey::new(color, alpha, textures, deferred, backing_versions)
+    }
+
     fn lod_material_profile(
         &mut self,
-        id: usize,
         base: &mundus_world::BaseObject,
         deferred: bool,
         slots: &ModelSlots,
         materials: &mut Assets<StandardMaterial>,
     ) -> Arc<MaterialProfile> {
-        let key = (id, deferred);
+        let key = MaterialProfileKey::new(base, slots, |color, alpha, textures| {
+            self.material_key(color, alpha, textures, deferred)
+        });
         if let Some(profile) = self.lod_material_profiles.get(&key).and_then(Weak::upgrade) {
             return profile;
         }
@@ -5984,28 +6046,14 @@ impl PlacementAssets {
         deferred_batch: bool,
         assets: &mut Assets<StandardMaterial>,
     ) -> Handle<StandardMaterial> {
-        let (alpha, alpha_mode, opacity) = match alpha {
-            BaseAlpha::Opaque {} => (AlphaKey::Opaque, AlphaMode::Opaque, 1.0),
-            BaseAlpha::Mask { cutoff } => (
-                AlphaKey::Mask(cutoff.to_bits()),
-                AlphaMode::Mask(cutoff),
-                1.0,
-            ),
-            BaseAlpha::Blend { opacity } => (
-                AlphaKey::Blend(opacity.to_bits()),
-                AlphaMode::Blend,
-                opacity,
-            ),
+        let key = self.material_key(color, alpha, textures, deferred_batch);
+        let (alpha_mode, opacity) = match key.alpha {
+            AlphaKey::Opaque => (AlphaMode::Opaque, 1.0),
+            AlphaKey::Mask(cutoff) => (AlphaMode::Mask(f32::from_bits(cutoff)), 1.0),
+            AlphaKey::Blend(opacity) => (AlphaMode::Blend, f32::from_bits(opacity)),
         };
-        let deferred =
-            deferred_batch && matches!(alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_));
-        let key = MaterialKey {
-            color: color.map(f32::to_bits),
-            textures,
-            alpha,
-            deferred,
-        };
-        let [r, g, b] = color;
+        let deferred = key.deferred;
+        let [r, g, b] = key.color.map(f32::from_bits);
         shared_asset(&mut self.materials, key, assets, || StandardMaterial {
             base_color: Color::srgba(r, g, b, opacity),
             alpha_mode,
@@ -6391,6 +6439,41 @@ mod tests {
             }
             handles.push(handle);
         }
+    }
+
+    #[test]
+    fn placement_material_cache_reuses_live_recipes_and_separates_texture_versions() {
+        let mut shared = PlacementAssets::default();
+        let mut assets = Assets::<StandardMaterial>::default();
+        let alpha = BaseAlpha::Mask { cutoff: 0.35 };
+        let input = MaterialTextures::only_base_color(Some(0));
+        let material = |shared: &mut PlacementAssets, assets: &mut Assets<_>, color| {
+            shared.material(color, alpha, input, false, assets)
+        };
+        let first = material(&mut shared, &mut assets, [0.0, 0.5, 0.5]);
+        let second = material(&mut shared, &mut assets, [-0.0, 0.5, 0.5]);
+        assert_eq!(first.id(), second.id());
+        assert_eq!(assets.len(), 1);
+        let changed = material(&mut shared, &mut assets, [1.0, 0.5, 0.5]);
+        assert_ne!(first.id(), changed.id());
+        assert_eq!(assets.get(&second).unwrap().base_color.to_srgba().red, 0.0);
+        let undone = material(&mut shared, &mut assets, [0.0, 0.5, 0.5]);
+        assert_eq!(undone.id(), second.id());
+        assert_eq!(assets.len(), 2);
+
+        shared.texture_versions.insert(
+            0,
+            (
+                TextureVersion {
+                    len: 4,
+                    digest: [1; 32],
+                },
+                1,
+            ),
+        );
+        let reloaded = material(&mut shared, &mut assets, [0.0, 0.5, 0.5]);
+        assert_ne!(reloaded.id(), first.id());
+        assert_eq!(assets.len(), 3);
     }
 
     #[test]

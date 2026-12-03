@@ -172,8 +172,19 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
 
 fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> {
     let started = Instant::now();
-    let Some(LaunchOptions {
-        sources,
+    let Some(mut options) = launch::parse_args(args)? else {
+        launch::print_usage();
+        return Ok(AppExit::Success);
+    };
+    let installed = options.installed()?;
+    let portable_cache = installed
+        .as_ref()
+        .map(|profile| profile.root.checked_path(Path::new("Cache")))
+        .transpose()?;
+    let LaunchOptions {
+        game_root: _,
+        profile: _,
+        mut sources,
         placement_lookups,
         records_overlays,
         weapon_lookups,
@@ -222,11 +233,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         hlod_editor_base,
         hlod_recipe_root,
         overrides,
-    }) = launch::parse_args(args)?
-    else {
-        launch::print_usage();
-        return Ok(AppExit::Success);
-    };
+    } = options;
     let lookup_only = !placement_lookups.is_empty();
     if records_editor_proof.is_some() && user_dir.is_none() {
         return Err("--records-editor-proof requires --editor".into());
@@ -305,8 +312,27 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         .as_deref()
         .map(spawn_capture::Fixture::read)
         .transpose()?;
-    let (mut vfs, mut author, mut authored_mounts) =
-        launch::open_inputs(&sources, user_dir.as_deref())?;
+    timeline.enter(startup::Stage::EffectiveContent);
+    let mut installed_records = None;
+    let (mut vfs, mut author, mut authored_mounts) = if let Some(profile) = &installed {
+        let start = Instant::now();
+        let prepared = profile.open(user_dir.as_deref())?;
+        sources = prepared
+            .asset_paths
+            .into_iter()
+            .map(Source::Packed)
+            .collect();
+        if sources.is_empty() {
+            return Err("installed profile declares no asset mounts".into());
+        }
+        installed_records = Some((prepared.records, start.elapsed().as_micros()));
+        // A portable Records workspace previews the packed world through the normal stream.
+        // World/terrain editing is opened only through the separate authored-source workflow.
+        let mounts = prepared.asset_mounts;
+        (Arc::new(mundus_vfs::Vfs::new(mounts.clone())), None, mounts)
+    } else {
+        launch::open_inputs(&sources, user_dir.as_deref())?
+    };
     if flight_startup_turn
         && (user_dir.is_some()
             || !vfs.is_packed_snapshot()
@@ -320,11 +346,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             "startup-turn requires a packed game flight without capture, atlas export, or sun controls".into(),
         );
     }
-    timeline.enter(startup::Stage::EffectiveContent);
-    let records_editor_index = author
-        .as_ref()
-        .map(|editor| editor.world.index())
-        .zip(user_dir.as_deref());
+    let records_editor_index = author.as_ref().map(|editor| editor.world.index());
     let records_input_paths: Vec<_> = sources
         .iter()
         .map(Source::path)
@@ -335,20 +357,25 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     let prepare_records = |alive: &std::sync::atomic::AtomicBool| {
         records_host::open(
             records_host::Inputs {
+                installed: installed.as_ref(),
+                installed_records,
+                portable_cache: portable_cache.as_deref(),
                 assets: &vfs,
                 base_mounts: &authored_mounts,
                 overlay_paths: &records_overlays,
                 author: records_editor_index,
+                writable: user_dir.as_deref(),
                 weapon_queries: &weapon_lookups,
                 input_paths: &records_input_paths,
                 cache_override: records_cache.as_deref(),
             },
-            || startup::host_budget(settings.memory),
             || alive.load(std::sync::atomic::Ordering::Acquire),
         )
     };
     let mut prepared_records = if !lookup_only
-        && (mundus_records::storage::advertised(&vfs)? || !records_overlays.is_empty())
+        && (installed.is_some()
+            || mundus_records::storage::advertised(&vfs)?
+            || !records_overlays.is_empty())
     {
         startup::prepare(&timeline, prepare_records)?
     } else {
@@ -365,7 +392,12 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     let active_surfaces = prepared_records
         .as_ref()
         .map(|records| records.surfaces.as_ref());
-    let restored_vegetation = launch::restore_packed_vegetation(&sources, &vfs, active_surfaces)?;
+    let restored_vegetation = launch::restore_packed_vegetation(
+        &sources,
+        &vfs,
+        active_surfaces,
+        portable_cache.as_deref(),
+    )?;
     if let Some(products) = &restored_vegetation {
         authored_mounts.push(products.mount.clone());
         vfs = Arc::new(mundus_vfs::Vfs::new(authored_mounts.clone()));
@@ -446,7 +478,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             })
             .chain(hlod_editor_base.iter().cloned())
             .collect(),
-        private_root: hlod_cache.clone(),
+        private_root: hlod_cache.clone().or_else(|| portable_cache.clone()),
     };
     if sources.is_empty() {
         let default_pack = PathBuf::from(DEFAULT_PACK);
@@ -583,7 +615,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                     vfs.clone(),
                     base,
                     &authored,
-                    hlod_cache.as_deref(),
+                    hlod_cache.as_deref().or(portable_cache.as_deref()),
                     target
                         .as_ref()
                         .map(|t| (t.world.as_str(), t.space.as_str())),
@@ -920,6 +952,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         primary_window: Some(Window {
             title: if author.is_some() {
                 "Mundus · World editor"
+            } else if user_dir.is_some() {
+                "Mundus · Records editor"
             } else if large_edit_route.is_some() {
                 "Mundus · Terrain edit proof"
             } else if flight_route.is_some() {
@@ -979,6 +1013,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         plugins.disable::<bevy::anti_alias::dlss::DlssInitPlugin>()
     };
     let mut stream = stream::Stream::new(vfs.clone(), settings.load_delay);
+    stream.initialize_record_texture_versions(&scene_index.4);
     if let Some(editor) = &author {
         editor.configure_forest_source(&mut stream);
     }
@@ -1050,9 +1085,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         texture::track_authored_image_changes.after(bevy::asset::AssetEventSystems),
     )
     .insert_resource(
-        geometry::MeshStream::new(
+        geometry::MeshStream::for_scene(
             vfs.clone(),
-            index.clone(),
+            &scene_index,
             settings.mesh,
             settings.load_delay,
             output.map(|dir| (dir, settings.mesh_attachments)),
@@ -1333,9 +1368,14 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         );
     }
     if let Some(records) = prepared_records {
+        records.install_records(&mut app);
         if let Some(workspace) = records.editor {
             app.insert_resource(workspace)
                 .add_systems(Update, editor::records::poll.before(stream::stream_spaces));
+            if author.is_none() {
+                app.add_plugins(EguiPlugin::default())
+                    .add_systems(EguiPrimaryContextPass, editor::records::panel);
+            }
         }
         if let Some(panel) = records.game {
             app.insert_resource(panel)

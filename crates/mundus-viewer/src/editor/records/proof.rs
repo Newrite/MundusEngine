@@ -10,6 +10,7 @@ use std::{
 
 use bevy::{
     app::AppExit,
+    ecs::system::SystemParam,
     prelude::*,
     render::view::screenshot::{Screenshot, ScreenshotCaptured},
 };
@@ -17,8 +18,8 @@ use mundus_records::RecordKey;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Action, Editor, Workspace, selected_material};
-use crate::{SceneIndex, stream::Stream};
+use super::{Action, Editor, Workspace, packed_placement_material, selected_material};
+use crate::{SceneIndex, spawn_capture::material_witness, stream::Stream, texture::TextureStream};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +31,15 @@ struct Recipe {
     observe_bases: Vec<String>,
     #[serde(default)]
     reopen: bool,
+    #[serde(default)]
+    absent: Vec<Absent>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Absent {
+    key: RecordKey,
+    pointer: String,
 }
 
 #[derive(Clone, Deserialize)]
@@ -45,6 +55,7 @@ enum Step {
     Placement,
     Select(RecordKey),
     Check(Change, bool),
+    Absent(Absent),
     Apply(Change),
     Undo,
     Redo,
@@ -76,6 +87,7 @@ struct FrameObservation {
     generation: u64,
     native: Vec<SurfaceObservation>,
     elapsed_ms: f64,
+    renderer_bindings: Value,
 }
 
 #[derive(Resource)]
@@ -92,8 +104,8 @@ struct Proof {
 }
 
 pub(crate) fn install(app: &mut App, dir: PathBuf) -> Result<(), Box<dyn Error>> {
-    if !app.world().contains_resource::<Editor>() || !app.world().contains_resource::<Workspace>() {
-        return Err("records-editor-proof requires records-v1 and --editor".into());
+    if !app.world().contains_resource::<Workspace>() {
+        return Err("records-editor-proof requires an active Records workspace".into());
     }
     if dir.join("proof.json").exists() {
         return Err("records-editor-proof requires a new output directory".into());
@@ -103,6 +115,10 @@ pub(crate) fn install(app: &mut App, dir: PathBuf) -> Result<(), Box<dyn Error>>
         return Err("records editor recipe needs edits and native bases".into());
     }
     let mut steps = VecDeque::from([Step::Placement]);
+    for absent in &recipe.absent {
+        steps.push_back(Step::Select(absent.key.clone()));
+        steps.push_back(Step::Absent(absent.clone()));
+    }
     if recipe.reopen {
         checks(&mut steps, &recipe.edits, true);
         steps.push_back(Step::Capture("reopened"));
@@ -148,13 +164,19 @@ fn checks(steps: &mut VecDeque<Step>, edits: &[Change], edited: bool) {
     }
 }
 
+#[derive(SystemParam)]
+struct Renderer<'w, 's> {
+    stream: Res<'w, Stream>,
+    textures: Res<'w, TextureStream>,
+    witness: material_witness::Sources<'w, 's>,
+}
 fn run(
     mut commands: Commands,
     mut proof: ResMut<Proof>,
     mut workspace: ResMut<Workspace>,
-    mut editor: ResMut<Editor>,
+    mut editor: Option<ResMut<Editor>>,
     index: Res<SceneIndex>,
-    stream: Res<Stream>,
+    renderer: Renderer,
     mut exit: MessageWriter<AppExit>,
 ) {
     if proof.started.elapsed() > Duration::from_secs(90) {
@@ -186,8 +208,10 @@ fn run(
         return;
     }
     if workspace.transaction.is_some()
-        || !stream.motion_ready(&proof.recipe.space)
-        || !stream.startup_color_pages_published(&proof.recipe.space)
+        || !renderer.stream.motion_ready(&proof.recipe.space)
+        || !renderer
+            .stream
+            .startup_color_pages_published(&proof.recipe.space)
     {
         return;
     }
@@ -198,8 +222,9 @@ fn run(
         &step,
         &mut proof,
         &mut workspace,
-        &mut editor,
+        editor.as_deref_mut(),
         &index,
+        &renderer,
         &mut commands,
     ) {
         Ok(true) => {}
@@ -212,22 +237,35 @@ fn do_step(
     step: &Step,
     proof: &mut Proof,
     workspace: &mut Workspace,
-    editor: &mut Editor,
+    editor: Option<&mut Editor>,
     index: &SceneIndex,
+    renderer: &Renderer,
     commands: &mut Commands,
 ) -> Result<bool, String> {
     match step {
         Step::Placement => {
-            let Some(scene) = editor.world.scene(&proof.recipe.space) else {
-                return Ok(false);
+            let material = if let Some(editor) = editor {
+                let Some(scene) = editor.world.scene(&proof.recipe.space) else {
+                    return Ok(false);
+                };
+                let ordinal = scene
+                    .placements
+                    .iter()
+                    .position(|placement| placement.id == proof.recipe.placement)
+                    .ok_or("proof placement is missing")?;
+                editor.select_placement(&proof.recipe.space, ordinal);
+                selected_material(editor, &proof.recipe.space, index)
+            } else {
+                let Some(material) = packed_placement_material(
+                    &renderer.stream,
+                    &proof.recipe.space,
+                    &proof.recipe.placement,
+                    index,
+                ) else {
+                    return Ok(false);
+                };
+                material
             };
-            let ordinal = scene
-                .placements
-                .iter()
-                .position(|placement| placement.id == proof.recipe.placement)
-                .ok_or("proof placement is missing")?;
-            editor.select_placement(&proof.recipe.space, ordinal);
-            let material = selected_material(editor, &proof.recipe.space, index);
             if material != Some(&proof.recipe.material) {
                 return Err("selected placement did not lead to the expected material".into());
             }
@@ -238,15 +276,14 @@ fn do_step(
                 return Ok(false);
             };
             let value = detail.draft_value()?;
-            let actual = value
-                .get(&change.field)
+            let actual = field(&value, &change.field)
                 .ok_or_else(|| format!("{} missing field {}", change.key, change.field))?;
             let expected = if *edited {
                 &change.value
             } else {
                 &change.before
             };
-            if actual != expected {
+            if !matches_value(actual, expected) {
                 return Err(format!(
                     "{} {} expected {expected}, got {actual}",
                     change.key, change.field
@@ -264,14 +301,28 @@ fn do_step(
                 source: winner.source.clone(),
             });
         }
+        Step::Absent(absent) => {
+            let Some(detail) = opened(workspace, &absent.key)? else {
+                return Ok(false);
+            };
+            if field(&detail.draft_value()?, &absent.pointer).is_some() {
+                return Err(format!(
+                    "{} unexpectedly has {}",
+                    absent.key, absent.pointer
+                ));
+            }
+        }
         Step::Apply(change) => {
             let Some(detail) = opened(workspace, &change.key)? else {
                 return Ok(false);
             };
             let mut value = detail.draft_value()?;
-            let field = value
-                .get_mut(&change.field)
-                .ok_or_else(|| format!("{} missing field {}", change.key, change.field))?;
+            let field = if change.field.starts_with('/') {
+                value.pointer_mut(&change.field)
+            } else {
+                value.get_mut(&change.field)
+            }
+            .ok_or_else(|| format!("{} missing field {}", change.key, change.field))?;
             *field = change.value.clone();
             workspace.preview_value(index, change.key.clone(), value)?;
         }
@@ -286,10 +337,35 @@ fn do_step(
         }
         Step::Saved => {}
         Step::Capture(name) => {
-            return capture(proof, commands, index, workspace.generation, name);
+            return capture(proof, commands, index, renderer, workspace.generation, name);
         }
     }
     Ok(true)
+}
+
+fn field<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    if path.starts_with('/') {
+        value.pointer(path)
+    } else {
+        value.get(path)
+    }
+}
+
+fn matches_value(actual: &Value, expected: &Value) -> bool {
+    match (actual, expected) {
+        (Value::Number(a), Value::Number(b)) if a.is_f64() && b.is_f64() => {
+            a.as_f64().map(|value| value as f32) == b.as_f64().map(|value| value as f32)
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| matches_value(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(name, a)| b.get(name).is_some_and(|b| matches_value(a, b)))
+        }
+        _ => actual == expected,
+    }
 }
 
 fn opened<'a>(
@@ -315,6 +391,7 @@ fn capture(
     proof: &mut Proof,
     commands: &mut Commands,
     index: &SceneIndex,
+    renderer: &Renderer,
     generation: u64,
     caption: &'static str,
 ) -> Result<bool, String> {
@@ -326,6 +403,13 @@ fn capture(
         proof.pending_frame = false;
         return Ok(true);
     }
+    let Renderer {
+        stream,
+        textures,
+        witness,
+    } = renderer;
+    let mut targets = Vec::new();
+    let mut expected = Vec::new();
     let mut native = Vec::new();
     for id in &proof.recipe.observe_bases {
         let slot = *index
@@ -335,6 +419,19 @@ fn capture(
             .ok_or_else(|| format!("unknown proof base {id}"))?;
         let base = &index.0.base_objects[slot];
         let surface = base.material_at(0);
+        let target = match base.geometry {
+            mundus_world::BaseGeometry::Primitive { .. } => {
+                material_witness::Target::PrimitiveBase(id.clone())
+            }
+            mundus_world::BaseGeometry::Mesh { .. } => {
+                let Some(draw) = stream.mesh_placement_for_base(&proof.recipe.space, id) else {
+                    return Ok(false);
+                };
+                material_witness::Target::Placement(draw.record.id.clone())
+            }
+        };
+        targets.push(target);
+        expected.push(surface);
         native.push(SurfaceObservation {
             base: id.clone(),
             color: surface.color,
@@ -342,10 +439,24 @@ fn capture(
             record: index.4.material_key(slot, 0).cloned(),
         });
     }
+    let Some(bindings) =
+        material_witness::bindings(&targets, &proof.recipe.space, stream, textures, witness)
+    else {
+        return Ok(false);
+    };
+    if bindings
+        .iter()
+        .zip(expected)
+        .any(|(binding, surface)| !binding.matches_surface(surface))
+    {
+        return Ok(false);
+    }
+    let renderer_bindings = serde_json::to_value(bindings).map_err(|error| error.to_string())?;
     proof.frames.push(FrameObservation {
         caption,
         generation,
         native,
+        renderer_bindings,
         elapsed_ms: proof.started.elapsed().as_secs_f64() * 1_000.,
     });
     let path = proof.dir.join(format!("{caption}.png"));

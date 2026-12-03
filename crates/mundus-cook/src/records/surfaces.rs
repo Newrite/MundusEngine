@@ -3,30 +3,19 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
-use mundus_records::{Lookup, Operation, Registry, Winner, storage::RecordStore};
+use mundus_records::{Lookup, Operation, Registry, storage::RecordStore};
 use mundus_vfs::Vfs;
 use mundus_world::{
     WorldIndex,
-    records_native::{BASE_OBJECT_SCHEMA, SurfaceTable},
+    records_native::{
+        BASE_OBJECT_SCHEMA, BaseObjectExport, MATERIAL_SCHEMA, Material, SurfaceTable,
+        TEXTURE_SCHEMA, TextureExport, texture_version,
+    },
 };
 
-const KEY: &str = "derived/records/native-surfaces-v1.bin";
-const MAGIC: [u8; 4] = *b"MSF1";
+const KEY: &str = "derived/records/native-surfaces-v2.bin";
+const MAGIC: [u8; 4] = *b"MSF2";
 const HEADER_BYTES: usize = MAGIC.len() + 3 * 32;
-
-struct InputProof<'a> {
-    digest: [u8; 32],
-    required: Vec<&'a Winner>,
-}
-
-impl InputProof<'_> {
-    fn verify_bodies(&self, store: &RecordStore) -> io::Result<()> {
-        for winner in &self.required {
-            store.verify_winner(winner).map_err(io::Error::other)?;
-        }
-        Ok(())
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SurfaceCacheStatus {
@@ -60,11 +49,11 @@ impl PreparedSurfaces {
         store: &RecordStore,
         registry: &Registry,
     ) -> io::Result<bool> {
-        if self.body[4..36] != input_proof(world, store, registry)?.digest {
+        if self.body[4..36] != input_proof(world, store, registry)? {
             return Ok(false);
         }
-        let (textures, _) = texture_proof(assets, world, &self.table)?;
-        Ok(self.body[36..68] == textures)
+        Ok(texture_inputs_current(assets, world, &self.table)?
+            && self.body[36..68] == texture_proof(world, &self.table)?)
     }
 }
 
@@ -79,38 +68,55 @@ pub fn prepare_surfaces(
 ) -> io::Result<PreparedSurfaces> {
     let input = input_proof(world, store, registry)?;
     if let Some(bytes) = optional(assets.read(KEY))?
-        && let Some(prepared) = open_product(
-            bytes,
-            input.digest,
-            assets,
-            world,
-            SurfaceCacheStatus::Shipped,
-        )?
+        && let Some(prepared) =
+            open_product(bytes, input, assets, world, SurfaceCacheStatus::Shipped)?
     {
-        input.verify_bodies(store)?;
         return Ok(prepared);
     }
-    let cache_file =
-        cache.map(|path| path.join(blake3::Hash::from_bytes(input.digest).to_hex().as_str()));
+    let cache_file = cache.map(|path| path.join(blake3::Hash::from_bytes(input).to_hex().as_str()));
     if let Some(path) = &cache_file
         && let Some(bytes) = optional(fs::read(path))?
-        && let Some(prepared) = open_product(
-            bytes,
-            input.digest,
-            assets,
-            world,
-            SurfaceCacheStatus::Private,
-        )?
+        && let Some(prepared) =
+            open_product(bytes, input, assets, world, SurfaceCacheStatus::Private)?
     {
-        input.verify_bodies(store)?;
         return Ok(prepared);
     }
-    let table = SurfaceTable::build(world, store, registry).map_err(invalid)?;
-    let (textures, texture_count) = texture_proof(assets, world, &table)?;
+    let table = SurfaceTable::build(world, store, registry, assets, None).map_err(invalid)?;
+    let prepared = build_product(world, table, input)?;
+    if let Some(path) = cache_file {
+        let parent = path.parent().expect("cache file has a parent");
+        fs::create_dir_all(parent)?;
+        let mut staging = tempfile::NamedTempFile::new_in(parent)?;
+        staging.write_all(&prepared.body)?;
+        staging.as_file().sync_all()?;
+        staging.persist(path).map_err(|error| error.error)?;
+    }
+    Ok(prepared)
+}
+
+/// Prepare the Editor's next snapshot using the same recipe owner as its
+/// current view. An earlier recipe may still be live when a user undoes an edit.
+pub fn prepare_surface_preview(
+    assets: &Vfs,
+    world: &WorldIndex,
+    store: &RecordStore,
+    registry: &Registry,
+    previous: &SurfaceTable,
+) -> io::Result<SurfaceTable> {
+    SurfaceTable::build(world, store, registry, assets, Some(previous)).map_err(invalid)
+}
+
+fn build_product(
+    world: &WorldIndex,
+    table: SurfaceTable,
+    input: [u8; 32],
+) -> io::Result<PreparedSurfaces> {
+    let textures = texture_proof(world, &table)?;
+    let texture_count = table.dependent_texture_slots().count();
     let payload = table.encode().map_err(invalid)?;
     let mut body = Vec::with_capacity(HEADER_BYTES + payload.len());
     body.extend(MAGIC);
-    body.extend(input.digest);
+    body.extend(input);
     body.extend(textures);
     let digest = blake3::Hasher::new()
         .update(&body)
@@ -118,14 +124,6 @@ pub fn prepare_surfaces(
         .finalize();
     body.extend(digest.as_bytes());
     body.extend(payload);
-    if let Some(path) = cache_file {
-        let parent = path.parent().expect("cache file has a parent");
-        fs::create_dir_all(parent)?;
-        let mut staging = tempfile::NamedTempFile::new_in(parent)?;
-        staging.write_all(&body)?;
-        staging.as_file().sync_all()?;
-        staging.persist(path).map_err(|error| error.error)?;
-    }
     Ok(PreparedSurfaces {
         table,
         status: SurfaceCacheStatus::Built,
@@ -134,12 +132,12 @@ pub fn prepare_surfaces(
     })
 }
 
-fn input_proof<'a>(
+fn input_proof(
     world: &WorldIndex,
-    store: &'a RecordStore,
+    store: &RecordStore,
     registry: &Registry,
-) -> io::Result<InputProof<'a>> {
-    let mut hash = blake3::Hasher::new_derive_key("mundus.records/native-surfaces/v1");
+) -> io::Result<[u8; 32]> {
+    let mut hash = blake3::Hasher::new_derive_key("mundus.records/native-surfaces/v2");
     serde_json::to_writer(
         &mut hash,
         &(
@@ -181,43 +179,45 @@ fn input_proof<'a>(
         })
         .collect::<io::Result<Vec<_>>>()?;
     consumed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    for (key, winner) in &consumed {
-        let schema = registry
-            .get(winner.schema.as_str())
-            .ok_or_else(|| invalid(format!("missing native schema {}", winner.schema)))?;
+    for (key, winner) in consumed {
+        let schema = match winner.schema.as_str() {
+            BASE_OBJECT_SCHEMA => registry.require_binding::<BaseObjectExport>(),
+            MATERIAL_SCHEMA => registry.require_binding::<Material>(),
+            TEXTURE_SCHEMA => registry.require_binding::<TextureExport>(),
+            id => registry
+                .require(id, winner.version)
+                .map(|(_, schema)| schema),
+        }
+        .map_err(|error| invalid(error.to_string()))?;
         let body = store.body_fingerprint(winner).map_err(io::Error::other)?;
         serde_json::to_writer(&mut hash, &(key, body.len)).map_err(io::Error::other)?;
         hash.update(&schema.fingerprint());
         hash.update(&body.digest);
     }
-    Ok(InputProof {
-        digest: *hash.finalize().as_bytes(),
-        required: consumed.into_iter().map(|(_, winner)| winner).collect(),
-    })
+    Ok(*hash.finalize().as_bytes())
 }
 
-fn texture_proof(
+fn texture_inputs_current(
     assets: &Vfs,
     world: &WorldIndex,
     table: &SurfaceTable,
-) -> io::Result<([u8; 32], usize)> {
-    let mut hash = blake3::Hasher::new_derive_key("mundus.records/native-surface-textures/v1");
-    let mut count = 0;
-    for slot in table.dependent_texture_slots(world) {
-        let texture = &world.textures[slot];
-        let len = texture.layout().expect("checked texture layout").byte_len();
-        let fingerprint = assets.resource_fingerprint(&texture.key, len)?.fingerprint;
-        if fingerprint.len != len {
-            return Err(invalid(format!(
-                "{} has incorrect texture payload length",
-                texture.key
-            )));
+) -> io::Result<bool> {
+    for (slot, expected) in table.texture_versions() {
+        if texture_version(world, assets, slot).map_err(invalid)? != expected {
+            return Ok(false);
         }
-        serde_json::to_writer(&mut hash, &(&texture.key, len)).map_err(io::Error::other)?;
-        hash.update(&fingerprint.digest);
-        count += 1;
     }
-    Ok((*hash.finalize().as_bytes(), count))
+    Ok(true)
+}
+
+fn texture_proof(world: &WorldIndex, table: &SurfaceTable) -> io::Result<[u8; 32]> {
+    let mut hash = blake3::Hasher::new_derive_key("mundus.records/native-surface-textures/v2");
+    for (slot, version) in table.texture_versions() {
+        let texture = &world.textures[slot];
+        serde_json::to_writer(&mut hash, &(&texture.key, version.len)).map_err(io::Error::other)?;
+        hash.update(&version.digest);
+    }
+    Ok(*hash.finalize().as_bytes())
 }
 
 fn open_product(
@@ -243,10 +243,12 @@ fn open_product(
     let Ok(table) = SurfaceTable::decode(body, world) else {
         return Ok(None);
     };
-    let (textures, texture_count) = texture_proof(assets, world, &table)?;
-    if head[36..68] != textures {
+    if head[36..68] != texture_proof(world, &table)?
+        || !texture_inputs_current(assets, world, &table)?
+    {
         return Ok(None);
     }
+    let texture_count = table.dependent_texture_slots().count();
     Ok(Some(PreparedSurfaces {
         table,
         status,

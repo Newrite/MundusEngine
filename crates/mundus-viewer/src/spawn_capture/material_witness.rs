@@ -1,12 +1,12 @@
 use bevy::{ecs::system::SystemParam, prelude::*};
-use mundus_world::{BaseGeometry, TextureFormat};
+use mundus_world::{BaseAlpha, BaseGeometry, BaseMaterial, TextureFormat};
 use serde::{Deserialize, Serialize};
 
 use crate::{SceneIndex, geometry::handle_text, stream::Stream, texture::TextureStream};
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Target {
+pub(crate) enum Target {
     Placement(String),
     PrimitiveBase(String),
 }
@@ -20,19 +20,28 @@ impl Target {
 }
 
 #[derive(SystemParam)]
-pub(super) struct Sources<'w, 's> {
+pub(crate) struct Sources<'w, 's> {
+    memory: Res<'w, crate::memory::Memory>,
     index: Res<'w, SceneIndex>,
     materials: Res<'w, Assets<StandardMaterial>>,
     draws: Query<'w, 's, (&'static Mesh3d, &'static MeshMaterial3d<StandardMaterial>)>,
 }
 
+impl Sources<'_, '_> {
+    pub(super) fn confirmed_resource_bytes(&self) -> (u64, u64) {
+        let (gpu, _) = self.memory.allocation_snapshots();
+        (gpu.texture_confirmed, gpu.mesh_confirmed)
+    }
+}
+
 #[derive(Serialize)]
-pub(super) struct Binding<'a> {
+pub(crate) struct Binding<'a> {
     target: &'a Target,
     base: String,
     entity: u64,
     mesh_handle: String,
     material_handle: String,
+    alpha_mode: String,
     base_color_linear: [f32; 4],
     base_color_srgb: [f32; 4],
     base_color_texture: Option<String>,
@@ -40,7 +49,30 @@ pub(super) struct Binding<'a> {
     texture_gpu_id: Option<String>,
 }
 
-pub(super) fn bindings<'a>(
+impl Binding<'_> {
+    /// Compare the installed renderer binding against a prepared native surface.
+    pub(crate) fn matches_surface(&self, surface: BaseMaterial<'_>) -> bool {
+        let (alpha, opacity) = match surface.alpha {
+            BaseAlpha::Opaque {} => (AlphaMode::Opaque, 1.0),
+            BaseAlpha::Mask { cutoff } => (AlphaMode::Mask(cutoff), 1.0),
+            BaseAlpha::Blend { opacity } => (AlphaMode::Blend, opacity),
+        };
+        let expected = [
+            surface.color[0],
+            surface.color[1],
+            surface.color[2],
+            opacity,
+        ];
+        self.alpha_mode == format!("{alpha:?}")
+            && self.base_color_texture.as_deref() == surface.base_color_texture
+            && self
+                .base_color_srgb
+                .iter()
+                .zip(expected)
+                .all(|(&actual, expected)| (actual - expected).abs() <= 0.0001)
+    }
+}
+pub(crate) fn bindings<'a>(
     targets: &'a [Target],
     space: &str,
     stream: &Stream,
@@ -122,6 +154,7 @@ fn capture<'a>(
         entity: entity.to_bits(),
         mesh_handle: handle_text(mesh),
         material_handle: handle_text(material),
+        alpha_mode: format!("{:?}", material_asset.alpha_mode),
         base_color_linear: [linear.red, linear.green, linear.blue, linear.alpha],
         base_color_srgb: [srgb.red, srgb.green, srgb.blue, srgb.alpha],
         base_color_texture,

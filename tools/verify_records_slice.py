@@ -4,7 +4,6 @@ Run after a locked release build. Inputs and evidence are written under a fresh
 output directory. Reuse that directory for the native step after the headless step.
 """
 import argparse
-import copy
 import hashlib
 import json
 import math
@@ -88,28 +87,30 @@ def game_witness(log, run, variant):
         assert_color(binding["base_color_srgb"], color)
         assert binding["base_color_texture"] == texture, binding
 
+    assert capture[0]["settled_frames_observed"] >= 3, capture
+    assert capture[0]["generic_schema_lookups"] == 0, capture
+    expected_alpha = "Mask(0.25)" if changed else "Opaque"
+    assert all(row["alpha_mode"] == expected_alpha for row in (sculpture, obelisk)), capture
+    assert control["alpha_mode"] == "Opaque", capture
     weapons = receipts(text, "RECORDS_RECEIPT")
-    if variant == "inline":
-        assert weapons == [], (log, weapons)
-    else:
-        assert len(weapons) == 1, (log, weapons)
-        weapon, = weapons
-        provider, damage = {
-            "base": ("mundus.base", 10),
-            "mounted": ("newrite.weapons", 12),
-            "cooked": ("newrite.weapons", 12),
-            "edited": ("mundus.editor", 20),
-        }[variant]
-        assert (weapon["key"], weapon["origin"], weapon["provider"], weapon["release"]) == (
-            WEAPON, "mundus.base", provider, 1), weapon
-        assert weapon["stage"] == "effective_content" and weapon["room_admitted"] is False, weapon
-        assert (weapon["result"]["status"], weapon["result"]["damage"],
-                weapon["result"]["mass_grams"], weapon["result"]["visual_base"]) == (
-                    "found", damage, 800, "mundus.base:0x10"), weapon
-        assert weapon["result"]["visual_base_slot"] >= 0, weapon
-        assert weapon["catalog_bytes"] > 0 and weapon["result"]["payload_bytes_read"] > 0, weapon
-        assert text.index("RECORDS_RECEIPT ") < text.index("stage=world_initialization"), log
-    return {"focus": focused_samples(run), "capture": capture[0], "weapon": next(iter(weapons), None)}
+    assert len(weapons) == 1, (log, weapons)
+    weapon, = weapons
+    provider, damage = {
+        "base": ("mundus.base", 10),
+        "mounted": ("newrite.weapons", 12),
+        "cooked": ("newrite.weapons", 12),
+        "edited": ("mundus.editor", 20),
+    }[variant]
+    assert (weapon["key"], weapon["origin"], weapon["provider"], weapon["release"]) == (
+        WEAPON, "mundus.base", provider, 1), weapon
+    assert weapon["stage"] == "effective_content" and weapon["room_admitted"] is False, weapon
+    assert (weapon["result"]["status"], weapon["result"]["damage"],
+            weapon["result"]["mass_grams"], weapon["result"]["visual_base"]) == (
+                "found", damage, 800, "mundus.base:0x10"), weapon
+    assert weapon["result"]["visual_base_slot"] >= 0, weapon
+    assert weapon["catalog_bytes"] > 0 and weapon["result"]["payload_bytes_read"] == 0, weapon
+    assert text.index("RECORDS_RECEIPT ") < text.index("stage=world_initialization"), log
+    return {"focus": focused_samples(run), "capture": capture[0], "weapon": weapon}
 
 
 def compare_native_frames(out):
@@ -123,12 +124,12 @@ def compare_native_frames(out):
         "control_wall": (335, 430, 700, 765),
     }
     images = {}
-    for name in ("inline", "base", "mounted", "cooked"):
+    for name in ("baseline-repeat", "base", "mounted", "cooked"):
         with Image.open(out / (name + ".png")) as image:
             assert image.size == (3440, 1440), (name, image.size)
             images[name] = image.convert("RGB")
 
-    pairs = (("inline", "base"), ("mounted", "cooked"), ("base", "mounted"))
+    pairs = (("baseline-repeat", "base"), ("mounted", "cooked"), ("base", "mounted"))
     evidence = out / "frame-crops"
     evidence.mkdir()
     errors = {}
@@ -142,10 +143,10 @@ def compare_native_frames(out):
         }
     for target in ("sculpture", "obelisk"):
         values = errors[target]
-        matched = max(values["inline:base"], values["mounted:cooked"])
+        matched = max(values["baseline-repeat:base"], values["mounted:cooked"])
         assert values["base:mounted"] > max(2, 3 * matched), (target, values)
     wall = errors["control_wall"]
-    assert wall["base:mounted"] <= max(2, 3 * wall["inline:base"],
+    assert wall["base:mounted"] <= max(2, 3 * wall["baseline-repeat:base"],
                                        3 * wall["mounted:cooked"]), wall
     return {"regions": regions, "mean_absolute_rgb_error_0_to_255": errors}
 
@@ -167,6 +168,14 @@ def check_editor_receipt(directory, reopen):
         control = bindings["courtyard-portal-wall-west"]
         assert control["record"] is None and control["texture"] is None, control
         assert_color(control["color"], [0.54, 0.66, 0.68])
+        draws = {binding["base"]: binding for binding in frame["renderer_bindings"]}
+        for base, expected in bindings.items():
+            draw = draws[base]
+            assert draw["material_handle"] and draw["mesh_handle"], draw
+            assert_color(draw["base_color_srgb"], [*expected["color"], 1.0])
+            assert draw["base_color_texture"] == expected["texture"], draw
+            if expected["texture"] is not None:
+                assert draw["texture_gpu_id"], draw
     expected_providers = ["mundus.editor"] if reopen else [
         "mundus.base", "mundus.editor", "mundus.base", "mundus.editor",
     ]
@@ -197,7 +206,7 @@ class Check:
             env = dict(os.environ)
             if window:
                 env.update(WGPU_BACKEND="vulkan", RUST_LOG="info,wgpu_core=warn,wgpu_hal=error", NO_COLOR="1")
-            proc = subprocess.Popen(args, cwd=ROOT, env=env, stdout=stream, stderr=subprocess.STDOUT)
+            proc = subprocess.Popen(args, cwd=self.out, env=env, stdout=stream, stderr=subprocess.STDOUT)
             try:
                 if window:
                     from capture_editor_picking import Desktop
@@ -244,105 +253,69 @@ class Check:
 
     def prepare(self):
         self.out.mkdir(parents=True, exist_ok=False)
-        original = self.out / "original-portal"
-        shutil.copytree(SOURCE, original, ignore=shutil.ignore_patterns("records"))
-        self.run("original-cook", [self.cook, original, self.out / "original-pack"])
         src = self.out / "source"
         shutil.copytree(SOURCE, src)
         index = read(src / WORLD)
-        # One matched camera sees both mesh bases and the control wall.
         index["spawn"]["pose"]["translation"] = [0, 1.7, 11.6]
         dump(src / WORLD, index)
-        control = self.out / "inline"
-        shutil.copytree(src, control, ignore=shutil.ignore_patterns("records"))
-        for base in index["base_objects"]:
-            if base["id"] in {"sculpture", "obelisk"}:
-                base.update(color=[0.8, 0.6, 0.4], base_color_texture="mosaic")
-        dump(control / WORLD, index)
-        self.run("inline-cook", [self.cook, control, self.out / "inline-pack"])
-        self.run("base-cook", [self.cook, src, self.out / "base-pack"])
-
-        a = read(MOD / "records/package.json")
-        b = copy.deepcopy(a)
-        b.update(id="newrite.mass", records=[copy.deepcopy(a["records"][-1])])
-        b["records"][0]["value"].update(damage=10, massGrams=600)
-        c = copy.deepcopy(b)
-        c.update(id="newrite.compat", requires={"mundus.base": 1, a["id"]: 1, b["id"]: 1})
-        c["records"][0]["value"]["damage"] = 12
-        for label, doc in [("a", a), ("b", b), ("c", c)]:
-            root = self.out / ("mod-" + label)
-            dump(root / "records/package.json", doc)
-            self.run(label + "-pack", [self.cook, "records-pack", root, self.out / (label + "-pack")])
-
-        reuse = self.out / "incremental-pack"
-        damage_doc = copy.deepcopy(b)
-        damage_doc["records"][0]["value"].update(damage=37, massGrams=800)
-        damage_source = self.out / "damage-only"
-        dump(damage_source / "records/package.json", damage_doc)
-        for label, args, expected in [
-            ("first", [src, reuse], "Built"),
-            ("damage-only", [src, reuse, damage_source], "Private"),
-            ("shared-material", ["--records-overlay", self.out / "a-pack", src, reuse], "Built"),
-            ("withdraw", [src, reuse], "Private"),
-        ]:
-            log = self.run("incremental-" + label, [self.cook, *args])
-            report = log.read_text(encoding="utf-8")
-            assert f"Native surface product {expected}, 1 texture inputs" in report, report
-            if label != "first":
-                assert "Scene products built=0 reused=2" in report, report
-        withdrawn = read(self.run("withdrawn-weapon", [self.probe, WEAPON, reuse]))
-        assert withdrawn["key"] == WEAPON and withdrawn["damage"] == 10, withdrawn
-
-        measurements = []
-        for label, order, damage, mass in [
-            ("base", "", 10, 800), ("a", "a", 12, 800), ("ab", "ab", 10, 600),
-            ("ba", "ba", 12, 800), ("compat", "abc", 12, 600)]:
-            packs = [self.out / "base-pack", *(self.out / (p + "-pack") for p in order)]
-            for rep in range(3):
-                log = self.run(f"cost-{label}-{rep}", [self.probe, WEAPON, *packs])
-                cost = read(log)
-                assert (cost["key"], cost["damage"], cost["mass_grams"], cost["legacy_id"]) == (
-                    WEAPON, damage, mass, "sculpture"), cost
-                measurements.append({"arm": label, "repetition": rep, **cost})
-        dump(self.out / "costs.json", measurements)
-        self.run("invalid-dependency", [self.cook, "--records-overlay", self.out / "c-pack",
-                                        src, self.out / "invalid-pack"], success=False)
-        self.run("modded-cook", [self.cook, "--records-overlay", self.out / "a-pack",
-                                 src, self.out / "modded-pack"])
-        renamed = self.out / "renamed-source-directory"
-        shutil.copytree(src, renamed)
-        manifest = read(renamed / "records/package.json")
-        manifest["records"].reverse()
-        dump(renamed / "records/package.json", manifest)
-        self.run("renamed-cook", [self.cook, renamed, self.out / "renamed-pack"])
-        actual = read(self.run("renamed-read", [self.probe, WEAPON, self.out / "renamed-pack"]))
-        assert actual["key"] == WEAPON and actual["damage"] == 10
+        mod = self.out / "mod-source"
+        shutil.copytree(MOD, mod)
+        authored = mod / "records/package.kdl"
+        source = authored.read_text(encoding="utf-8")
+        opaque = 'field "mode" "opaque"'
+        assert source.count(opaque) == 1
+        authored.write_text(source.replace(opaque, 'field "mode" "mask"\n            field "cutoff" 0.25'), encoding="utf-8")
+        root = self.out / "install"
+        self.run("install", [self.cook, "records-install", root, src, mod])
+        profile = root / "Profiles/Default/Profile.json"
+        full = read(profile)
+        assert (root / full["config"]).is_file()
+        dump(root / "Profiles/Base/Profile.json",
+             dict(full, packages=["Data/Core", "Data/Game"]))
+        for folder in full["packages"]:
+            self.run("verify-" + Path(folder).name, [self.cook, "records-verify", root, folder])
+        args = [self.probe, WEAPON, "--assets", root / "Data/Game/Assets"]
+        for folder in ["Data/Core", "Data/Game"]:
+            args.append(root / folder / read(root / folder / "Manifest.json")["records"])
+        initial = read(self.run("real-read", args))
+        assert initial["damage"] == 10 and initial["request_payload_bytes"] == 0
+        # A separate installation has neither authoring files nor KDL sidecars.
+        packed = self.out / "packed-only"
+        shutil.copytree(root, packed, ignore=shutil.ignore_patterns("*.kdl", "Projects", "Cache"))
+        assert not list(packed.rglob("*.kdl"))
+        captures = {"version": 1, "settle_ms": 1300,
+                    "material_placements": [{"placement": "sculpture-west"},
+                                            {"placement": "obelisk"},
+                                            {"primitive_base": "courtyard-portal-wall-west"}]}
+        for installation in (root, packed):
+            dump(installation / "Logs/capture.json", captures)
+            (installation / "Screenshots").mkdir(exist_ok=True)
+        dump(self.out / "binaries.json", {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                                         for p in (root / "Game.exe", root / "Tools/mundus-cook.exe", self.probe)})
 
     def native(self):
-        window = ["--config", ROOT / "config/viewer.json", "--resolution", "3440x1440"]
-        fixture = self.out / "capture.json"
-        dump(fixture, {"version": 1, "settle_ms": 1300,
-                       "material_placements": [{"placement": "sculpture-west"},
-                                               {"placement": "obelisk"},
-                                               {"primitive_base": "courtyard-portal-wall-west"}]})
+        root = self.out / "install"
+        packed = self.out / "packed-only"
+
+        def capture(label, installation, profile, expected, card=False):
+            file = Path("Screenshots") / (label + ".png")
+            fixture = "Logs/capture.json"
+            if card:
+                fixture = "Logs/card.json"
+                dump(installation / fixture, dict(read(installation / "Logs/capture.json"), settle_ms=4500))
+            args = [installation / "Game.exe", "--profile", profile, "--resolution", "3440x1440",
+                    "--lookup-weapon", WEAPON, "--capture-spawn", file,
+                    "--capture-spawn-fixture", fixture, "--capture-spawn-fixed-environment"]
+            log = self.run(label + "-game", args, window=True, open_weapon_card=card)
+            shutil.copyfile(installation / file, self.out / (label + ".png"))
+            return game_witness(log, read(self.out / (label + "-game.json")), expected)
+
         game = {}
-        for name, pack, overlays in [
-            ("inline", "inline-pack", []), ("base", "base-pack", []),
-            ("mounted", "base-pack", ["a-pack"]), ("cooked", "modded-pack", [])]:
-            args = [self.viewer, *window, "--pack", self.out / pack]
-            if name != "inline":
-                args.extend(["--lookup-weapon", WEAPON])
-            for overlay in overlays:
-                args.extend(["--records-overlay", self.out / overlay])
-            png = self.out / (name + ".png")
-            args.extend(["--capture-spawn", png, "--capture-spawn-fixture", fixture,
-                         "--capture-spawn-fixed-environment"])
-            if name != "inline":
-                args.extend(["--records-cache", self.out / (name + "-surface-cache")])
-            log = self.run(name + "-game", args, window=True)
-            assert png.is_file() and png.stat().st_size > 0
-            game[name] = game_witness(log, read(self.out / (name + "-game.json")), name)
-        dump(self.out / "game-materials.json", game)
+        for label in ("base", "baseline-repeat"):
+            game[label] = capture(label, root, "Base", "base")
+        game["mounted"] = capture("mounted", packed, "Default", "mounted")
+        self.run("recook", [self.cook, "records-cook", root, self.out / "source"])
+        game["cooked"] = capture("cooked", root, "Default", "cooked")
         dump(self.out / "game-frame-comparison.json", compare_native_frames(self.out))
         recipe = {
             "space": "courtyard", "placement": "sculpture-west", "material": MATERIAL,
@@ -350,64 +323,22 @@ class Check:
                       {"key": WEAPON, "field": "damage", "before": 10, "value": 20}],
             "observe_bases": ["sculpture", "obelisk", "courtyard-portal-wall-west"],
         }
-        writable = self.out / "user"
-        writable.mkdir(exist_ok=True)
         editor = {}
         for label, reopen in [("edit", False), ("reopen", True)]:
-            route = self.out / label
-            dump(route / "recipe.json", dict(recipe, reopen=reopen))
-            self.run(label + "-editor", [self.viewer, *window, "--loose", self.out / "source",
-                                         "--editor", writable, "--records-editor-proof", route], window=True)
+            route = Path("Logs") / label
+            dump(root / route / "recipe.json", dict(recipe, reopen=reopen))
+            self.run(label + "-editor", [root / "Game.exe", "--profile", "Base",
+                     "--resolution", "3440x1440", "--editor", "Data/Mods/Editor",
+                     "--records-editor-proof", route], window=True)
             editor[label] = {
                 "focus": focused_samples(read(self.out / (label + "-editor.json"))),
-                "proof": check_editor_receipt(route, reopen),
+                "proof": check_editor_receipt(root / route, reopen),
             }
-        edits = read(writable / "records/package.json")
-        assert edits["id"] == "mundus.editor", edits
-        assert {operation["key"]: operation["op"] for operation in edits["records"]} == {
-            MATERIAL: "put", WEAPON: "put",
-        } and len(edits["records"]) == 2, edits
         dump(self.out / "editor-acceptance.json", editor)
-        self.run("editor-cook", [self.cook, self.out / "source", self.out / "edited-pack", writable])
-        cost = read(self.run("editor-read", [self.probe, WEAPON, self.out / "edited-pack"]))
-        assert cost["key"] == WEAPON and cost["damage"] == 20
-        edited_args = [self.viewer, *window, "--pack", self.out / "edited-pack",
-                       "--lookup-weapon", WEAPON, "--records-cache", self.out / "edited-surface-cache",
-                       "--capture-spawn-fixed-environment"]
-        closed_png = self.out / "edited-game-closed.png"
-        closed_log = self.run("edited-game-closed", [*edited_args, "--capture-spawn", closed_png,
-                              "--capture-spawn-fixture", fixture], window=True)
-        game["edited_closed"] = game_witness(closed_log, read(self.out / "edited-game-closed.json"), "edited")
-        edited_png = self.out / "edited-game.png"
-        card_fixture = self.out / "card-capture.json"
-        dump(card_fixture, dict(read(fixture), settle_ms=4500))
-        edited_log = self.run("edited-game", [*edited_args, "--capture-spawn", edited_png,
-                              "--capture-spawn-fixture", card_fixture], window=True, open_weapon_card=True)
-        assert edited_png.stat().st_size > 0
-        game["edited"] = game_witness(edited_log, read(self.out / "edited-game.json"), "edited")
-        from PIL import Image, ImageChops
-        with Image.open(closed_png) as closed, Image.open(edited_png) as opened:
-            difference = ImageChops.difference(closed.convert("RGB"), opened.convert("RGB"))
-            card_bounds = difference.getbbox()
-            assert card_bounds, "F10 produced no visible change in the edited Game frame"
-            opened.crop(card_bounds).save(self.out / "weapon-card.png")
-        game["edited"]["card_bounds"] = card_bounds
-
-        original_png = self.out / "original.png"
-        original_log = self.run("original-game", [
-            self.viewer, *window, "--pack", self.out / "original-pack",
-            "--capture-spawn", original_png,
-        ], window=True)
-        original = original_log.read_text(encoding="utf-8", errors="replace")
-        assert "Vulkan" in original and original_png.stat().st_size > 0, original_log
-        frame, = re.findall(r"spawn capture receipt mesh_frame=(\d+)", original)
-        assert not receipts(original, "RECORDS_MATERIAL_RECEIPT"), original_log
-        assert not receipts(original, "RECORDS_RECEIPT"), original_log
-        game["original"] = {
-            "focus": focused_samples(read(self.out / "original-game.json")),
-            "capture": {"mesh_frame": int(frame), "camera": "authored"},
-            "weapon": None,
-        }
+        base = read(root / "Profiles/Base/Profile.json")
+        dump(root / "Profiles/Default/Profile.json", dict(base, packages=[*base["packages"], "Data/Mods/Editor"]))
+        self.run("editor-cook", [self.cook, "records-cook", root, self.out / "source", "Data/Mods/Editor"])
+        game["edited"] = capture("edited", root, "Default", "edited", card=True)
         dump(self.out / "game-materials.json", game)
 
 

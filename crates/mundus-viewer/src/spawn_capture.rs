@@ -1,7 +1,7 @@
 mod gpu_timing;
 use gpu_timing::gpu_pass_ms;
 mod fixture;
-mod material_witness;
+pub(crate) mod material_witness;
 pub(crate) use fixture::Fixture;
 
 use std::{
@@ -144,6 +144,7 @@ fn request_capture(
     pilot: Res<Pilot>,
     camera: Single<(Entity, &Camera, &GlobalTransform, &Exposure), With<MainEye>>,
     streams: CaptureStreams,
+    mut ready_schema_sample: Local<Option<(u64, u64)>>,
     #[cfg(feature = "dlaa")] dlaa: Query<(), With<bevy::anti_alias::dlss::Dlss>>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -229,6 +230,17 @@ fn request_capture(
         && meshes.settled()
         && (!wait_for_terrain
             || terrain.spawn_capture_ready(&pilot.space, Vec3::from_array(pilot.pose.translation)));
+    if fixture
+        .as_ref()
+        .is_some_and(|run| !run.material_placements().is_empty())
+    {
+        if ready {
+            ready_schema_sample
+                .get_or_insert_with(|| (meshes.frame(), mundus_records::schema_access_count()));
+        } else {
+            *ready_schema_sample = None;
+        }
+    }
     if !settled_for_capture(frames, ready) {
         if let Some(fixture) = &mut fixture {
             fixture.reset_settling();
@@ -291,9 +303,14 @@ fn request_capture(
             ) else {
                 return;
             };
+            let (start_frame, start_count) = ready_schema_sample.expect("material fixture settled");
+            let (texture_bytes, mesh_bytes) = material_witness.confirmed_resource_bytes();
             println!(
                 "RECORDS_MATERIAL_RECEIPT {}",
-                serde_json::json!({"space": pilot.space, "mesh_frame": frame, "bindings": bindings}),
+                serde_json::json!({"space": pilot.space, "mesh_frame": frame, "bindings": bindings,
+                    "settled_frames_observed": frame - start_frame,
+                    "confirmed_scene_texture_bytes": texture_bytes, "confirmed_scene_mesh_bytes": mesh_bytes,
+                    "generic_schema_lookups": mundus_records::schema_access_count() - start_count}),
             );
         }
         info!(

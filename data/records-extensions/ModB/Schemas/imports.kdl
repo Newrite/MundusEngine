@@ -1,0 +1,3 @@
+import "example.extension.gate" owner="example.extension" version=1 fingerprint="a90c9c01660c797219a0ce354bae355cc70bb17d17a8718bd9b0b028f295d107"
+import "example.extension.note" owner="example.extension" version=1 fingerprint="e982b46496ea2c1d0676a8a16f658c838404219a5cbb2696f16303c7b138bf69"
+import "example.extension.rule" owner="example.extension" version=1 fingerprint="caece17dd6fdd4c99ed954743a1d35741fd048ec4458ccd98ab435edc3eb8052"

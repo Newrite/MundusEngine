@@ -18,22 +18,9 @@ including while preparation waits for a private catalogue lock. A contended
 private placement or far-geometry publication reopens and validates the winning
 catalogue against the same authored snapshot before startup proceeds.
 
-[Records startup](records_host.rs) selects the profile and resolves the
-companion before native world preparation. Existing `--loose` and `--pack`
-mounts can supply records. Repeat `--records-overlay DIR` to append loose or
-packed records packages without altering the VFS precedence of V8 world
-resources. The editor uses one loose baseline and a separate writable package.
-The canonical index stays with placement lookup. Surface consumers share the
-effective projection which is verified against the world and texture inputs.
-Game checks a shipped or private projection before rebuilding the product in
-its private cache. `--records-cache DIR` selects a cache outside all inputs.
+[Records startup](records_host.rs) opens the installed profile and validates its resident definitions before native preparation. Game and the Editor can read the same packed-only installation. The Editor publishes a writable overlay. Placement lookup retains the canonical World V8 index. Surface and mesh consumers use the effective projection, validated against world data and texture backing. [Profiles and launch options](../../../docs/records-installation.md)
 
-[The weapon definitions panel](game_definitions.rs) consumes the game module's
-typed records. F10 opens it when definitions are available. The first card is
-read before any room or renderer is created. Later address reads use an I/O
-worker and a host admission lease. Use `--lookup-weapon PACKAGE:0xID` for one
-`RECORDS_RECEIPT` per request before ordinary Game startup. The receipt gives
-the winner, the native export reached, and the catalogue and body read metrics.
+[The weapon definitions panel](game_definitions.rs) consumes the game module's typed records. Game reads the first card before room admission. F10 opens it, and an explicit Open resolves a card in the current resident snapshot. Use `--lookup-weapon PACKAGE:0xID` for pre-room receipts with the winner, reached native base and bytes read for the lookup.
 
 ## World and residency
 

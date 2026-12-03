@@ -1,0 +1,6 @@
+// KDL 2.0. The Game owns gameplay meanings. The build supplies the exact Core import.
+record "mundus.game.weapon-definition" 1 extensions=#true {
+    field 1 "visualBase" "ref" target="mundus.native.base-object"
+    field 2 "damage" "u16"
+    field 3 "massGrams" "u32" min=1
+}

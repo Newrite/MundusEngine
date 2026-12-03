@@ -1,0 +1,488 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{self, Write},
+    path::{Component, Path, PathBuf},
+};
+
+use mundus_records::{PackageId, Registry, SchemaImport, mrec, storage::RecordStore};
+use mundus_vfs::Mount;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+pub const DEFAULT_PROFILE: &str = "Default";
+pub const MANIFEST: &str = "Manifest.json";
+pub const WRITABLE_RECORDS: &str = "Records.mrec";
+
+#[derive(Clone, Debug)]
+pub struct GameRoot(PathBuf);
+
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub version: u32,
+    pub packages: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageManifest {
+    pub version: u32,
+    pub id: PackageId,
+    pub release: u32,
+    pub records: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires: Option<BTreeMap<PackageId, u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imports: Option<Vec<SchemaImport>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schemas: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<PathBuf>,
+}
+
+pub struct PreparedProfile {
+    pub records: RecordStore,
+    pub asset_mounts: Vec<Mount>,
+    pub asset_paths: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct InstalledProfile {
+    pub root: GameRoot,
+    pub name: String,
+    pub profile: Profile,
+}
+
+pub type PackedInputs = Vec<(String, Vec<u8>)>;
+
+impl GameRoot {
+    pub fn resolve(explicit: Option<&Path>) -> io::Result<Self> {
+        let path = match explicit {
+            Some(path) => path.to_path_buf(),
+            None => std::env::current_exe()?
+                .parent()
+                .ok_or_else(|| invalid("the game executable has no installation directory"))?
+                .to_owned(),
+        };
+        let path = path.canonicalize().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("GameRoot {}: {error}", path.display()),
+            )
+        })?;
+        if !path.is_dir() {
+            return Err(invalid(format!(
+                "GameRoot {} is not a directory",
+                path.display()
+            )));
+        }
+        Ok(Self(path))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Installed inputs and outputs stay inside GameRoot, including through directory junctions.
+    pub fn checked_path(&self, path: &Path) -> io::Result<PathBuf> {
+        let relative = if path.is_absolute() {
+            if let Ok(relative) = path.strip_prefix(&self.0) {
+                relative.to_owned()
+            } else {
+                // In particular, Windows canonical paths may use the verbatim prefix.
+                let mut ancestor = path;
+                let mut suffix = Vec::new();
+                while !ancestor.exists() {
+                    suffix.push(
+                        ancestor
+                            .file_name()
+                            .ok_or_else(|| invalid("invalid GameRoot path"))?,
+                    );
+                    ancestor = ancestor
+                        .parent()
+                        .ok_or_else(|| invalid("invalid GameRoot path"))?;
+                }
+                let mut canonical = ancestor.canonicalize()?;
+                for component in suffix.iter().rev() {
+                    canonical.push(component);
+                }
+                canonical
+                    .strip_prefix(&self.0)
+                    .map_err(|_| {
+                        invalid(format!(
+                            "{} is outside GameRoot {}",
+                            path.display(),
+                            self.0.display()
+                        ))
+                    })?
+                    .to_owned()
+            }
+        } else {
+            path.to_owned()
+        };
+        relative_path(&relative)?;
+        confined(&self.0, &relative)
+    }
+
+    pub fn read_profile(&self, name: &str) -> io::Result<InstalledProfile> {
+        let name = Path::new(name);
+        relative_path(name)?;
+        if name.components().count() != 1 {
+            return Err(invalid("profile name must be one path component"));
+        }
+        let profile: Profile =
+            read_json(&self.checked_path(&Path::new("Profiles").join(name).join("Profile.json"))?)?;
+        if profile.version != 1 {
+            return Err(invalid(format!(
+                "unsupported profile version {}",
+                profile.version
+            )));
+        }
+        let mut dirs = BTreeSet::new();
+        for folder in &profile.packages {
+            if !dirs.insert(self.package_dir(folder)?) {
+                return Err(invalid(format!(
+                    "repeated package folder {}",
+                    folder.display()
+                )));
+            }
+        }
+        for required in ["Data/Core", "Data/Game"] {
+            if !dirs.contains(&self.package_dir(Path::new(required))?) {
+                return Err(invalid(format!("profile is missing {required}")));
+            }
+        }
+        Ok(InstalledProfile {
+            root: self.clone(),
+            name: name.to_string_lossy().into_owned(),
+            profile,
+        })
+    }
+
+    pub fn package_dir(&self, path: &Path) -> io::Result<PathBuf> {
+        let path = self.checked_path(path)?;
+        let relative = path.strip_prefix(&self.0).expect("contained package path");
+        let allowed = relative == Path::new("Data/Core")
+            || relative == Path::new("Data/Game")
+            || (relative.starts_with("Data/Mods") && relative.components().count() == 3);
+        if !allowed {
+            return Err(invalid(format!(
+                "invalid installed package directory {}",
+                path.display()
+            )));
+        }
+        Ok(path)
+    }
+
+    pub fn writable_mod(&self, path: &Path, id: PackageId) -> io::Result<PathBuf> {
+        let dir = self.package_dir(path)?;
+        if !dir.starts_with(self.0.join("Data/Mods")) {
+            return Err(invalid(
+                "Records Editor requires a writable folder under Data/Mods",
+            ));
+        }
+        fs::create_dir_all(&dir)?;
+        confined(&dir, Path::new(WRITABLE_RECORDS))?;
+        let manifest = confined(&dir, Path::new(MANIFEST))?;
+        match read_json::<PackageManifest>(&manifest) {
+            Ok(existing)
+                if existing.id == id
+                    && existing.records == Path::new(WRITABLE_RECORDS)
+                    && existing.requires.is_none()
+                    && existing.imports.is_none() => {}
+            Ok(_) => {
+                return Err(invalid(format!(
+                    "{} is not a Records Editor writable manifest",
+                    manifest.display()
+                )));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let fresh = PackageManifest {
+                    version: 1,
+                    id,
+                    release: 1,
+                    records: WRITABLE_RECORDS.into(),
+                    requires: None,
+                    imports: None,
+                    schemas: Vec::new(),
+                    assets: Vec::new(),
+                };
+                write_json(&manifest, &fresh)?;
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(dir)
+    }
+}
+
+impl PackageManifest {
+    pub fn read(dir: &Path) -> io::Result<Self> {
+        let manifest: Self = read_json(&confined(dir, Path::new(MANIFEST))?)?;
+        if manifest.version != 1 || manifest.release == 0 {
+            return Err(invalid(format!(
+                "{}: unsupported manifest version or invalid release",
+                dir.display()
+            )));
+        }
+        manifest.records_path(dir)?;
+        for path in &manifest.schemas {
+            if !path.starts_with("Schemas")
+                || path.extension().and_then(|v| v.to_str()) != Some("kdl")
+            {
+                return Err(invalid(format!(
+                    "{}: schema must be a KDL file under Schemas",
+                    path.display()
+                )));
+            }
+            relative_path(path)?;
+        }
+        for path in &manifest.assets {
+            confined(dir, path)?;
+        }
+        Ok(manifest)
+    }
+
+    pub fn schema_path(&self, dir: &Path, path: &Path) -> io::Result<PathBuf> {
+        if !self.schemas.iter().any(|sidecar| sidecar == path) {
+            return Err(invalid(format!(
+                "{} is not a declared schema sidecar",
+                path.display()
+            )));
+        }
+        confined(dir, path)
+    }
+    pub fn records_path(&self, dir: &Path) -> io::Result<PathBuf> {
+        if self.records.extension().and_then(|v| v.to_str()) != Some("mrec") {
+            return Err(invalid("manifest records path must use .mrec"));
+        }
+        confined(dir, &self.records)
+    }
+
+    pub fn validate_packed(&self, data: &mrec::Metadata<'_>) -> io::Result<()> {
+        if self.id != data.id
+            || self.release != data.release
+            || self
+                .requires
+                .as_ref()
+                .is_some_and(|requires| *requires != data.requires)
+            || self
+                .imports
+                .as_ref()
+                .is_some_and(|imports| *imports != data.imports)
+        {
+            return Err(invalid(format!(
+                "{}: manifest disagrees with packed package identity, release or imports",
+                self.id
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct ProfileFiles {
+    inputs: PackedInputs,
+    manifests: BTreeMap<String, PackageManifest>,
+    assets: BTreeMap<PackageId, Vec<PathBuf>>,
+}
+
+impl InstalledProfile {
+    fn read_profile_files(
+        &self,
+        exclude: Option<&Path>,
+        writable: Option<&Path>,
+    ) -> io::Result<ProfileFiles> {
+        let mut files = ProfileFiles::default();
+        let writable = writable
+            .map(|path| self.root.package_dir(path))
+            .transpose()?;
+        let writable = writable.as_deref();
+        let mut directories = self
+            .profile
+            .packages
+            .iter()
+            .map(|folder| self.root.package_dir(folder))
+            .collect::<io::Result<Vec<_>>>()?;
+        if let Some(path) = writable
+            && !directories.iter().any(|directory| directory == path)
+        {
+            directories.push(path.to_owned());
+        }
+        for dir in directories
+            .into_iter()
+            .filter(|dir| exclude != Some(dir.as_path()))
+        {
+            let manifest = PackageManifest::read(&dir)?;
+            let records = manifest.records_path(&dir)?;
+            let name = records.display().to_string();
+            let bytes = match read(&records) {
+                Err(error)
+                    if writable == Some(dir.as_path())
+                        && error.kind() == io::ErrorKind::NotFound =>
+                {
+                    // A newly selected workspace has a manifest but no saved layer yet.
+                    let mut empty =
+                        mundus_records::storage::PackageDocument::empty(manifest.id.clone());
+                    empty.release = manifest.release;
+                    mrec::encode(&empty, &[], &[], &Registry::new()).map_err(io::Error::other)?
+                }
+                result => result?,
+            };
+            let dirs = manifest
+                .assets
+                .iter()
+                .map(|path| confined(&dir, path))
+                .collect::<io::Result<Vec<_>>>()?;
+            if files.assets.insert(manifest.id.clone(), dirs).is_some() {
+                return Err(invalid(format!(
+                    "duplicate package identity {}",
+                    manifest.id
+                )));
+            }
+            if files.manifests.insert(name.clone(), manifest).is_some() {
+                return Err(invalid(format!("multiple manifest entries for {name}")));
+            }
+            files.inputs.push((name, bytes));
+        }
+        Ok(files)
+    }
+
+    pub fn packed_inputs(&self, exclude: Option<&Path>) -> io::Result<PackedInputs> {
+        let ProfileFiles {
+            inputs, manifests, ..
+        } = self.read_profile_files(exclude, None)?;
+        for (name, bytes) in &inputs {
+            let path = Path::new(name);
+            let info = mrec::inspect(bytes).map_err(|error| at(path, error))?;
+            manifests[name]
+                .validate_packed(&info)
+                .map_err(|error| at(path, error))?;
+        }
+        Ok(inputs)
+    }
+
+    pub fn open(&self, writable: Option<&Path>) -> io::Result<PreparedProfile> {
+        let ProfileFiles {
+            inputs,
+            manifests,
+            mut assets,
+        } = self.read_profile_files(None, writable)?;
+        let records =
+            RecordStore::from_packed_checked(inputs, writable.is_some(), |name, metadata| {
+                manifests[name].validate_packed(metadata).map_err(|error| {
+                    mundus_records::storage::StorageError::Invalid(format!("{name}: {error}"))
+                })
+            })
+            .map_err(io::Error::other)?;
+        let snapshot = records.snapshot();
+        let mut asset_paths = Vec::new();
+        for symbol in snapshot.load_order() {
+            let id = snapshot.package(*symbol).expect("resolved package");
+            asset_paths.extend(
+                assets
+                    .remove(id)
+                    .expect("profile package has asset declaration"),
+            );
+        }
+        let asset_mounts = asset_paths
+            .iter()
+            .map(|path| Mount::packed(path))
+            .collect::<io::Result<_>>()?;
+        Ok(PreparedProfile {
+            records,
+            asset_mounts,
+            asset_paths,
+        })
+    }
+}
+
+/// Read a selected file and retain path context in I/O errors.
+pub fn read(path: &Path) -> io::Result<Vec<u8>> {
+    fs::read(path)
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
+}
+
+pub fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
+    serde_json::from_slice(&read(path)?).map_err(|error| at(path, error))
+}
+
+pub fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    atomic_write(path, &bytes)
+}
+
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("output requires a parent directory"))?;
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|error| {
+        io::Error::new(
+            error.error.kind(),
+            format!("cannot publish {}: {}", path.display(), error.error),
+        )
+    })?;
+    Ok(())
+}
+
+pub fn descriptor_registry(inputs: &PackedInputs) -> io::Result<Registry> {
+    let mut registry = Registry::default();
+    for (name, bytes) in inputs {
+        for schema in mrec::inspect(bytes)
+            .map_err(|error| invalid(format!("{name}: {error}")))?
+            .schemas
+        {
+            registry.register(schema).map_err(io::Error::other)?;
+        }
+    }
+    Ok(registry)
+}
+
+pub fn at(path: &Path, error: impl std::fmt::Display) -> io::Error {
+    invalid(format!("{}: {error}", path.display()))
+}
+
+fn relative_path(relative: &Path) -> io::Result<()> {
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(invalid(format!(
+            "invalid relative path {}",
+            relative.display()
+        )));
+    }
+    Ok(())
+}
+
+fn confined(base: &Path, relative: &Path) -> io::Result<PathBuf> {
+    relative_path(relative)?;
+    let path = base.join(relative);
+    // Inspect existing ancestors too: the final file may be absent but reached through a junction.
+    for ancestor in path.ancestors().take_while(|ancestor| *ancestor != base) {
+        match ancestor.canonicalize() {
+            Ok(canonical) if !canonical.starts_with(base) => {
+                return Err(invalid(format!(
+                    "{} escapes {}",
+                    path.display(),
+                    base.display()
+                )));
+            }
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(path)
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, hash_map::Entry};
 
 use super::{
     Arc, LoadResult, LoadedRoom, MeshStream, SceneIndex, Stream, SurfaceTable, TextureStream,
@@ -57,29 +57,36 @@ pub(crate) fn apply_record_surfaces(
     surfaces: Arc<SurfaceTable>,
 ) {
     let changed = index.4.changed_base_slots(&surfaces, &index.3);
+    for (slot, version) in surfaces.preview_texture_versions() {
+        let revision = match stream.placement_assets.texture_versions.entry(slot) {
+            Entry::Occupied(entry) if entry.get().0 == version => continue,
+            Entry::Occupied(entry) => entry.get().1 + 1,
+            // The slot may already have an inline-world consumer whose
+            // backing was acquired before Records first referenced it.
+            Entry::Vacant(_) => 1,
+        };
+        stream
+            .placement_assets
+            .texture_versions
+            .insert(slot, (version, revision));
+        textures.invalidate_source(slot);
+    }
     if changed.is_empty() {
         index.4 = surfaces;
         return;
     }
 
     let next = SceneIndex::with_surfaces(Arc::clone(&index.3), surfaces);
-    let profiles = changed.iter().flat_map(|base| {
-        [
-            index.2.lod_material_profiles.get(base),
-            next.2.lod_material_profiles.get(base),
-        ]
-        .into_iter()
-        .flatten()
-        .copied()
-    });
-    for profile in profiles {
-        for deferred in [false, true] {
-            stream
-                .placement_assets
-                .lod_material_profiles
-                .remove(&(profile, deferred));
-        }
-    }
+    // Former profile IDs belong to the previous scene. The shared index is
+    // keyed by the actual recipe and can still serve those active draws.
+    stream
+        .placement_assets
+        .materials
+        .retain(|_, handle| handle.strong_count() > 0);
+    stream
+        .placement_assets
+        .lod_material_profiles
+        .retain(|_, profile| profile.strong_count() > 0);
     stream.revision += 1;
     let revision = stream.revision;
     if let Some(load) = &mut stream.inflight {
@@ -89,7 +96,13 @@ pub(crate) fn apply_record_surfaces(
     let mut direct_rooms = 0;
     for (name, room) in &mut stream.resident {
         if let Some(pages) = &mut room.pages {
-            dependent_pages += pages.change_record_surfaces(&changed, revision);
+            dependent_pages += pages.change_record_surfaces(
+                &changed,
+                &index.2,
+                revision,
+                &stream.page_work,
+                room.root,
+            );
         } else if room.direct_surface_bases.affected(&changed) {
             // An affected non-paged room uses the normal whole-room refresh.
             stream.rebuild_record_rooms.insert(name.clone());

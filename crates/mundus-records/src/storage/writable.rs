@@ -3,39 +3,67 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use mundus_vfs::{Mount, ResourceFingerprint, Vfs};
+use mundus_vfs::ResourceFingerprint;
 
-use crate::{Operation, PackageId, Registry};
+use crate::{IdLedger, Operation, PackageId, RecordKey, Registry, SchemaId, mrec};
 
-use super::{PACKAGE_KEY, PackageDocument, StorageError, decode_doc, invalid, optional_resource};
+use super::{PackageDocument, StorageError, VFS_WRITABLE_KEY, WRITABLE_KEY, format, invalid};
 
 /// An editor-owned sparse package. The predecessor receipt rejects another
 /// writer's update between preview and Save.
 #[derive(Clone, Debug)]
 pub struct WritablePackage {
-    root: PathBuf,
+    path: PathBuf,
     document: PackageDocument,
     predecessor: Option<ResourceFingerprint>,
 }
 
 impl WritablePackage {
     pub fn open(root: &Path, id: PackageId) -> Result<Self, StorageError> {
-        let bytes = read_document(root)?;
+        Self::open_with_registry(root, id, &Registry::default())
+    }
+
+    pub fn open_with_registry(
+        root: &Path,
+        id: PackageId,
+        registry: &Registry,
+    ) -> Result<Self, StorageError> {
+        Self::open_path(root.join(WRITABLE_KEY), id, registry)
+    }
+
+    /// Detached World V8 authoring mounts use a canonical lowercase VFS key.
+    pub fn open_vfs_overlay(
+        root: &Path,
+        id: PackageId,
+        registry: &Registry,
+    ) -> Result<Self, StorageError> {
+        Self::open_path(root.join(VFS_WRITABLE_KEY), id, registry)
+    }
+
+    fn open_path(path: PathBuf, id: PackageId, registry: &Registry) -> Result<Self, StorageError> {
+        let bytes = read_document(&path)?;
         let (document, predecessor) = match bytes {
             Some(bytes) => {
-                let document = decode_doc(&bytes)?;
-                if document.id != id {
+                let metadata = mrec::inspect(&bytes)?;
+                if metadata.id != id {
                     return Err(invalid(format!(
                         "writable records package is {}, expected {id}",
-                        document.id
+                        metadata.id
                     )));
                 }
+                let mut registry = registry.clone();
+                for schema in &metadata.schemas {
+                    if registry.get(schema.id.as_str()).is_none() {
+                        registry.register(schema.clone())?;
+                    }
+                }
+                let document = metadata.decode(&registry)?;
                 (document, Some(ResourceFingerprint::from_bytes(&bytes)))
             }
             None => (PackageDocument::empty(id), None),
         };
         Ok(Self {
-            root: root.into(),
+            path,
             document,
             predecessor,
         })
@@ -65,104 +93,132 @@ impl WritablePackage {
         registry: &Registry,
         current: impl FnOnce() -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
-        if self.document.id != document.id {
-            return Err(invalid(
-                "a writable records package cannot change its PackageId",
-            ));
-        }
-        check_history(&self.document, document)?;
-        let bytes = serde_json::to_vec_pretty(document)
-            .map_err(|error| StorageError::json(PACKAGE_KEY, error))?;
-        let fingerprint = ResourceFingerprint::from_bytes(&bytes);
-        document.clone().layer(registry, fingerprint)?;
-        let path = self.root.join(PACKAGE_KEY);
-        let parent = path
-            .parent()
-            .ok_or_else(|| invalid("writable records package has no parent"))?;
-        fs::create_dir_all(parent).map_err(|error| StorageError::io(PACKAGE_KEY, error))?;
-        // Keep the lock at the root, out of the records resource namespace.
-        let lock_path = self.root.join("records-save.lock");
-        let lock_key = "records-save.lock";
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|e| StorageError::io(lock_key, e))?;
-        lock.lock().map_err(|e| StorageError::io(lock_key, e))?;
-        let actual = read_document(&self.root)?
-            .as_deref()
-            .map(ResourceFingerprint::from_bytes);
-        if actual != self.predecessor {
-            return Err(invalid("writable records predecessor changed before Save"));
-        }
-        if actual == Some(fingerprint) {
-            current()?;
-            return Ok(());
-        }
-        let mut staged = tempfile::NamedTempFile::new_in(parent)
-            .map_err(|e| StorageError::io(PACKAGE_KEY, e))?;
-        staged
-            .write_all(&bytes)
-            .map_err(|e| StorageError::io(PACKAGE_KEY, e))?;
-        staged
-            .as_file()
-            .sync_all()
-            .map_err(|e| StorageError::io(PACKAGE_KEY, e))?;
-        current()?;
-        staged
-            .persist(&path)
-            .map_err(|e| StorageError::io(PACKAGE_KEY, e.error))?;
+        check_publication_history(&self.document, document)?;
+        let bytes = format::encode_document(document, registry)?;
+        publish_package_file(&self.path, self.predecessor, &bytes, current)?;
         self.document = document.clone();
-        self.predecessor = Some(fingerprint);
+        self.predecessor = Some(ResourceFingerprint::from_bytes(&bytes));
         Ok(())
     }
 }
 
-fn read_document(root: &Path) -> Result<Option<Vec<u8>>, StorageError> {
-    match Mount::loose(root) {
-        Ok(mount) => optional_resource(&Vfs::new(vec![mount]), PACKAGE_KEY),
+fn read_document(path: &Path) -> Result<Option<Vec<u8>>, StorageError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(StorageError::io(PACKAGE_KEY, error)),
+        Err(error) => Err(StorageError::io(path.display().to_string(), error)),
     }
 }
 
-fn check_history(old: &PackageDocument, new: &PackageDocument) -> Result<(), StorageError> {
-    old.ledger.check_successor(&new.ledger)?;
+/// Publish validated bytes as one file. A shared lock serializes publishers in
+/// this directory and the predecessor receipt catches a competing commit.
+pub fn publish_package_file(
+    path: &Path,
+    expected: Option<ResourceFingerprint>,
+    bytes: &[u8],
+    current: impl FnOnce() -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let io_error = |error| StorageError::io(path.display().to_string(), error);
+    fs::create_dir_all(parent).map_err(io_error)?;
+    let lock_path = parent.join("records-save.lock");
+    let lock_error = |error| StorageError::io(lock_path.display().to_string(), error);
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(lock_error)?;
+    lock.lock().map_err(lock_error)?;
+    let previous = read_document(path)?;
+    if previous.as_deref().map(ResourceFingerprint::from_bytes) != expected {
+        return Err(invalid(format!(
+            "{} predecessor changed before publication",
+            path.display()
+        )));
+    }
+    if previous.as_deref() == Some(bytes) {
+        return current();
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?;
+    staged.write_all(bytes).map_err(io_error)?;
+    staged.as_file().sync_all().map_err(io_error)?;
+    current()?;
+    staged
+        .persist(path)
+        .map_err(|error| io_error(error.error))?;
+    Ok(())
+}
+
+/// Validate key issuance and permanent retirements against the published ledger.
+pub fn check_publication_history(
+    old: &PackageDocument,
+    new: &PackageDocument,
+) -> Result<(), StorageError> {
+    check_history(
+        &old.id,
+        &old.ledger,
+        old.records
+            .iter()
+            .map(|record| (&record.key, &record.schema, record.op)),
+        new,
+    )
+}
+
+/// Validate history from the old index without reopening historical schema imports.
+pub fn check_packed_publication_history(
+    old: &mrec::Metadata<'_>,
+    new: &PackageDocument,
+) -> Result<(), StorageError> {
+    check_history(&old.id, &old.ledger, old.record_headers(), new)
+}
+
+fn check_history<'a>(
+    id: &PackageId,
+    ledger: &IdLedger,
+    old: impl Iterator<Item = (&'a RecordKey, &'a SchemaId, Operation)>,
+    new: &PackageDocument,
+) -> Result<(), StorageError> {
+    if *id != new.id {
+        return Err(invalid(
+            "a published records package cannot change its PackageId",
+        ));
+    }
+    ledger.check_successor(&new.ledger)?;
     let records: BTreeMap<_, _> = new
         .records
         .iter()
         .map(|record| (&record.key, record))
         .collect();
-    for record in &old.records {
-        if record.key.origin() != &old.id {
+    let mut old_keys = std::collections::BTreeSet::new();
+    for (key, schema, _) in old {
+        if key.origin() != id {
             continue;
         }
-        if let Some(replacement) = records.get(&record.key) {
-            if replacement.op != Operation::Put || replacement.schema != record.schema {
+        old_keys.insert(key);
+        if let Some(replacement) = records.get(key) {
+            if replacement.op != Operation::Put || replacement.schema != *schema {
                 return Err(invalid(format!(
                     "published {} cannot change record type or operation",
-                    record.key
+                    key
                 )));
             }
-        } else if !new.ledger.is_retired(record.key.local()) {
+        } else if !new.ledger.is_retired(key.local()) {
             return Err(invalid(format!(
                 "retire {} in its ledger before removing the definition",
-                record.key
+                key
             )));
         }
     }
-    let old_keys: BTreeMap<_, _> = old
-        .records
-        .iter()
-        .map(|record| (&record.key, record))
-        .collect();
     for record in &new.records {
         let key = &record.key;
-        if key.origin() == &new.id
-            && !old_keys.contains_key(key)
-            && (old.ledger.validate_live(key.local()).is_ok() || old.ledger.is_retired(key.local()))
+        if key.origin() == id
+            && !old_keys.contains(key)
+            && (ledger.validate_live(key.local()).is_ok() || ledger.is_retired(key.local()))
         {
             return Err(invalid(format!(
                 "published local ID {key} cannot be assigned again"
