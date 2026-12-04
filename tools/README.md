@@ -11,17 +11,17 @@ python -B tools/verify_records_slice.py spatial artifacts/records-proof
 python -B tools/verify_records_slice.py native artifacts/records-proof
 python -B tools/verify_records_extensions.py artifacts/records-extensions
 cargo build --locked --release -j 2 -p mundus-game --example record_cost
-python -B tools/bench/measure_records.py artifacts/records-proof/install artifacts/records-cost --baseline
+python -B tools/bench/measure_records.py artifacts/records-proof/install artifacts/records-cost
 python -B tools/bench/check_placement_lookup.py --viewer target/release/mundus-viewer.exe --output artifacts/records-placement-check
 ```
 
-Run the Records cost probe outside builds and native captures. The comparison builds `c2dbba28` from a Git archive under the output directory with the same heap meter and lookup loops. Alternating subprocesses share the exact same input files. Load timing starts before MREC reads. Steady-state loops measure distinct-key borrowed access, a prepared scalar lookup, a game DTO and an owned authoring value separately. Each result includes allocation counts and SHA-256 for the probes and inputs.
+Run the Records cost probe outside builds and native captures. For comparison, pass a second probe built against the same schemas with `--baseline-probe`. The alternating subprocesses share the exact same MREC inputs. Load timing starts before MREC reads. Steady-state loops measure distinct-key borrowed access, a prepared scalar lookup, a game DTO and an owned authoring value separately. Each result includes allocation counts and SHA-256 for the probes and inputs.
 
-To replay archived inputs, use `--probe` and `--baseline-probe` to select the original executables and `--inputs` to select their shared MREC input directory. It must contain both `portal` and `synthetic` subdirectories, each with `Data/Core/Core.mrec` and `Data/Game/Game.mrec`. Keep the original installation asset pack for the native surface projection measurement.
+To replay inputs of the same schema generation, use `--inputs` to select the original measurement directory and `--probe` to select the executable. That directory contains `portal` and `synthetic` subdirectories. Both have Core and Game MREC and the synthetic input with additional definitions includes `Data/Mods/RecordsBenchmark/Records.mrec`. Keep the original installation asset pack for native catalogue preparation.
 
 | Work | Entry points |
 | --- | --- |
-| Records | [Portal Lab](verify_records_slice.py) captures focused Game frames with material, GPU, alpha-mode and schema-access receipts, plus the Editor save/reopen transaction. [Extension packages](verify_records_extensions.py) exercise new data types and components using fixed release binaries. [Independent reader](read_mrec.py) interprets MREC in Python. [Definition measurements](bench/measure_records.py) use identical MREC inputs and allocator boundaries to compare the resident store with revision `c2dbba28` on Portal Lab and a synthetic workload. |
+| Records | [Portal Lab](verify_records_slice.py) captures focused Game frames with material, GPU, alpha-mode and schema-access receipts, plus the Editor save/reopen transaction. [Extension packages](verify_records_extensions.py) exercise new data types and components using fixed release binaries. [Independent reader](read_mrec.py) interprets MREC in Python. [Definition measurements](bench/measure_records.py) use identical MREC inputs and allocator boundaries on Portal Lab and a synthetic workload. |
 | Reproducible scene assets | [Coastal props generator](build_coastal_highlands_assets.py) writes original props, textures and DCC metadata. |
 | Traversal and residency | [Terrain flight](verify_terrain_flight.py) checks motion and coverage under the explicit terrain coverage control. [Frame timeline](verify_frame_timeline.py) joins CPU and GPU observations to original flight rows. [Terrain holds](analyze_terrain_holds.py) replays observed coverage and control holds against coarse publication. [Mesh pipeline](summarize_mesh_pipeline.py) summarizes worker concurrency and publication. |
 | Terrain and editor | [Terrain overview](verify_terrain_overview.py) compares bounded overview against its disabled control. [Large terrain edit](verify_large_terrain_edit.py) checks projected edits, GPU lifecycle and atomic coverage changes. [Authoring residency](verify_authoring_residency.py) checks live, reopened and cooked editor content. |
@@ -37,18 +37,21 @@ Use each verifier's CLI arguments or module docstring for its inputs. Launchers 
 
 Run the CPU verifier tests with `python -B -m unittest discover -s tools`. The suite exercises synthetic telemetry and image controls. Representative optical checks still need native readbacks.
 
+Python fixture writers use `mundus-cook records-allocate <authoring-dir> <origin-package>` for stable keys and a predecessor receipt. They pass complete KDL to `mundus-cook records-write <authoring-dir> <predecessor>` on stdin. The cooker validates the package using seeded Core and Game descriptors, then atomically writes the canonical source. The usual world cook checks resource backing and geometry.
+
 ## Native Editor picking
 
-Build the viewer with `cargo build --locked --release -j 2 -p mundus-viewer` and finish compilation before capturing. Use a display that fits the 3440×1440 client and keep the viewer in the foreground. The Portal capture copies the checked-in authoring data into its output directory and inserts a two-instance overlap with known geometry. The Portal verifier checks both identities, direct opaque geometry and the source-plane portal depth. Use `--baseline` with the original bounds picker to verify the reproduced false selection.
+Build the viewer and cooker with `cargo build --locked --release -j 2 -p mundus-viewer -p mundus-cook` and finish compilation before capturing. Use a display that fits the 3440×1440 client and keep the viewer in the foreground. The Portal capture copies the checked-in authoring data into its output directory and inserts a two-instance overlap with known geometry. The Portal verifier checks both identities, direct opaque geometry and the source-plane portal depth. Use `--baseline` with the original bounds picker to verify the reproduced false selection.
 
 ```powershell
 $viewer = 'target/release/mundus-viewer.exe'
+$cooker = 'target/release/mundus-cook.exe'
 $revision = git rev-parse HEAD
-python -B tools/capture_editor_picking.py portal artifacts/picking-portal --exe $viewer --revision $revision --config config/viewer.json --repeat 3 --settle 8
+python -B tools/capture_editor_picking.py portal artifacts/picking-portal --exe $viewer --cooker $cooker --revision $revision --config config/viewer.json --repeat 3 --settle 8
 python -B tools/verify_editor_picking.py artifacts/picking-portal
 ```
 
-For Coastal Highlands, use the authored mount and corresponding cooked Editor base with the Continental profile. Match quality settings, spawn, cache state and click schedule in both arms. Use `--presentmon` with PresentMon 2.6.0 to record a stationary interval before the first click. Use `--repeat 0` with PresentMon to capture only that interval. The verifier retains per-click outcomes and independently intersects mesh triangles for resolved forest IDs. Pass `--snapshot-effective-meshes` to preserve the temporary generated vegetation mesh levels when the Editor mounts them. Use `--compare` with a verified baseline to report timings for clicks that resolved in both arms. The Windows capture requires `psutil` and Pillow. Coastal geometry checks also use NumPy.
+For Coastal Highlands, use the authored mount and corresponding cooked Editor base with the Continental profile. Match quality settings, spawn, cache state and click schedule in both arms. Use `--presentmon` with PresentMon 2.6.0 to record a stationary interval before the first click. Use `--repeat 0` with PresentMon to capture only that interval. The verifier reads accepted object bindings through the captured viewer's `--lookup-object` command and independently intersects mesh triangles for resolved forest IDs. Pass `--snapshot-effective-meshes` to preserve the vegetation catalogue and generated meshes. Use `--compare` with a verified baseline to report timings for clicks that resolved in both arms. The Windows capture requires `psutil` and Pillow. Coastal geometry checks also use NumPy.
 
 ```powershell
 python -B tools/capture_editor_picking.py coastal artifacts/picking-coastal --exe $viewer --revision $revision --config config/viewer-coastal-continental.json --source local-data/fixtures/coastal/authoring --pack local-data/fixtures/coastal/world-pack --repeat 2 --settle 18
@@ -58,5 +61,5 @@ python -B tools/verify_editor_picking.py artifacts/picking-coastal
 The [picking lifecycle fixture](capture_editor_pick_lifecycle.py) checks known depths for an alpha-masked batch at two mesh LODs. It moves the selected packed instance through the Editor panel, verifies the saved placement and Undo/Redo, then crosses the portal in both directions and checks the pick in the reloaded room. Each click joins the rendered pixel, frame, depth and tag to the expected authoring row. A separate portal toggle verifies cancellation before a submitted GPU sample returns. The UI coordinates default to the 3440×1440 Editor at 100% scaling. Use `--calibrate` to capture the panel if the layout moves.
 
 ```powershell
-python -B tools/capture_editor_pick_lifecycle.py artifacts/picking-lifecycle --exe $viewer --revision $revision
+python -B tools/capture_editor_pick_lifecycle.py artifacts/picking-lifecycle --exe $viewer --cooker $cooker --revision $revision
 ```

@@ -19,7 +19,7 @@ cargo run --locked -p mundus-viewer -- --loose data/portal-lab --editor local-da
 cargo run --locked -p mundus-cook -- data/portal-lab local-data/portal-lab local-data/portal-lab-edits
 ```
 
-Portal Lab binds its sculpture, obelisk and courtyard floor to Core ObjectDefinition records. Their mesh or primitive geometry and Material links are compiled into MREC. The game-owned WeaponDefinition references the sculpture by the same numeric key. The installed profile selects `Data/Core`, `Data/Game` and enabled packages under `Data/Mods`, relative to the game executable. Game and the Records Editor read the compiled MREC packages. Mods can publish their own KDL schemas and use components exported by other packages. F10 opens the weapon card. [Installation and profiles](docs/records-installation.md) · [Cross-package authoring example](docs/records-authoring.md#cross-package-example) · [Records API](crates/mundus-records/src/resident.md)
+WorldIndex v10 binds world-local base IDs to ObjectDefinition v2 records. Game, Editor and the cooker resolve those bindings into a checked native catalogue before using the scenes. Materials bind Texture v2 records by PBR role, and Texture records address VFS payloads. The installed profile selects `Data/Core`, `Data/Game` and enabled packages under `Data/Mods`, relative to the game executable. Game and the Records Editor read compiled MREC packages. In Portal Lab, F10 opens a game-owned weapon card that links to the sculpture definition. [Installation and profiles](docs/records-installation.md) · [Native catalogue](docs/records-materials.md) · [Records API](crates/mundus-records/src/resident.md)
 
 ```powershell
 cargo build --release --locked -j 2 -p mundus-cook -p mundus-viewer

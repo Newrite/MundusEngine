@@ -5,10 +5,10 @@ A mount root contains logical VFS keys such as `world/portal-lab/index.json` and
 | Directories | Purpose |
 | --- | --- |
 | `portal-lab` and `portal-lab-{mesh,texture}-sources` | Two-room traversal and editing fixture. Adjacent JSON and PNG sources produce the shipped mesh and mip payloads. |
-| `portal-lab/records` and `portal-lab-records-mod` | The base package defines sculpture, obelisk, courtyard-floor and their materials. The mod supplies complete overrides for the shared sculpture/obelisk surface and a game-owned weapon definition. [Base package](portal-lab/records/package.kdl) · [Mod](portal-lab-records-mod/records/package.kdl) · [Remaining inline content](../docs/native-record-model/stage-2.md) |
+| `portal-lab/records` and `portal-lab-records-mod` | The base package defines every placeable object, their materials and texture references. The mod supplies complete overrides for the shared sculpture/obelisk surface and a game-owned weapon definition. [Base package](portal-lab/records/package.kdl) · [Mod](portal-lab-records-mod/records/package.kdl) |
 | `records-extensions` | Three mods exercise external KDL schemas, exact imports, typed references and a whole-record override that omits an inline component. [Cross-package example](../docs/records-authoring.md#cross-package-example) |
-| `alpha-lab`, `alpha-lab-texture-sources` | Masked lattice and blended panels at different depths. A spawn capture shows holes, ordering and blending. |
-| `rtgi-wall`, `scene-probe`, `volumetric-fog-lab`, `volumetric-spot-lab` | Witness scenes for indirect lighting, reflection, fog and local spotlights. [Lighting verification](../docs/lighting/README.md) |
+| `alpha-lab`, `alpha-lab-texture-sources` | Masked lattice and blended panels at different depths. A spawn capture shows holes, ordering and blending. Authored definitions are in its [Records package](alpha-lab/records/package.kdl). |
+| `rtgi-wall`, `scene-probe`, `volumetric-fog-lab`, `volumetric-spot-lab` | Witness scenes for indirect lighting, reflection, fog and local spotlights. Each has a separate Records origin and references it by stable keys from the world index. [Lighting verification](../docs/lighting/README.md) |
 | `exterior-stress-mesh-sources` | Source for the animated branch in the exterior stress corpus. |
 | `coastal-forest`, `coastal-forest-canopy`, `coastal-forest-lods`, `coastal-forest-tiers` | Node and tier descriptions, canopy and far-view policies used by the Coastal generator or mounted for specific tests. Some supply alternative values for the same VFS key. |
 | `coastal-lod-categories`, `coastal-packed-placements` | LOD categories and packed-placement startup policy for Coastal worlds. |

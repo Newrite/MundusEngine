@@ -2,6 +2,8 @@
 
 Run a named example from the workspace root with `cargo run --locked -p mundus-world --example NAME -- ARGUMENTS`. Use release builds for timed work and fresh output directories for generators.
 
+Coastal Highlands and Exterior Stress emit the ordinary Records KDL package with the world header. They accept `--previous-records <package.kdl>` when rebuilding into a new directory. The supplied package preserves previously issued keys and its high-water mark. Fresh datasets allocate in stable semantic order. Individual definitions retain their own override keys when they share meshes or texture backing.
+
 | Example | Purpose |
 | --- | --- |
 | [terrain_corpus](terrain_corpus.rs) | Generates a regular terrain grid of the requested dimensions for cooker and flight runs. |
