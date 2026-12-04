@@ -2,7 +2,7 @@ use super::*;
 use crate::{records_host, residency::Budgets};
 use bevy::tasks::{IoTaskPool, TaskPool};
 use mundus_vfs::Mount;
-use mundus_world::{WORLD_INDEX_KEY, WorldIndex};
+use mundus_world::{NativeWorld, WORLD_INDEX_KEY, WorldIndex};
 use serde_json::json;
 use std::{
     path::Path,
@@ -34,7 +34,7 @@ fn preview(app: &mut App, key: &RecordKey, pointer: &str, value: Value) {
 fn sculpture_color(app: &App) -> [f32; 3] {
     let index = app.world().resource::<SceneIndex>();
     let slot = index.2.bases["sculpture"];
-    index.0.base_objects[slot].color
+    index.0.render_bases()[slot].color
 }
 
 #[test]
@@ -64,10 +64,12 @@ fn invalid_native_preview_keeps_the_accepted_workspace() {
     )
     .unwrap()
     .unwrap();
-    let scene = SceneIndex::with_surfaces(header, prepared.surfaces.clone());
+    let scene = SceneIndex::new(Arc::new(
+        NativeWorld::new(header, prepared.catalog.clone()).unwrap(),
+    ));
     let textures = TextureStream::new(
         assets.clone(),
-        &scene.0.textures,
+        scene.0.textures(),
         Budgets::default(),
         false,
         Duration::ZERO,
@@ -105,7 +107,7 @@ fn invalid_native_preview_keeps_the_accepted_workspace() {
     assert_eq!(sculpture_color(&app), [0.11, 0.22, 0.33]);
 
     let accepted = app.world().resource::<SessionRecords>().current();
-    let surfaces = app.world().resource::<SceneIndex>().4.clone();
+    let catalog = app.world().resource::<SceneIndex>().0.catalog().clone();
     let workspace = app.world().resource::<Workspace>();
     assert!(Arc::ptr_eq(&accepted, &workspace.visible));
     assert!(workspace.dirty);
@@ -140,8 +142,8 @@ fn invalid_native_preview_keeps_the_accepted_workspace() {
         &app.world().resource::<SessionRecords>().current()
     ));
     assert!(Arc::ptr_eq(
-        &surfaces,
-        &app.world().resource::<SceneIndex>().4
+        &catalog,
+        app.world().resource::<SceneIndex>().0.catalog()
     ));
     assert!(Arc::ptr_eq(&document, &workspace.document));
     assert_eq!(workspace.generation, generation);
@@ -158,8 +160,8 @@ fn invalid_native_preview_keeps_the_accepted_workspace() {
     assert!(!Arc::ptr_eq(&accepted, &current));
     assert!(Arc::ptr_eq(&current, &workspace.visible));
     assert!(!Arc::ptr_eq(
-        &surfaces,
-        &app.world().resource::<SceneIndex>().4
+        &catalog,
+        app.world().resource::<SceneIndex>().0.catalog()
     ));
     assert_eq!(workspace.generation, generation + 1);
     assert!(workspace.dirty);

@@ -8,13 +8,13 @@ use mundus_cook::source_provenance::{self, AuthoringProvenance};
 use mundus_vfs::{Mount, Vfs, publish};
 use mundus_world::placement_overrides::{self, PlacementOverride};
 use mundus_world::{
-    Bounds, PackedPlacementSource, PackedPlacementStartup, PlacementPages, PlacementResolveBudget,
-    SpaceScene, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldIndex,
+    Bounds, NativeWorld, PackedPlacementSource, PackedPlacementStartup, PlacementPages,
+    PlacementResolveBudget, SpaceScene, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldEditor, WorldIndex,
 };
 
 #[path = "../../mundus-world/examples/support/portal_lab.rs"]
 mod portal_lab_records;
-use portal_lab_records::project_portal_lab;
+use portal_lab_records::portal_lab_catalog;
 
 #[test]
 fn ordinary_editor_baseline_records_consumed_raw_world_scene_and_assets() {
@@ -26,9 +26,9 @@ fn ordinary_editor_baseline_records_consumed_raw_world_scene_and_assets() {
     let raw = Vfs::new(vec![Mount::loose(&source).unwrap()]);
     let baseline = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
     let cook_world = world(&baseline);
-    let mut editor = WorldEditor::open_with_projection(
+    let mut editor = WorldEditor::open_with_catalog(
         |key| raw.read(key),
-        |world| project_portal_lab(world, &raw),
+        |world| portal_lab_catalog(world, &raw),
     )
     .unwrap();
     let snapshot = editor.placement_source("courtyard", 0).unwrap().unwrap();
@@ -64,7 +64,7 @@ fn ordinary_editor_baseline_records_consumed_raw_world_scene_and_assets() {
     assert!(cook(&source, &pack, &flags, None).contains("written_entries: 0"));
 
     let source =
-        PackedPlacementSource::load_projected(&baseline, 1 << 20, cook_world.clone()).unwrap();
+        PackedPlacementSource::load_prepared(&baseline, 1 << 20, cook_world.clone()).unwrap();
     let budget = PlacementResolveBudget {
         source_bytes: 1 << 20,
         metadata_bytes: 1 << 20,
@@ -158,16 +158,23 @@ fn ordinary_editor_baseline_records_consumed_raw_world_scene_and_assets() {
 }
 
 #[test]
-fn placement_pages_are_opt_in_for_both_mounts() {
+fn empty_world_placement_pages_are_opt_in_for_both_mounts() {
     const POLICY: &[u8] =
         include_bytes!("../../../data/coastal-packed-placements/settings/packed-placements.json");
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().join("source");
-    let inline_fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/alpha-lab");
-    stage_fixture(
-        &Vfs::new(vec![Mount::loose(&inline_fixture).unwrap()]),
-        &source,
-    );
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/alpha-lab");
+    stage_fixture(&Vfs::new(vec![Mount::loose(&fixture).unwrap()]), &source);
+    let header = source.join(WORLD_INDEX_KEY);
+    let mut world = WorldIndex::from_bytes(&fs::read(&header).unwrap()).unwrap();
+    world.record_bases.clear();
+    fs::write(&header, serde_json::to_vec(&world).unwrap()).unwrap();
+    for space in &world.spaces {
+        let path = source.join(&space.scene);
+        let mut scene = SpaceScene::from_bytes(&fs::read(&path).unwrap()).unwrap();
+        scene.placements.clear();
+        fs::write(path, serde_json::to_vec(&scene).unwrap()).unwrap();
+    }
     let policy = source.join(PackedPlacementStartup::KEY);
     fs::create_dir_all(policy.parent().unwrap()).unwrap();
     fs::write(policy, POLICY).unwrap();
@@ -282,9 +289,9 @@ fn a_sparse_edit_crosses_cells_and_pages_load_without_scene_payload() {
     let layer = scratch.path().join("layer");
     let layer_path = layer.join(USER_LAYER_KEY);
     fs::create_dir_all(layer_path.parent().unwrap()).unwrap();
-    let mut editor = WorldEditor::open_with_projection(
+    let mut editor = WorldEditor::open_with_catalog(
         |key| source.read(key),
-        |world| project_portal_lab(world, &source),
+        |world| portal_lab_catalog(world, &source),
     )
     .unwrap();
     let authored = editor
@@ -504,12 +511,13 @@ fn dense_cells_are_sharded_deterministically_without_truncation() {
     assert_eq!(reloaded, scene.placements);
 }
 
-fn world(vfs: &Vfs) -> Arc<WorldIndex> {
+fn world(vfs: &Vfs) -> Arc<NativeWorld> {
     let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
     if world.representation == mundus_world::WorldRepresentation::Cooked {
         mundus_cook::records::cooked_world_view(vfs, &world).unwrap()
     } else {
-        world
+        let catalog = portal_lab_catalog(&world, vfs).unwrap();
+        Arc::new(NativeWorld::new(world, catalog).unwrap())
     }
 }
 

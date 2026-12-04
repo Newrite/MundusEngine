@@ -184,12 +184,28 @@ impl PageRoom {
                 let mut reasons = volumes.reasons(page.bounds, main, regional_color);
                 let c3_only = demand.donors[index].main_c3 && !demand.donors[index].independent;
                 reasons.set(Reasons::CURRENT_MAIN_C3_ONLY, c3_only);
-                let omission = self.resident.get(&page.id).and_then(|page| page.omission.as_ref())
-                    .or_else(|| self.regional_donors.get(&page.id.cell).map(|grant| &grant.coverage));
-                reasons.set(Reasons::CURRENT_MAIN_C3_COVERED_DONORS, c3_only && omission.is_some_and(|omission| {
-                    demand.canopy.as_ref().and_then(|canopy| canopy.coverage.as_ref())
-                        .is_some_and(|coverage| coverage.matches_bases(page.id, omission.donor_bases()))
-                }));
+                let omission = self
+                    .resident
+                    .get(&page.id)
+                    .and_then(|page| page.omission.as_ref())
+                    .or_else(|| {
+                        self.regional_donors
+                            .get(&page.id.cell)
+                            .map(|grant| &grant.coverage)
+                    });
+                reasons.set(
+                    Reasons::CURRENT_MAIN_C3_COVERED_DONORS,
+                    c3_only
+                        && omission.is_some_and(|omission| {
+                            demand
+                                .canopy
+                                .as_ref()
+                                .and_then(|canopy| canopy.coverage.as_ref())
+                                .is_some_and(|coverage| {
+                                    coverage.matches_bases(page.id, omission.donor_bases())
+                                })
+                        }),
+                );
                 (page.id, reasons)
             })
             .collect();
@@ -294,12 +310,12 @@ pub(super) fn record_publication(
     let mesh_ids: Vec<_> = draws
         .mesh_groups
         .keys()
-        .map(|&slot| &index.0.meshes[slot].id)
+        .map(|&slot| &index.0.meshes()[slot].id)
         .collect();
     let texture_ids: Vec<_> = draws
         .texture_slots
         .iter()
-        .map(|&slot| &index.0.textures[slot].id)
+        .map(|&slot| &index.0.textures()[slot].id)
         .collect();
     debug!(target: "mundus_viewer::placement_page_receipts",
         ticket = receipt.ticket, %space, ?id, root = ?draws.root, section,

@@ -58,13 +58,15 @@ pub(super) fn fixture_with_placements(
     fs::create_dir(&loose).unwrap();
     files(&loose);
     let mut world = world();
-    world.spaces[0].bounds = Bounds {
-        min: [-300.0; 3],
-        max: [300.0; 3],
-    };
-    world.base_objects.push(BaseObject {
-        id: "unselected".into(),
-        ..world.base_objects[0].clone()
+    world.test_edit(|header, bases| {
+        header.spaces[0].bounds = Bounds {
+            min: [-300.0; 3],
+            max: [300.0; 3],
+        };
+        bases.push(BaseObject {
+            id: "unselected".into(),
+            ..bases[0].clone()
+        });
     });
     let terrain = Terrain {
         origin: [-32.0, 0.0],
@@ -257,13 +259,13 @@ fn preview_and_budget_cannot_claim_complete_source_coverage() {
 fn cooked_coastal_shore_scope() {
     use std::path::PathBuf;
 
-    use crate::{BaseGeometry, WORLD_INDEX_KEY, WorldIndex};
+    use crate::{BaseGeometry, NativeWorld};
 
     let root = PathBuf::from(
         std::env::var_os("MUNDUS_COASTAL_INPUTS").expect("Coastal fixture directory"),
     );
     let vfs = Vfs::new(vec![Mount::packed(&root.join("world-pack")).unwrap()]);
-    let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let world = NativeWorld::test_open_packed(&vfs);
     let pages = PlacementPages::read(&vfs, world.clone(), "coastal-highlands").unwrap();
     let space = pages.space().bounds;
     let scope = Bounds {
@@ -298,15 +300,15 @@ fn cooked_coastal_shore_scope() {
             ..RECIPE
         },
         |base| {
-            let base = world.base_objects.iter().find(|b| b.id == base)?;
+            let base = world.render_bases().iter().find(|b| b.id == base)?;
             let BaseGeometry::Mesh { mesh } = &base.geometry else {
                 return None;
             };
-            let asset = world.meshes.iter().find(|asset| asset.id == *mesh)?;
+            let asset = world.meshes().iter().find(|asset| asset.id == *mesh)?;
             let mid = base
                 .base_color_texture
                 .as_ref()
-                .and_then(|id| world.textures.iter().find(|asset| asset.id == *id))
+                .and_then(|id| world.textures().iter().find(|asset| asset.id == *id))
                 .and_then(|asset| asset.layout())
                 .map_or(0, |layout| (layout.mip_count() - 1).min(3));
             Some((asset.lods.len() - 1, mid))

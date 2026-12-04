@@ -37,7 +37,7 @@ fn editor_hlod_coalesces_committed_moves_and_waits_for_effective_pages() {
     let output = temp.path().join("derived");
     editor.enable_hlod(recipe, output.clone()).unwrap();
     let initial = editor.hlod.as_ref().unwrap().request();
-    let mut index = SceneIndex::new(Arc::new(editor.world.index().clone()));
+    let mut index = SceneIndex::new(editor.world.index().clone());
     let mut stream = Stream::new(source, Duration::ZERO);
     let id = "portal-jamb-west";
     let original = editor
@@ -279,7 +279,7 @@ fn editor_widgets_save_reopen() {
     let start_scene = editor.world.scene("courtyard").unwrap().clone();
     let original_portal = editor.world.index().portals[0].clone();
     let start_width = original_portal.half_size[0];
-    let index = SceneIndex::new(Arc::new(editor.world.index().clone()));
+    let index = SceneIndex::new(editor.world.index().clone());
     let mut panel = Panel {
         ctx: egui::Context::default(),
         editor,
@@ -496,7 +496,10 @@ fn editor_widgets_save_reopen() {
     assert_eq!(saved_size, expected_portal.half_size);
 
     let reopened = open().1.world;
-    assert_eq!(reopened.index(), panel.editor.world.index());
+    assert_eq!(
+        reopened.index().header(),
+        panel.editor.world.index().header()
+    );
     check_portal(&reopened.index().portals[0]);
     assert_eq!(reopened.scene("courtyard"), Some(&expected));
     assert_eq!(reopened.scene("observatory"), Some(&observatory_before));
@@ -530,7 +533,7 @@ fn editor_widgets_apply_portal_sides_and_opening_as_one_edit() {
     let (vfs, editor) = open();
     let mut panel = Panel {
         ctx: egui::Context::default(),
-        index: SceneIndex::new(Arc::new(editor.world.index().clone())),
+        index: SceneIndex::new(editor.world.index().clone()),
         editor,
         stream: Stream::new(vfs, Duration::ZERO),
         space: "courtyard",
@@ -680,7 +683,7 @@ fn editor_widgets_virtualize_dense_placement_picker() {
     };
     let mut panel = Panel {
         ctx: egui::Context::default(),
-        index: SceneIndex::new(Arc::new(editor.world.index().clone())),
+        index: SceneIndex::new(editor.world.index().clone()),
         editor,
         stream: Stream::new(vfs, Duration::ZERO),
         space,
@@ -771,7 +774,7 @@ fn viewport_selection_shares_combo_identity_and_preserves_the_draft() {
     let west = ordinal("portal-jamb-west");
     let mut panel = Panel {
         ctx: egui::Context::default(),
-        index: SceneIndex::new(Arc::new(editor.world.index().clone())),
+        index: SceneIndex::new(editor.world.index().clone()),
         editor,
         stream: Stream::new(vfs, Duration::ZERO),
         space,

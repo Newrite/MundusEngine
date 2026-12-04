@@ -9,7 +9,7 @@ use bevy::prelude::*;
 use mundus_vfs::ResourceFingerprint;
 use mundus_world::hlod::HlodLevel;
 use mundus_world::hlod::forest_geometry::{ForestGeometry, ForestGeometryVariant};
-use mundus_world::{MeshAsset, WorldIndex};
+use mundus_world::{MeshAsset, NativeWorld};
 
 use crate::frame_budget::FrameBudget;
 
@@ -25,14 +25,14 @@ pub(crate) struct ForestMeshKey {
 }
 
 pub(super) fn registered_asset<'a>(
-    index: &'a WorldIndex,
+    index: &'a NativeWorld,
     forest: Option<&'a ForestGeometry>,
     slot: usize,
 ) -> &'a MeshAsset {
-    if let Some(asset) = index.meshes.get(slot) {
+    if let Some(asset) = index.meshes().get(slot) {
         asset
     } else {
-        &forest.expect("registered forest tier").assets()[slot - index.meshes.len()].mesh
+        &forest.expect("registered forest tier").assets()[slot - index.meshes().len()].mesh
     }
 }
 
@@ -53,7 +53,7 @@ impl MeshStream {
 
     /// Install one authored catalog from the stream's current source. A prepared
     /// catalog may have cloned the immutable VFS handle before making the scene.
-    /// Ordinary mesh slots and their pinned final tiers remain those of WorldIndex.
+    /// Ordinary mesh slots and their pinned final tiers remain those of NativeWorld.
     pub(crate) fn install_forest_geometry(
         &mut self,
         catalog: impl Into<Arc<ForestGeometry>>,
@@ -68,7 +68,7 @@ impl MeshStream {
                 .any(|asset| self.slots.contains_key(&asset.mesh.id))
             || self
                 .index
-                .meshes
+                .meshes()
                 .len()
                 .checked_add(catalog.assets().len())
                 .is_none()
@@ -98,7 +98,7 @@ impl MeshStream {
         let catalog = &self.forest.as_ref()?.catalog;
         let variant = catalog.variant(base, level)?;
         let tier = Tier {
-            slot: self.index.meshes.len() + variant.ordinal,
+            slot: self.index.meshes().len() + variant.ordinal,
             level: variant.level.variant_lod,
         };
         Some((
@@ -142,7 +142,7 @@ impl MeshStream {
                 return Ok(());
             }
             if bevy::log::tracing::enabled!(bevy::log::Level::DEBUG) {
-                let ordinary_meshes = self.index.meshes.len();
+                let ordinary_meshes = self.index.meshes().len();
                 let describe = |tier: &Tier| {
                     let mesh = &forest.catalog.assets()[tier.slot - ordinary_meshes].mesh;
                     (mesh.id.as_str(), tier.level)
@@ -208,7 +208,7 @@ impl MeshStream {
     }
 
     fn current_forest_key(&self, key: ForestMeshKey) -> bool {
-        let Some(ordinal) = key.tier.slot.checked_sub(self.index.meshes.len()) else {
+        let Some(ordinal) = key.tier.slot.checked_sub(self.index.meshes().len()) else {
             return false;
         };
         self.forest.as_ref().is_some_and(|forest| {
@@ -453,17 +453,18 @@ mod tests {
     use crate::geometry::{Demand, ManagedMeshPriority, UploadState};
     use bevy::tasks::{IoTaskPool, TaskPool};
     use mundus_vfs::{Mount, Vfs};
-    use mundus_world::WORLD_INDEX_KEY;
+    use mundus_world::{NativeWorld, WORLD_INDEX_KEY, WorldIndex};
     use std::time::Duration;
 
-    fn expanded_forest_inputs() -> (Arc<Vfs>, Arc<WorldIndex>) {
+    fn expanded_forest_inputs() -> (Arc<Vfs>, Arc<NativeWorld>) {
         let packs =
             std::env::var_os("MUNDUS_FOREST_ADMISSION_PACK").expect("expanded Coastal pack list");
         let mounts = std::env::split_paths(&packs)
             .map(|path| Mount::packed(&path).unwrap())
             .collect();
         let vfs = Arc::new(Vfs::new(mounts));
-        let index = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+        let header = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+        let index = crate::test_content::world(&vfs, header);
         IoTaskPool::get_or_init(TaskPool::default);
         (vfs, index)
     }

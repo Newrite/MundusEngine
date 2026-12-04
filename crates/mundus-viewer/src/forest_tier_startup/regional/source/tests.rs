@@ -149,7 +149,8 @@ fn coastal_canopy_fixture() -> (Arc<PlacementPages>, ForestPacketPolicy, PathBuf
         .unwrap()
         .to_owned();
     let archive = Vfs::new(vec![Mount::packed(&output).unwrap()]);
-    let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let header = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let world = crate::test_content::world(&vfs, header);
     let policy = ForestPacketPolicy::read_optional(&vfs).unwrap().unwrap();
     let pages = Arc::new(PlacementPages::read(&vfs, world, &policy.target().space).unwrap());
     (pages, policy, output, archive)

@@ -4,13 +4,13 @@ use mundus_records::{Registry, parse_schemas, storage::RecordStore};
 use mundus_vfs::Vfs;
 use mundus_world::{
     WorldError, WorldIndex,
-    records_native::{self, SurfaceTable},
+    records_native::{self, NativeCatalog},
 };
 
-pub fn project_portal_lab(
-    world: &Arc<WorldIndex>,
+pub fn portal_lab_catalog(
+    world: &WorldIndex,
     assets: &Vfs,
-) -> Result<Arc<WorldIndex>, WorldError> {
+) -> Result<Arc<NativeCatalog>, WorldError> {
     let mut registry = Registry::new();
     records_native::register(&mut registry).map_err(WorldError::Invalid)?;
     let owner = "mundus.base".parse().expect("Portal Lab package ID");
@@ -25,7 +25,7 @@ pub fn project_portal_lab(
     let store = RecordStore::open_for_cooking(assets, &registry)
         .map_err(|error| WorldError::Invalid(error.to_string()))?
         .ok_or_else(|| WorldError::Invalid("Portal Lab has no authored Records".into()))?;
-    let table = SurfaceTable::build(world, &store, store.registry(), assets, None)
-        .map_err(WorldError::Invalid)?;
-    Ok(table.project_world(world))
+    NativeCatalog::build(world, &store, assets, None)
+        .map(Arc::new)
+        .map_err(WorldError::Invalid)
 }

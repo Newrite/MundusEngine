@@ -3,14 +3,14 @@ use std::io;
 use std::sync::Arc;
 
 use crate::placement_pages;
-use crate::records::GeometryLookup;
 use crate::{
-    PackedPlacementStartup, Space, SpaceScene, TerrainLayout, TerrainLod, USER_LAYER_KEY,
-    WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldError, WorldIndex, WorldRepresentation, encode,
-    resource_io, resource_validation,
+    NativeWorld, PackedPlacementStartup, Space, SpaceScene, TerrainLayout, TerrainLod,
+    USER_LAYER_KEY, WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldError, WorldIndex,
+    WorldRepresentation, encode, resource_io, resource_validation,
 };
+use crate::{native_world::GeometryLookup, records_native::NativeCatalog};
 
-use super::{decode_scene, inline_world, project_world, read_header};
+use super::{decode_scene, empty_catalog, read_header};
 
 /// Emit checked scenes, terrain pages and overview tiles, stage declared payloads,
 /// and emit the index last.
@@ -71,18 +71,18 @@ impl CookOptions {
         write: impl FnMut(&str, &[u8]) -> io::Result<()>,
         stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
     ) -> Result<(), WorldError> {
-        self.cook_to_with_projection(read, write, stage_payload, inline_world)
+        self.cook_to_with_catalog(read, write, stage_payload, empty_catalog)
     }
 
     /// Resolve native bases for validation while emitting the original authoring header.
-    pub fn cook_to_with_projection(
+    pub fn cook_to_with_catalog(
         self,
         read: impl FnMut(&str) -> io::Result<Vec<u8>>,
         write: impl FnMut(&str, &[u8]) -> io::Result<()>,
         stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
-        project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<WorldIndex>, WorldError>,
+        catalog: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeCatalog>, WorldError>,
     ) -> Result<(), WorldError> {
-        cook(read, write, stage_payload, None, self, project)
+        cook(read, write, stage_payload, None, self, catalog)
     }
 
     /// Stage world products while reusing verified cache entries as in [`cook_cached_to`].
@@ -97,11 +97,11 @@ impl CookOptions {
             &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
         ) -> Result<Vec<u8>, WorldError>,
     ) -> Result<(), WorldError> {
-        self.cook_cached_to_with_projection(read, write, stage_payload, cache, inline_world)
+        self.cook_cached_to_with_catalog(read, write, stage_payload, cache, empty_catalog)
     }
 
     /// Resolve native geometry before reading scenes and building cached world products.
-    pub fn cook_cached_to_with_projection(
+    pub fn cook_cached_to_with_catalog(
         self,
         read: impl FnMut(&str) -> io::Result<Vec<u8>>,
         write: impl FnMut(&str, &[u8]) -> io::Result<()>,
@@ -111,9 +111,9 @@ impl CookOptions {
             [u8; 32],
             &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
         ) -> Result<Vec<u8>, WorldError>,
-        project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<WorldIndex>, WorldError>,
+        catalog: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeCatalog>, WorldError>,
     ) -> Result<(), WorldError> {
-        cook(read, write, stage_payload, Some(&mut cache), self, project)
+        cook(read, write, stage_payload, Some(&mut cache), self, catalog)
     }
 }
 
@@ -123,14 +123,14 @@ fn cook(
     mut stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
     mut cache: Option<&mut ProductCache<'_>>,
     options: CookOptions,
-    project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<WorldIndex>, WorldError>,
+    catalog: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeCatalog>, WorldError>,
 ) -> Result<(), WorldError> {
     let (mut index, mut edits) = read_header(&mut read)?;
     edits
         .apply_portals(&mut index)
         .map_err(|error| resource_validation(USER_LAYER_KEY, error))?;
     let index = Arc::new(index);
-    let effective = project_world(&index, project)?;
+    let effective = NativeWorld::new(Arc::clone(&index), catalog(&index)?)?;
     let placement_pages = options.placement_pages || !index.record_bases.is_empty();
     if let Some((_, categories)) = crate::LodCategories::read_record(&effective, &mut read)? {
         let key = crate::LodCategories::key(&index.id);
@@ -245,7 +245,7 @@ fn cook(
 fn scene_product_key(
     scene: &SpaceScene,
     space: &Space,
-    index: &WorldIndex,
+    index: &NativeWorld,
     geometry: &GeometryLookup,
     base_hashes: &mut HashMap<String, [u8; 32]>,
 ) -> Result<[u8; 32], WorldError> {

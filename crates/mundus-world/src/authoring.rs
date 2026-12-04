@@ -5,13 +5,13 @@ use std::sync::Arc;
 use mundus_vfs::ResourceFingerprint;
 use serde::{Deserialize, Serialize};
 
-use crate::records::{GeometryLookup, present};
 use crate::{
-    Placement, Portal, PortalEndpoint, Pose, Record, Space, SpaceScene, Sun, Terrain, TerrainBrush,
-    TerrainLayout, TerrainSample, TerrainSampleChange, USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY,
-    WORLD_INDEX_KEY, WorldError, WorldIndex, WorldRepresentation, decode, invalid, resource_io,
-    resource_validation,
+    NativeWorld, Placement, Portal, PortalEndpoint, Pose, Record, Space, SpaceScene, Sun, Terrain,
+    TerrainBrush, TerrainLayout, TerrainSample, TerrainSampleChange, USER_LAYER_FORMAT_VERSION,
+    USER_LAYER_KEY, WORLD_INDEX_KEY, WorldError, WorldIndex, WorldRepresentation, decode, invalid,
+    resource_io, resource_validation,
 };
+use crate::{native_world::GeometryLookup, records::present, records_native::NativeCatalog};
 
 mod cook;
 
@@ -38,7 +38,7 @@ pub enum EditorChange {
 
 /// A checked index and sparse command journal. Only admitted scenes own full authoring arrays.
 pub struct WorldEditor {
-    index: Arc<WorldIndex>,
+    index: Arc<NativeWorld>,
     world_source: ResourceFingerprint,
     geometry: Arc<GeometryLookup>,
     space_slots: HashMap<String, usize>,
@@ -59,7 +59,7 @@ struct ResidentScene {
 
 /// A snapshot of one room's overrides and the shared validation dependencies.
 pub struct AuthoringSceneRequest {
-    index: Arc<WorldIndex>,
+    index: Arc<NativeWorld>,
     geometry: Arc<GeometryLookup>,
     space: usize,
     edits: Arc<SceneEdits>,
@@ -179,15 +179,15 @@ impl AuthoringSceneRequest {
 impl WorldEditor {
     /// Offline convenience that validates and retains every scene.
     pub fn open(read: impl FnMut(&str) -> io::Result<Vec<u8>>) -> Result<Self, WorldError> {
-        Self::open_with_projection(read, inline_world)
+        Self::open_with_catalog(read, empty_catalog)
     }
 
     /// Validate and retain every scene using the caller's checked native projection.
-    pub fn open_with_projection(
+    pub fn open_with_catalog(
         mut read: impl FnMut(&str) -> io::Result<Vec<u8>>,
-        project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<WorldIndex>, WorldError>,
+        catalog: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeCatalog>, WorldError>,
     ) -> Result<Self, WorldError> {
-        let mut editor = Self::open_index_with_projection(&mut read, project)?;
+        let mut editor = Self::open_index_with_catalog(&mut read, catalog)?;
         for space in &Arc::clone(&editor.index).spaces {
             let loaded = editor.begin_scene_load(&space.id)?.load(&mut read)?;
             editor.install_scene(loaded);
@@ -197,13 +197,13 @@ impl WorldEditor {
 
     /// Read just the two header resources. Scene-local override validation is deferred.
     pub fn open_index(read: impl FnMut(&str) -> io::Result<Vec<u8>>) -> Result<Self, WorldError> {
-        Self::open_index_with_projection(read, inline_world)
+        Self::open_index_with_catalog(read, empty_catalog)
     }
 
     /// Open an authoring header and resolve its native bases before loading scenes.
-    pub fn open_index_with_projection(
+    pub fn open_index_with_catalog(
         mut read: impl FnMut(&str) -> io::Result<Vec<u8>>,
-        project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<WorldIndex>, WorldError>,
+        catalog: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeCatalog>, WorldError>,
     ) -> Result<Self, WorldError> {
         let mut world_source = None;
         let (mut index, mut edits) = read_header(&mut |key| {
@@ -216,7 +216,9 @@ impl WorldEditor {
         let portal_originals = edits
             .apply_portals(&mut index)
             .map_err(|error| resource_validation(USER_LAYER_KEY, error))?;
-        let index = project_world(&Arc::new(index), project)?;
+        let index = Arc::new(index);
+        let catalog = catalog(&index)?;
+        let index = Arc::new(NativeWorld::new(index, catalog)?);
         Ok(Self {
             space_slots: index
                 .spaces
@@ -224,7 +226,7 @@ impl WorldEditor {
                 .enumerate()
                 .map(|(slot, space)| (space.id.clone(), slot))
                 .collect(),
-            geometry: Arc::new(index.geometry_lookup()),
+            geometry: index.geometry_lookup(),
             index,
             world_source: world_source.ok_or_else(|| invalid("editor world source is missing"))?,
             scenes: BTreeMap::new(),
@@ -309,7 +311,7 @@ impl WorldEditor {
             .sum()
     }
 
-    pub fn index(&self) -> &WorldIndex {
+    pub fn index(&self) -> &Arc<NativeWorld> {
         &self.index
     }
 
@@ -709,11 +711,14 @@ impl WorldEditor {
     fn apply(&mut self, edit: &Edit, forward: bool) {
         self.last_change = Some(match edit {
             Edit::Portal(change) => {
-                Arc::make_mut(&mut self.index).portals[change.index].clone_from(if forward {
-                    &change.after
-                } else {
-                    &change.before
-                });
+                Arc::make_mut(&mut self.index).replace_portal(
+                    change.index,
+                    if forward {
+                        &change.after
+                    } else {
+                        &change.before
+                    },
+                );
                 EditorChange::Portal
             }
             Edit::Sun { space, change } => {
@@ -1176,7 +1181,7 @@ impl SceneEdits {
         &self,
         scene: &SpaceScene,
         space: &Space,
-        index: &WorldIndex,
+        index: &NativeWorld,
         geometry: &GeometryLookup,
     ) -> Result<SceneChanges, WorldError> {
         let mut changes = SceneChanges {
@@ -1242,45 +1247,14 @@ impl SceneEdits {
     }
 }
 
-fn inline_world(index: &Arc<WorldIndex>) -> Result<Arc<WorldIndex>, WorldError> {
+fn empty_catalog(index: &Arc<WorldIndex>) -> Result<Arc<NativeCatalog>, WorldError> {
     if !index.record_bases.is_empty() {
         return Err(invalid(format!(
             "world {} requires an accepted Records profile for record_bases",
             index.id
         )));
     }
-    Ok(Arc::clone(index))
-}
-
-fn project_world(
-    index: &Arc<WorldIndex>,
-    project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<WorldIndex>, WorldError>,
-) -> Result<Arc<WorldIndex>, WorldError> {
-    let effective = project(index)?;
-    if Arc::ptr_eq(index, &effective) && index.record_bases.is_empty() {
-        return Ok(effective);
-    }
-    let authored_ids = index
-        .base_objects
-        .iter()
-        .map(|base| &base.id)
-        .chain(index.record_bases.iter().map(|binding| &binding.id));
-    if effective.id != index.id
-        || effective.representation != index.representation
-        || effective.spaces != index.spaces
-        || !effective.record_bases.is_empty()
-        || effective
-            .base_objects
-            .iter()
-            .map(|base| &base.id)
-            .ne(authored_ids)
-    {
-        return Err(invalid(format!(
-            "world {} native projection disagrees with the authoring header",
-            index.id
-        )));
-    }
-    Ok(effective)
+    Ok(Arc::default())
 }
 
 fn read_header(
@@ -1311,7 +1285,7 @@ fn decode_scene(
     bytes: &[u8],
     space: &Space,
     edits: &SceneEdits,
-    index: &WorldIndex,
+    index: &NativeWorld,
     geometry: &GeometryLookup,
 ) -> Result<(SpaceScene, SceneChanges), WorldError> {
     let key = &space.scene;

@@ -1,14 +1,13 @@
 //! Replay cooked page coverage and observed stream events for the fixed Coastal C3 turn.
 
 use mundus_vfs::{Mount, Vfs};
-use mundus_world::{BaseAlpha, PlacementPageId, PlacementPages, WORLD_INDEX_KEY, WorldIndex};
+use mundus_world::{BaseAlpha, PlacementPageId, PlacementPages};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fs::File,
     io::{BufRead, BufReader},
     path::Path,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -64,7 +63,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let page_trace = args.next().ok_or("expected archived placement-pages.csv")?;
     let texture_trace = args.next().ok_or("expected archived textures.csv")?;
     let vfs = Vfs::new(vec![Mount::packed(Path::new(&pack))?]);
-    let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?);
+    let world = mundus_cook::records::packed_placement_source(&vfs, u64::MAX)?
+        .world()
+        .clone();
     let source = PlacementPages::read(&vfs, world.clone(), "coastal-highlands")?;
     // The replay's bound applies to index entries independently of GPU work.
     let grid = TileGrid::new(SUN_DIRECTION, TEXEL_METERS, 128, TILE_LIMIT)?;
@@ -72,7 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let index_limit = 65_536;
     let mut catalog = TilePages::new(source.pages().len(), index_limit);
     let bases: BTreeMap<_, _> = world
-        .base_objects
+        .render_bases()
         .iter()
         .map(|base| (base.id.as_str(), base))
         .collect();

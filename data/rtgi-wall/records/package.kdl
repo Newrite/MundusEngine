@@ -1,0 +1,59 @@
+package "mundus.rtgi-wall" version=1 release=1 next="0x7" {
+    requires "mundus.core" 1
+    put "mundus.rtgi-wall:0x1" "mundus.native.material" version=1 editor-id="material:donor" {
+        list "color" {
+            item 0.85
+            item 0.85
+            item 0.85
+        }
+    }
+    put "mundus.rtgi-wall:0x2" "mundus.native.material" version=1 editor-id="material:receiver" {
+        list "color" {
+            item 0.65
+            item 0.65
+            item 0.65
+        }
+    }
+    put "mundus.rtgi-wall:0x3" "mundus.native.material" version=1 editor-id="material:shade" {
+        list "color" {
+            item 0.0
+            item 0.0
+            item 0.0
+        }
+    }
+    put "mundus.rtgi-wall:0x4" "mundus.native.base-object" version=2 editor-id="object:donor" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.5
+                    item 7.0
+                    item 7.0
+                }
+            }
+            field "material" "mundus.rtgi-wall:0x1"
+        }
+    }
+    put "mundus.rtgi-wall:0x5" "mundus.native.base-object" version=2 editor-id="object:receiver" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "mesh"
+                field "mesh" "world/portal-lab/meshes/receiver.mesh"
+            }
+            field "material" "mundus.rtgi-wall:0x2"
+        }
+    }
+    put "mundus.rtgi-wall:0x6" "mundus.native.base-object" version=2 editor-id="object:shade" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.5
+                    item 4.0
+                    item 2.5
+                }
+            }
+            field "material" "mundus.rtgi-wall:0x3"
+        }
+    }
+}

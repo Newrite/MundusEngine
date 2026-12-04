@@ -1,6 +1,9 @@
 {
-  "version": 9,
-  "record_bases": [],
+  "version": 10,
+  "record_bases": [
+    {"id":"backdrop","definition":"mundus.volumetric-spot-lab:0x3"},
+    {"id":"roof","definition":"mundus.volumetric-spot-lab:0x4"}
+  ],
   "representation": "authoring",
   "id": "volumetric-spot-lab",
   "spawn": {
@@ -16,17 +19,5 @@
   ],
   "portals": [],
   "textures": [],
-  "base_objects": [
-    {
-      "id": "backdrop",
-      "geometry": {"kind": "primitive", "primitive": {"shape": "box", "size": [24, 10, 0.2]}},
-      "color": [0.09, 0.09, 0.09]
-    },
-    {
-      "id": "roof",
-      "geometry": {"kind": "primitive", "primitive": {"shape": "box", "size": [1.9, 0.2, 3.0]}},
-      "color": [0.22, 0.22, 0.22]
-    }
-  ],
   "meshes": []
 }

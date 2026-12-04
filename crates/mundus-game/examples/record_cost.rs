@@ -8,7 +8,7 @@ use heap_meter::measure;
 use mundus_game::{WeaponLookup, read_weapon};
 use mundus_records::{Operation, RecordKey, SchemaKind, storage::RecordStore};
 use mundus_vfs::{Mount, Vfs};
-use mundus_world::{WORLD_INDEX_KEY, WorldIndex, records_native::SurfaceTable};
+use mundus_world::{WORLD_INDEX_KEY, WorldIndex, records_native::NativeCatalog};
 use serde_json::{Value, json};
 
 const READS: usize = 100_000;
@@ -153,7 +153,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let native_cost = if let Some(path) = assets {
         let vfs = Vfs::new(vec![Mount::packed(&path)?]);
         let world = WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?;
-        let (table, cost) = measure(|| SurfaceTable::build(&world, &store, &registry, &vfs, None));
+        let (table, cost) = measure(|| NativeCatalog::build(&world, &store, &vfs, None));
         black_box(table?);
         Some(cost)
     } else {

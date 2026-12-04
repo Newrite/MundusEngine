@@ -6,10 +6,10 @@ use std::sync::Arc;
 use mundus_vfs::{ResourceFingerprint, Vfs};
 use serde::{Deserialize, Serialize};
 
+use crate::native_world::GeometryLookup;
 use crate::placement_pages::placement_cell;
-use crate::records::GeometryLookup;
 use crate::{
-    Placement, Record, Space, SpaceScene, WorldError, WorldIndex, decode, encode, invalid,
+    NativeWorld, Placement, Record, Space, SpaceScene, WorldError, decode, encode, invalid,
     resource_io, resource_validation, validate_id,
 };
 
@@ -135,9 +135,9 @@ impl PlacementOverridePlan {
 /// A caller that owns the complete, unoverlaid resident scene can retain this resolver
 /// across mod changes. Placement page metadata alone cannot establish this base.
 pub struct ResidentPlacementOverrides<'a> {
-    world: &'a WorldIndex,
+    world: &'a NativeWorld,
     space: &'a Space,
-    geometry: GeometryLookup,
+    geometry: Arc<GeometryLookup>,
     base: HashMap<&'a str, &'a Placement>,
     base_generation: u64,
     mount_generation: Option<u64>,
@@ -147,7 +147,7 @@ pub struct ResidentPlacementOverrides<'a> {
 
 impl<'a> ResidentPlacementOverrides<'a> {
     pub fn new(
-        world: &'a WorldIndex,
+        world: &'a NativeWorld,
         complete_base: &'a SpaceScene,
         base_generation: u64,
     ) -> Result<Self, WorldError> {
@@ -184,7 +184,7 @@ impl<'a> ResidentPlacementOverrides<'a> {
         }
     }
 
-    pub(crate) fn scope(&self) -> (&WorldIndex, &Space) {
+    pub(crate) fn scope(&self) -> (&NativeWorld, &Space) {
         (self.world, self.space)
     }
 
@@ -352,7 +352,7 @@ impl<'a> ResidentPlacementOverrides<'a> {
 }
 
 pub(crate) fn decode_winner(
-    world: &WorldIndex,
+    world: &NativeWorld,
     space: &Space,
     geometry: &GeometryLookup,
     id: &str,

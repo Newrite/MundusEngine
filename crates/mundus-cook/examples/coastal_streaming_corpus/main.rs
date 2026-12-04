@@ -1,20 +1,26 @@
 //! Extend a Coastal Highlands authoring mount through the ordinary asset converters.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::Instant;
 
 use glam::{Quat, Vec3};
 use mundus_cook::staged_file;
+use mundus_records::RecordKey;
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
-    BaseGeometry, BaseObject, Placement, Pose, SpaceScene, Terrain, TerrainLayout, USER_LAYER_KEY,
+    NativeWorld, Placement, Pose, RecordBase, SpaceScene, Terrain, TerrainLayout, USER_LAYER_KEY,
     WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldIndex, WorldRepresentation,
+    records_native::authoring::{
+        AuthoredGeometry, AuthoredMaterial, NativeAuthoring, open_generated_catalog,
+    },
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -131,7 +137,7 @@ fn generate(input: &Path, output: &Path, options: Options) -> Result<(), Error> 
             .iter()
             .any(|texture| texture.id.starts_with(assets::PREFIX))
         || index
-            .base_objects
+            .record_bases
             .iter()
             .any(|base| base.id.starts_with(assets::PREFIX))
         || scene
@@ -166,6 +172,10 @@ fn generate(input: &Path, output: &Path, options: Options) -> Result<(), Error> 
     let product_start = Instant::now();
     let products = build_assets(&authoring, stage.path(), &options)?;
     let product_time = product_start.elapsed();
+    let coastal =
+        NativeAuthoring::read(&input)?.ok_or("Coastal source needs its Records ledger")?;
+    let mut records = NativeAuthoring::new(coastal.id.clone(), Some(coastal))?;
+    let mut texture_keys = BTreeMap::new();
     let original_placements = scene.placements.len();
     let original_textures = index.textures.len();
     let mut mesh_source = blake3::Hasher::new();
@@ -175,10 +185,14 @@ fn generate(input: &Path, output: &Path, options: Options) -> Result<(), Error> 
         mesh_source.update(product.mesh_source.as_bytes());
         for texture in product.textures() {
             texture_source.update(texture.source.as_bytes());
+            let asset = &texture.asset;
+            texture_keys.insert(asset.id.as_str(), records.texture(&asset.id, asset)?);
         }
         let number = product.number;
         let id = &product.mesh.id;
-        index.base_objects.push(base(id, product, product));
+        index
+            .record_bases
+            .push(base(&mut records, &texture_keys, id, product, product)?);
         scene
             .placements
             .push(placement(terrain, route, options.seed, number, 0, id, id)?);
@@ -196,7 +210,9 @@ fn generate(input: &Path, output: &Path, options: Options) -> Result<(), Error> 
         if matches!(number % 12, 0 | 5 | 10) && number as usize >= shared_textures {
             let color = &products[(number as usize / 4) % shared_textures];
             let shared = format!("{id}-shared-texture");
-            index.base_objects.push(base(&shared, product, color));
+            index
+                .record_bases
+                .push(base(&mut records, &texture_keys, &shared, product, color)?);
             scene.placements.push(placement(
                 terrain,
                 route,
@@ -226,7 +242,11 @@ fn generate(input: &Path, output: &Path, options: Options) -> Result<(), Error> 
     fs::create_dir_all(index_path.parent().unwrap())?;
     fs::create_dir_all(scene_path.parent().unwrap())?;
     write_json(&index_path, &index)?;
-    WorldIndex::from_bytes(&fs::read(&index_path)?)?.check_scene(&scene)?;
+    records.write(&authoring, false)?;
+    let authored = Arc::new(WorldIndex::from_bytes(&fs::read(&index_path)?)?);
+    let vfs = Vfs::new(vec![Mount::loose(&authoring)?]);
+    let catalog = open_generated_catalog(&authored, &vfs)?;
+    NativeWorld::new(authored, catalog)?.check_scene(&scene)?;
     write_json(&scene_path, &scene)?;
     settings::fit_authoring_grants(&authoring, &index, scene.placements.len())?;
     write_json(
@@ -296,26 +316,27 @@ fn build_assets(
     Ok(products)
 }
 
-fn base(id: &str, product: &assets::Product, color: &assets::Product) -> BaseObject {
-    BaseObject {
-        id: id.into(),
-        geometry: BaseGeometry::Mesh {
-            mesh: product.mesh.id.clone(),
+fn base(
+    records: &mut NativeAuthoring,
+    textures: &BTreeMap<&str, RecordKey>,
+    id: &str,
+    product: &assets::Product,
+    color: &assets::Product,
+) -> Result<RecordBase, Error> {
+    let texture_key =
+        |texture: &assets::TextureProduct| textures[texture.asset.id.as_str()].clone();
+    Ok(records.base(
+        id,
+        None,
+        AuthoredGeometry::Mesh(product.mesh.key.clone()),
+        AuthoredMaterial {
+            alpha: assets::alpha(color.number),
+            base_color_texture: Some(texture_key(&color.base_color)),
+            normal_texture: product.normal.as_ref().map(texture_key),
+            metallic_roughness_texture: product.metallic_roughness.as_ref().map(texture_key),
+            ..AuthoredMaterial::default()
         },
-        color: [1.0; 3],
-        alpha: assets::alpha(color.number),
-        base_color_texture: Some(color.base_color.asset.id.clone()),
-        normal_texture: product
-            .normal
-            .as_ref()
-            .map(|texture| texture.asset.id.clone()),
-        metallic_roughness_texture: product
-            .metallic_roughness
-            .as_ref()
-            .map(|texture| texture.asset.id.clone()),
-        lod_materials: Default::default(),
-        origin: None,
-    }
+    )?)
 }
 
 #[derive(Clone, Copy, Serialize)]

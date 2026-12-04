@@ -1,10 +1,14 @@
 use mundus_vfs::{Mount, Vfs, publish};
-use mundus_world::sun_horizon::{SunHorizon, SunHorizonSource};
+use mundus_world::{
+    WORLD_INDEX_KEY, WorldIndex,
+    sun_horizon::{SunHorizon, SunHorizonSource},
+};
 use std::{
     error::Error,
     fs::{self, File},
     io::{self, BufReader},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Instant,
 };
 
@@ -57,7 +61,9 @@ pub(super) fn run(args: &[PathBuf], batch: bool) -> Result<(), Box<dyn Error>> {
         .map(|p| Mount::packed(p))
         .collect::<io::Result<_>>()?;
     let vfs = Vfs::new(mounts);
-    let mut source = SunHorizonSource::new(&vfs, space)?;
+    let header = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?);
+    let world = mundus_cook::records::cooked_world_view(&vfs, &header)?;
+    let mut source = SunHorizonSource::new(&vfs, world, space)?;
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

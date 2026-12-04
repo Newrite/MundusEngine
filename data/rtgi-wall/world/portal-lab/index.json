@@ -1,6 +1,10 @@
 {
-  "version": 9,
-  "record_bases": [],
+  "version": 10,
+  "record_bases": [
+    {"id":"receiver","definition":"mundus.rtgi-wall:0x5"},
+    {"id":"donor","definition":"mundus.rtgi-wall:0x4"},
+    {"id":"shade","definition":"mundus.rtgi-wall:0x6"}
+  ],
   "representation": "authoring",
   "id": "rtgi-wall",
   "spawn": {
@@ -61,58 +65,6 @@
           "indices": 36,
           "error": 0
         }
-      ]
-    }
-  ],
-  "base_objects": [
-    {
-      "id": "receiver",
-      "geometry": {
-        "kind": "mesh",
-        "mesh": "receiver-panel"
-      },
-      "color": [
-        0.65,
-        0.65,
-        0.65
-      ]
-    },
-    {
-      "id": "donor",
-      "geometry": {
-        "kind": "primitive",
-        "primitive": {
-          "shape": "box",
-          "size": [
-            0.5,
-            7,
-            7
-          ]
-        }
-      },
-      "color": [
-        0.85,
-        0.85,
-        0.85
-      ]
-    },
-    {
-      "id": "shade",
-      "geometry": {
-        "kind": "primitive",
-        "primitive": {
-          "shape": "box",
-          "size": [
-            0.5,
-            4,
-            2.5
-          ]
-        }
-      },
-      "color": [
-        0,
-        0,
-        0
       ]
     }
   ]

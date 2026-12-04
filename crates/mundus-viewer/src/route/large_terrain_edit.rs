@@ -15,7 +15,7 @@ use bevy::{
     render::view::screenshot::{Screenshot, ScreenshotCaptured},
     tasks::{AsyncComputeTaskPool, Task, block_on, poll_once},
 };
-use mundus_world::{Pose, TerrainBrush, TerrainEdit, TerrainLod, TerrainTile, WorldIndex};
+use mundus_world::{NativeWorld, Pose, TerrainBrush, TerrainEdit, TerrainLod, TerrainTile};
 
 use crate::{
     Pilot, SceneIndex,
@@ -211,7 +211,7 @@ pub(crate) struct LargeTerrainEditRoute {
 impl LargeTerrainEditRoute {
     pub(crate) fn new(
         directory: &Path,
-        index: &WorldIndex,
+        index: &NativeWorld,
         mode: LargeTerrainEditMode,
         input: LargeTerrainEditInput,
         started: Instant,

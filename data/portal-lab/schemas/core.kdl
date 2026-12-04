@@ -1,7 +1,12 @@
 // KDL 2.0. The Core package owns the native contracts.
-record "mundus.native.texture" 1 {
-    field 1 "world" "text"
-    field 2 "legacyId" "text"
+// Field IDs 1–2 belonged to the former world/legacyId export.
+record "mundus.native.texture" 2 {
+    field 3 "payload" "text"
+    field 4 "interpretation" "enum" {
+        case "base_color_srgb"
+        case "normal_xy"
+        case "metallic_roughness"
+    }
 }
 
 record "mundus.native.material" 1 {

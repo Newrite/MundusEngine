@@ -1,12 +1,12 @@
 //! Authored mesh categories that view policies can use independently.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BaseGeometry, Record, WorldError, WorldIndex, decode, invalid, resource_io,
+    BaseGeometry, NativeWorld, Record, WorldError, decode, invalid, resource_io,
     resource_validation, validate_id,
 };
 
@@ -56,40 +56,19 @@ impl Record for CategoriesRecord {
 }
 
 impl LodCategories {
-    /// Retain authored categories while adding the derived meshes for the same sources.
-    pub fn with_mesh_variants(
-        world: &WorldIndex,
-        bytes: &[u8],
-        variants: &BTreeMap<String, Vec<String>>,
-    ) -> Result<Vec<u8>, WorldError> {
-        let mut record: CategoriesRecord = decode(bytes)?;
-        for category in &mut record.categories {
-            let derived: Vec<_> = category
-                .mesh_ids
-                .iter()
-                .filter_map(|id| variants.get(id))
-                .flatten()
-                .cloned()
-                .collect();
-            category.mesh_ids.extend(derived);
-        }
-        let bytes = crate::encode(&record)?;
-        Self::from_bytes(world, &bytes)?;
-        Ok(bytes)
-    }
     pub fn key(world: &str) -> String {
         format!("lod-categories/{world}.json")
     }
 
     pub fn read(
-        world: &WorldIndex,
+        world: &NativeWorld,
         read: impl FnMut(&str) -> io::Result<Vec<u8>>,
     ) -> Result<Option<Self>, WorldError> {
         Ok(Self::read_record(world, read)?.map(|(resolved, _)| resolved))
     }
 
     pub(crate) fn read_record(
-        world: &WorldIndex,
+        world: &NativeWorld,
         mut read: impl FnMut(&str) -> io::Result<Vec<u8>>,
     ) -> Result<Option<(Self, Vec<u8>)>, WorldError> {
         let key = Self::key(&world.id);
@@ -103,7 +82,7 @@ impl LodCategories {
         Ok(Some((categories, bytes)))
     }
 
-    pub fn from_bytes(world: &WorldIndex, bytes: &[u8]) -> Result<Self, WorldError> {
+    pub fn from_bytes(world: &NativeWorld, bytes: &[u8]) -> Result<Self, WorldError> {
         let record: CategoriesRecord = decode(bytes)?;
         if record.world != world.id || record.categories.is_empty() {
             return Err(invalid(format!(
@@ -112,18 +91,24 @@ impl LodCategories {
             )));
         }
 
+        let authored_count = world.header().meshes.len();
         let slots: HashMap<_, _> = world
-            .meshes
+            .meshes()
             .iter()
             .enumerate()
             .map(|(slot, mesh)| (mesh.id.as_str(), slot))
             .collect();
-        let mut bases = vec![Vec::new(); world.meshes.len()];
-        for base in &world.base_objects {
+        let mut bases = vec![Vec::new(); authored_count];
+        let mut variants = vec![BTreeSet::new(); authored_count];
+        for (base, render) in world.bases().iter().zip(world.render_bases()) {
             if let BaseGeometry::Mesh { mesh } = &base.geometry
-                && let Some(&slot) = slots.get(mesh.as_str())
+                && let BaseGeometry::Mesh { mesh: render_mesh } = &render.geometry
             {
+                let slot = slots[mesh.as_str()];
                 bases[slot].push(&base.id);
+                if render_mesh != mesh {
+                    variants[slot].insert(slots[render_mesh.as_str()]);
+                }
             }
         }
 
@@ -140,12 +125,16 @@ impl LodCategories {
             let mut seen = HashSet::with_capacity(category.mesh_ids.len());
             let mut mesh_slots = Vec::with_capacity(category.mesh_ids.len());
             for mesh in &category.mesh_ids {
-                let slot = slots.get(mesh.as_str()).copied().ok_or_else(|| {
-                    invalid(format!(
-                        "LOD category {} references unknown mesh {mesh}",
-                        category.id
-                    ))
-                })?;
+                let slot = slots
+                    .get(mesh.as_str())
+                    .copied()
+                    .filter(|&slot| slot < authored_count)
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "LOD category {} references unknown mesh {mesh}",
+                            category.id
+                        ))
+                    })?;
                 if !seen.insert(slot) {
                     return Err(invalid(format!(
                         "LOD category {} repeats mesh {mesh}",
@@ -154,13 +143,20 @@ impl LodCategories {
                 }
                 mesh_slots.push(slot);
             }
-            mesh_slots.sort_unstable();
             let mut base_ids: Vec<_> = mesh_slots
                 .iter()
                 .flat_map(|&slot| &bases[slot])
                 .map(|&id| id.clone())
                 .collect();
             base_ids.sort_unstable();
+            let derived: Vec<_> = mesh_slots
+                .iter()
+                .flat_map(|&slot| &variants[slot])
+                .copied()
+                .collect();
+            mesh_slots.extend(derived);
+            mesh_slots.sort_unstable();
+            mesh_slots.dedup();
             categories.insert(
                 category.id,
                 LodCategory {
@@ -186,7 +182,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{CookOptions, WORLD_INDEX_KEY};
+    use crate::{CookOptions, RenderVariant, WORLD_INDEX_KEY, WorldIndex};
 
     mod portal_lab_records {
         use crate as mundus_world;
@@ -212,7 +208,8 @@ mod tests {
             .clone();
         alias.id = "different-base-name".into();
         world.record_bases.push(alias);
-        let world = portal_lab_records::project_portal_lab(&Arc::new(world), &assets).unwrap();
+        let catalog = portal_lab_records::portal_lab_catalog(&world, &assets).unwrap();
+        let world = NativeWorld::new(Arc::new(world), catalog).unwrap();
         let categories = LodCategories::from_bytes(&world, CATEGORIES).unwrap();
         let near = categories.category("large-detail").unwrap();
         let sculpture = world
@@ -254,6 +251,25 @@ mod tests {
                 ..
             })
         ));
+
+        let variant = crate::MeshAsset {
+            id: "generated-sculpture".into(),
+            key: "derived/sculpture.mesh".into(),
+            ..world.meshes()[sculpture].clone()
+        };
+        let variant_world = world
+            .with_render_variants(vec![RenderVariant {
+                bases: vec![world.base_slot("sculpture").unwrap()],
+                mesh: variant,
+                trimmed: true,
+                opaque: None,
+            }])
+            .unwrap();
+        let categories = LodCategories::from_bytes(&variant_world, CATEGORIES).unwrap();
+        let near = categories.category("large-detail").unwrap();
+        let derived = variant_world.mesh_slot("generated-sculpture").unwrap();
+        assert_eq!(near.mesh_slots(), [sculpture, derived]);
+        assert_eq!(near.base_ids(), ["different-base-name", "sculpture"]);
     }
 
     #[test]
@@ -263,7 +279,7 @@ mod tests {
         let mut world = None;
         let mut cooked = None;
         CookOptions::default()
-            .cook_to_with_projection(
+            .cook_to_with_catalog(
                 |path| {
                     if path == key {
                         Ok(CATEGORIES.to_vec())
@@ -281,13 +297,14 @@ mod tests {
                     Ok(())
                 },
                 |_, _| Ok(()),
-                |world| portal_lab_records::project_portal_lab(world, &source),
+                |world| portal_lab_records::portal_lab_catalog(world, &source),
             )
             .unwrap();
         let cooked = cooked.unwrap();
         assert_eq!(cooked, CATEGORIES);
-        let world =
-            portal_lab_records::project_portal_lab(&Arc::new(world.unwrap()), &source).unwrap();
+        let world = Arc::new(world.unwrap());
+        let catalog = portal_lab_records::portal_lab_catalog(&world, &source).unwrap();
+        let world = NativeWorld::new(world, catalog).unwrap();
         let categories = LodCategories::read(&world, |read_key| {
             assert_eq!(read_key, key);
             Ok(cooked.clone())

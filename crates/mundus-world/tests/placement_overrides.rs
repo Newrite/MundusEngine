@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, fs, path::Path, sync::Arc};
 
 use mundus_vfs::{Mount, Vfs, publish};
 use mundus_world::{
-    Bounds, Placement, PlacementMarker, SpaceScene, WorldIndex,
+    Bounds, NativeWorld, Placement, PlacementMarker, SpaceScene, WorldIndex,
     placement_overrides::{PlacementOverride, PlacementSource, ResidentPlacementOverrides, key},
 };
 
@@ -16,7 +16,7 @@ fn source(mounts: u64) -> PlacementSource {
     PlacementSource { base: 1, mounts }
 }
 
-fn fixture() -> (WorldIndex, SpaceScene) {
+fn fixture() -> (NativeWorld, SpaceScene) {
     let mut world = WorldIndex::from_bytes(include_bytes!(
         "../../../data/portal-lab/world/portal-lab/index.json"
     ))
@@ -32,8 +32,9 @@ fn fixture() -> (WorldIndex, SpaceScene) {
     .unwrap();
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let assets = Vfs::new(vec![Mount::loose(&path).unwrap()]);
-    let world = portal_lab_records::project_portal_lab(&Arc::new(world), &assets).unwrap();
-    (Arc::unwrap_or_clone(world), scene)
+    let catalog = portal_lab_records::portal_lab_catalog(&world, &assets).unwrap();
+    let world = NativeWorld::new(Arc::new(world), catalog).unwrap();
+    (world, scene)
 }
 
 fn write(dir: &Path, id: &str, bytes: &[u8]) {

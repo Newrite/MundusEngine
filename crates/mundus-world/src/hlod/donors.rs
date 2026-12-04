@@ -9,10 +9,9 @@ use mundus_vfs::{RangeRead, ResourceFingerprint, Vfs};
 use serde::Serialize;
 
 use super::HlodReadBudget;
-use crate::records::GeometryLookup;
 use crate::{
     BaseAlpha, BaseGeometry, BaseMaterial, BaseObject, MeshAsset, MeshGeometry, MeshLod, MipTail,
-    TextureAsset, TextureLayout, WorldError, WorldIndex, invalid, resource_io, validate_id,
+    NativeWorld, TextureAsset, TextureLayout, WorldError, invalid, resource_io, validate_id,
 };
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -71,19 +70,17 @@ pub enum DonorMaterial {
 /// Resolved plan from a validated effective index and the VFS used to load it.
 pub struct DonorResolver<'a> {
     vfs: &'a Vfs,
-    world: &'a WorldIndex,
-    geometry: GeometryLookup,
+    world: &'a NativeWorld,
     textures: BTreeMap<&'a str, &'a TextureAsset>,
 }
 
 impl<'a> DonorResolver<'a> {
-    pub fn new(vfs: &'a Vfs, world: &'a WorldIndex) -> Self {
+    pub fn new(vfs: &'a Vfs, world: &'a NativeWorld) -> Self {
         Self {
             vfs,
             world,
-            geometry: world.geometry_lookup(),
             textures: world
-                .textures
+                .textures()
                 .iter()
                 .map(|asset| (asset.id.as_str(), asset))
                 .collect(),
@@ -140,15 +137,17 @@ impl<'a> DonorResolver<'a> {
         selection: DonorSelection<'_>,
     ) -> Result<Result<Selected<'a>, UncoveredReason>, WorldError> {
         let base = self
-            .geometry
-            .base(self.world, selection.base)
+            .world
+            .base_slot(selection.base)
+            .and_then(|slot| self.world.render_base(slot))
             .ok_or_else(|| invalid(format!("unknown planar donor base {}", selection.base)))?;
         let BaseGeometry::Mesh { mesh } = &base.geometry else {
             return Ok(Err(UncoveredReason::Primitive));
         };
         let mesh = self
-            .geometry
-            .mesh(self.world, mesh)
+            .world
+            .mesh_slot(mesh)
+            .map(|slot| &self.world.meshes()[slot])
             .ok_or_else(|| invalid(format!("unknown planar donor mesh {mesh}")))?;
         if mesh.skin.is_some() {
             return Ok(Err(UncoveredReason::Skinned));

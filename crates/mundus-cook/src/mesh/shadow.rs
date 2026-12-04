@@ -11,7 +11,7 @@ use std::{
 
 use mundus_vfs::{DeltaPublication, Mount, Vfs, publish_delta_if_current};
 use mundus_world::{
-    LodCategories, MeshAsset, MeshGeometry, MeshVertex, WORLD_INDEX_KEY, WorldIndex,
+    LodCategories, MeshAsset, MeshGeometry, MeshVertex, NativeWorld, WORLD_INDEX_KEY, WorldIndex,
     WorldRepresentation,
     shadow_geometry::{
         ShadowLayout, ShadowProduct, ShadowRecipe, SourceRaster, far_vegetation_slots,
@@ -114,7 +114,7 @@ pub struct ShadowBuild {
 
 pub struct ShadowCompiler {
     source: Vfs,
-    world: Arc<WorldIndex>,
+    world: Arc<NativeWorld>,
     meshes: BTreeMap<String, usize>,
     forest: BTreeSet<usize>,
 }
@@ -138,7 +138,7 @@ impl ShadowCompiler {
             return Err("shadow compiler requires a cooked world".into());
         }
         let meshes = world
-            .meshes
+            .meshes()
             .iter()
             .enumerate()
             .map(|(i, m)| (m.id.clone(), i))
@@ -160,14 +160,14 @@ impl ShadowCompiler {
     /// All supported registered stock bases, coalesced by mesh and depth layout.
     pub fn selections(&self) -> BTreeSet<(&str, ShadowLayout)> {
         self.world
-            .base_objects
+            .render_bases()
             .iter()
             .flat_map(|base| {
                 std::iter::once(0)
                     .chain(base.lod_materials.keys().copied())
                     .filter_map(|level| ShadowLayout::for_lod(base, level).ok())
             })
-            .filter(|(id, _)| self.world.meshes[self.meshes[*id]].skin.is_none())
+            .filter(|(id, _)| self.world.meshes()[self.meshes[*id]].skin.is_none())
             .collect()
     }
 
@@ -182,7 +182,7 @@ impl ShadowCompiler {
             .ok_or_else(|| format!("unknown shadow source mesh {mesh_id}"))?;
         Ok(ShadowRecipe::resolve(
             &self.source,
-            &self.world.meshes[*index],
+            &self.world.meshes()[*index],
             layout,
             self.forest.contains(index),
         )?

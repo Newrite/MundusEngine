@@ -1,22 +1,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use mundus_vfs::{FingerprintRead, ResourceFingerprint, Vfs};
 use serde::{Deserialize, Serialize};
 
-use crate::records::GeometryLookup;
+use crate::native_world::GeometryLookup;
 use crate::{
-    BaseGeometry, Bounds, GrassPatch, Placement, Record, Space, SpaceScene, Sun, TerrainLayout,
-    WaterSurface, WorldError, WorldIndex, WorldRepresentation, decode, encode, invalid,
-    resource_io, resource_validation, validate_id,
+    BaseGeometry, Bounds, GrassPatch, NativeWorld, Placement, Record, Space, SpaceScene, Sun,
+    TerrainLayout, WaterSurface, WorldError, WorldIndex, WorldRepresentation, decode, encode,
+    invalid, resource_io, resource_validation, validate_id,
 };
 
 mod local_publish;
 mod startup;
 pub use local_publish::persistent::{
-    PackedPlacementSource, PlacementLookup, PlacementLookupOutcome, PlacementLookupRequest,
-    PlacementLookupResult, PlacementResolveBudget, PlacementResolveReads, ResolvedPlacements,
+    PackedPlacementSource, PlacementGeometryDiscovery, PlacementLookup, PlacementLookupOutcome,
+    PlacementLookupRequest, PlacementLookupResult, PlacementResolveBudget, PlacementResolveReads,
+    ResolvedPlacements,
 };
 pub use local_publish::{PlacementPagePublisher, PlacementPublishBudget};
 pub use startup::{PackedPlacementStartup, PlacementStartupBudget};
@@ -108,8 +109,7 @@ pub struct PlacementPages {
     assets: Vfs,
     bodies: Vfs,
     private_environment: bool,
-    world: Arc<WorldIndex>,
-    surface_world: OnceLock<Arc<WorldIndex>>,
+    world: Arc<NativeWorld>,
     geometry: Arc<GeometryLookup>,
     space_slot: usize,
     prefix: String,
@@ -191,7 +191,7 @@ impl PlacementPages {
 
     /// Read the index from a cooked snapshot using its already validated world index.
     /// This reads only one resource and retains the mount snapshot for subsequent page reads.
-    pub fn read(vfs: &Vfs, world: Arc<WorldIndex>, space: &str) -> Result<Self, WorldError> {
+    pub fn read(vfs: &Vfs, world: Arc<NativeWorld>, space: &str) -> Result<Self, WorldError> {
         Self::read_from(vfs, vfs, world, space)
     }
 
@@ -201,7 +201,7 @@ impl PlacementPages {
     fn read_from(
         assets: &Vfs,
         bodies: &Vfs,
-        world: Arc<WorldIndex>,
+        world: Arc<NativeWorld>,
         space: &str,
     ) -> Result<Self, WorldError> {
         if world.representation != WorldRepresentation::Cooked {
@@ -228,8 +228,7 @@ impl PlacementPages {
             bodies: bodies.clone(),
             private_environment: false,
             world,
-            surface_world: OnceLock::new(),
-            geometry: Arc::new(geometry),
+            geometry,
             space_slot,
             prefix,
             index,
@@ -354,42 +353,13 @@ impl PlacementPages {
     }
 
     /// The resources used to validate this cooked placement snapshot.
-    pub fn source(&self) -> (&Vfs, &Arc<WorldIndex>) {
+    pub fn source(&self) -> (&Vfs, &Arc<NativeWorld>) {
         (&self.assets, &self.world)
     }
 
-    /// Binds the checked native projection before preparing material-dependent
-    /// products. Placement validation, source stamps and entity lookup continue
-    /// to use the canonical world supplied when this page snapshot was opened.
-    pub fn set_surface_world(
-        &self,
-        canonical: &Arc<WorldIndex>,
-        effective: &Arc<WorldIndex>,
-    ) -> Result<(), WorldError> {
-        if !Arc::ptr_eq(canonical, &self.world) {
-            return Err(invalid(
-                "surface projection belongs to a different placement snapshot",
-            ));
-        }
-        if Arc::ptr_eq(canonical, effective) && self.surface_world.get().is_none() {
-            return Ok(());
-        }
-        let current = self.surface_world.get_or_init(|| Arc::clone(effective));
-        if Arc::ptr_eq(current, effective) {
-            Ok(())
-        } else {
-            Err(invalid(
-                "placement product inputs already have a surface projection",
-            ))
-        }
-    }
-
     /// Asset and effective material inputs for native product owners.
-    pub fn derived_source(&self) -> (&Vfs, &Arc<WorldIndex>) {
-        (
-            &self.assets,
-            self.surface_world.get().unwrap_or(&self.world),
-        )
+    pub fn derived_source(&self) -> (&Vfs, &Arc<NativeWorld>) {
+        self.source()
     }
 
     pub fn space(&self) -> &Space {
@@ -506,7 +476,7 @@ impl PlacementPages {
 impl PageIndex {
     fn geometry_matches(
         &self,
-        world: &WorldIndex,
+        world: &NativeWorld,
         geometry: &GeometryLookup,
     ) -> Result<bool, WorldError> {
         for (id, expected) in &self.geometry {
@@ -519,7 +489,7 @@ impl PageIndex {
 
     fn validate(
         &self,
-        world: &WorldIndex,
+        world: &NativeWorld,
         space: &Space,
         geometry: &GeometryLookup,
     ) -> Result<(), WorldError> {
@@ -577,7 +547,7 @@ impl PageIndex {
 }
 
 pub(crate) fn placement_geometry(
-    world: &WorldIndex,
+    world: &NativeWorld,
     geometry: &GeometryLookup,
     id: &str,
 ) -> Result<[u8; 32], WorldError> {
@@ -609,7 +579,7 @@ pub(crate) fn placement_geometry(
 }
 
 fn page_geometry(
-    world: &WorldIndex,
+    world: &NativeWorld,
     geometry: &GeometryLookup,
     pages: &[PlacementPage],
 ) -> Result<BTreeMap<String, [u8; 32]>, WorldError> {
@@ -624,7 +594,7 @@ fn page_geometry(
 
 fn validate_metadata(
     scene: &SpaceScene,
-    world: &WorldIndex,
+    world: &NativeWorld,
     space: &Space,
     geometry: &GeometryLookup,
 ) -> Result<(), WorldError> {
@@ -717,7 +687,7 @@ pub(crate) fn check_namespace(world: &WorldIndex) -> Result<(), WorldError> {
 
 pub(crate) fn write_pages(
     scene: SpaceScene,
-    world: &WorldIndex,
+    world: &NativeWorld,
     space: &Space,
     geometry: &GeometryLookup,
     write: &mut impl FnMut(&str, &[u8]) -> io::Result<()>,
@@ -727,7 +697,7 @@ pub(crate) fn write_pages(
 
 fn write_located_pages(
     mut scene: SpaceScene,
-    world: &WorldIndex,
+    world: &NativeWorld,
     space: &Space,
     geometry: &GeometryLookup,
     write: &mut impl FnMut(&str, &[u8]) -> io::Result<()>,
@@ -783,7 +753,7 @@ fn encode_cell(
     prefix: &str,
     cell: [i128; 2],
     rows: &mut [&Placement],
-    world: &WorldIndex,
+    world: &NativeWorld,
     space: &Space,
     geometry: &GeometryLookup,
     mut emit: impl FnMut(PlacementPage, &str, &[u8], &[&Placement]) -> Result<(), WorldError>,
@@ -840,7 +810,7 @@ fn write_environment(
 
 fn summarize<'a>(
     rows: impl Iterator<Item = &'a Placement>,
-    world: &WorldIndex,
+    world: &NativeWorld,
     space: &Space,
     geometry: &GeometryLookup,
 ) -> Result<(Bounds, BTreeSet<&'a str>), WorldError> {

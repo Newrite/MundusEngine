@@ -105,7 +105,7 @@ fn capture<'a>(
         Target::PrimitiveBase(base) => {
             let slot = *sources.index.2.bases.get(base)?;
             if !matches!(
-                sources.index.0.base_objects[slot].geometry,
+                sources.index.0.render_bases()[slot].geometry,
                 BaseGeometry::Primitive { .. }
             ) {
                 return None;
@@ -132,7 +132,7 @@ fn capture<'a>(
                 return None;
             }
             (
-                Some(sources.index.0.textures.get(slot)?.id.clone()),
+                Some(sources.index.0.textures().get(slot)?.id.clone()),
                 Some(handle_text(image)),
                 Some(format!("{texture:?}")),
             )

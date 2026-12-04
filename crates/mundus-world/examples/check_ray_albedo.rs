@@ -1,7 +1,11 @@
 //! Independent CPU reference for a packed mesh ray-hit readback.
 use glam::{Quat, Vec2, Vec3};
+use mundus_records::{Registry, storage::RecordStore};
 use mundus_vfs::{Mount, Vfs};
-use mundus_world::{BaseGeometry, Bounds, PlacementPages, WORLD_INDEX_KEY, WorldIndex};
+use mundus_world::{
+    BaseGeometry, Bounds, NativeWorld, PlacementPages, WORLD_INDEX_KEY, WorldIndex,
+    records_native::NativeCatalog,
+};
 use std::{error::Error, path::Path, sync::Arc};
 
 fn linear(s: f32) -> f32 {
@@ -23,7 +27,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             .map(|p| Mount::packed(Path::new(p)))
             .collect::<std::io::Result<_>>()?,
     );
-    let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?);
+    let header = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?);
+    let records =
+        RecordStore::open(&vfs, &Registry::default())?.ok_or("packed input has no Records")?;
+    let catalog =
+        NativeCatalog::build(&header, &records, &vfs, None).map_err(std::io::Error::other)?;
+    let world = Arc::new(NativeWorld::new(header, Arc::new(catalog))?);
     let pages = PlacementPages::read(&vfs, world.clone(), &world.spawn.space)?;
     let sun = pages.sun().ok_or("missing sun")?;
     let space = world
@@ -54,7 +63,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let placement = found.ok_or("placement absent from spawn cell pages")?;
     let base = world
-        .base_objects
+        .bases()
         .iter()
         .find(|b| b.id == placement.base)
         .ok_or("unknown base")?;

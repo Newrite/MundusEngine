@@ -16,8 +16,7 @@ use mundus_world::hlod::forest_geometry::{
     ForestGeometryFingerprint, ForestGeometryManifest, ForestGeometryRecipe,
     ForestGeometrySelection, forest_distance_bands,
 };
-use mundus_world::records_native::SurfaceTable;
-use mundus_world::{WORLD_INDEX_KEY, WorldError, WorldIndex, WorldRepresentation};
+use mundus_world::{NativeWorld, WORLD_INDEX_KEY, WorldError, WorldIndex, WorldRepresentation};
 
 use super::{RemainingBytes, build_asset, write_staged};
 
@@ -44,17 +43,17 @@ pub fn reconcile(
     max_record_bytes: u64,
     current: impl Fn() -> bool,
 ) -> Result<ForestGeometryRepair, WorldError> {
-    reconcile_with_surfaces(mounts, recipe_key, output, max_record_bytes, None, current)
+    reconcile_with_world(mounts, recipe_key, output, max_record_bytes, None, current)
 }
 
-/// Use the host's effective surface table when records and world payloads
-/// were mounted separately. The placement authority still owns the V8 index.
-pub fn reconcile_with_surfaces(
+/// Accept the host's checked draw catalogue when Records and world assets are
+/// mounted separately. The immutable packed header still owns spatial IDs.
+pub fn reconcile_with_world(
     mounts: &[Mount],
     recipe_key: &str,
     output: &Path,
     max_record_bytes: u64,
-    surfaces: Option<&SurfaceTable>,
+    world: Option<&Arc<NativeWorld>>,
     current: impl Fn() -> bool,
 ) -> Result<ForestGeometryRepair, WorldError> {
     require_current(&current)?;
@@ -75,8 +74,13 @@ pub fn reconcile_with_surfaces(
     let (_, world_bytes) =
         required_record(&source, WORLD_INDEX_KEY, recipe.limits.world_bytes.get())?;
     let canonical = Arc::new(WorldIndex::from_bytes(&world_bytes)?);
-    let world = match surfaces {
-        Some(surfaces) => surfaces.project_world(&canonical),
+    let world = match world {
+        Some(world) if world.header() == &canonical => world.clone(),
+        Some(_) => {
+            return Err(invalid(
+                "prepared far forest world differs from the packed header",
+            ));
+        }
         None => crate::records::cooked_world_view(&source, &canonical)
             .map_err(|error| io_error(WORLD_INDEX_KEY, error))?,
     };
@@ -91,8 +95,8 @@ pub fn reconcile_with_surfaces(
     if [WORLD_INDEX_KEY, recipe_key]
         .into_iter()
         .chain(world.spaces.iter().map(|space| space.scene.as_str()))
-        .chain(world.meshes.iter().map(|mesh| mesh.key.as_str()))
-        .chain(world.textures.iter().map(|texture| texture.key.as_str()))
+        .chain(world.meshes().iter().map(|mesh| mesh.key.as_str()))
+        .chain(world.textures().iter().map(|texture| texture.key.as_str()))
         .any(|key| {
             key == namespace
                 || key.starts_with(&prefix)

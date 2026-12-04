@@ -137,17 +137,17 @@ impl MeshStream {
         };
         let changed: BTreeSet<_> = self
             .index
-            .base_objects
+            .render_bases()
             .iter()
             .filter(|base| !base.lod_materials.is_empty())
             .filter_map(slot_of)
             .collect();
         let mut masks = HashMap::new();
-        for base in &self.index.base_objects {
+        for base in self.index.render_bases() {
             let Some(slot) = slot_of(base).filter(|slot| changed.contains(slot)) else {
                 continue;
             };
-            let materials = (0..self.index.meshes[slot].lods.len()).map(|level| {
+            let materials = (0..self.index.meshes()[slot].lods.len()).map(|level| {
                 let material = base.material_at(level);
                 match (material.alpha, material.base_color_texture) {
                     (BaseAlpha::Opaque {}, _) => TierShadowMaterial::Opaque,
@@ -204,7 +204,7 @@ pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
         let mut meshes = app.world_mut().resource_mut::<MeshStream>();
         let tier = |id: &str, level: usize| {
             let slot = *meshes.slots.get(id)?;
-            let asset = &meshes.index.meshes[slot];
+            let asset = &meshes.index.meshes()[slot];
             (asset.skin.is_none() && level < asset.lods.len()).then_some(Tier { slot, level })
         };
         let paired_tier = policy
@@ -229,7 +229,7 @@ pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
                 .collect::<BTreeSet<_>>();
             meshes
                 .index
-                .base_objects
+                .render_bases()
                 .iter()
                 .filter_map(|base| {
                     let (id, layout) = ShadowLayout::for_base(base).ok()?;
@@ -265,7 +265,7 @@ pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
         .mesh_ids
         .iter()
         .filter_map(|id| meshes.slots.get(id).copied())
-        .filter(|&s| meshes.index.meshes[s].skin.is_none())
+        .filter(|&s| meshes.index.meshes()[s].skin.is_none())
         .collect();
     meshes.shadow.retain_ready = policy.retain_ready_tiers;
     if meshes.shadow.slots.is_empty() {
@@ -391,7 +391,7 @@ impl MeshStream {
         mesh: Mesh,
     ) -> Handle<Mesh> {
         let handle = meshes.add(mesh);
-        let asset = &self.index.meshes[tier.slot];
+        let asset = &self.index.meshes()[tier.slot];
         if let Some(receipts) = self.cooked_bounds.as_mut()
             && asset.skin.is_none()
         {
@@ -444,7 +444,7 @@ impl MeshStream {
         if !receipt.is_current() || receipt.0.tier.slot != slot {
             return None;
         }
-        let key = &index.meshes.get(slot)?.key;
+        let key = &index.meshes().get(slot)?.key;
         let source = vfs.resource_fingerprint(key, 0).ok()?.fingerprint;
         (self.vfs.resource_fingerprint(key, 0).ok()?.fingerprint == source)
             .then(|| (receipt.0.tier.level, receipt.clone()))
@@ -483,7 +483,7 @@ impl MeshStream {
             if !self.demand.contains_key(&slot) {
                 continue;
             }
-            let _ = self.resident_shadow_levels(&self.index.meshes[slot].id, &mut levels);
+            let _ = self.resident_shadow_levels(&self.index.meshes()[slot].id, &mut levels);
             for &(level, id, _) in &levels {
                 visit(id, level, self.shadow.paired_indices.contains_key(&id));
             }
@@ -506,7 +506,7 @@ impl MeshStream {
     ) -> impl Iterator<Item = AssetId<Mesh>> + 'a {
         slots
             .iter()
-            .filter_map(|&slot| self.rigid_shadow_levels(&self.index.meshes[slot].id))
+            .filter_map(|&slot| self.rigid_shadow_levels(&self.index.meshes()[slot].id))
             .flatten()
             .flatten()
             .filter_map(|(id, _)| self.shadow.paired_indices.contains_key(&id).then_some(id))
@@ -542,7 +542,7 @@ impl MeshStream {
         {
             return None;
         }
-        self.rigid_shadow_levels(&self.index.meshes[tier.slot].id)?
+        self.rigid_shadow_levels(&self.index.meshes()[tier.slot].id)?
             .into_iter()
             .flatten()
             .any(|(handle, _)| handle == id)
@@ -609,7 +609,7 @@ fn update_view(
             if pixels == 0 || !main_draw {
                 return None;
             }
-            let asset = &meshes.index.meshes[slot];
+            let asset = &meshes.index.meshes()[slot];
             let source = projected_level(asset, pixels);
             let coarsest = asset.lods.len() - 1;
             let target = (source + 1..=coarsest).rev().find(|&level| {
@@ -695,7 +695,8 @@ impl MeshStream {
         let id = mesh.id();
         warn!(
             "optional shadow LOD {} of {} failed GPU validation",
-            r.tier.level, self.index.meshes[r.tier.slot].id
+            r.tier.level,
+            self.index.meshes()[r.tier.slot].id
         );
         self.shadow.failed.insert(r.tier.slot, r.tier.level);
         self.note("shadow_error", r.tier, Some(r), Some(id), 0, None);
@@ -1054,7 +1055,7 @@ mod tests {
         };
         let tier = Tier { slot: 0, level: 0 };
         let mut stream = super::super::tests::stream();
-        Arc::make_mut(&mut stream.index).meshes[0] = asset.clone();
+        super::super::tests::edit_mesh_headers(&mut stream, |meshes| meshes[0] = asset.clone());
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, AssetPlugin::default()))
             .init_asset::<Mesh>()
@@ -1151,7 +1152,9 @@ mod tests {
         let mut expected = BTreeSet::new();
         for slot in 0..3 {
             let name = format!("crown-{slot}");
-            Arc::make_mut(&mut stream.index).meshes[slot].id = name.clone();
+            super::super::tests::edit_mesh_headers(&mut stream, |meshes| {
+                meshes[slot].id = name.clone()
+            });
             stream.slots.insert(name, slot);
             let tier = Tier { slot, level: 0 };
             let id = stream.confirmed_handle(tier).id();
@@ -1176,7 +1179,9 @@ mod tests {
         let (mut stream, _assets) = warm(2);
         for slot in 0..2 {
             let name = format!("mask-{slot}");
-            Arc::make_mut(&mut stream.index).meshes[slot].id = name.clone();
+            super::super::tests::edit_mesh_headers(&mut stream, |meshes| {
+                meshes[slot].id = name.clone()
+            });
             stream.slots.insert(name, slot);
         }
         stream.shadow.paired_c2_category.insert(0);
@@ -1275,7 +1280,7 @@ mod tests {
                 error: 0.05,
             },
         );
-        Arc::make_mut(&mut s.index).meshes = vec![asset; slots];
+        super::super::tests::edit_mesh_headers(&mut s, |meshes| *meshes = vec![asset; slots]);
         for slot in 0..slots {
             s.demand.insert(
                 slot,
@@ -1332,7 +1337,7 @@ mod tests {
         let wanted = s.shadow.confirmed(1).unwrap().mesh.id();
         s.shadow.set_target(0, None, true);
         let asset = s.index.meshes[0].clone();
-        Arc::make_mut(&mut s.index).meshes.push(asset);
+        super::super::tests::edit_mesh_headers(&mut s, |meshes| meshes.push(asset));
         s.demand.insert(
             2,
             Demand {
@@ -1422,7 +1427,7 @@ mod tests {
         let wanted = s.shadow.confirmed(1).unwrap().mesh.id();
         s.shadow.set_target(0, None, true);
         let mesh = s.index.meshes[0].clone();
-        Arc::make_mut(&mut s.index).meshes.push(mesh);
+        super::super::tests::edit_mesh_headers(&mut s, |meshes| meshes.push(mesh));
         s.demand.insert(
             2,
             Demand {
@@ -1454,7 +1459,7 @@ mod tests {
         IoTaskPool::get_or_init(TaskPool::default);
         let (mut stream, mut meshes) = warm(1);
         let asset = stream.index.meshes[0].clone();
-        Arc::make_mut(&mut stream.index).meshes.push(asset);
+        super::super::tests::edit_mesh_headers(&mut stream, |meshes| meshes.push(asset));
         stream.demand.get_mut(&0).unwrap().main = Some(2);
         assert_eq!(stream.active(0).unwrap().allocation.tier.level, 0);
 
@@ -1484,7 +1489,7 @@ mod tests {
         let mut stream = super::super::tests::stream();
         let mut meshes = Assets::default();
         let asset = stream.index.meshes[0].clone();
-        Arc::make_mut(&mut stream.index).meshes = vec![asset; 96];
+        super::super::tests::edit_mesh_headers(&mut stream, |meshes| *meshes = vec![asset; 96]);
         for slot in 0..stream.index.meshes.len() {
             stream.demand.insert(
                 slot,

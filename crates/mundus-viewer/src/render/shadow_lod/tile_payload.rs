@@ -6,8 +6,8 @@ use super::{
 };
 use mundus_vfs::{RangeRead, Vfs};
 use mundus_world::{
-    BaseAlpha, BaseGeometry, MeshGeometry, MipTail, Placement, PlacementPage, PlacementPageId,
-    PlacementPages, Pose, WORLD_INDEX_KEY, WorldError, WorldIndex,
+    BaseAlpha, BaseGeometry, MeshGeometry, MipTail, NativeWorld, Placement, PlacementPage,
+    PlacementPageId, PlacementPages, Pose, WorldError,
 };
 use std::{collections::BTreeMap, io, mem::size_of, ops::Range, sync::Arc};
 
@@ -131,7 +131,7 @@ impl SelectedPages {
 pub struct ShadowPageSource {
     selected: Option<Arc<SelectedPages>>,
     vfs: Vfs,
-    world: Arc<WorldIndex>,
+    world: Arc<NativeWorld>,
     pages: Arc<PlacementPages>,
     bases: Arc<BTreeMap<String, Option<CasterKey>>>,
     identity: Arc<()>,
@@ -140,10 +140,10 @@ pub struct ShadowPageSource {
 
 impl ShadowPageSource {
     pub fn open(vfs: Vfs, space: &str) -> Result<Self, PayloadError> {
-        let world = Arc::new(
-            WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).map_err(PayloadError::Read)?)
-                .map_err(PayloadError::World)?,
-        );
+        let world = mundus_cook::records::packed_placement_source(&vfs, u64::MAX)
+            .map_err(PayloadError::World)?
+            .world()
+            .clone();
         let pages =
             Arc::new(PlacementPages::read(&vfs, world, space).map_err(PayloadError::World)?);
         Self::from_pages(pages)
@@ -157,26 +157,26 @@ impl ShadowPageSource {
         let vfs = vfs.clone();
         let world = world.clone();
         let meshes: BTreeMap<_, _> = world
-            .meshes
+            .meshes()
             .iter()
             .enumerate()
             .map(|(slot, mesh)| (mesh.id.as_str(), slot))
             .collect();
         let textures: BTreeMap<_, _> = world
-            .textures
+            .textures()
             .iter()
             .enumerate()
             .map(|(slot, texture)| (texture.id.as_str(), slot))
             .collect();
         let mut bases = BTreeMap::new();
-        for (slot, base) in world.base_objects.iter().enumerate() {
+        for (slot, base) in world.render_bases().iter().enumerate() {
             let geometry = match &base.geometry {
                 BaseGeometry::Primitive { .. } => Some(CasterGeometry::Primitive(slot)),
                 BaseGeometry::Mesh { mesh } => {
                     let slot = *meshes
                         .get(mesh.as_str())
                         .ok_or(PayloadError::InvalidDescriptor)?;
-                    world.meshes[slot]
+                    world.meshes()[slot]
                         .skin
                         .is_none()
                         .then_some(CasterGeometry::Mesh(slot))
@@ -253,7 +253,7 @@ impl ShadowPageSource {
         }
     }
 
-    pub fn world(&self) -> &WorldIndex {
+    pub fn world(&self) -> &NativeWorld {
         &self.world
     }
 
@@ -434,7 +434,7 @@ impl ShadowPageSource {
     /// A producer can share one immutable texture across all pages using it.
     /// Keep the complete authored mip chain until coverage warrants a coarser tail.
     pub fn alpha_tail(&self, texture: usize) -> Option<MipTail> {
-        let asset = self.world.textures.get(texture)?;
+        let asset = self.world.textures().get(texture)?;
         if asset.format != mundus_world::TextureFormat::BaseColorSrgb {
             return None;
         }
@@ -444,7 +444,7 @@ impl ShadowPageSource {
     pub fn read_alpha(&self, texture: usize, read_limit: u64) -> Result<RangeRead, PayloadError> {
         let asset = self
             .world
-            .textures
+            .textures()
             .get(texture)
             .ok_or(PayloadError::InvalidDescriptor)?;
         let tail = self
@@ -475,7 +475,7 @@ impl ShadowPageSource {
     ) -> Result<MeshGeometry, PayloadError> {
         let asset = self
             .world
-            .meshes
+            .meshes()
             .get(mesh)
             .filter(|mesh| mesh.skin.is_none())
             .ok_or(PayloadError::InvalidDescriptor)?;

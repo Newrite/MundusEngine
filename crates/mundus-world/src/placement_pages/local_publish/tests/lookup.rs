@@ -34,9 +34,7 @@ fn cold_lookup_resolves_winners_across_restriping_and_withdrawal() {
     let temp = tempfile::tempdir().unwrap();
     let (world, scene) = records();
     let assets = ordinary(&temp.path().join("source"), &world, &scene);
-    let source = PackedPlacementSource::load(&assets, 1 << 20)
-        .unwrap()
-        .with_lookup();
+    let source = load_test_world(&assets, 1 << 20).unwrap().with_lookup();
     let cache = temp.path().join("cache");
     let resolve = |mounts: &Vfs| {
         source
@@ -144,10 +142,12 @@ fn cold_lookup_scopes_equal_local_ids_by_space() {
     let temp = tempfile::tempdir().unwrap();
     let (world, mut coast) = records();
     let mut world = (*world).clone();
-    world.spaces.push(Space {
-        id: "inland".into(),
-        scene: "world/inland.json".into(),
-        bounds: world.spaces[0].bounds,
+    world.test_edit(|header, _| {
+        header.spaces.push(Space {
+            id: "inland".into(),
+            scene: "world/inland.json".into(),
+            bounds: header.spaces[0].bounds,
+        })
     });
     coast.placements = vec![row("shared", 1.)];
     let inland = SpaceScene {
@@ -158,14 +158,15 @@ fn cold_lookup_scopes_equal_local_ids_by_space() {
     let assets = Vfs::new(vec![layer(
         temp.path(),
         &[
-            (crate::WORLD_INDEX_KEY, encode(&world).unwrap()),
+            (
+                crate::WORLD_INDEX_KEY,
+                encode(world.header().as_ref()).unwrap(),
+            ),
             (&world.spaces[0].scene, encode(&coast).unwrap()),
             (&world.spaces[1].scene, encode(&inland).unwrap()),
         ],
     )]);
-    let source = PackedPlacementSource::load(&assets, 1 << 20)
-        .unwrap()
-        .with_lookup();
+    let source = load_test_world(&assets, 1 << 20).unwrap().with_lookup();
     for scene in [coast, inland] {
         let resolved = source
             .resolve(
@@ -193,7 +194,7 @@ fn cold_lookup_rejects_denied_reads_and_damaged_snapshot_shards() {
     scene.placements = vec![row("one", 1.)];
     let assets = ordinary(&temp.path().join("source"), &world, &scene);
     let cache = temp.path().join("cache");
-    let source = PackedPlacementSource::load(&assets, 1 << 20).unwrap();
+    let source = load_test_world(&assets, 1 << 20).unwrap();
     let unindexed = source
         .resolve("coast", &assets, &cache, limits(1 << 21), || true)
         .unwrap();
@@ -278,9 +279,7 @@ fn cold_lookup_snapshot_excludes_mutable_loose_overrides() {
     let loose = override_vfs(600.);
     mundus_vfs::publish(&loose, &pack_path).unwrap();
     let old_mounts = Vfs::new(vec![Mount::packed(&pack_path).unwrap()]);
-    let source = PackedPlacementSource::load(&assets, 1 << 20)
-        .unwrap()
-        .with_lookup();
+    let source = load_test_world(&assets, 1 << 20).unwrap().with_lookup();
     let old = source
         .resolve("coast", &old_mounts, &cache, limits(1 << 21), || true)
         .unwrap();
@@ -300,7 +299,7 @@ fn cold_lookup_snapshot_excludes_mutable_loose_overrides() {
         Mount::packed(&temp.path().join("source/pack")).unwrap(),
         loose_mount,
     ]);
-    assert!(PackedPlacementSource::load(&mixed_assets, 1 << 20).is_err());
+    assert!(load_test_world(&mixed_assets, 1 << 20).is_err());
     assert!(matches!(
         source.resolve("coast", &mixed, &cache, limits(1 << 21), || true),
         Err(WorldError::Io { source, .. }) if source.kind() == io::ErrorKind::InvalidInput

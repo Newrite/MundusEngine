@@ -147,8 +147,13 @@ fn valid_light(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{WORLD_INDEX_KEY, WorldIndex, cook_to};
-    use std::{cell::RefCell, collections::BTreeMap};
+    use crate::{
+        CookOptions, WORLD_INDEX_KEY, WorldIndex,
+        records_native::{self, NativeCatalog},
+    };
+    use mundus_records::{Registry, storage::RecordStore};
+    use mundus_vfs::{Mount, Vfs};
+    use std::{cell::RefCell, collections::BTreeMap, path::Path, sync::Arc};
 
     #[test]
     fn cooked_room_retains_the_validated_local_lights_record() {
@@ -179,15 +184,28 @@ mod tests {
                 .ok_or_else(|| io::ErrorKind::NotFound.into())
         };
         let cooked = RefCell::new(BTreeMap::new());
-        cook_to(
-            read,
-            |key, bytes| {
-                cooked.borrow_mut().insert(key.to_owned(), bytes.to_vec());
-                Ok(())
-            },
-            |_, _| Ok(()),
-        )
-        .unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/volumetric-spot-lab");
+        let assets = Vfs::new(vec![Mount::loose(&fixture).unwrap()]);
+        let mut registry = Registry::new();
+        records_native::register(&mut registry).unwrap();
+        let store = RecordStore::open_for_cooking(&assets, &registry)
+            .unwrap()
+            .unwrap();
+        CookOptions::default()
+            .cook_to_with_catalog(
+                read,
+                |key, bytes| {
+                    cooked.borrow_mut().insert(key.to_owned(), bytes.to_vec());
+                    Ok(())
+                },
+                |_, _| Ok(()),
+                |header| {
+                    NativeCatalog::build(header, &store, &assets, None)
+                        .map(Arc::new)
+                        .map_err(invalid)
+                },
+            )
+            .unwrap();
         let cooked = cooked.into_inner();
         let index = WorldIndex::from_bytes(&cooked[WORLD_INDEX_KEY]).unwrap();
         let space = index.space("witness").unwrap();

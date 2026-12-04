@@ -10,6 +10,7 @@ use std::{
 };
 
 use mundus_cook::hlod::forest_packets::ForestPacketPolicy;
+use mundus_cook::records::{authoring_world_view, cooked_world_view};
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
     BaseAlpha, BaseGeometry, Bounds, Placement, PlacementPages, SpaceScene, WORLD_FORMAT_VERSION,
@@ -69,7 +70,8 @@ fn prepare(
     leaf: HlodNode,
 ) -> Result<(), Box<dyn Error>> {
     let vfs = Vfs::new(vec![Mount::packed(pack)?]);
-    let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?);
+    let header = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?);
+    let world = cooked_world_view(&vfs, &header)?;
     let policy = ForestPacketPolicy::read_optional(&vfs)?.ok_or("missing packed forest policy")?;
     let target = policy.target();
     let space = world
@@ -79,7 +81,9 @@ fn prepare(
         return Err("forest policy belongs to a different packed world".into());
     }
     let original_index = fs::read(authoring.join(WORLD_INDEX_KEY))?;
-    let original = WorldIndex::from_bytes(&original_index)?;
+    let authored_header = Arc::new(WorldIndex::from_bytes(&original_index)?);
+    let authored = Vfs::new(vec![Mount::loose(authoring)?]);
+    let original = authoring_world_view(&authored, &authored_header)?;
     if original.representation != WorldRepresentation::Authoring
         || original.id != world.id
         || original.space(&space.id) != Some(space)
@@ -122,7 +126,7 @@ fn prepare(
     }
     let selected_bases: BTreeSet<_> = packed.values().map(|row| row.base.as_str()).collect();
     let base_by_id: BTreeMap<_, _> = original
-        .base_objects
+        .bases()
         .iter()
         .map(|base| (base.id.as_str(), base))
         .collect();
@@ -131,7 +135,7 @@ fn prepare(
     let mut opaque_rows = 0;
     for id in selected_bases {
         let asset = base_by_id.get(id).ok_or("missing authored base")?;
-        if world.base_objects.iter().find(|base| base.id == id) != Some(*asset) {
+        if world.bases().iter().find(|base| base.id == id) != Some(*asset) {
             return Err(format!("packed material differs from authored base {id}").into());
         }
         let BaseGeometry::Mesh { mesh } = &asset.geometry else {

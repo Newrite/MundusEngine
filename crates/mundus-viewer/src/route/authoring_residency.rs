@@ -12,7 +12,7 @@ use bevy::{
     prelude::*,
     render::view::screenshot::{Screenshot, ScreenshotCaptured},
 };
-use mundus_world::{Pose, TerrainBrush, TerrainEdit, TerrainSample, WorldIndex};
+use mundus_world::{NativeWorld, Pose, TerrainBrush, TerrainEdit, TerrainSample};
 use std::{
     error::Error,
     fs::{self, File},
@@ -72,7 +72,7 @@ pub(crate) struct AuthoringResidencyRoute {
 impl AuthoringResidencyRoute {
     pub(crate) fn new(
         directory: &Path,
-        index: &WorldIndex,
+        index: &NativeWorld,
         started: Instant,
         reopen: bool,
     ) -> io::Result<Self> {

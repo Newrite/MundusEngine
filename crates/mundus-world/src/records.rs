@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use glam::{Quat, Vec3};
 use mundus_records::RecordKey;
@@ -21,7 +21,6 @@ pub struct WorldIndex {
     pub spaces: Vec<Space>,
     pub portals: Vec<Portal>,
     pub textures: Vec<TextureAsset>,
-    pub base_objects: Vec<BaseObject>,
     pub record_bases: Vec<RecordBase>,
     pub meshes: Vec<MeshAsset>,
 }
@@ -144,25 +143,19 @@ pub enum PlacementMarker {
     Inspectable,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+/// A checked native draw definition. Authored objects are Records definitions.
+#[derive(Clone, Debug, PartialEq)]
 pub struct BaseObject {
     pub id: String,
     pub geometry: BaseGeometry,
     pub color: [f32; 3],
-    #[serde(default, skip_serializing_if = "BaseAlpha::is_opaque")]
     pub alpha: BaseAlpha,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub base_color_texture: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub normal_texture: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub metallic_roughness_texture: Option<String>,
     /// Complete surface replacements indexed by mesh LOD. LOD 0 uses the base surface.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lod_materials: BTreeMap<usize, LodMaterial>,
-    /// Optional provenance for the shared definition.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional provenance of this world-local binding.
     pub origin: Option<String>,
 }
 
@@ -283,34 +276,6 @@ impl WorldIndex {
         self.spaces.iter().find(|space| space.id == id)
     }
 
-    /// Check references and geometry bounds for a scene against this validated index.
-    pub fn check_scene(&self, scene: &SpaceScene) -> Result<(), WorldError> {
-        let geometry = self.geometry_lookup();
-        scene.check_in_space(
-            self.require_space(&scene.space)?,
-            self.representation,
-            |id| geometry.base(self, id),
-            |id| geometry.mesh(self, id),
-        )
-    }
-
-    pub(crate) fn geometry_lookup(&self) -> GeometryLookup {
-        GeometryLookup {
-            bases: self
-                .base_objects
-                .iter()
-                .enumerate()
-                .map(|(slot, base)| (base.id.clone(), slot))
-                .collect(),
-            meshes: self
-                .meshes
-                .iter()
-                .enumerate()
-                .map(|(slot, mesh)| (mesh.id.clone(), slot))
-                .collect(),
-        }
-    }
-
     pub(crate) fn require_space(&self, id: &str) -> Result<&Space, WorldError> {
         self.space(id)
             .ok_or_else(|| invalid(format!("unknown space {id:?}")))
@@ -408,29 +373,6 @@ impl WorldIndex {
             }
         }
         let mut base_ids = HashSet::new();
-        for base in &self.base_objects {
-            validate_id(&base.id)?;
-            if !base_ids.insert(base.id.as_str()) {
-                return Err(invalid(format!("duplicate base object ID {}", base.id)));
-            }
-            let mesh = match &base.geometry {
-                BaseGeometry::Primitive { primitive } => {
-                    if !primitive.is_valid() {
-                        return Err(invalid(format!(
-                            "invalid primitive for base object {}",
-                            base.id
-                        )));
-                    }
-                    None
-                }
-                BaseGeometry::Mesh { mesh } => Some(
-                    *mesh_ids
-                        .get(mesh.as_str())
-                        .ok_or_else(|| unknown_mesh(base, mesh))?,
-                ),
-            };
-            validate_base_materials(base, mesh, &texture_ids)?;
-        }
         for base in &self.record_bases {
             validate_id(&base.id)?;
             if !base_ids.insert(base.id.as_str()) {
@@ -544,21 +486,6 @@ fn validate_material(
         )));
     }
     Ok(())
-}
-
-pub(crate) struct GeometryLookup {
-    bases: HashMap<String, usize>,
-    meshes: HashMap<String, usize>,
-}
-
-impl GeometryLookup {
-    pub(crate) fn base<'a>(&self, index: &'a WorldIndex, id: &str) -> Option<&'a BaseObject> {
-        self.bases.get(id).map(|&slot| &index.base_objects[slot])
-    }
-
-    pub(crate) fn mesh<'a>(&self, index: &'a WorldIndex, id: &str) -> Option<&'a MeshAsset> {
-        self.meshes.get(id).map(|&slot| &index.meshes[slot])
-    }
 }
 
 fn unknown_mesh(base: &BaseObject, mesh: &str) -> WorldError {

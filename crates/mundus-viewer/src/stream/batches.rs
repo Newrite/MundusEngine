@@ -10,7 +10,7 @@ use bevy::{
     prelude::*,
 };
 use mundus_world::hlod::{HlodLevel, HlodNode, donors::geometry::GroupPlacementBases};
-use mundus_world::{BaseAlpha, BaseGeometry, Bounds, WorldIndex};
+use mundus_world::{BaseAlpha, BaseGeometry, Bounds, NativeWorld};
 
 #[derive(Clone)]
 pub(super) struct BatchSettings {
@@ -45,11 +45,11 @@ pub(super) enum BatchGeometry {
 }
 
 impl BatchGeometry {
-    pub(super) fn local_bounds(self, world: &WorldIndex) -> Bounds {
+    pub(super) fn local_bounds(self, world: &NativeWorld) -> Bounds {
         match self {
-            Self::Mesh(slot) => world.meshes[slot].bounds,
+            Self::Mesh(slot) => world.meshes()[slot].bounds,
             Self::Primitive(slot) => {
-                let BaseGeometry::Primitive { primitive } = &world.base_objects[slot].geometry
+                let BaseGeometry::Primitive { primitive } = &world.render_bases()[slot].geometry
                 else {
                     unreachable!("prepared primitive batch");
                 };
@@ -114,7 +114,7 @@ fn batch_cell(
 impl BatchPlan {
     pub fn build(
         placements: &PreparedPlacements,
-        world: &WorldIndex,
+        world: &NativeWorld,
         slots: &ModelSlots,
         settings: BatchSettings,
     ) -> Self {
@@ -136,14 +136,14 @@ impl BatchPlan {
         for (ordinal, p) in placements.records.iter().enumerate() {
             let subject = placements.index.subject(ordinal);
             let base_slot = slots.bases[&p.base];
-            let base = &world.base_objects[base_slot];
+            let base = &world.render_bases()[base_slot];
             let alpha = match base.alpha {
                 BaseAlpha::Opaque {} => AlphaKey::Opaque,
                 BaseAlpha::Mask { cutoff } => AlphaKey::Mask(cutoff.to_bits()),
                 BaseAlpha::Blend { .. } => continue,
             };
             let geometry = match subject.mesh {
-                Some(mesh) if world.meshes[mesh].skin.is_none() => BatchGeometry::Mesh(mesh),
+                Some(mesh) if world.meshes()[mesh].skin.is_none() => BatchGeometry::Mesh(mesh),
                 None if matches!(alpha, AlphaKey::Mask(_)) => BatchGeometry::Primitive(base_slot),
                 _ => continue,
             };
@@ -308,11 +308,16 @@ pub(super) fn union_bounds(poses: &[Affine3A], local: Bounds) -> Option<(Aabb, V
 mod tests {
     use super::*;
     use crate::{SceneIndex, config::DEFAULT_STATIC_MESH_BATCH_CELL_METERS};
-    use mundus_world::{LodMaterial, Placement, PlacementMarker, Pose, Primitive};
+    use mundus_vfs::{Mount, Vfs};
+    use mundus_world::{
+        Placement, PlacementMarker, Pose, Primitive, RecordBase, TextureFormat, WorldIndex,
+        records_native::authoring::{AuthoredGeometry, AuthoredMaterial, NativeAuthoring},
+    };
     use std::{
         collections::{BTreeMap, BTreeSet},
         sync::Arc,
     };
+    use std::{fs, path::Path};
 
     #[test]
     fn pooled_placement_pages_share_storage_and_reuse_cancelled_ranges() {
@@ -362,46 +367,53 @@ mod tests {
 
     #[test]
     fn aliases_share_ordinary_batches_only_when_every_lod_surface_matches() {
-        let world = WorldIndex::from_bytes(include_bytes!(
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+        let assets = Vfs::new(vec![Mount::loose(&source).unwrap()]);
+        let mut world = WorldIndex::from_bytes(include_bytes!(
             "../../../../data/portal-lab/world/portal-lab/index.json"
         ))
         .unwrap();
-        let mut world = crate::test_content::inline_portal_world(world);
-        let mut a = world
-            .base_objects
-            .iter()
-            .find(|base| base.id == "sculpture")
-            .unwrap()
-            .clone();
-        let material = LodMaterial {
-            color: [0.2, 0.5, 0.1],
-            alpha: BaseAlpha::Opaque {},
-            base_color_texture: None,
-            normal_texture: None,
-            metallic_roughness_texture: None,
+        let package = crate::test_content::portal_document();
+        let mut author = NativeAuthoring::new(package.id.clone(), Some(package)).unwrap();
+        let stock = "mundus.base:0x1"
+            .parse::<mundus_records::RecordKey>()
+            .unwrap();
+        let tier = |author: &mut NativeAuthoring, name, alpha| {
+            author
+                .material(
+                    name,
+                    AuthoredMaterial {
+                        color: [0.2, 0.5, 0.1],
+                        alpha,
+                        ..default()
+                    },
+                )
+                .unwrap()
         };
-        a.id = "lod-a".into();
-        a.lod_materials.insert(2, material.clone());
-        let mut b = a.clone();
-        b.id = "lod-b".into();
-        b.lod_materials.insert(
-            1,
-            LodMaterial {
-                color: b.color,
-                ..material.clone()
-            },
-        );
-        let mut c = a.clone();
-        c.id = "lod-c".into();
-        c.lod_materials.insert(
-            2,
-            LodMaterial {
-                alpha: BaseAlpha::Mask { cutoff: 0.4 },
-                ..material
-            },
-        );
-        world.base_objects.extend([a, b, c]);
-        let index = SceneIndex::new(Arc::new(world));
+        let opaque = tier(&mut author, "alias-opaque", BaseAlpha::Opaque {});
+        let masked = tier(&mut author, "alias-mask", BaseAlpha::Mask { cutoff: 0.4 });
+        for (id, tiers) in [
+            ("lod-a", [(2, opaque.clone())].into()),
+            ("lod-b", [(1, stock.clone()), (2, opaque)].into()),
+            ("lod-c", [(2, masked)].into()),
+        ] {
+            let definition = author
+                .object(
+                    id,
+                    AuthoredGeometry::Mesh("world/portal-lab/meshes/sculpture.mesh".into()),
+                    stock.clone(),
+                    &tiers,
+                )
+                .unwrap();
+            world.record_bases.push(RecordBase {
+                id: id.into(),
+                definition,
+                origin: None,
+            });
+        }
+        let world =
+            crate::test_content::from_document(&assets, Arc::new(world), &author.into_document());
+        let index = SceneIndex::new(world);
         let placements = PreparedPlacements::new(
             ["lod-a", "lod-b", "lod-c", "lod-c"]
                 .into_iter()
@@ -445,7 +457,7 @@ mod tests {
             "../../../../data/portal-lab/world/portal-lab/index.json"
         ))
         .unwrap();
-        let index = SceneIndex::new(Arc::new(world));
+        let index = SceneIndex::new(crate::test_content::portal_world(Arc::new(world)));
         let records = [6263.5493, 6263.3184, 6272.0, 6280.0, 6264.0, 6275.0]
             .into_iter()
             .enumerate()
@@ -540,7 +552,7 @@ mod tests {
             "../../../../data/portal-lab/world/portal-lab/index.json"
         ))
         .unwrap();
-        let index = SceneIndex::new(Arc::new(world));
+        let index = SceneIndex::new(crate::test_content::portal_world(Arc::new(world)));
         let records = [
             ("sculpture", 1152., None),
             ("sculpture", 1280., None),
@@ -657,99 +669,125 @@ mod tests {
     }
 
     fn assert_partition(cell_meters: NonZeroU32) {
-        let world = WorldIndex::from_bytes(include_bytes!(
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+        let overlay = tempfile::tempdir().unwrap();
+        let assets = Vfs::new(vec![
+            Mount::loose(&source).unwrap(),
+            Mount::loose(overlay.path()).unwrap(),
+        ]);
+        let mut world = WorldIndex::from_bytes(include_bytes!(
             "../../../../data/portal-lab/world/portal-lab/index.json"
         ))
         .unwrap();
-        let mut world = crate::test_content::inline_portal_world(world);
+        let package = crate::test_content::portal_document();
+        let mut author = NativeAuthoring::new(package.id.clone(), Some(package)).unwrap();
+        let stock_color = [0.8, 0.6, 0.4];
+        let mosaic = "mundus.base:0x20"
+            .parse::<mundus_records::RecordKey>()
+            .unwrap();
+        let solar = "mundus.base:0x21"
+            .parse::<mundus_records::RecordKey>()
+            .unwrap();
+        let opaque = BaseAlpha::Opaque {};
+        let masked = BaseAlpha::Mask { cutoff: 0.5 };
+        let blended = BaseAlpha::Blend { opacity: 1.0 };
         let sculpture = world
-            .base_objects
+            .meshes
             .iter()
-            .find(|b| b.id == "sculpture")
+            .find(|mesh| mesh.id == "sculpture")
             .unwrap()
             .clone();
-        let mut tinted = sculpture.clone();
-        tinted.id = "tinted".into();
-        tinted.color[0] = 0.125;
-        let mut painted = sculpture.clone();
-        painted.id = "other-paint".into();
-        painted.base_color_texture = Some(
-            world
-                .textures
-                .iter()
-                .find(|t| Some(&t.id) != sculpture.base_color_texture.as_ref())
-                .unwrap()
-                .id
-                .clone(),
-        );
-        let mut surface = sculpture.clone();
-        surface.id = "surfaced".into();
-        let mut metallic_roughness = world.textures[0].clone();
-        metallic_roughness.id = "sculpture-mr".into();
-        metallic_roughness.key = "world/portal-lab/textures/sculpture-mr.rgba8".into();
-        metallic_roughness.format = mundus_world::TextureFormat::MetallicRoughness;
-        surface.metallic_roughness_texture = Some(metallic_roughness.id.clone());
-        world.textures.push(metallic_roughness);
-        let mut masked = sculpture.clone();
-        masked.id = "masked".into();
-        masked.alpha = BaseAlpha::Mask { cutoff: 0.5 };
-        let mut masked_high = masked.clone();
-        masked_high.id = "mask-high".into();
-        masked_high.alpha = BaseAlpha::Mask {
-            cutoff: 0.5_f32.next_up(),
-        };
-        let mut masked_painted = masked.clone();
-        masked_painted.id = "mask-texture".into();
-        masked_painted.base_color_texture = painted.base_color_texture.clone();
-        let mut masked_box = masked.clone();
-        masked_box.id = "mask-box".into();
-        masked_box.geometry = world
-            .base_objects
-            .iter()
-            .find(|b| b.id == "courtyard-floor")
-            .unwrap()
-            .geometry
-            .clone();
-        let mut masked_other_box = masked_box.clone();
-        masked_other_box.id = "mask-box-other".into();
-        let mut blended = sculpture.clone();
-        blended.id = "blended".into();
-        blended.alpha = BaseAlpha::Blend { opacity: 1.0 };
-        let mut blended_box = masked_box.clone();
-        blended_box.id = "blend-box".into();
-        blended_box.alpha = blended.alpha;
-        let mut skinned = sculpture.clone();
-        skinned.id = "skinned".into();
-        skinned.geometry = mundus_world::BaseGeometry::Mesh {
-            mesh: "weighted".into(),
-        };
-        let mut masked_skinned = skinned.clone();
-        masked_skinned.id = "mask-skin".into();
-        masked_skinned.alpha = masked.alpha;
-        let mut weighted = world.meshes[0].clone();
+        let mut weighted = sculpture.clone();
         weighted.id = "weighted".into();
+        weighted.key = "world/portal-lab/meshes/weighted.mesh".into();
         weighted.lods.truncate(1);
         weighted.skin = Some(mundus_world::SkinLayout {
             palette_translation_bound: 1.0,
             joint_count: 5,
             rig_bytes: 32,
         });
+        // This fixture classifies skin from a checked resource descriptor. No
+        // skin body is decoded by BatchPlan.
+        let weighted_path = overlay.path().join(&weighted.key);
+        fs::create_dir_all(weighted_path.parent().unwrap()).unwrap();
+        fs::write(
+            &weighted_path,
+            vec![0; weighted.byte_len().unwrap() as usize],
+        )
+        .unwrap();
+        let weighted_key = weighted.key.clone();
         world.meshes.push(weighted);
-        world.base_objects.extend([
-            tinted,
-            painted,
-            surface,
-            masked,
-            masked_high,
-            masked_painted,
-            masked_box,
-            masked_other_box,
-            blended,
-            blended_box,
-            skinned,
-            masked_skinned,
-        ]);
-        let index = SceneIndex::new(Arc::new(world));
+        let mut metallic_roughness = world
+            .textures
+            .iter()
+            .find(|texture| texture.id == "mosaic")
+            .unwrap()
+            .clone();
+        let texture_data = assets.read(&metallic_roughness.key).unwrap();
+        metallic_roughness.id = "sculpture-mr".into();
+        metallic_roughness.key = "world/portal-lab/textures/sculpture-mr.rgba8".into();
+        metallic_roughness.format = TextureFormat::MetallicRoughness;
+        let texture_path = overlay.path().join(&metallic_roughness.key);
+        fs::create_dir_all(texture_path.parent().unwrap()).unwrap();
+        fs::write(texture_path, texture_data).unwrap();
+        let mr = author.texture("sculpture-mr", &metallic_roughness).unwrap();
+        world.textures.push(metallic_roughness);
+
+        let box_shape = Primitive::Box {
+            size: [21.0, 0.4, 13.0],
+        };
+        let mesh = || AuthoredGeometry::Mesh(sculpture.key.clone());
+        let floor = || AuthoredGeometry::Primitive(box_shape);
+        let skin = || AuthoredGeometry::Mesh(weighted_key.clone());
+        for (id, geometry, color, alpha, color_texture, metal) in [
+            ("tinted", mesh(), [0.125, 0.6, 0.4], opaque, &mosaic, None),
+            ("other-paint", mesh(), stock_color, opaque, &solar, None),
+            ("surfaced", mesh(), stock_color, opaque, &mosaic, Some(mr)),
+            ("masked", mesh(), stock_color, masked, &mosaic, None),
+            (
+                "mask-high",
+                mesh(),
+                stock_color,
+                BaseAlpha::Mask {
+                    cutoff: 0.5_f32.next_up(),
+                },
+                &mosaic,
+                None,
+            ),
+            ("mask-texture", mesh(), stock_color, masked, &solar, None),
+            ("mask-box", floor(), stock_color, masked, &mosaic, None),
+            (
+                "mask-box-other",
+                floor(),
+                stock_color,
+                masked,
+                &mosaic,
+                None,
+            ),
+            ("blended", mesh(), stock_color, blended, &mosaic, None),
+            ("blend-box", floor(), stock_color, blended, &mosaic, None),
+            ("skinned", skin(), stock_color, opaque, &mosaic, None),
+            ("mask-skin", skin(), stock_color, masked, &mosaic, None),
+        ] {
+            let binding = author
+                .base(
+                    id,
+                    None,
+                    geometry,
+                    AuthoredMaterial {
+                        color,
+                        alpha,
+                        base_color_texture: Some(color_texture.clone()),
+                        metallic_roughness_texture: metal,
+                        normal_texture: None,
+                    },
+                )
+                .unwrap();
+            world.record_bases.push(binding);
+        }
+        let world =
+            crate::test_content::from_document(&assets, Arc::new(world), &author.into_document());
+        let index = SceneIndex::new(world);
         let origin = [-200., -96., 230.];
         let edge = cell_meters.get() as f32;
         let mut records = Vec::new();
@@ -855,7 +893,7 @@ mod tests {
                             assert_eq!(slot, index.2.bases[&p.base]);
                             let BaseGeometry::Primitive {
                                 primitive: Primitive::Box { size },
-                            } = index.0.base_objects[slot].geometry
+                            } = index.0.render_bases()[slot].geometry
                             else {
                                 panic!("fixture box");
                             };

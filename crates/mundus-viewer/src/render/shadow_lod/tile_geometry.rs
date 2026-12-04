@@ -2,7 +2,7 @@
 
 use super::tile_payload::CasterGeometry;
 use bevy::math::{Affine3A, DVec3, Quat, Vec3};
-use mundus_world::{BaseGeometry, Bounds, Pose, Primitive, WorldIndex};
+use mundus_world::{BaseGeometry, Bounds, NativeWorld, Pose, Primitive};
 
 #[derive(Clone, Copy)]
 pub struct CasterBounds {
@@ -15,11 +15,11 @@ pub struct CasterInstance {
     pub bounds: CasterBounds,
 }
 
-pub fn local_caster_bounds(world: &WorldIndex, geometry: CasterGeometry) -> Option<Bounds> {
+pub fn local_caster_bounds(world: &NativeWorld, geometry: CasterGeometry) -> Option<Bounds> {
     let extent = match geometry {
-        CasterGeometry::Mesh(slot) => return Some(world.meshes.get(slot)?.bounds),
+        CasterGeometry::Mesh(slot) => return Some(world.meshes().get(slot)?.bounds),
         CasterGeometry::Primitive(slot) => {
-            let BaseGeometry::Primitive { primitive } = world.base_objects.get(slot)?.geometry
+            let BaseGeometry::Primitive { primitive } = world.render_bases().get(slot)?.geometry
             else {
                 return None;
             };

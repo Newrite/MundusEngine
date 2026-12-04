@@ -139,7 +139,7 @@ impl Guard {
             .2
             .bases
             .get(&identity.record.base)
-            .map(|&i| &index.0.base_objects[i])
+            .map(|&i| &index.0.render_bases()[i])
         else {
             return false;
         };
@@ -420,7 +420,7 @@ impl Proofs {
                 }
                 let index = world.resource::<SceneIndex>();
                 let slot = *index.2.bases.get(&identity.record.base)?;
-                let base = &index.0.base_objects[slot];
+                let base = &index.0.render_bases()[slot];
                 if !base.alpha.is_opaque() && self.masked_base != Some(slot) {
                     return None;
                 }

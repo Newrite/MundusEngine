@@ -2,9 +2,10 @@ use crate::{config, editor, route, spawn_capture};
 use mundus_cook::records::installation::{DEFAULT_PROFILE, GameRoot, InstalledProfile};
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
-    LodCategories, USER_LAYER_KEY, WorldEditor, WorldIndex, records_native::SurfaceTable,
+    NativeWorld, USER_LAYER_KEY, WorldEditor, WorldIndex, records_native::NativeCatalog,
 };
 use std::{
+    collections::BTreeSet,
     error::Error,
     ffi::OsString,
     fs, io,
@@ -79,7 +80,7 @@ pub(super) fn open_world_editor(
     sources: &[Source],
     directory: &Path,
     assets: &Vfs,
-    project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<WorldIndex>, mundus_world::WorldError>,
+    project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeCatalog>, mundus_world::WorldError>,
 ) -> Result<editor::Editor, Box<dyn Error>> {
     let [Source::Loose(source)] = sources else {
         return Err(
@@ -96,7 +97,7 @@ pub(super) fn open_world_editor(
         return Err("authoring source and writable user layer must be separate directories".into());
     }
     let user = Vfs::new(vec![Mount::loose(directory)?]);
-    let world = WorldEditor::open_index_with_projection(
+    let world = WorldEditor::open_index_with_catalog(
         |key| {
             if key == USER_LAYER_KEY {
                 user.read(key)
@@ -109,95 +110,97 @@ pub(super) fn open_world_editor(
     Ok(editor::Editor::new(world, directory.to_owned()))
 }
 
-pub(super) struct EditorVegetation {
+pub(super) struct PreparedVegetation {
     pub(super) vfs: Arc<Vfs>,
-    pub(super) index: Arc<WorldIndex>,
-    _products: tempfile::TempDir,
+    pub(super) world: Arc<NativeWorld>,
+    pub(super) mount: Option<Mount>,
 }
 
-pub(super) struct RestoredVegetation {
-    pub(super) mount: Mount,
-    _products: tempfile::TempDir,
-}
-
-pub(super) fn restore_packed_vegetation(
+pub(super) fn prepare_vegetation(
     sources: &[Source],
-    vfs: &Vfs,
-    surfaces: Option<&SurfaceTable>,
+    mounts: &[Mount],
+    vfs: &Arc<Vfs>,
+    stock: &Arc<NativeWorld>,
     portable_cache: Option<&Path>,
-) -> Result<Option<RestoredVegetation>, Box<dyn Error>> {
-    if sources.len() < 2 && surfaces.is_none() {
-        return Ok(None);
+    seed: Option<&Path>,
+    user: Option<&Path>,
+) -> Result<PreparedVegetation, Box<dyn Error>> {
+    use mundus_cook::mesh::vegetation;
+    if let Some(world) = vegetation::open(vfs, stock)? {
+        return Ok(PreparedVegetation {
+            vfs: vfs.clone(),
+            world,
+            mount: None,
+        });
     }
-    let Some(index) = mundus_cook::mesh::vegetation::restore_stale_with_surfaces(vfs, surfaces)?
-    else {
-        return Ok(None);
-    };
     let cache = match portable_cache {
-        Some(path) => {
-            fs::create_dir_all(path)?;
-            path.to_owned()
-        }
+        Some(path) => path.to_owned(),
         None => {
-            let authored: Vec<_> = sources.iter().map(Source::path).collect();
-            crate::placement_startup::native_cache_root(&authored)?
+            let inputs = sources
+                .iter()
+                .map(Source::path)
+                .chain(user)
+                .chain(seed)
+                .collect::<Vec<_>>();
+            crate::placement_startup::native_cache_root(&inputs)?
         }
     };
-    let products = tempfile::Builder::new()
-        .prefix("vegetation-source-")
-        .tempdir_in(cache)?;
-    let loose = products.path().join("loose");
-    let key = mundus_world::WORLD_INDEX_KEY;
-    let path = loose.join(key);
-    fs::create_dir_all(path.parent().expect("world index has a parent"))?;
-    fs::write(path, index)?;
-    let pack = products.path().join("pack");
-    mundus_vfs::publish(&Vfs::new(vec![Mount::loose(&loose)?]), &pack)?;
-    Ok(Some(RestoredVegetation {
-        mount: Mount::packed(&pack)?,
-        _products: products,
-    }))
-}
-
-pub(super) fn prepare_editor_vegetation(
-    source: &Path,
-    user: &Path,
-    seed_pack: Option<&Path>,
-    vfs: &Vfs,
-    index: &WorldIndex,
-    surfaces: Option<&SurfaceTable>,
-) -> Result<Option<EditorVegetation>, Box<dyn Error>> {
-    match vfs.resource_len(&LodCategories::key(&index.id)) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+    fs::create_dir_all(&cache)?;
+    let digest = vegetation::selection_key(vfs, stock)?;
+    let pack = cache
+        .join("vegetation-publications")
+        .join(blake3::Hash::from_bytes(digest).to_hex().as_str());
+    let open = |mount: Mount| -> Result<Option<PreparedVegetation>, Box<dyn Error>> {
+        let private = Vfs::new(vec![mount.clone()]);
+        let Some(world) = vegetation::open_with_products(vfs, &private, stock)? else {
+            return Ok(None);
+        };
+        if !vegetation_publication_matches(&private, &world)? {
+            return Ok(None);
+        }
+        let mut prepared_mounts = mounts.to_vec();
+        prepared_mounts.push(mount.clone());
+        Ok(Some(PreparedVegetation {
+            vfs: Arc::new(Vfs::new(prepared_mounts)),
+            world,
+            mount: Some(mount),
+        }))
+    };
+    match Mount::packed(&pack) {
+        Ok(mount) => {
+            if let Some(ready) = open(mount)? {
+                return Ok(ready);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let authored: Vec<_> = [source, user].into_iter().chain(seed_pack).collect();
-    let cache = crate::placement_startup::native_cache_root(&authored)?;
-    let products = tempfile::Builder::new()
-        .prefix("vegetation-")
+    let stage = tempfile::Builder::new()
+        .prefix("native-vegetation-")
         .tempdir_in(&cache)?;
-    let mut cache = mundus_cook::cache::ProductCache::open(cache.join("vegetation-lods"))?;
-    if let Some(seed_pack) = seed_pack {
-        cache = cache.with_seed(seed_pack.join(".cook-cache"));
+    let mut product_cache = mundus_cook::cache::ProductCache::open(cache.join("vegetation-lods"))?;
+    if let Some(seed) = seed {
+        product_cache = product_cache.with_seed(seed.join(".cook-cache"));
     }
-    let mut index = index.clone();
-    let prepared = mundus_cook::mesh::vegetation::prepare_with_surfaces(
-        vfs,
-        &mut index,
-        products.path(),
-        Some(&mut cache),
-        surfaces,
-    )?;
-    if prepared.bases == 0 {
-        return Ok(None);
-    }
-    let vfs = Vfs::new(vec![Mount::loose(source)?, Mount::loose(products.path())?]);
-    Ok(Some(EditorVegetation {
-        vfs: Arc::new(vfs),
-        index: Arc::new(index),
-        _products: products,
-    }))
+    vegetation::prepare(vfs, stock, stage.path(), Some(&mut product_cache))?;
+    mundus_vfs::publish(&Vfs::new(vec![Mount::loose(stage.path())?]), &pack)?;
+    open(Mount::packed(&pack)?)?
+        .ok_or_else(|| "prepared vegetation inputs changed during publication".into())
+}
+
+fn vegetation_publication_matches(private: &Vfs, world: &NativeWorld) -> io::Result<bool> {
+    let derived: BTreeSet<_> = world.meshes()[world.header().meshes.len()..]
+        .iter()
+        .map(|mesh| mesh.key.as_str())
+        .chain(
+            world.textures()[world.header().textures.len()..]
+                .iter()
+                .map(|texture| texture.key.as_str()),
+        )
+        .chain(std::iter::once(mundus_cook::mesh::vegetation::CATALOG_KEY))
+        .collect();
+    let keys = private.keys()?;
+    Ok(keys.iter().map(String::as_str).eq(derived))
 }
 
 #[derive(Default)]
@@ -641,6 +644,41 @@ Set MUNDUS_MEMORY_PRESSURE_SCRIPT to apply staged memory limits during ordinary 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_vegetation_publication_rejects_spatial_keys() {
+        use mundus_cook::mesh::vegetation::CATALOG_KEY;
+
+        let directory = tempfile::tempdir().unwrap();
+        let loose = directory.path().join("loose");
+        let catalogue = loose.join(CATALOG_KEY);
+        fs::create_dir_all(catalogue.parent().unwrap()).unwrap();
+        fs::write(
+            &catalogue,
+            b"catalogue already accepted by vegetation::open",
+        )
+        .unwrap();
+        let pack = directory.path().join("pack");
+        let staged = Vfs::new(vec![Mount::loose(&loose).unwrap()]);
+        mundus_vfs::publish(&staged, &pack).unwrap();
+        let private = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
+        let header = Arc::new(
+            WorldIndex::from_bytes(include_bytes!(
+                "../../../data/portal-lab/world/portal-lab/index.json"
+            ))
+            .unwrap(),
+        );
+        let world = crate::test_content::portal_world(header);
+        assert!(vegetation_publication_matches(&private, &world).unwrap());
+
+        let scene = loose.join(&world.space("courtyard").unwrap().scene);
+        fs::create_dir_all(scene.parent().unwrap()).unwrap();
+        fs::write(scene, b"foreign spatial data").unwrap();
+        mundus_vfs::publish(&staged, &pack).unwrap();
+        let polluted = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
+        assert!(!vegetation_publication_matches(&polluted, &world).unwrap());
+        assert!(vegetation_publication_matches(&private, &world).unwrap());
+    }
 
     #[test]
     fn records_overlays_preserve_profile_order_without_becoming_world_mounts() {

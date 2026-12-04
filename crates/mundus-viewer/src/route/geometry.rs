@@ -9,7 +9,7 @@ use bevy::{
     camera::visibility::VisibleEntities, ecs::system::SystemParam, material::OpaqueRendererMethod,
     pbr::StaticMeshInstances, prelude::*, window::PrimaryWindow,
 };
-use mundus_world::{BaseGeometry, PlacementMarker, Pose, WorldIndex};
+use mundus_world::{BaseGeometry, NativeWorld, PlacementMarker, Pose};
 
 use super::batch::{BatchProbe, Draw};
 use crate::{
@@ -306,16 +306,16 @@ pub(super) struct MeshProof {
 }
 
 impl MeshProof {
-    pub(super) fn new(index: &WorldIndex, directory: &Path) -> Result<Self, String> {
+    pub(super) fn new(index: &NativeWorld, directory: &Path) -> Result<Self, String> {
         if index.spawn.space != WEST.space
             || ![WEST, OBELISK].iter().all(|key| {
-                index.base_objects.iter().any(|base| {
+                index.render_bases().iter().any(|base| {
                     base.id == key.base
                         && matches!(&base.geometry, BaseGeometry::Mesh { mesh } if mesh == key.base)
                 })
             })
             || !index
-                .meshes
+                .meshes()
                 .iter()
                 .any(|mesh| mesh.id == OBELISK.base && mesh.lods.len() == 1)
         {
@@ -324,7 +324,7 @@ impl MeshProof {
             );
         }
         let coarse_lod = index
-            .meshes
+            .meshes()
             .iter()
             .find(|mesh| mesh.id == WEST.base && mesh.lods.len() >= 2)
             .ok_or("Portal Lab requires a sculpture mesh with multiple LODs")?
@@ -564,6 +564,7 @@ impl MeshProof {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mundus_world::WorldIndex;
 
     #[test]
     fn mesh_proof_rejects_a_missing_fixture_mesh() {
@@ -571,14 +572,12 @@ mod tests {
             "../../../../data/portal-lab/world/portal-lab/index.json"
         ))
         .unwrap();
-        let mut index = crate::test_content::inline_portal_world(index);
+        let index = crate::test_content::portal_world(std::sync::Arc::new(index));
         let directory = tempfile::tempdir().unwrap();
         assert!(MeshProof::new(&index, directory.path()).is_ok());
-        index.meshes.retain(|mesh| mesh.id != OBELISK.base);
-        assert!(matches!(
-            MeshProof::new(&index, directory.path()),
-            Err(error) if error.contains("obelisk")
-        ));
+        let mut missing = index.header().as_ref().clone();
+        missing.meshes.retain(|mesh| mesh.id != OBELISK.base);
+        assert!(index.with_header(std::sync::Arc::new(missing)).is_err());
     }
 
     #[test]

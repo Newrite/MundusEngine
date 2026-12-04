@@ -1,0 +1,43 @@
+package "mundus.volumetric-spot-lab" version=1 release=1 next="0x5" {
+    requires "mundus.core" 1
+    put "mundus.volumetric-spot-lab:0x1" "mundus.native.material" version=1 editor-id="material:backdrop" {
+        list "color" {
+            item 0.09
+            item 0.09
+            item 0.09
+        }
+    }
+    put "mundus.volumetric-spot-lab:0x2" "mundus.native.material" version=1 editor-id="material:roof" {
+        list "color" {
+            item 0.22
+            item 0.22
+            item 0.22
+        }
+    }
+    put "mundus.volumetric-spot-lab:0x3" "mundus.native.base-object" version=2 editor-id="object:backdrop" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 24.0
+                    item 10.0
+                    item 0.2
+                }
+            }
+            field "material" "mundus.volumetric-spot-lab:0x1"
+        }
+    }
+    put "mundus.volumetric-spot-lab:0x4" "mundus.native.base-object" version=2 editor-id="object:roof" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 1.9
+                    item 0.2
+                    item 3.0
+                }
+            }
+            field "material" "mundus.volumetric-spot-lab:0x2"
+        }
+    }
+}

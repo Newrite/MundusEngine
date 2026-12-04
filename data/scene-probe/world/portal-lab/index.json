@@ -1,6 +1,11 @@
 {
-  "version": 9,
-  "record_bases": [],
+  "version": 10,
+  "record_bases": [
+    {"id":"floor","definition":"mundus.scene-probe:0x7"},
+    {"id":"far-wall","definition":"mundus.scene-probe:0x6"},
+    {"id":"occluder","definition":"mundus.scene-probe:0x8"},
+    {"id":"back-wall","definition":"mundus.scene-probe:0x5"}
+  ],
   "representation": "authoring",
   "id": "scene-probe",
   "spawn": {
@@ -39,83 +44,5 @@
   ],
   "portals": [],
   "textures": [],
-  "meshes": [],
-  "base_objects": [
-    {
-      "id": "floor",
-      "geometry": {
-        "kind": "primitive",
-        "primitive": {
-          "shape": "box",
-          "size": [
-            16,
-            0.4,
-            16
-          ]
-        }
-      },
-      "color": [
-        0.5,
-        0.5,
-        0.5
-      ]
-    },
-    {
-      "id": "far-wall",
-      "geometry": {
-        "kind": "primitive",
-        "primitive": {
-          "shape": "box",
-          "size": [
-            0.2,
-            5,
-            6
-          ]
-        }
-      },
-      "color": [
-        0.05,
-        1,
-        0.05
-      ]
-    },
-    {
-      "id": "occluder",
-      "geometry": {
-        "kind": "primitive",
-        "primitive": {
-          "shape": "box",
-          "size": [
-            0.2,
-            2,
-            2
-          ]
-        }
-      },
-      "color": [
-        1,
-        0.02,
-        0.02
-      ]
-    },
-    {
-      "id": "back-wall",
-      "geometry": {
-        "kind": "primitive",
-        "primitive": {
-          "shape": "box",
-          "size": [
-            12,
-            4,
-            0.3
-          ]
-        }
-      },
-      "color": [
-        0.2,
-        0.25,
-        0.33
-      ]
-    }
-  ]
+  "meshes": []
 }

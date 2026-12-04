@@ -811,7 +811,7 @@ impl MeshStream {
             (0, required_pair || optional_pair)
         };
         if optional_pair && !certify {
-            debug!(mesh = %self.index.meshes[tier.slot].id, level = tier.level,
+            debug!(mesh = %self.index.meshes()[tier.slot].id, level = tier.level,
                 "category C2 pair proof skipped under current host grant");
         }
         let vfs = self.vfs.clone();
@@ -1094,9 +1094,9 @@ mod tests {
         .enumerate()
         .map(|(slot, stage)| {
             if slot != 0 {
-                Arc::make_mut(&mut stream.index)
-                    .meshes
-                    .push(template.clone());
+                super::super::tests::edit_mesh_headers(&mut stream, |meshes| {
+                    meshes.push(template.clone());
+                });
                 stream.demand.insert(slot, stream.demand[&0]);
             }
             let tier = Tier { slot, level: 2 };
@@ -1191,9 +1191,9 @@ mod tests {
                     0,
                 )
             } else {
-                Arc::make_mut(&mut stream.index)
-                    .meshes
-                    .push(template.clone());
+                super::super::tests::edit_mesh_headers(&mut stream, |meshes| {
+                    meshes.push(template.clone());
+                });
                 stream.demand.insert(slot, demand);
                 let mesh = meshes.add(Mesh::from(Cuboid::default()));
                 uploads.push((tier, mesh.id()));

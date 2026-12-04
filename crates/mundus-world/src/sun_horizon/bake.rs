@@ -1,7 +1,7 @@
 use super::{PREFIX, SunHorizon, project::Face};
 use crate::{
-    Bounds, GrassPatchIndex, MeshAsset, PlacementPages, Sun, TerrainLayout, TerrainLod,
-    TerrainPage, TerrainTile, WaterSurface, WorldError, WorldIndex, invalid, resource_io,
+    Bounds, GrassPatchIndex, MeshAsset, NativeWorld, PlacementPages, Sun, TerrainLayout,
+    TerrainLod, TerrainPage, TerrainTile, WaterSurface, WorldError, invalid, resource_io,
 };
 use glam::{DVec3, Vec3};
 use mundus_vfs::Vfs;
@@ -124,12 +124,13 @@ impl Baker<'_> {
 /// abort the bake; callers publish only after this returns successfully.
 pub fn bake(
     vfs: &Vfs,
+    world: Arc<NativeWorld>,
     name: &str,
     coord: [u32; 2],
     bin_meters: f32,
     output_bytes: u64,
 ) -> Result<SunHorizon, WorldError> {
-    SunHorizonSource::new(vfs, name)?.bake(coord, bin_meters, output_bytes)
+    SunHorizonSource::new(vfs, world, name)?.bake(coord, bin_meters, output_bytes)
 }
 
 /// Immutable inputs shared by outgoing sunlight certificates for one packed space.
@@ -150,20 +151,16 @@ pub struct SunHorizonSource<'a> {
 }
 
 impl<'a> SunHorizonSource<'a> {
-    pub fn new(vfs: &'a Vfs, name: &'a str) -> Result<Self, WorldError> {
+    pub fn new(vfs: &'a Vfs, world: Arc<NativeWorld>, name: &'a str) -> Result<Self, WorldError> {
         let input = vfs
             .packed_input_digest(PREFIX)
             .ok_or_else(|| invalid("sun horizon requires immutable packed inputs"))?;
-        let world = Arc::new(WorldIndex::from_bytes(
-            &vfs.read(crate::WORLD_INDEX_KEY)
-                .map_err(|e| resource_io(crate::WORLD_INDEX_KEY, e))?,
-        )?);
         if world
             .spaces
             .iter()
             .map(|s| &s.scene)
-            .chain(world.meshes.iter().map(|m| &m.key))
-            .chain(world.textures.iter().map(|t| &t.key))
+            .chain(world.meshes().iter().map(|m| &m.key))
+            .chain(world.textures().iter().map(|t| &t.key))
             .any(|k| k.starts_with(PREFIX))
         {
             return Err(invalid(

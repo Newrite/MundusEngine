@@ -295,7 +295,7 @@ fn extract_pose(
         if tracking.lookup.as_ref().is_none_or(|(old, _)| *old != key) {
             let actor = (|| {
                 let placement = stream.mesh_placement(&pilot.space, &settings.placement)?;
-                let base = &index.0.base_objects[source.placements.get(placement.ordinal)?.base];
+                let base = &index.0.render_bases()[source.placements.get(placement.ordinal)?.base];
                 let BaseGeometry::Mesh { mesh } = &base.geometry else {
                     return None;
                 };
@@ -316,7 +316,7 @@ fn extract_pose(
             tracking.lookup = Some((key, actor));
         }
         let actor = tracking.lookup?.1?;
-        let asset = index.0.meshes.get(actor.slot)?;
+        let asset = index.0.meshes().get(actor.slot)?;
         let joint_count = asset.skin?.joint_count as usize;
         let (tier, active) = geometry.selected(actor.slot)?;
         if tier.level != 0
@@ -338,7 +338,7 @@ fn extract_pose(
         {
             return None;
         }
-        let base = &index.0.base_objects[placement.base];
+        let base = &index.0.render_bases()[placement.base];
         let [r, g, b] = base.color;
         let material = materials.get(actor.material)?;
         if !super::albedo::raster_caster(base.alpha, material)

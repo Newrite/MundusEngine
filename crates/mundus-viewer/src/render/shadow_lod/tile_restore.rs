@@ -34,7 +34,7 @@ use bevy::{
 };
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
-    PlacementPageId, PlacementPages, WorldIndex, WorldRepresentation,
+    NativeWorld, PlacementPageId, PlacementPages, WorldRepresentation,
     shadow_atlas::{
         AtlasIdentity, CatalogGrant, DepthConvention, DepthFormat, PREFIX, PRODUCER_VERSION,
         ShadowAtlas, TileCoord as PackedCoord, packed_input_stamp,
@@ -122,7 +122,7 @@ pub(crate) fn install(
     upload: CookedShadowUpload,
     c2: Option<CookedShadowC2Restore>,
     original: &Vfs,
-    index: &WorldIndex,
+    index: &NativeWorld,
     resume_on_return: bool,
 ) -> Status<(Outcome, Option<Outcome>)> {
     if index.representation != WorldRepresentation::Cooked {
@@ -702,7 +702,7 @@ impl Restore {
         config: CookedShadowRestore,
         upload: CookedShadowUpload,
         input: [u8; 32],
-        index: &WorldIndex,
+        index: &NativeWorld,
         resume_on_return: bool,
     ) -> Status<Self> {
         let derived = Vfs::new(vec![Mount::packed(&config.pack)?]);
@@ -1521,29 +1521,29 @@ mod tests {
             Mount::loose(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab"))
                 .unwrap(),
         ]);
-        let world = WorldIndex::from_bytes(&source.read(WORLD_INDEX_KEY).unwrap()).unwrap();
-        let world = crate::test_content::inline_portal_world(world);
-        let index_bytes = serde_json::to_vec(&world).unwrap();
         CookOptions {
             placement_pages: true,
         }
-        .cook_to(
-            |key| match key {
-                WORLD_INDEX_KEY => Ok(index_bytes.clone()),
-                _ => source.read(key),
-            },
+        .cook_to_with_catalog(
+            |key| source.read(key),
             |key, bytes| {
                 let path = stage.join(key);
                 fs::create_dir_all(path.parent().unwrap())?;
                 fs::write(path, bytes)
             },
             |_, _| Ok(()),
+            |header| {
+                Ok(crate::test_content::world(&source, header.clone())
+                    .catalog()
+                    .clone())
+            },
         )
         .unwrap();
         let packed = temp.path().join("packed");
         mundus_vfs::publish(&Vfs::new(vec![Mount::loose(&stage).unwrap()]), &packed).unwrap();
         let vfs = Vfs::new(vec![Mount::packed(&packed).unwrap()]);
-        let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+        let header = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+        let world = crate::test_content::world(&source, header);
         let pages = |vfs: &Vfs| {
             Arc::new(PlacementPages::read(vfs, world.clone(), &world.spawn.space).unwrap())
         };

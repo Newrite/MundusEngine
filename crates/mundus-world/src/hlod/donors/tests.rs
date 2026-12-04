@@ -27,34 +27,55 @@ const GRANT: DonorReadGrant = DonorReadGrant {
     max_buffer_bytes: 4096,
 };
 
-pub(super) fn world() -> WorldIndex {
+pub(super) fn world() -> NativeWorld {
     let bounds = Bounds {
         min: [-2.0; 3],
         max: [2.0; 3],
     };
-    WorldIndex {
-        version: crate::WORLD_INDEX_FORMAT_VERSION,
-        record_bases: Vec::new(),
-        representation: WorldRepresentation::Cooked,
-        id: "coast".into(),
-        spawn: SpawnPoint {
-            space: "coast".into(),
-            pose: Pose::IDENTITY,
-        },
-        spaces: vec![Space {
+    NativeWorld::test_with_bases(
+        crate::WorldIndex {
+            version: crate::WORLD_INDEX_FORMAT_VERSION,
+            record_bases: Vec::new(),
+            representation: WorldRepresentation::Cooked,
             id: "coast".into(),
-            scene: "scene.json".into(),
-            bounds,
-        }],
-        portals: Vec::new(),
-        textures: vec![TextureAsset {
-            format: crate::TextureFormat::BaseColorSrgb,
-            id: "crown".into(),
-            key: MASK.into(),
-            width: 2,
-            height: 2,
-        }],
-        base_objects: vec![BaseObject {
+            spawn: SpawnPoint {
+                space: "coast".into(),
+                pose: Pose::IDENTITY,
+            },
+            spaces: vec![Space {
+                id: "coast".into(),
+                scene: "scene.json".into(),
+                bounds,
+            }],
+            portals: Vec::new(),
+            textures: vec![TextureAsset {
+                format: crate::TextureFormat::BaseColorSrgb,
+                id: "crown".into(),
+                key: MASK.into(),
+                width: 2,
+                height: 2,
+            }],
+            meshes: vec![MeshAsset {
+                tangents: false,
+                id: "tree".into(),
+                key: MODEL.into(),
+                bounds,
+                lods: vec![
+                    MeshLod {
+                        vertices: 3,
+                        indices: 6,
+                        error: 0.0,
+                    },
+                    MeshLod {
+                        vertices: 3,
+                        indices: 3,
+                        error: 0.1,
+                    },
+                ],
+                skin: None,
+            }],
+        },
+        vec![BaseObject {
             id: "tree".into(),
             geometry: BaseGeometry::Mesh {
                 mesh: "tree".into(),
@@ -67,26 +88,7 @@ pub(super) fn world() -> WorldIndex {
             lod_materials: Default::default(),
             origin: None,
         }],
-        meshes: vec![MeshAsset {
-            tangents: false,
-            id: "tree".into(),
-            key: MODEL.into(),
-            bounds,
-            lods: vec![
-                MeshLod {
-                    vertices: 3,
-                    indices: 6,
-                    error: 0.0,
-                },
-                MeshLod {
-                    vertices: 3,
-                    indices: 3,
-                    error: 0.1,
-                },
-            ],
-            skin: None,
-        }],
-    }
+    )
 }
 
 pub(super) fn files(root: &Path) {
@@ -112,7 +114,7 @@ pub(super) fn files(root: &Path) {
 
 fn one<'a>(
     vfs: &'a Vfs,
-    world: &'a WorldIndex,
+    world: &'a NativeWorld,
     recipe: DonorRecipe<'_>,
     selection: DonorSelection<'_>,
     budget: &mut HlodReadBudget,
@@ -178,16 +180,18 @@ fn an_opaque_lod_surface_replaces_the_mask_and_keeps_base_identity() {
     publish(&Vfs::new(vec![Mount::loose(&loose).unwrap()]), &packed).unwrap();
     let vfs = Vfs::new(vec![Mount::packed(&packed).unwrap()]);
     let mut world = world();
-    world.base_objects[0].lod_materials.insert(
-        1,
-        LodMaterial {
-            color: [0.3, 0.5, 0.1],
-            alpha: BaseAlpha::Opaque {},
-            base_color_texture: None,
-            normal_texture: None,
-            metallic_roughness_texture: None,
-        },
-    );
+    world.test_edit(|_, bases| {
+        bases[0].lod_materials.insert(
+            1,
+            LodMaterial {
+                color: [0.3, 0.5, 0.1],
+                alpha: BaseAlpha::Opaque {},
+                base_color_texture: None,
+                normal_texture: None,
+                metallic_roughness_texture: None,
+            },
+        );
+    });
     let mut budget = HlodReadBudget::new(0);
     let far = one(&vfs, &world, RECIPE, TREE, &mut budget);
     assert_eq!(far.base().id, TREE.base);
@@ -281,43 +285,45 @@ fn winning_texture_and_recipe_invalidate_independently_of_geometry() {
 #[test]
 fn unsupported_members_withhold_the_entire_roster_without_payload_reads() {
     let mut world = world();
-    let tree = world.base_objects[0].clone();
-    world.base_objects.extend([
-        BaseObject {
-            id: "blend".into(),
-            alpha: BaseAlpha::Blend { opacity: 0.4 },
-            ..tree.clone()
-        },
-        BaseObject {
-            id: "cutout".into(),
-            normal_texture: None,
-            metallic_roughness_texture: None,
-            base_color_texture: None,
-            ..tree.clone()
-        },
-        BaseObject {
-            id: "primitive".into(),
-            geometry: BaseGeometry::Primitive {
-                primitive: Primitive::Box { size: [1.0; 3] },
+    let tree = world.bases()[0].clone();
+    world.test_edit(|header, bases| {
+        bases.extend([
+            BaseObject {
+                id: "blend".into(),
+                alpha: BaseAlpha::Blend { opacity: 0.4 },
+                ..tree.clone()
             },
-            ..tree.clone()
-        },
-        BaseObject {
-            id: "skinned".into(),
-            geometry: BaseGeometry::Mesh {
-                mesh: "skinned".into(),
+            BaseObject {
+                id: "cutout".into(),
+                normal_texture: None,
+                metallic_roughness_texture: None,
+                base_color_texture: None,
+                ..tree.clone()
             },
-            ..tree
-        },
-    ]);
-    let mut skinned = world.meshes[0].clone();
-    skinned.id = "skinned".into();
-    skinned.skin = Some(SkinLayout {
-        joint_count: 1,
-        rig_bytes: 1,
-        palette_translation_bound: 0.0,
+            BaseObject {
+                id: "primitive".into(),
+                geometry: BaseGeometry::Primitive {
+                    primitive: Primitive::Box { size: [1.0; 3] },
+                },
+                ..tree.clone()
+            },
+            BaseObject {
+                id: "skinned".into(),
+                geometry: BaseGeometry::Mesh {
+                    mesh: "skinned".into(),
+                },
+                ..tree
+            },
+        ]);
+        let mut skinned = header.meshes[0].clone();
+        skinned.id = "skinned".into();
+        skinned.skin = Some(SkinLayout {
+            joint_count: 1,
+            rig_bytes: 1,
+            palette_translation_bound: 0.0,
+        });
+        header.meshes.push(skinned);
     });
-    world.meshes.push(skinned);
     let mut budget = HlodReadBudget::new(0);
     let vfs = Vfs::new(Vec::new());
     let roster = [
@@ -376,14 +382,16 @@ fn replacing_a_surface_map_rekeys_the_material_without_changing_geometry() {
     files(temp.path());
     let path = temp.path().join("surface.rgba8");
     let mut world = world();
-    world.textures.push(TextureAsset {
-        id: "surface".into(),
-        key: "surface.rgba8".into(),
-        format: crate::TextureFormat::MetallicRoughness,
-        width: 1,
-        height: 1,
+    world.test_edit(|header, bases| {
+        header.textures.push(TextureAsset {
+            id: "surface".into(),
+            key: "surface.rgba8".into(),
+            format: crate::TextureFormat::MetallicRoughness,
+            width: 1,
+            height: 1,
+        });
+        bases[0].metallic_roughness_texture = Some("surface".into());
     });
-    world.base_objects[0].metallic_roughness_texture = Some("surface".into());
     let fingerprint = |value| {
         fs::write(&path, [0, value, 90, 255]).unwrap();
         let vfs = Vfs::new(vec![Mount::loose(temp.path()).unwrap()]);

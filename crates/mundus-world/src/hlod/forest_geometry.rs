@@ -16,7 +16,7 @@ use super::node_packet::tier::{NodeTierBinding, NodeTierPayload};
 use super::selection::HlodDistanceBands;
 use super::{HlodLevel, HlodReadBudget};
 use crate::{
-    BaseAlpha, Bounds, MeshAsset, TextureAsset, WorldError, WorldIndex, WorldRepresentation,
+    BaseAlpha, Bounds, MeshAsset, NativeWorld, TextureAsset, WorldError, WorldRepresentation,
     invalid, resource_io, validate_id,
 };
 
@@ -192,7 +192,7 @@ impl ForestGeometryRecipe {
     pub fn resolve_donors<'world>(
         &self,
         vfs: &'world Vfs,
-        world: &'world WorldIndex,
+        world: &'world NativeWorld,
     ) -> Result<DonorCoverage<'world, '_>, WorldError> {
         DonorResolver::new(vfs, world).resolve(
             DonorMaterial::FullSurface,
@@ -366,7 +366,7 @@ impl From<ResourceFingerprint> for ForestGeometryFingerprint {
 
 pub struct ForestGeometry {
     vfs: Arc<Vfs>,
-    world: Arc<WorldIndex>,
+    world: Arc<NativeWorld>,
     manifest: ResourceFingerprint,
     assets: Vec<ForestGeometryAsset>,
 }
@@ -382,7 +382,7 @@ impl ForestGeometry {
     /// The grant covers both metadata records. Mesh and texture bodies are not read.
     pub fn open(
         vfs: Arc<Vfs>,
-        world: Arc<WorldIndex>,
+        world: Arc<NativeWorld>,
         profile: &str,
         recipe_key: &str,
         max_record_bytes: u64,
@@ -464,11 +464,11 @@ impl ForestGeometry {
         }))
     }
 
-    pub fn matches_source(&self, vfs: &Arc<Vfs>, world: &Arc<WorldIndex>) -> bool {
+    pub fn matches_source(&self, vfs: &Arc<Vfs>, world: &Arc<NativeWorld>) -> bool {
         Arc::ptr_eq(vfs, &self.vfs) && Arc::ptr_eq(world, &self.world)
     }
 
-    pub fn matches_placement_source(&self, vfs: &Vfs, world: &Arc<WorldIndex>) -> bool {
+    pub fn matches_placement_source(&self, vfs: &Vfs, world: &Arc<NativeWorld>) -> bool {
         Arc::ptr_eq(world, &self.world) && self.vfs.shares_packed_snapshot(vfs)
     }
 
@@ -523,8 +523,7 @@ mod tests {
         let mounts = ["source-pack", "recipe-pack", "far-pack"]
             .map(|path| Mount::packed(&authored.join(path)).unwrap());
         let vfs = Arc::new(Vfs::new(mounts.to_vec()));
-        let world =
-            Arc::new(WorldIndex::from_bytes(&vfs.read(crate::WORLD_INDEX_KEY).unwrap()).unwrap());
+        let world = NativeWorld::test_open_packed(&vfs);
         let key = "settings/forest-far-lods.json";
         let profile = "forest-far";
         let manifest = "forest-geometry/coastal-highlands/forest-far/index.json";
@@ -551,7 +550,7 @@ mod tests {
         assert_eq!(near_trunk.level.triangles, 114);
         assert_eq!(near_trunk.asset.alpha, BaseAlpha::Opaque {});
         let crown_material = world
-            .base_objects
+            .render_bases()
             .iter()
             .find(|base| base.id == "valley-oak-crown")
             .unwrap()

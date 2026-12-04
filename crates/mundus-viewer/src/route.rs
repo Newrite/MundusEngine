@@ -913,7 +913,7 @@ mod tests {
         .unwrap();
         let mut app = App::new();
         app.insert_resource(route)
-            .insert_resource(SceneIndex::new(index))
+            .insert_resource(SceneIndex::new(crate::test_content::portal_world(index)))
             .insert_resource(pilot)
             .insert_resource(Stream::new(vfs, Duration::ZERO))
             .insert_resource(textures)

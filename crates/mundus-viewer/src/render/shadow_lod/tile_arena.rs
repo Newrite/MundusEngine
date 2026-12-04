@@ -173,7 +173,7 @@ fn build_upload(
             Some(MeshVariant {
                 slot: source
                     .world()
-                    .meshes
+                    .meshes()
                     .iter()
                     .position(|asset| asset.id == request.mesh_id)?,
                 level: request.level,
@@ -251,7 +251,7 @@ fn build_upload(
         if cancel.load(Ordering::Acquire) {
             return Err(ArenaError::Cancelled);
         }
-        let asset = &source.world().meshes[slot];
+        let asset = &source.world().meshes()[slot];
         let variant = raster_variant(&source, slot).ok_or(ArenaError::UnavailableCaster)?;
         let level = asset
             .lods
@@ -325,7 +325,7 @@ fn build_upload(
         if !meshes.contains_key(&MeshVariant::full_detail(key.slot)) || meshes.contains_key(&key) {
             continue;
         }
-        let asset = &source.world().meshes[key.slot];
+        let asset = &source.world().meshes()[key.slot];
         let Some(lod) = asset.lods.get(key.level) else {
             continue;
         };

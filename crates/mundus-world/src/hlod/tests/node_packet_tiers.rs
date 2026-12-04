@@ -30,7 +30,7 @@ fn snapshot(
     directory: &Path,
     name: &str,
     rows: Vec<Placement>,
-    world: &Arc<WorldIndex>,
+    world: &Arc<NativeWorld>,
     mesh_z: f32,
 ) -> PlacementPages {
     let mut bodies = records(world, scene(rows));

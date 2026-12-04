@@ -20,6 +20,97 @@ mod forest_upper;
 struct Updates(usize);
 
 #[test]
+fn surface_preview_rebinds_only_affected_room_and_keeps_source_proof() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("derived");
+    fs::create_dir(&output).unwrap();
+    let SculptureFixture {
+        raw,
+        cooked,
+        recipe,
+        ..
+    } = sculpture_fixture(directory.path());
+    let loose = Arc::new(Vfs::new(vec![Mount::loose(&raw).unwrap()]));
+    let world = WorldEditor::open_index_with_catalog(
+        |key| loose.read(key),
+        |header| {
+            Ok(crate::test_content::world(&loose, header.clone())
+                .catalog()
+                .clone())
+        },
+    )
+    .unwrap();
+    let mut editor = Editor::new(world, directory.path().join("edits"));
+    editor.enable_hlod(recipe, output.clone()).unwrap();
+    editor
+        .attach_hlod_base(&cooked, &raw, loose.clone())
+        .unwrap();
+    load_courtyard(&mut editor, &loose);
+
+    let world = &editor.world;
+    let rebuild = editor.hlod.as_mut().unwrap();
+    let source = rebuild.source.clone().unwrap();
+    let snapshot = || {
+        world
+            .placement_source("courtyard", source.max_moves())
+            .unwrap()
+            .unwrap()
+    };
+    let Ok((before, verified)) = source.resolve(
+        None,
+        &rebuild.target,
+        &output,
+        snapshot(),
+        world.index(),
+        || true,
+    ) else {
+        panic!("the ordinary cooked source must verify before the edit");
+    };
+    rebuild.pages = Some(before.pages.clone());
+    rebuild.verified = Some(verified.clone());
+
+    let mut document = crate::test_content::portal_document();
+    let change_color = |document: &mut mundus_records::storage::PackageDocument, key: &str| {
+        let key: mundus_records::RecordKey = key.parse().unwrap();
+        let record = document
+            .records
+            .iter_mut()
+            .find(|record| record.key == key)
+            .unwrap();
+        record.value.as_mut().unwrap()["color"] = serde_json::json!([0.11, 0.22, 0.33]);
+    };
+    let header = world.index().header();
+    change_color(&mut document, "mundus.base:0x23");
+    let unrelated = crate::test_content::from_document(&loose, header.clone(), &document);
+    rebuild.set_world(&unrelated, world);
+    assert!(Arc::ptr_eq(rebuild.pages.as_ref().unwrap(), &before.pages));
+
+    change_color(&mut document, "mundus.base:0x1");
+    let related = crate::test_content::from_document(&loose, header.clone(), &document);
+    rebuild.set_world(&related, world);
+    assert!(rebuild.pages.is_none());
+    assert!(Arc::ptr_eq(rebuild.verified.as_ref().unwrap(), &verified));
+    let Ok((after, proof)) = source.resolve(
+        rebuild.verified.clone(),
+        &rebuild.target,
+        &output,
+        snapshot(),
+        &related,
+        || true,
+    ) else {
+        panic!("the RGB change must rebind the verified spatial source");
+    };
+    assert!(Arc::ptr_eq(&proof, &verified));
+    assert_eq!(before.authority, after.authority);
+    let color = |pages: &PlacementPages| {
+        let native = pages.source().1;
+        native.render_bases()[native.base_slot("sculpture").unwrap()].color
+    };
+    assert_eq!(color(&before.pages), [0.8, 0.6, 0.4]);
+    assert_eq!(color(&after.pages), [0.11, 0.22, 0.33]);
+}
+
+#[test]
 fn held_pack_lock_keeps_editor_updates_live_and_withdrawn_publish_cancels() {
     let directory = tempfile::tempdir().unwrap();
     let output = directory.path().join("derived");
@@ -28,7 +119,15 @@ fn held_pack_lock_keeps_editor_updates_live_and_withdrawn_publish_cancels() {
         raw, pages, recipe, ..
     } = sculpture_fixture(directory.path());
     let raw = Vfs::new(vec![Mount::loose(&raw).unwrap()]);
-    let world = WorldEditor::open_index(|key| raw.read(key)).unwrap();
+    let world = WorldEditor::open_index_with_catalog(
+        |key| raw.read(key),
+        |header| {
+            Ok(crate::test_content::world(&raw, header.clone())
+                .catalog()
+                .clone())
+        },
+    )
+    .unwrap();
     let mut editor = Editor::new(world, directory.path().join("edits"));
     load_courtyard(&mut editor, &raw);
     editor.enable_hlod(recipe, output.clone()).unwrap();
@@ -117,7 +216,15 @@ fn compact_editor_reopens_after_concurrent_manifest_publication() {
         raw, pages, recipe, ..
     } = sculpture_fixture(directory.path());
     let raw = Vfs::new(vec![Mount::loose(&raw).unwrap()]);
-    let world = WorldEditor::open_index(|key| raw.read(key)).unwrap();
+    let world = WorldEditor::open_index_with_catalog(
+        |key| raw.read(key),
+        |header| {
+            Ok(crate::test_content::world(&raw, header.clone())
+                .catalog()
+                .clone())
+        },
+    )
+    .unwrap();
     let mut editor = Editor::new(world, directory.path().join("edits"));
     load_courtyard(&mut editor, &raw);
     let before = recipe.open_store(&output).unwrap();
@@ -163,7 +270,15 @@ fn compact_editor_refuses_publication_when_source_changes_behind_catalogue_gate(
     } = sculpture_fixture(directory.path());
     let loose = Arc::new(Vfs::new(vec![Mount::loose(&raw).unwrap()]));
     let configure_editor = |recipe| {
-        let world = WorldEditor::open_index(|key| loose.read(key)).unwrap();
+        let world = WorldEditor::open_index_with_catalog(
+            |key| loose.read(key),
+            |header| {
+                Ok(crate::test_content::world(&loose, header.clone())
+                    .catalog()
+                    .clone())
+            },
+        )
+        .unwrap();
         let mut editor = Editor::new(world, directory.path().join("edits"));
         editor.enable_hlod(recipe, output.clone()).unwrap();
         editor
@@ -254,7 +369,15 @@ fn undo_supersedes_source_backed_move_while_placement_catalog_is_locked() {
         ..
     } = sculpture_fixture(directory.path());
     let loose = Arc::new(Vfs::new(vec![Mount::loose(&raw).unwrap()]));
-    let world = WorldEditor::open_index(|key| loose.read(key)).unwrap();
+    let world = WorldEditor::open_index_with_catalog(
+        |key| loose.read(key),
+        |header| {
+            Ok(crate::test_content::world(&loose, header.clone())
+                .catalog()
+                .clone())
+        },
+    )
+    .unwrap();
     let mut editor = Editor::new(world, directory.path().join("edits"));
     editor.enable_hlod(recipe, output.clone()).unwrap();
     editor
@@ -517,7 +640,15 @@ fn forest_editor_reconcile_round_trip(startup_seeds: bool) {
             .is_none()
     );
     let configure_editor = || {
-        let world = WorldEditor::open_index(|key| loose.read(key)).unwrap();
+        let world = WorldEditor::open_index_with_catalog(
+            |key| loose.read(key),
+            |header| {
+                Ok(crate::test_content::world(&loose, header.clone())
+                    .catalog()
+                    .clone())
+            },
+        )
+        .unwrap();
         let mut editor = Editor::new(world, directory.path().join("edits"));
         let forest = ForestPacketPolicy::read_editor_optional(&loose, Some(&policy_dir))
             .unwrap()
@@ -783,8 +914,6 @@ fn sculpture_fixture_with_rows(
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let source = Vfs::new(vec![Mount::loose(&fixture).unwrap()]);
     let index = WorldIndex::from_bytes(&source.read(WORLD_INDEX_KEY).unwrap()).unwrap();
-    // Isolate the editor HLOD recipe from installed Records resolution.
-    let index = crate::test_content::inline_portal_world(index);
     let index_bytes = serde_json::to_vec(&index).unwrap();
     let room = "courtyard";
     let key = index.space(room).unwrap().scene.as_str();
@@ -817,7 +946,7 @@ fn sculpture_fixture_with_rows(
     CookOptions {
         placement_pages: true,
     }
-    .cook_to(
+    .cook_to_with_catalog(
         |resource| {
             let bytes = read(resource)?;
             file(&raw, resource)?.write_all(&bytes)?;
@@ -832,8 +961,23 @@ fn sculpture_fixture_with_rows(
             provenance.borrow_mut().observe_asset(resource, fingerprint);
             Ok(())
         },
+        |header| {
+            Ok(crate::test_content::world(&source, header.clone())
+                .catalog()
+                .clone())
+        },
     )
     .unwrap();
+    use mundus_records::storage::{AUTHORING_KEY, RecordStore};
+    file(&raw, AUTHORING_KEY)
+        .unwrap()
+        .write_all(&source.read(AUTHORING_KEY).unwrap())
+        .unwrap();
+    let registry = mundus_game::registry().unwrap();
+    let store = RecordStore::open_for_cooking(&source, &registry)
+        .unwrap()
+        .unwrap();
+    store.stage(&registry, &stage).unwrap();
     file(&stage, PROVENANCE_KEY)
         .unwrap()
         .write_all(&provenance.into_inner().to_bytes().unwrap())
@@ -843,7 +987,8 @@ fn sculpture_fixture_with_rows(
     mundus_vfs::publish(&staged, &cooked).unwrap();
     let packed = Vfs::new(vec![Mount::packed(&cooked).unwrap()]);
     let world = WorldIndex::from_bytes(&packed.read(WORLD_INDEX_KEY).unwrap()).unwrap();
-    let pages = Arc::new(PlacementPages::read(&packed, Arc::new(world), room).unwrap());
+    let native = crate::test_content::world(&packed, Arc::new(world));
+    let pages = Arc::new(PlacementPages::read(&packed, native, room).unwrap());
 
     let recipe = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../mundus-cook/tests/fixtures/coastal-shore/hlod-recipe.json");

@@ -37,7 +37,7 @@ pub fn prewarm(
     let selections = compiler.selections().into_iter().map(|(id, layout)| {
         let slot = compiler.meshes[id];
         (
-            &compiler.world.meshes[slot],
+            &compiler.world.meshes()[slot],
             layout,
             compiler.forest.contains(&slot),
         )
@@ -56,7 +56,7 @@ pub fn prewarm(
 /// Mounted overrides and distributed products use the same recipe validation.
 pub fn prewarm_forest(
     source: &Vfs,
-    world: &WorldIndex,
+    world: &NativeWorld,
     bases: &GroupPlacementBases,
     cache: &mut ShadowCache,
     prewarmed: &[ShadowCache],
@@ -74,7 +74,7 @@ pub fn prewarm_forest(
             far_vegetation_slots(world, categories)
         });
     let meshes: BTreeMap<_, _> = world
-        .meshes
+        .meshes()
         .iter()
         .enumerate()
         .filter(|(_, mesh)| mesh.skin.is_none())
@@ -82,7 +82,7 @@ pub fn prewarm_forest(
         .collect();
     let mut layouts = BTreeMap::<String, BTreeSet<_>>::new();
     for base in world
-        .base_objects
+        .render_bases()
         .iter()
         .filter(|base| bases.contains(&base.id))
     {
@@ -92,14 +92,14 @@ pub fn prewarm_forest(
         let Some(&slot) = meshes.get(mesh.as_str()) else {
             continue;
         };
-        let supported = (0..world.meshes[slot].lods.len())
+        let supported = (0..world.meshes()[slot].lods.len())
             .filter_map(|level| ShadowLayout::for_lod(base, level).ok())
             .map(|(_, layout)| layout);
         layouts.entry(mesh.clone()).or_default().extend(supported);
     }
     let selections = layouts.iter().flat_map(|(id, layouts)| {
         let slot = meshes[id.as_str()];
-        let mesh = &world.meshes[slot];
+        let mesh = &world.meshes()[slot];
         let far = far.contains(&slot);
         layouts.iter().map(move |&layout| (mesh, layout, far))
     });

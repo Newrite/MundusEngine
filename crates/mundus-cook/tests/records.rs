@@ -4,17 +4,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use mundus_cook::records::{SurfaceCacheStatus, open_catalog, prepare_surfaces};
+use mundus_cook::records::{CatalogCacheStatus, open_catalog, prepare_catalog};
 use mundus_game::{WeaponLookup, read_weapon};
 use mundus_records::{
     Operation, RecordKey, ValueView,
     storage::{AUTHORING_KEY, OperationDocument, PackageDocument, RecordStore},
 };
 use mundus_vfs::{Mount, Vfs, publish};
-use mundus_world::{WORLD_INDEX_KEY, WorldIndex};
+use mundus_world::{WORLD_INDEX_FORMAT_VERSION, WORLD_INDEX_KEY, WorldIndex};
 use serde_json::{Value, json};
 
-const PRODUCT_KEY: &str = "derived/records/native-surfaces-v3.bin";
+const PRODUCT_KEY: &str = "derived/records/native-catalog-v4.bin";
 
 #[test]
 fn cooked_world_keeps_bound_definitions_in_records() {
@@ -25,7 +25,8 @@ fn cooked_world_keeps_bound_definitions_in_records() {
 
     let assets = Vfs::new(vec![Mount::packed(&destination).unwrap()]);
     let header: Value = serde_json::from_slice(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap();
-    assert_eq!(header["version"], 9);
+    assert_eq!(header["version"], WORLD_INDEX_FORMAT_VERSION);
+    assert!(header.get("base_objects").is_none());
     assert_eq!(header["representation"], "cooked");
     let bindings = header["record_bases"].as_array().unwrap();
     for (name, key) in [
@@ -36,13 +37,6 @@ fn cooked_world_keeps_bound_definitions_in_records() {
         assert!(bindings.iter().any(|binding| {
             binding["id"] == name && binding["definition"] == key && binding["origin"].is_string()
         }));
-        assert!(
-            header["base_objects"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|base| base["id"] != name)
-        );
     }
     for room in ["courtyard", "observatory"] {
         let key = mundus_world::PlacementPages::index_key("portal-lab", room);
@@ -210,25 +204,22 @@ fn packed_overlay_and_replaced_texture_invalidate_only_the_surface_product() {
     let assets = Vfs::new(vec![base_mount.clone()]);
     let world = Arc::new(WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap());
     let catalog = Vfs::new(vec![base_mount.clone(), Mount::packed(&renamed).unwrap()]);
-    let (registry, store) = open_catalog(&catalog).unwrap().unwrap();
-    let prepared = prepare_surfaces(&assets, &world, &store, &registry, Some(&cache)).unwrap();
-    assert_eq!(prepared.status, SurfaceCacheStatus::Built);
-    assert_eq!(prepared.texture_count, 1);
-    let projected = prepared.table.project_world(&world);
-    for surface in &projected.base_objects {
+    let (_, store) = open_catalog(&catalog).unwrap().unwrap();
+    let prepared = prepare_catalog(&assets, &world, &store, Some(&cache)).unwrap();
+    assert_eq!(prepared.status, CatalogCacheStatus::Built);
+    assert_eq!(prepared.texture_count, 2);
+    for surface in prepared.catalog.bases() {
         if matches!(surface.id.as_str(), "sculpture" | "obelisk") {
             assert_eq!(surface.color, [0.2, 0.7, 0.9]);
             assert_eq!(surface.base_color_texture.as_deref(), Some("solar"));
         }
     }
-    for base in &world.base_objects {
-        assert!(projected.base_objects.contains(base));
-    }
+    prepared.catalog.check_world(&world).unwrap();
     assert_eq!(
-        prepare_surfaces(&assets, &world, &store, &registry, Some(&cache))
+        prepare_catalog(&assets, &world, &store, Some(&cache))
             .unwrap()
             .status,
-        SurfaceCacheStatus::Private
+        CatalogCacheStatus::Private
     );
 
     let ordinary_output = scratch.path().join("cooked-with-overlay");
@@ -239,11 +230,10 @@ fn packed_overlay_and_replaced_texture_invalidate_only_the_surface_product() {
         &ordinary_output,
     ]);
     let ordinary = Vfs::new(vec![Mount::packed(&ordinary_output).unwrap()]);
-    let (cooked_registry, cooked_store) = open_catalog(&ordinary).unwrap().unwrap();
-    let cooked =
-        prepare_surfaces(&ordinary, &world, &cooked_store, &cooked_registry, None).unwrap();
-    assert_eq!(cooked.status, SurfaceCacheStatus::Shipped);
-    assert_eq!(prepared.table, cooked.table);
+    let (_, cooked_store) = open_catalog(&ordinary).unwrap().unwrap();
+    let cooked = prepare_catalog(&ordinary, &world, &cooked_store, None).unwrap();
+    assert_eq!(cooked.status, CatalogCacheStatus::Shipped);
+    assert_eq!(prepared.catalog, cooked.catalog);
     let key = "mundus.base:0x2".parse::<RecordKey>().unwrap();
     assert_eq!(
         store.view(&key).unwrap().to_document(),
@@ -273,35 +263,33 @@ fn packed_overlay_and_replaced_texture_invalidate_only_the_surface_product() {
         updated.read(WORLD_INDEX_KEY).unwrap(),
         assets.read(WORLD_INDEX_KEY).unwrap()
     );
-    let changed = prepare_surfaces(&updated, &world, &store, &registry, Some(&cache)).unwrap();
-    assert_eq!(changed.status, SurfaceCacheStatus::Built);
+    let changed = prepare_catalog(&updated, &world, &store, Some(&cache)).unwrap();
+    assert_eq!(changed.status, CatalogCacheStatus::Built);
     assert_ne!(
-        changed.table.texture_versions().collect::<Vec<_>>(),
-        prepared.table.texture_versions().collect::<Vec<_>>()
+        changed.catalog.texture_versions().collect::<Vec<_>>(),
+        prepared.catalog.texture_versions().collect::<Vec<_>>()
     );
-    let affected = changed.table.changed_base_slots(&prepared.table, &world);
-    let names = affected
+    let affected = changed.catalog.changed_base_slots(&prepared.catalog);
+    let mut names = affected
         .iter()
-        .map(|&slot| projected.base_objects[slot].id.as_str())
+        .map(|&slot| prepared.catalog.base(slot).unwrap().id.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(names, ["observatory-orrery-sun", "sculpture", "obelisk"]);
+    names.sort_unstable();
+    assert_eq!(names, ["obelisk", "observatory-orrery-sun", "sculpture"]);
     assert!(
         changed
-            .table
-            .changed_geometry_base_slots(&prepared.table)
+            .catalog
+            .changed_geometry_base_slots(&prepared.catalog)
             .is_empty()
     );
     for slot in affected {
-        assert_eq!(
-            changed.table.base(slot, &world),
-            prepared.table.base(slot, &world)
-        );
+        assert_eq!(changed.catalog.base(slot), prepared.catalog.base(slot));
     }
     assert_eq!(
-        prepare_surfaces(&updated, &world, &store, &registry, Some(&cache))
+        prepare_catalog(&updated, &world, &store, Some(&cache))
             .unwrap()
             .status,
-        SurfaceCacheStatus::Private
+        CatalogCacheStatus::Private
     );
 }
 
@@ -313,18 +301,45 @@ fn corrupt_shipped_projection_rebuilds_from_the_required_records() {
     let base = Mount::packed(&destination).unwrap();
     let assets = Vfs::new(vec![base.clone()]);
     let world = WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap();
-    let (registry, store) = open_catalog(&assets).unwrap().unwrap();
-    let shipped = prepare_surfaces(&assets, &world, &store, &registry, None).unwrap();
-    assert_eq!(shipped.status, SurfaceCacheStatus::Shipped);
+    let (_, store) = open_catalog(&assets).unwrap().unwrap();
+    let shipped = prepare_catalog(&assets, &world, &store, None).unwrap();
+    assert_eq!(shipped.status, CatalogCacheStatus::Shipped);
 
     let corrupted_root = scratch.path().join("corrupt");
     let corrupted_key = corrupted_root.join(PRODUCT_KEY);
     fs::create_dir_all(corrupted_key.parent().unwrap()).unwrap();
     fs::write(corrupted_key, [0; 120]).unwrap();
     let corrupted = Vfs::new(vec![base, Mount::loose(&corrupted_root).unwrap()]);
-    let repaired = prepare_surfaces(&corrupted, &world, &store, &registry, None).unwrap();
-    assert_eq!(repaired.status, SurfaceCacheStatus::Built);
-    assert_eq!(repaired.table, shipped.table);
+    let repaired = prepare_catalog(&corrupted, &world, &store, None).unwrap();
+    assert_eq!(repaired.status, CatalogCacheStatus::Built);
+    assert_eq!(repaired.catalog, shipped.catalog);
+}
+
+#[test]
+fn shipped_catalog_reuses_exact_native_inputs_when_origin_and_unreferenced_assets_change() {
+    let scratch = tempfile::tempdir().unwrap();
+    let destination = scratch.path().join("world");
+    cook(&[&fixture("portal-lab"), &destination]);
+    let assets = Vfs::new(vec![Mount::packed(&destination).unwrap()]);
+    let mut world = WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap();
+    let (_, store) = open_catalog(&assets).unwrap().unwrap();
+
+    let slot = world
+        .record_bases
+        .iter()
+        .position(|binding| binding.id == "sculpture")
+        .unwrap();
+    world.record_bases[slot].origin = Some("new provenance".into());
+    let mut other = world.textures[0].clone();
+    other.id = "unused-test-texture".into();
+    other.key = "textures/unused-test-texture.rgba8".into();
+    world.textures.push(other);
+    let repaired = prepare_catalog(&assets, &world, &store, None).unwrap();
+    assert_eq!(repaired.status, CatalogCacheStatus::Shipped);
+    assert_eq!(
+        repaired.catalog.base(slot).unwrap().origin.as_deref(),
+        Some("new provenance")
+    );
 }
 
 #[test]
@@ -334,12 +349,12 @@ fn corrupt_mrec_rejects_reopen_without_changing_the_accepted_snapshot() {
     cook(&[&fixture("portal-lab"), &destination]);
     let assets = Vfs::new(vec![Mount::packed(&destination).unwrap()]);
     let world = WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap();
-    let (registry, store) = open_catalog(&assets).unwrap().unwrap();
+    let (_, store) = open_catalog(&assets).unwrap().unwrap();
     assert_eq!(
-        prepare_surfaces(&assets, &world, &store, &registry, None)
+        prepare_catalog(&assets, &world, &store, None)
             .unwrap()
             .status,
-        SurfaceCacheStatus::Shipped
+        CatalogCacheStatus::Shipped
     );
 
     let blob = assets.read("records/packed/00000000.mrec").unwrap();

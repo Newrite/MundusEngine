@@ -20,28 +20,30 @@ fn row(id: &str, x: f32) -> Placement {
     }
 }
 
-fn records() -> (Arc<WorldIndex>, SpaceScene) {
-    let world = WorldIndex {
-        id: "world".into(),
-        version: crate::WORLD_INDEX_FORMAT_VERSION,
-        record_bases: Vec::new(),
-        representation: WorldRepresentation::Cooked,
-        spaces: vec![Space {
-            id: "coast".into(),
-            scene: "world/coast.json".into(),
-            bounds: Bounds {
-                min: [-2000.; 3],
-                max: [2000.; 3],
+fn records() -> (Arc<NativeWorld>, SpaceScene) {
+    let world = NativeWorld::test_with_bases(
+        crate::WorldIndex {
+            id: "world".into(),
+            version: crate::WORLD_INDEX_FORMAT_VERSION,
+            record_bases: Vec::new(),
+            representation: WorldRepresentation::Cooked,
+            spaces: vec![Space {
+                id: "coast".into(),
+                scene: "world/coast.json".into(),
+                bounds: Bounds {
+                    min: [-2000.; 3],
+                    max: [2000.; 3],
+                },
+            }],
+            spawn: SpawnPoint {
+                space: "coast".into(),
+                pose: Pose::IDENTITY,
             },
-        }],
-        spawn: SpawnPoint {
-            space: "coast".into(),
-            pose: Pose::IDENTITY,
+            portals: vec![],
+            meshes: vec![],
+            textures: vec![],
         },
-        portals: vec![],
-        meshes: vec![],
-        textures: vec![],
-        base_objects: vec![BaseObject {
+        vec![BaseObject {
             id: "rock".into(),
             geometry: BaseGeometry::Primitive {
                 primitive: Primitive::Box { size: [1.; 3] },
@@ -54,7 +56,7 @@ fn records() -> (Arc<WorldIndex>, SpaceScene) {
             lod_materials: Default::default(),
             origin: None,
         }],
-    };
+    );
     let mut placements: Vec<_> = (0..=PAGE_ROWS)
         .map(|i| row(&format!("id-{i:04}"), 1.))
         .collect();
@@ -72,14 +74,14 @@ fn records() -> (Arc<WorldIndex>, SpaceScene) {
     (Arc::new(world), scene)
 }
 
-fn seed(root: &Path, world: &WorldIndex, scene: &SpaceScene) -> (Vfs, PathBuf) {
-    seed_with_header(root, world, world, scene)
+fn seed(root: &Path, world: &NativeWorld, scene: &SpaceScene) -> (Vfs, PathBuf) {
+    seed_with_header(root, world.header(), world, scene)
 }
 
 fn seed_with_header(
     root: &Path,
     header: &WorldIndex,
-    world: &WorldIndex,
+    world: &NativeWorld,
     scene: &SpaceScene,
 ) -> (Vfs, PathBuf) {
     let loose = root.join("loose");
@@ -133,14 +135,7 @@ fn budget(read_body_bytes: u64) -> PlacementPublishBudget {
 fn packed_projection_rebuilds_stale_geometry_and_reuses_color_only_backing() {
     let temp = tempfile::tempdir().unwrap();
     let (world, scene) = records();
-    let mut header = (*world).clone();
-    header.base_objects.clear();
-    header.record_bases.push(crate::RecordBase {
-        id: "rock".into(),
-        definition: "terrain.demo:0x1".parse().unwrap(),
-        origin: None,
-    });
-    let (assets, _) = seed_with_header(temp.path(), &header, &world, &scene);
+    let (assets, _) = seed(temp.path(), &world, &scene);
     let directory = temp.path().join("projected");
     let budget = PlacementResolveBudget {
         source_bytes: 2 << 20,
@@ -156,17 +151,25 @@ fn packed_projection_rebuilds_stale_geometry_and_reuses_color_only_backing() {
         shard: 0,
     };
     let mut changed = (*world).clone();
-    changed.base_objects[0].geometry = BaseGeometry::Primitive {
-        primitive: Primitive::Box { size: [4., 1., 1.] },
-    };
+    changed.test_edit(|_, bases| {
+        bases[0].geometry = BaseGeometry::Primitive {
+            primitive: Primitive::Box { size: [4., 1., 1.] },
+        }
+    });
     let resolve = |world| {
-        let mut source = PackedPlacementSource::load_projected(&assets, 1 << 20, Arc::new(world))
+        let mut source = PackedPlacementSource::load_prepared(&assets, 1 << 20, Arc::new(world))
             .unwrap()
             .with_lookup();
         let changed = source
             .discover_geometry_changes(budget.metadata_bytes, || true)
             .unwrap();
-        assert!(changed.iter().map(String::as_str).eq(["coast"]));
+        assert!(
+            changed
+                .changed_rooms
+                .iter()
+                .map(String::as_str)
+                .eq(["coast"])
+        );
         source
             .resolve("coast", &assets, &directory, budget, || true)
             .unwrap()
@@ -176,8 +179,8 @@ fn packed_projection_rebuilds_stale_geometry_and_reuses_color_only_backing() {
     assert!(rebuilt.reads.canonical_scene_bytes > 0);
     assert!(rebuilt.publication.is_some());
 
-    changed.base_objects[0].color = [0.2; 3];
-    let reused = resolve(changed);
+    changed.test_edit(|_, bases| bases[0].color = [0.2; 3]);
+    let reused = resolve(changed.clone());
     assert_eq!(
         reused.pages.index_fingerprint(),
         rebuilt.pages.index_fingerprint()
@@ -185,6 +188,43 @@ fn packed_projection_rebuilds_stale_geometry_and_reuses_color_only_backing() {
     assert_eq!(reused.authority, rebuilt.authority);
     assert_eq!(reused.reads.canonical_scene_bytes, 0);
     assert!(reused.publication.is_none());
+
+    changed.test_edit(|_, bases| bases[0].origin = Some("inspection provenance".into()));
+    let provenance = layer(
+        &temp.path().join("provenance"),
+        &[(
+            crate::WORLD_INDEX_KEY,
+            encode(changed.header().as_ref()).unwrap(),
+        )],
+    );
+    let with_origin = Vfs::new(vec![
+        Mount::packed(&temp.path().join("assets")).unwrap(),
+        provenance,
+    ]);
+    let mut source =
+        PackedPlacementSource::load_prepared(&with_origin, 1 << 20, Arc::new(changed)).unwrap();
+    source
+        .discover_geometry_changes(budget.metadata_bytes, || true)
+        .unwrap();
+    let after_origin = source
+        .resolve("coast", &with_origin, &directory, budget, || true)
+        .unwrap();
+    assert_eq!(after_origin.authority, rebuilt.authority);
+    assert_eq!(after_origin.geometry_key, rebuilt.geometry_key);
+    assert_eq!(after_origin.locator_backing, rebuilt.locator_backing);
+    assert!(after_origin.publication.is_none());
+}
+
+fn load_test_world(
+    assets: &Vfs,
+    max_world_bytes: u64,
+) -> Result<PackedPlacementSource, WorldError> {
+    PackedPlacementSource::load_with_native(assets, max_world_bytes, |header| {
+        Ok(Arc::new(NativeWorld::test_with_bases(
+            (**header).clone(),
+            records().0.bases().to_vec(),
+        )))
+    })
 }
 
 #[test]
@@ -383,10 +423,13 @@ fn local_pages_last_removal_checks_source_again_at_the_publication_cut() {
     assert_eq!(old.read_page(old.pages()[0].id).unwrap(), scene.placements);
 }
 
-fn ordinary(root: &Path, world: &WorldIndex, scene: &SpaceScene) -> Vfs {
+fn ordinary(root: &Path, world: &NativeWorld, scene: &SpaceScene) -> Vfs {
     let src = root.join("loose");
     for (key, bytes) in [
-        (crate::WORLD_INDEX_KEY, encode(world).unwrap()),
+        (
+            crate::WORLD_INDEX_KEY,
+            encode(world.header().as_ref()).unwrap(),
+        ),
         (&world.spaces[0].scene, encode(scene).unwrap()),
     ] {
         let path = src.join(key);
@@ -445,7 +488,7 @@ fn persistent_pages_new_scene_supersedes_lower_environment_and_honors_explicit_e
     let src = Vfs::new(vec![low.clone(), top.clone()]);
     let cache = temp.path().join("cache");
     for bytes in [1 << 20, 0] {
-        let run = PackedPlacementSource::load(&src, 1 << 20)
+        let run = load_test_world(&src, 1 << 20)
             .unwrap()
             .resolve("coast", &src, &cache, limits(bytes), || true)
             .unwrap();
@@ -458,7 +501,7 @@ fn persistent_pages_new_scene_supersedes_lower_environment_and_honors_explicit_e
             &[(resource, base.read(resource).unwrap())],
         );
         let mounts = Vfs::new(vec![low.clone(), top.clone(), bad]);
-        let loaded = PackedPlacementSource::load(&mounts, 1 << 20).unwrap();
+        let loaded = load_test_world(&mounts, 1 << 20).unwrap();
         for directory in [cache.clone(), temp.path().join(format!("cold-{name}"))] {
             assert!(
                 loaded
@@ -476,7 +519,7 @@ fn persistent_pages_new_scene_supersedes_lower_environment_and_honors_explicit_e
         &[(&index, serde_json::to_vec_pretty(&metadata).unwrap())],
     );
     let mounts = Vfs::new(vec![low.clone(), top, high]);
-    let current = PackedPlacementSource::load(&mounts, 1 << 20)
+    let current = load_test_world(&mounts, 1 << 20)
         .unwrap()
         .resolve("coast", &mounts, &cache, limits(0), || true)
         .unwrap();
@@ -497,7 +540,7 @@ fn persistent_pages_new_scene_supersedes_lower_environment_and_honors_explicit_e
     );
     let mounts = Vfs::new(vec![low, same]);
     assert!(
-        PackedPlacementSource::load(&mounts, 1 << 20)
+        load_test_world(&mounts, 1 << 20)
             .unwrap()
             .resolve("coast", &mounts, &cache, limits(0), || true)
             .is_err()
@@ -522,7 +565,7 @@ fn explicit_cooked_index_and_page_require_canonical_parent_before_handoff() {
     scene.placements.truncate(2);
     let base_path = temp.path().join("ordinary");
     let base = ordinary(&base_path, &world, &scene);
-    let source = PackedPlacementSource::load(&base, 1 << 20).unwrap();
+    let source = load_test_world(&base, 1 << 20).unwrap();
     let cache = temp.path().join("cache");
     let original = source
         .resolve("coast", &base, &cache, limits(1 << 20), || true)
@@ -542,7 +585,7 @@ fn explicit_cooked_index_and_page_require_canonical_parent_before_handoff() {
         ),
     ]);
     let scope = BTreeSet::from([index.clone(), body.clone()]);
-    let good_source = PackedPlacementSource::load(&good, 1 << 20).unwrap();
+    let good_source = load_test_world(&good, 1 << 20).unwrap();
     assert!(
         good_source
             .resolve_with_cooked_candidates("coast", &good, &cache, limits(0), &scope, || true)
@@ -560,7 +603,7 @@ fn explicit_cooked_index_and_page_require_canonical_parent_before_handoff() {
     );
     for (key, mount) in [(index, stale_index), (body, stale_body)] {
         let inputs = Vfs::new(vec![physical_base.clone(), mount]);
-        let source = PackedPlacementSource::load(&inputs, 1 << 20).unwrap();
+        let source = load_test_world(&inputs, 1 << 20).unwrap();
         let scope = BTreeSet::from([key]);
         for directory in [&cache, &temp.path().join("cold-rejected")] {
             assert!(
@@ -598,7 +641,7 @@ fn persistent_pages_cold_from_ordinary_source_and_warm_local_mod_restoration() {
     });
     let assets = ordinary(&temp.path().join("source"), &world, &scene);
     let root = temp.path().join("cache");
-    let source = PackedPlacementSource::load(&assets, 1 << 18).unwrap();
+    let source = load_test_world(&assets, 1 << 18).unwrap();
     let base = source
         .resolve("coast", &assets, &root, limits(1 << 21), || true)
         .unwrap();
@@ -637,7 +680,7 @@ fn persistent_pages_cold_from_ordinary_source_and_warm_local_mod_restoration() {
         base.pages.read_metadata().unwrap().water_surfaces,
         scene.water_surfaces
     );
-    let restart = PackedPlacementSource::load(&assets, 1 << 18).unwrap();
+    let restart = load_test_world(&assets, 1 << 18).unwrap();
     let warm = restart
         .resolve("coast", &assets, &root, limits(0), || true)
         .unwrap();
@@ -725,7 +768,7 @@ fn persistent_pages_source_change_rejects_old_namespace_and_stale_writer_loses_c
     let (world, mut scene) = records();
     scene.placements = vec![row("one", 1.)];
     let assets = ordinary(&temp.path().join("first"), &world, &scene);
-    let source = PackedPlacementSource::load(&assets, 1 << 18).unwrap();
+    let source = load_test_world(&assets, 1 << 18).unwrap();
     let root = temp.path().join("cache");
     let existing = source
         .resolve("coast", &assets, &root, limits(1 << 21), || true)
@@ -766,7 +809,7 @@ fn persistent_pages_source_change_rejects_old_namespace_and_stale_writer_loses_c
     assert_eq!(existing.pages.placement_count(), 1);
     scene.placements[0] = row("one", -500.);
     let assets2 = ordinary(&temp.path().join("second"), &world, &scene);
-    let newer = PackedPlacementSource::load(&assets2, 1 << 18).unwrap();
+    let newer = load_test_world(&assets2, 1 << 18).unwrap();
     assert!(
         newer
             .resolve("coast", &assets2, &root, limits(0), || true)
@@ -799,7 +842,7 @@ fn persistent_pages_private_repair_reauthenticates_mods_and_loses_stale_cas() {
     let (world, mut scene) = records();
     scene.placements = vec![row("one", 1.)];
     let assets = ordinary(&temp.path().join("authored"), &world, &scene);
-    let source = PackedPlacementSource::load(&assets, 1 << 18).unwrap();
+    let source = load_test_world(&assets, 1 << 18).unwrap();
     let cache = temp.path().join("cache");
     let prior = source
         .resolve("coast", &assets, &cache, limits(1 << 20), || true)
@@ -903,7 +946,7 @@ fn persistent_pages_private_repair_uses_catalog_checked_marker_absence() {
     let (world, mut scene) = records();
     scene.placements = vec![row("one", 1.)];
     let assets = ordinary(&temp.path().join("authored"), &world, &scene);
-    let source = PackedPlacementSource::load(&assets, 1 << 18).unwrap();
+    let source = load_test_world(&assets, 1 << 18).unwrap();
     let cache = temp.path().join("cache");
     let old = source
         .resolve("coast", &assets, &cache, limits(1 << 20), || true)

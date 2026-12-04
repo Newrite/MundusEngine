@@ -180,7 +180,7 @@ mod tests {
     };
     use mundus_records::Registry;
     use mundus_vfs::{Mount, Vfs};
-    use mundus_world::{WORLD_INDEX_KEY, WorldIndex, records_native::SurfaceTable};
+    use mundus_world::{NativeWorld, WORLD_INDEX_KEY, WorldIndex, records_native::NativeCatalog};
     use std::{path::Path, sync::Arc};
 
     fn observed_weapon(panel: &Panel) -> (&RecordKey, u16, u32, &RecordKey) {
@@ -214,18 +214,14 @@ mod tests {
             .unwrap()
             .unwrap(),
         );
-        let registry = Arc::new(accepted.registry().clone());
-        let surfaces =
-            Arc::new(SurfaceTable::build(&canonical, &accepted, &registry, &vfs, None).unwrap());
+        let catalog = Arc::new(NativeCatalog::build(&canonical, &accepted, &vfs, None).unwrap());
         // The temporary packed source can disappear after acceptance.
         packed.close().unwrap();
         let layer = tempfile::tempdir().unwrap();
         let mut app = test_editor_app(&source, layer.path(), &canonical);
         app.world_mut().remove_resource::<crate::editor::Editor>();
-        app.insert_resource(SceneIndex::with_surfaces(
-            canonical.clone(),
-            surfaces.clone(),
-        ));
+        let world = Arc::new(NativeWorld::new(canonical.clone(), catalog).unwrap());
+        app.insert_resource(SceneIndex::new(world));
         assert_eq!(app.world().resource::<Stream>().resident_names().count(), 0);
 
         let panel = Panel::open(

@@ -217,11 +217,7 @@ impl RegionalCanopies {
         // A completed read owns its optional upload body until the result is
         // polled. The host broker can request those bytes even without a view.
         poll_body_reads(&mut self.reads, &mut self.entries, now);
-        reclaim_upload_bodies(
-            &self.account,
-            &mut self.entries,
-            self.clock.wrapping_add(1),
-        );
+        reclaim_upload_bodies(&self.account, &mut self.entries, self.clock.wrapping_add(1));
     }
 }
 
@@ -824,7 +820,7 @@ impl RegionalCanopies {
         }
         self.source_revision = Some(revision);
         self.tainted.clear();
-        for base in &sources.index.0.base_objects {
+        for base in sources.index.0.render_bases() {
             let BaseGeometry::Mesh { mesh } = &base.geometry else {
                 continue;
             };

@@ -652,10 +652,12 @@ impl Editor {
                     EditorChange::Portal => {
                         self.portal_revision = self.portal_revision.wrapping_add(1);
                         self.portal_draft = None;
-                        *index = SceneIndex::with_surfaces(
-                            Arc::new(self.world.index().clone()),
-                            index.4.clone(),
-                        );
+                        let header = self.world.index().header().clone();
+                        let updated = index
+                            .0
+                            .with_header(header)
+                            .expect("only the portal changed");
+                        *index = SceneIndex::new(Arc::new(updated));
                     }
                     EditorChange::Placement { space, ordinal } => {
                         if let Some(hlod) = self.hlod.as_mut().filter(|hlod| hlod.space() == space)
@@ -701,7 +703,7 @@ pub(crate) fn poll_hlod(mut editor: ResMut<Editor>, index: Option<Res<SceneIndex
         // Headless authoring and standalone HLOD fixtures already own their
         // canonical source. The viewer can additionally supply record surfaces.
         if let Some(index) = index {
-            hlod.set_surfaces(index.3.header.clone(), index.4.clone(), &editor.world);
+            hlod.set_world(&index.0, &editor.world);
         }
         hlod.poll(&editor.world);
     }

@@ -17,7 +17,7 @@ use bevy::{
 };
 use mundus_vfs::{Mount, Vfs, publish};
 use mundus_world::{
-    WorldIndex, WorldRepresentation,
+    NativeWorld, WorldRepresentation,
     shadow_atlas::{
         AtlasIdentity, DepthConvention, DepthFormat, PRODUCER_VERSION, RasterPolicy, ShadowAtlas,
         TileCoord, TileEntry, packed_input_stamp,
@@ -86,7 +86,7 @@ pub(crate) fn install(
     app: &mut App,
     request: Request,
     vfs: &Vfs,
-    index: &WorldIndex,
+    index: &NativeWorld,
 ) -> Status<Outcome> {
     if index.representation != WorldRepresentation::Cooked {
         return Err("shadow atlas export requires a cooked world".into());

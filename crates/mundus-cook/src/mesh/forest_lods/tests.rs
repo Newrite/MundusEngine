@@ -5,8 +5,8 @@ use mundus_world::hlod::forest_geometry::{
 };
 use mundus_world::hlod::node_packet::tier::NodeTierBinding;
 use mundus_world::{
-    BaseGeometry, BaseObject, Bounds, LodMaterial, Pose, Space, SpawnPoint, TextureAsset,
-    TextureFormat,
+    Bounds, Pose, RecordBase, Space, SpawnPoint, TextureAsset, TextureFormat,
+    records_native::authoring::{AuthoredGeometry, AuthoredMaterial, NativeAuthoring},
 };
 
 use super::*;
@@ -55,7 +55,7 @@ fn spatial_tiers_share_one_unchanged_lod_when_simplification_cannot_save_triangl
     }
     write_staged(&staged, source_mesh_key, &bytes).unwrap();
     let color = [0.3, 0.5, 0.2];
-    let world = Arc::new(WorldIndex {
+    let mut world = WorldIndex {
         version: mundus_world::WORLD_INDEX_FORMAT_VERSION,
         record_bases: Vec::new(),
         representation: WorldRepresentation::Cooked,
@@ -87,33 +87,48 @@ fn spatial_tiers_share_one_unchanged_lod_when_simplification_cannot_save_triangl
             },
         ],
         meshes: vec![mesh],
-        base_objects: vec![BaseObject {
-            id: "tree".into(),
-            geometry: BaseGeometry::Mesh {
-                mesh: "crown".into(),
+    };
+    let mut records = NativeAuthoring::new("test.grove".parse().unwrap(), None).unwrap();
+    let mask = records.texture("mask", &world.textures[0]).unwrap();
+    let roughness = records.texture("roughness", &world.textures[1]).unwrap();
+    let stock = records
+        .material(
+            "tree",
+            AuthoredMaterial {
+                alpha: BaseAlpha::Mask { cutoff: 0.45 },
+                base_color_texture: Some(mask),
+                ..Default::default()
             },
-            color: [1.0; 3],
-            alpha: BaseAlpha::Mask { cutoff: 0.45 },
-            base_color_texture: Some("mask".into()),
-            normal_texture: None,
-            metallic_roughness_texture: None,
-            lod_materials: BTreeMap::from([(
-                2,
-                LodMaterial {
-                    color,
-                    alpha: BaseAlpha::Opaque {},
-                    base_color_texture: None,
-                    normal_texture: None,
-                    metallic_roughness_texture: Some("crown-roughness".into()),
-                },
-            )]),
-            origin: None,
-        }],
+        )
+        .unwrap();
+    let tier = records
+        .material(
+            "tree-far",
+            AuthoredMaterial {
+                color,
+                metallic_roughness_texture: Some(roughness),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let definition = records
+        .object(
+            "tree",
+            AuthoredGeometry::Mesh(source_mesh_key.into()),
+            stock,
+            &BTreeMap::from([(2, tier)]),
+        )
+        .unwrap();
+    world.record_bases.push(RecordBase {
+        id: "tree".into(),
+        definition,
+        origin: None,
     });
+    records.write(&staged, false).unwrap();
     write_staged(
         &staged,
         WORLD_INDEX_KEY,
-        &serde_json::to_vec(world.as_ref()).unwrap(),
+        &serde_json::to_vec(&world).unwrap(),
     )
     .unwrap();
     write_staged(&staged, "mask.rgba8", &[20, 100, 15, 242]).unwrap();
@@ -134,15 +149,14 @@ fn spatial_tiers_share_one_unchanged_lod_when_simplification_cannot_save_triangl
         }"#,
     )
     .unwrap();
-    mundus_vfs::publish(
-        &Vfs::new(vec![Mount::loose(&staged).unwrap()]),
-        &source_pack,
-    )
-    .unwrap();
+    let loose = Vfs::new(vec![Mount::loose(&staged).unwrap()]);
+    crate::records::stage_authored_fixture(&loose, &staged);
+    mundus_vfs::publish(&loose, &source_pack).unwrap();
     let source = Mount::packed(&source_pack).unwrap();
     cook(&Vfs::new(vec![source.clone()]), recipe_key, &far_pack).unwrap();
     let far = Mount::packed(&far_pack).unwrap();
     let vfs = Arc::new(Vfs::new(vec![source.clone(), far.clone()]));
+    let world = crate::records::cooked_world_view(&vfs, &Arc::new(world)).unwrap();
     let forest = ForestGeometry::open(vfs.clone(), world.clone(), "far", recipe_key, 1 << 20)
         .unwrap()
         .unwrap();

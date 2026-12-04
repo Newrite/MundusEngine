@@ -51,7 +51,7 @@ use bevy::{
     },
 };
 use mundus_vfs::Vfs;
-use mundus_world::{MeshAsset, MeshGeometry, PlacementPageId, PreparedSkinRig, WorldIndex};
+use mundus_world::{MeshAsset, MeshGeometry, NativeWorld, PlacementPageId, PreparedSkinRig};
 use pipeline::{Job, Stage};
 #[cfg(test)]
 use pipeline::{UploadDiscard, UploadState};
@@ -263,7 +263,7 @@ impl StartupMeshSlot {
 #[derive(Resource)]
 pub struct MeshStream {
     vfs: Arc<Vfs>,
-    index: Arc<WorldIndex>,
+    index: Arc<NativeWorld>,
     slots: HashMap<String, usize>,
     demand: BTreeMap<usize, Demand>,
     placement_demand_revision: Option<u64>,
@@ -323,7 +323,7 @@ impl MeshStream {
         Self::new(vfs, scene.0.clone(), budgets, delay, evidence)
     }
 
-    pub(crate) fn set_surface_index(&mut self, index: Arc<WorldIndex>) {
+    pub(crate) fn set_surface_index(&mut self, index: Arc<NativeWorld>) {
         self.main_detail.update_material_slots(&index, &self.slots);
         self.index = index;
         self.update_shadow_materials();
@@ -331,13 +331,13 @@ impl MeshStream {
 
     pub fn new(
         vfs: Arc<Vfs>,
-        index: Arc<WorldIndex>,
+        index: Arc<NativeWorld>,
         budgets: Budgets,
         delay: Duration,
         evidence: Option<(&Path, MeshAttachments)>,
     ) -> io::Result<Self> {
-        let mut slots = HashMap::with_capacity(index.meshes.len());
-        for (slot, mesh) in index.meshes.iter().enumerate() {
+        let mut slots = HashMap::with_capacity(index.meshes().len());
+        for (slot, mesh) in index.meshes().iter().enumerate() {
             if let Some(layout) = mesh.skin
                 && u64::from(layout.joint_count) > MAX_JOINTS as u64
             {
@@ -485,7 +485,7 @@ impl MeshStream {
     ) -> Option<(usize, &Handle<Mesh>, u64)> {
         if !Arc::ptr_eq(vfs, &self.vfs)
             || !self.vfs.is_packed_snapshot()
-            || self.index.meshes.get(slot)?.skin.is_some()
+            || self.index.meshes().get(slot)?.skin.is_some()
         {
             return None;
         }
@@ -568,7 +568,7 @@ impl MeshStream {
             slot,
             level: self.coarse(slot),
         };
-        let asset = &self.index.meshes[slot];
+        let asset = &self.index.meshes()[slot];
         let active = self.active(slot);
         // Exact per-placement view demand controls the finest active LOD. A
         // conservative batch bound may refine up to it. Finer standby detail
@@ -619,7 +619,7 @@ impl MeshStream {
         slot: usize,
         levels: &mut Vec<(usize, AssetId<Mesh>, f32)>,
     ) {
-        let asset = &self.index.meshes[slot];
+        let asset = &self.index.meshes()[slot];
         if asset.skin.is_none() && !self.shadow_mesh_bytes_tainted(slot) {
             let live = self
                 .live
@@ -654,14 +654,14 @@ impl MeshStream {
         let mut count = 0;
         let mut resident = Vec::new();
         for tier in self.live.keys() {
-            if previous == Some(tier.slot) || tier.slot >= self.index.meshes.len() {
+            if previous == Some(tier.slot) || tier.slot >= self.index.meshes().len() {
                 continue;
             }
             previous = Some(tier.slot);
             if self.has_binding_materials(tier.slot) {
                 continue;
             }
-            let asset = &self.index.meshes[tier.slot];
+            let asset = &self.index.meshes()[tier.slot];
             if asset.lods.len() < 2 {
                 continue;
             }
@@ -710,7 +710,7 @@ impl MeshStream {
 
     pub(crate) fn rigid_shadow_levels(&self, id: &str) -> Option<RigidShadowLevels> {
         let slot = *self.slots.get(id)?;
-        let asset = &self.index.meshes[slot];
+        let asset = &self.index.meshes()[slot];
         // The authored errors bound comparisons only within the current
         // cooked family. A live edit can change either end of a pair.
         if !self.demand.contains_key(&slot)
@@ -754,7 +754,7 @@ impl MeshStream {
         &self,
         slot: usize,
     ) -> impl Iterator<Item = (Tier, &Handle<Mesh>)> {
-        (0..self.index.meshes[slot].lods.len()).filter_map(move |level| {
+        (0..self.index.meshes()[slot].lods.len()).filter_map(move |level| {
             let tier = Tier { slot, level };
             let loaded = self.confirmed(tier).or_else(|| {
                 self.shadow
@@ -795,7 +795,7 @@ impl MeshStream {
             )
             .filter_map(|loaded| {
                 let Tier { slot, level } = loaded.allocation.tier;
-                let asset = &self.index.meshes[slot];
+                let asset = &self.index.meshes()[slot];
                 asset
                     .skin
                     .is_none()
@@ -816,7 +816,7 @@ impl MeshStream {
         for lease in loaded() {
             let slot = lease.allocation.tier.slot;
             let count = floors.entry(slot).or_insert_with(|| {
-                let asset = self.index.meshes.get(slot)?;
+                let asset = self.index.meshes().get(slot)?;
                 if asset.skin.is_some() {
                     return None;
                 }
@@ -926,7 +926,7 @@ impl MeshStream {
     }
 
     fn note_stock_residency_change(&mut self, tier: Tier) {
-        if tier.slot >= self.index.meshes.len() {
+        if tier.slot >= self.index.meshes().len() {
             return;
         }
         self.binding_changes.insert(tier.slot);
@@ -954,7 +954,7 @@ impl MeshStream {
         let Some(cooked) = self.planar_sources.as_ref() else {
             return [None; 4];
         };
-        if self.index.meshes[slot].skin.is_some() {
+        if self.index.meshes()[slot].skin.is_some() {
             return [None; 4];
         }
         let coarse = Tier {
@@ -988,7 +988,7 @@ impl MeshStream {
         }
         let candidates = leases.into_iter().flatten();
         let (from, _) = candidates.clone().find(|&(_, id)| id == source)?;
-        let lods = &self.index.meshes[slot].lods;
+        let lods = &self.index.meshes()[slot].lods;
         // Every authored error is measured from LOD0. Choose relative to that
         // common mesh, independently of the current shared draw assignment.
         let (to, target) = visual_tier::select(candidates, |level| {
@@ -1004,7 +1004,7 @@ impl MeshStream {
     }
 
     pub(crate) fn asset_name(&self, slot: usize) -> &str {
-        &self.index.meshes[slot].id
+        &self.index.meshes()[slot].id
     }
 
     pub(crate) fn frame(&self) -> u64 {
@@ -1098,7 +1098,7 @@ impl MeshStream {
             }
         }
         StartupMeshSlot {
-            id: self.index.meshes[slot].id.clone(),
+            id: self.index.meshes()[slot].id.clone(),
             required: self.demand.get(&slot).and_then(|d| d.main),
             selected: selected.map(|l| l.allocation.tier.level),
             selected_handle: id.map(handle_text),
@@ -1140,7 +1140,7 @@ impl MeshStream {
         Ok(())
     }
     pub(crate) fn coarse(&self, slot: usize) -> usize {
-        self.index.meshes[slot].lods.len() - 1
+        self.index.meshes()[slot].lods.len() - 1
     }
 
     // Bevy allocates distinct vertex and index buffers for large meshes.
@@ -1216,7 +1216,7 @@ impl MeshStream {
         let mut changes = Vec::new();
         let mut coverage_changed = false;
         let mut apply = |slot: usize, pixels: &ViewPixels| {
-            let asset = &self.index.meshes[slot];
+            let asset = &self.index.meshes()[slot];
             let mut next = Demand {
                 main_projected: pixels.main_room().is_some_and(|size| size > 0),
                 spatial: asset.skin.is_none() && projected.spatial_meshes.contains(&slot),
@@ -1262,7 +1262,7 @@ impl MeshStream {
         changes.sort_unstable_by_key(|&(slot, _)| slot);
         let mut removed = |slot: usize, demand: &Demand| {
             coverage_changed |= demand.main.is_some();
-            changes.push((slot, self.index.meshes[slot].lods.len() - 1));
+            changes.push((slot, self.index.meshes()[slot].lods.len() - 1));
         };
         if let Some(slots) = changed_slots {
             for &slot in slots {
@@ -1340,7 +1340,7 @@ impl MeshStream {
             {
                 return Err(io::Error::other(format!(
                     "main room mesh {} coarse vertex or index buffer exceeds device max_buffer_size {limit}",
-                    self.index.meshes[slot].id
+                    self.index.meshes()[slot].id
                 )));
             }
             let range = self.mesh_range(coarse);
@@ -1348,7 +1348,8 @@ impl MeshStream {
             if read > self.budgets.read_bytes {
                 return Err(io::Error::other(format!(
                     "main room mesh {} needs a {read}-byte coarse read, budget {}",
-                    self.index.meshes[slot].id, self.budgets.read_bytes
+                    self.index.meshes()[slot].id,
+                    self.budgets.read_bytes
                 )));
             }
             total += u128::from(range.bytes);

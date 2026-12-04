@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
-    Bounds, Placement, PlacementMarker, Pose, Space, SpaceScene, TerrainLayout, TerrainSample,
-    USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY, WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldIndex,
-    WorldRepresentation,
+    Bounds, NativeWorld, Placement, PlacementMarker, Pose, Space, SpaceScene, TerrainLayout,
+    TerrainSample, USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY, WORLD_FORMAT_VERSION,
+    WORLD_INDEX_KEY, WorldIndex, WorldRepresentation,
 };
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
@@ -169,7 +169,8 @@ fn prepare(root: &Path, space_count: usize) -> Result<(), Box<dyn Error>> {
 
     // Check the scene reader and bounds with one decoded room at a time.
     let generated = Vfs::new(vec![Mount::loose(&source)?]);
-    let effective = portal_lab_records::project_portal_lab(&index, &generated)?;
+    let catalog = portal_lab_records::portal_lab_catalog(&index, &generated)?;
+    let effective = NativeWorld::new(index.clone(), catalog)?;
     let mut scene_bytes = 0;
     for space in &index.spaces {
         let bytes = generated.read(&space.scene)?;
@@ -242,9 +243,9 @@ mod tests {
         assert_eq!(index.spaces[2].id, "annex-000");
         assert_eq!(index.spaces[7].id, "annex-005");
 
-        let plain = WorldEditor::open_with_projection(
+        let plain = WorldEditor::open_with_catalog(
             |key| source.read(key),
-            |world| portal_lab_records::project_portal_lab(world, &source),
+            |world| portal_lab_records::portal_lab_catalog(world, &source),
         )
         .unwrap();
         let base = plain.scene("annex-005").unwrap();
@@ -268,9 +269,9 @@ mod tests {
             Mount::loose(&root.join("source")).unwrap(),
             Mount::loose(&root.join("user-layer")).unwrap(),
         ]);
-        let editor = WorldEditor::open_with_projection(
+        let editor = WorldEditor::open_with_catalog(
             |key| layered.read(key),
-            |world| portal_lab_records::project_portal_lab(world, &layered),
+            |world| portal_lab_records::portal_lab_catalog(world, &layered),
         )
         .unwrap();
         let edited = editor.scene("annex-005").unwrap();

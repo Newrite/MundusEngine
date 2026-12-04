@@ -7,6 +7,7 @@ use std::{
 use mundus_vfs::ResourceFingerprint;
 use serde::{Deserialize, Serialize};
 
+use super::inputs::MaterialInput;
 use crate::{BaseAlpha, LodMaterial};
 
 /// Version of the checked local texture backing, independent of RecordKey.
@@ -28,6 +29,7 @@ impl From<ResourceFingerprint> for TextureVersion {
 /// An immutable surface recipe for the native PBR representation.
 #[derive(Debug, PartialEq)]
 pub struct PreparedMaterial {
+    pub(super) texture_slots: [Option<u32>; 3],
     pub(super) surface: LodMaterial,
     pub(super) textures: [Option<TextureVersion>; 3],
 }
@@ -35,6 +37,14 @@ pub struct PreparedMaterial {
 impl PreparedMaterial {
     pub fn surface(&self) -> &LodMaterial {
         &self.surface
+    }
+
+    pub(super) fn input(&self) -> MaterialInput {
+        MaterialInput {
+            color: self.surface.color,
+            alpha: self.surface.alpha,
+            textures: self.texture_slots,
+        }
     }
 
     fn normalize(&mut self) {
@@ -60,6 +70,7 @@ impl PreparedMaterial {
         self.surface.base_color_texture.hash(&mut hasher);
         self.surface.normal_texture.hash(&mut hasher);
         self.surface.metallic_roughness_texture.hash(&mut hasher);
+        self.texture_slots.hash(&mut hasher);
         self.textures.hash(&mut hasher);
         hasher.finish()
     }

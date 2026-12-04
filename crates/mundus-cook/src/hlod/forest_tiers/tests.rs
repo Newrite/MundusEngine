@@ -75,6 +75,7 @@ pub(super) fn packed_portal_forest_sources(
             mundus_world::WorldIndex::from_bytes(&vfs.read(mundus_world::WORLD_INDEX_KEY).unwrap())
                 .unwrap(),
         );
+        let world = crate::records::cooked_world_view(&vfs, &world).unwrap();
         PlacementPages::read(&vfs, world, "courtyard").unwrap()
     };
     let first = pages(first);
@@ -472,6 +473,7 @@ fn coastal_tiers_cook_once_and_reopen_from_the_canonical_store() {
     }
     let vfs = Vfs::new(mounts);
     let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let world = crate::records::cooked_world_view(&vfs, &world).unwrap();
     let lower = ForestPacketPolicy::read_optional(&vfs).unwrap().unwrap();
     let policy = ForestTierPolicy::read(&vfs, POLICY_KEY).unwrap();
     let pages = PlacementPages::read(&vfs, world.clone(), &lower.target().space).unwrap();

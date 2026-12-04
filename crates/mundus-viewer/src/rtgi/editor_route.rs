@@ -323,14 +323,17 @@ impl Route {
         if packed.read(USER_LAYER_KEY)? != loose.read(USER_LAYER_KEY)? {
             return Err("packed layer differs".into());
         }
-        let reopened = WorldEditor::open_index(|key| {
-            if key == USER_LAYER_KEY {
-                packed.read(key)
-            } else {
-                self.base.read(key)
-            }
-        })?;
-        *s.index = SceneIndex::with_surfaces(Arc::new(reopened.index().clone()), s.index.4.clone());
+        let reopened = WorldEditor::open_index_with_catalog(
+            |key| {
+                if key == USER_LAYER_KEY {
+                    packed.read(key)
+                } else {
+                    self.base.read(key)
+                }
+            },
+            |_| Ok(s.index.0.catalog().clone()),
+        )?;
+        *s.index = SceneIndex::new(reopened.index().clone());
         *s.editor = Editor::new(reopened, self.user.clone());
         s.pilot.space = WALL.into();
         if s.cut.is_some() {

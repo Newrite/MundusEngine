@@ -4,7 +4,7 @@ use bevy::{
     app::{App, AppExit},
     tasks::{IoTaskPool, TaskPool},
 };
-use mundus_world::{PlacementLookupOutcome, PlacementLookupResult, WorldError, WorldIndex};
+use mundus_world::{NativeWorld, PlacementLookupOutcome, PlacementLookupResult, WorldError};
 use serde_json::{Value, json};
 use std::{
     sync::Arc,
@@ -17,7 +17,7 @@ pub(crate) fn run(
     max_read_bytes: u64,
     queries: &[(String, String)],
 ) -> Result<AppExit, Box<dyn std::error::Error>> {
-    let world: Arc<WorldIndex> = startup.world.clone();
+    let world: Arc<NativeWorld> = startup.world.clone();
     for receipt in startup.lookup_receipts() {
         println!(
             "PLACEMENT_STARTUP_ROOM {}",

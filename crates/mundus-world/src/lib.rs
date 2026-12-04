@@ -12,11 +12,13 @@ pub mod hlod;
 mod local_lights;
 mod lod_categories;
 mod mesh;
+mod native_world;
 pub mod placement_overrides;
 mod placement_pages;
 mod portal;
 mod records;
 pub mod records_native;
+pub use native_world::{NativeWorld, RenderVariant};
 pub mod shadow_atlas;
 pub mod shadow_geometry;
 mod skin;
@@ -35,10 +37,10 @@ pub use local_lights::{AuthoredPointLight, AuthoredSpotLight, LOCAL_LIGHTS_PREFI
 pub use lod_categories::{LodCategories, LodCategory};
 pub use mesh::{MeshAsset, MeshGeometry, MeshLod, MeshVertex};
 pub use placement_pages::{
-    PackedPlacementSource, PackedPlacementStartup, PlacementLookup, PlacementLookupOutcome,
-    PlacementLookupRequest, PlacementLookupResult, PlacementPage, PlacementPageId,
-    PlacementPagePublisher, PlacementPages, PlacementPublishBudget, PlacementResolveBudget,
-    PlacementResolveReads, PlacementStartupBudget, ResolvedPlacements,
+    PackedPlacementSource, PackedPlacementStartup, PlacementGeometryDiscovery, PlacementLookup,
+    PlacementLookupOutcome, PlacementLookupRequest, PlacementLookupResult, PlacementPage,
+    PlacementPageId, PlacementPagePublisher, PlacementPages, PlacementPublishBudget,
+    PlacementResolveBudget, PlacementResolveReads, PlacementStartupBudget, ResolvedPlacements,
 };
 pub use portal::{Portal, PortalCrossing, PortalEndpoint, Pose};
 pub use records::{
@@ -61,7 +63,7 @@ pub use texture::{MipTail, TextureAsset, TextureFormat, TextureLayout};
 
 pub const WORLD_INDEX_KEY: &str = "world/portal-lab/index.json";
 pub const USER_LAYER_KEY: &str = "world/portal-lab/edits.json";
-pub const WORLD_INDEX_FORMAT_VERSION: u32 = 9;
+pub const WORLD_INDEX_FORMAT_VERSION: u32 = 10;
 pub const WORLD_FORMAT_VERSION: u32 = 8;
 pub const USER_LAYER_FORMAT_VERSION: u32 = 8;
 

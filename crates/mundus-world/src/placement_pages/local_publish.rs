@@ -104,7 +104,7 @@ impl<'a> PlacementPagePublisher<'a> {
     pub fn open(
         assets: &Vfs,
         directory: &Path,
-        world: Arc<WorldIndex>,
+        world: Arc<NativeWorld>,
         overrides: ResidentPlacementOverrides<'a>,
         max_read_bytes: u64,
     ) -> Result<Self, WorldError> {
@@ -123,7 +123,7 @@ impl<'a> PlacementPagePublisher<'a> {
         }
         let mut remaining = max_read_bytes;
         let (world_bytes, world_fp) = asset(assets, crate::WORLD_INDEX_KEY, &mut remaining)?;
-        if WorldIndex::from_bytes(&world_bytes)? != *world {
+        if crate::WorldIndex::from_bytes(&world_bytes)? != **world.header() {
             return Err(invalid("placement world differs from its current asset"));
         }
         drop(world_bytes);
@@ -397,7 +397,6 @@ impl Store {
                     assets: pages.assets.clone(),
                     bodies,
                     world: pages.world.clone(),
-                    surface_world: pages.surface_world.clone(),
                     space_slot: pages.space_slot,
                     prefix: pages.prefix.clone(),
                     geometry: pages.geometry.clone(),

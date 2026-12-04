@@ -24,7 +24,7 @@ pub mod catalogue;
 mod packed;
 mod product;
 
-pub use packed::{VisualForestCookStats, cook_catalogue, cook_packed};
+pub use packed::{VisualForestCookStats, cook_catalogue, cook_packed, cook_packed_with_world};
 pub use product::{decode_product, encode_product};
 
 struct VisualForestSource<'a> {

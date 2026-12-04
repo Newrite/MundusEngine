@@ -99,6 +99,7 @@ fn model_override(source: &[PathBuf], work: &Path) -> PathBuf {
             .collect(),
     );
     let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let world = mundus_cook::records::cooked_world_view(&vfs, &world).unwrap();
     let pages = PlacementPages::read(&vfs, world.clone(), "coastal-highlands").unwrap();
     let base_id = &pages
         .pages()
@@ -107,14 +108,18 @@ fn model_override(source: &[PathBuf], work: &Path) -> PathBuf {
         .unwrap()
         .bases[0];
     let base = world
-        .base_objects
+        .render_bases()
         .iter()
         .find(|base| &base.id == base_id)
         .unwrap();
     let BaseGeometry::Mesh { mesh } = &base.geometry else {
         panic!("the pinned Coastal shore donor has authored mesh geometry");
     };
-    let mesh = world.meshes.iter().find(|asset| &asset.id == mesh).unwrap();
+    let mesh = world
+        .meshes()
+        .iter()
+        .find(|asset| &asset.id == mesh)
+        .unwrap();
     let mut body = vfs.read(&mesh.key).unwrap();
     let level = 2;
     let range = mesh.range(level).unwrap();

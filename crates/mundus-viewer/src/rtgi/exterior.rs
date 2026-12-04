@@ -259,7 +259,7 @@ impl Plan {
             .map(|s| stream.ray_material_candidates(s.textures, s.color));
         let masked_base = material
             .filter(|s| !s.alpha.is_opaque())
-            .map(|s| self.source.source().1.base_objects[s.base].id.as_str());
+            .map(|s| self.source.source().1.render_bases()[s.base].id.as_str());
         while let Some(&slot) = self.pages.get(admission.page) {
             if !slice.available() {
                 return Ok(false);
@@ -784,7 +784,7 @@ mod tests {
         let world = source.source().1;
         let slot = |present| {
             world
-                .base_objects
+                .bases()
                 .iter()
                 .position(|b| indexed.bases.contains(&b.id) == present)
                 .unwrap()

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::placement_pages::write_pages;
 use crate::{
-    BaseAlpha, BaseObject, MeshAsset, MeshLod, Pose, Primitive, Space, SpawnPoint,
+    BaseAlpha, BaseGeometry, BaseObject, MeshAsset, MeshLod, Pose, Primitive, Space, SpawnPoint,
     WORLD_FORMAT_VERSION, WorldRepresentation,
 };
 
@@ -22,27 +22,44 @@ mod node_packet_tiers;
 const MODEL: &str = "assets/tree.mesh";
 const SPACE: &str = "coast";
 
-fn world() -> Arc<WorldIndex> {
-    Arc::new(WorldIndex {
-        version: crate::WORLD_INDEX_FORMAT_VERSION,
-        record_bases: Vec::new(),
-        representation: WorldRepresentation::Cooked,
-        id: "world".into(),
-        spawn: SpawnPoint {
-            space: SPACE.into(),
-            pose: Pose::IDENTITY,
-        },
-        spaces: vec![Space {
-            id: SPACE.into(),
-            scene: "scene.json".into(),
-            bounds: Bounds {
-                min: [-1000.0; 3],
-                max: [1000.0; 3],
+fn world() -> Arc<NativeWorld> {
+    Arc::new(NativeWorld::test_with_bases(
+        crate::WorldIndex {
+            version: crate::WORLD_INDEX_FORMAT_VERSION,
+            record_bases: Vec::new(),
+            representation: WorldRepresentation::Cooked,
+            id: "world".into(),
+            spawn: SpawnPoint {
+                space: SPACE.into(),
+                pose: Pose::IDENTITY,
             },
-        }],
-        portals: Vec::new(),
-        textures: Vec::new(),
-        base_objects: vec![
+            spaces: vec![Space {
+                id: SPACE.into(),
+                scene: "scene.json".into(),
+                bounds: Bounds {
+                    min: [-1000.0; 3],
+                    max: [1000.0; 3],
+                },
+            }],
+            portals: Vec::new(),
+            textures: Vec::new(),
+            meshes: vec![MeshAsset {
+                tangents: false,
+                id: "tree".into(),
+                key: MODEL.into(),
+                bounds: Bounds {
+                    min: [-1.0; 3],
+                    max: [2.0; 3],
+                },
+                lods: vec![MeshLod {
+                    vertices: 3,
+                    indices: 3,
+                    error: 0.0,
+                }],
+                skin: None,
+            }],
+        },
+        vec![
             BaseObject {
                 id: "tree".into(),
                 geometry: BaseGeometry::Mesh {
@@ -70,22 +87,7 @@ fn world() -> Arc<WorldIndex> {
                 origin: None,
             },
         ],
-        meshes: vec![MeshAsset {
-            tangents: false,
-            id: "tree".into(),
-            key: MODEL.into(),
-            bounds: Bounds {
-                min: [-1.0; 3],
-                max: [2.0; 3],
-            },
-            lods: vec![MeshLod {
-                vertices: 3,
-                indices: 3,
-                error: 0.0,
-            }],
-            skin: None,
-        }],
-    })
+    ))
 }
 
 fn model(z: f32) -> Vec<u8> {
@@ -127,7 +129,7 @@ fn scene(placements: Vec<Placement>) -> SpaceScene {
     }
 }
 
-fn records(world: &WorldIndex, scene: SpaceScene) -> BTreeMap<String, Vec<u8>> {
+fn records(world: &NativeWorld, scene: SpaceScene) -> BTreeMap<String, Vec<u8>> {
     let mut records = BTreeMap::new();
     write_pages(
         scene,
@@ -163,7 +165,7 @@ fn pack<'a>(
 fn forest_pages(
     root: &Path,
     name: &str,
-    world: &Arc<WorldIndex>,
+    world: &Arc<NativeWorld>,
     rows: Vec<Placement>,
 ) -> PlacementPages {
     let bodies = records(world, scene(rows));
@@ -188,9 +190,9 @@ fn forest_shard_partitions_four_signed_quadrants_and_preserves_paired_rows() {
     let mut world = world();
     let trunk = BaseObject {
         id: "trunk".into(),
-        ..world.base_objects[0].clone()
+        ..world.bases()[0].clone()
     };
-    Arc::make_mut(&mut world).base_objects.push(trunk);
+    Arc::make_mut(&mut world).test_edit(|_, bases| bases.push(trunk));
     let edge = -128_f32;
     let before = edge.next_down();
     let mut crown = forest_placement("a-crown", "tree", [before, before]);
@@ -434,26 +436,27 @@ fn forest_node_packet_shares_parent_rows_and_authenticates_empty_children() {
 
     let directory = tempfile::tempdir().unwrap();
     let mut world = world();
-    let index = Arc::make_mut(&mut world);
-    index.textures.push(TextureAsset {
-        format: crate::TextureFormat::BaseColorSrgb,
-        id: "canopy".into(),
-        key: "canopy.rgba8".into(),
-        width: 1,
-        height: 1,
-    });
-    let crown = BaseObject {
-        id: "crown".into(),
-        alpha: BaseAlpha::Mask { cutoff: 0.6 },
-        normal_texture: None,
-        metallic_roughness_texture: None,
-        base_color_texture: Some("canopy".into()),
-        ..index.base_objects[0].clone()
-    };
-    index.base_objects.push(crown.clone());
-    index.base_objects.push(BaseObject {
-        id: "crown-variant".into(),
-        ..crown
+    Arc::make_mut(&mut world).test_edit(|header, bases| {
+        header.textures.push(TextureAsset {
+            format: crate::TextureFormat::BaseColorSrgb,
+            id: "canopy".into(),
+            key: "canopy.rgba8".into(),
+            width: 1,
+            height: 1,
+        });
+        let crown = BaseObject {
+            id: "crown".into(),
+            alpha: BaseAlpha::Mask { cutoff: 0.6 },
+            normal_texture: None,
+            metallic_roughness_texture: None,
+            base_color_texture: Some("canopy".into()),
+            ..bases[0].clone()
+        };
+        bases.push(crown.clone());
+        bases.push(BaseObject {
+            id: "crown-variant".into(),
+            ..crown
+        });
     });
     let rows = vec![
         forest_placement("a-trunk", "tree", [127.875, 10.0]),
@@ -1133,7 +1136,7 @@ fn forest_node_packet_batch_preserves_the_pack_until_every_parent_is_admitted() 
 }
 
 fn plan(
-    world: &Arc<WorldIndex>,
+    world: &Arc<NativeWorld>,
     mounts: Vec<Mount>,
     previous: Option<&HlodPlacementIndex>,
     generation: u64,
@@ -1336,7 +1339,7 @@ fn warm_reuse_requires_current_body_and_bounds_authority() {
         .is_err()
     );
     let mut changed_world = (*world).clone();
-    changed_world.meshes[0].bounds.max[0] += 1.0;
+    changed_world.test_edit(|header, _| header.meshes[0].bounds.max[0] += 1.0);
     assert!(
         plan(
             &Arc::new(changed_world),
@@ -1967,7 +1970,7 @@ fn compile_instance_product(
     })
 }
 
-fn product_target(world: &WorldIndex) -> service::HlodProductTarget {
+fn product_target(world: &NativeWorld) -> service::HlodProductTarget {
     service::HlodProductTarget {
         world: world.id.clone(),
         space: SPACE.to_owned(),

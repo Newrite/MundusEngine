@@ -150,7 +150,8 @@ mod tests {
     fn measure_cached_packed_environment_queries() {
         let root = std::env::var_os("MUNDUS_RTGI_TEST_PACK").unwrap();
         let vfs = Vfs::new(vec![Mount::packed(Path::new(&root)).unwrap()]);
-        let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+        let header = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+        let world = crate::test_content::world(&vfs, header);
         let space = world.space(&world.spawn.space).unwrap();
         let pages = PlacementPages::read(&vfs, world.clone(), &space.id).unwrap();
         let start = Instant::now();

@@ -417,7 +417,7 @@ fn capture(
             .bases
             .get(id)
             .ok_or_else(|| format!("unknown proof base {id}"))?;
-        let base = &index.0.base_objects[slot];
+        let base = &index.0.render_bases()[slot];
         let surface = base.material_at(0);
         let target = match base.geometry {
             mundus_world::BaseGeometry::Primitive { .. } => {
@@ -436,7 +436,7 @@ fn capture(
             base: id.clone(),
             color: surface.color,
             texture: surface.base_color_texture.map(str::to_owned),
-            record: index.4.material_key(slot, 0).cloned(),
+            record: index.0.catalog().material_key(slot, 0).cloned(),
         });
     }
     let Some(bindings) =

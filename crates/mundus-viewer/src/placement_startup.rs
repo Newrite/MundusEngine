@@ -11,11 +11,10 @@ use mundus_cook::hlod::{
 use mundus_cook::mesh::forest_lods::ForestGeometryRepair;
 use mundus_vfs::{Mount, ResourceFingerprint, Vfs};
 use mundus_world::{
-    PackedPlacementSource, PackedPlacementStartup, PlacementPages, PlacementStartupBudget,
-    WORLD_INDEX_KEY, WorldError, WorldIndex,
+    NativeWorld, PackedPlacementSource, PackedPlacementStartup, PlacementPages,
+    PlacementStartupBudget, WorldError, WorldIndex,
     hlod::forest_geometry::{FOREST_GEOMETRY_VERSION, FOREST_RECIPE_BYTES, ForestGeometryRecipe},
     placement_overrides,
-    records_native::SurfaceTable,
 };
 use std::{
     collections::BTreeSet,
@@ -26,11 +25,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+use mundus_world::WORLD_INDEX_KEY;
+
 const POLICY_KEY: &str = PackedPlacementStartup::KEY;
 
 pub(crate) struct Startup {
     pub(crate) vfs: Arc<Vfs>,
-    pub(crate) world: Arc<WorldIndex>,
+    pub(crate) world: Arc<NativeWorld>,
     pub(crate) cut: Option<StartupPlacementCut>,
     pub(crate) products: Option<PathBuf>,
     pub(crate) forest_products: Option<PathBuf>,
@@ -41,7 +43,6 @@ pub(crate) struct ForestStartupInputs<'a> {
     pub(crate) scope: (&'a str, &'a str),
     pub(crate) tiers: Option<&'a ForestTierPolicy>,
     pub(crate) mounts: &'a [Mount],
-    pub(crate) surfaces: Option<&'a SurfaceTable>,
 }
 
 struct ForestGeometryReceipt {
@@ -93,6 +94,9 @@ impl Startup {
         forest_room: Option<(&str, &str)>,
     ) -> Result<Self, Box<dyn Error>> {
         let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?);
+        let world = crate::test_content::world(&vfs, world);
+        let world = mundus_cook::mesh::vegetation::open(&vfs, &world)?
+            .ok_or("invalid vegetation products")?;
         Self::prepare_game(
             vfs,
             world,
@@ -104,7 +108,6 @@ impl Startup {
                 scope,
                 tiers: None,
                 mounts: &[],
-                surfaces: None,
             }),
             None,
             || true,
@@ -113,7 +116,7 @@ impl Startup {
 
     pub(crate) fn prepare_game(
         vfs: Arc<Vfs>,
-        projected: Arc<WorldIndex>,
+        projected: Arc<NativeWorld>,
         base_pack: &Path,
         authored: &[&Path],
         cache_root: Option<&Path>,
@@ -137,11 +140,14 @@ impl Startup {
             }
             let changed = if vfs.is_packed_snapshot() {
                 let mut source =
-                    PackedPlacementSource::load_projected(&vfs, u64::MAX, projected.clone())?;
-                source.discover_geometry_changes(u64::MAX, &current)?
+                    PackedPlacementSource::load_prepared(&vfs, u64::MAX, projected.clone())?;
+                source
+                    .discover_geometry_changes(u64::MAX, &current)?
+                    .changed_rooms
             } else {
-                let header = WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?;
-                if !header.record_bases.is_empty() {
+                if projected.representation == mundus_world::WorldRepresentation::Cooked
+                    && !projected.record_bases.is_empty()
+                {
                     for space in &projected.spaces {
                         PlacementPages::read(&vfs, projected.clone(), &space.id)?;
                     }
@@ -183,13 +189,10 @@ impl Startup {
         if let Some(timeline) = timeline {
             timeline.enter(Stage::FarGeometryPreparation);
         }
-        let before_forest = Arc::clone(&vfs);
-        let (vfs, forest_geometry) = if let Some((policy, mounts, surfaces)) =
-            forest.as_ref().and_then(|forest| {
-                forest
-                    .tiers
-                    .map(|policy| (policy, forest.mounts, forest.surfaces))
-            }) {
+        let (vfs, forest_geometry) = if let Some((policy, mounts)) = forest
+            .as_ref()
+            .and_then(|forest| forest.tiers.map(|policy| (policy, forest.mounts)))
+        {
             let (effective, state) = prepare_forest_geometry(
                 &vfs,
                 policy,
@@ -198,7 +201,6 @@ impl Startup {
                 authored,
                 budget.world_bytes.get(),
                 &projected,
-                surfaces,
                 &current,
             )
             .unwrap_or_else(|error| (vfs, ForestGeometryState::Unavailable(error.to_string())));
@@ -217,18 +219,9 @@ impl Startup {
         if let Some(timeline) = timeline {
             timeline.enter(Stage::PlacementPreparation);
         }
-        let projected = if Arc::ptr_eq(&vfs, &before_forest) {
-            projected
-        } else {
-            let header = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?);
-            forest.and_then(|forest| forest.surfaces).map_or_else(
-                || header.clone(),
-                |surfaces| surfaces.project_world(&header),
-            )
-        };
         let cut = StartupPlacementCut::resolve_scoped(
             vfs.clone(),
-            Some(projected),
+            projected,
             &placement_store,
             budget.world_bytes.get(),
             budget.per_room(),
@@ -274,7 +267,7 @@ impl Startup {
             })
     }
 
-    pub(crate) fn install(self, app: &mut App, world: &Arc<WorldIndex>) -> Result<(), String> {
+    pub(crate) fn install(self, app: &mut App, world: &Arc<NativeWorld>) -> Result<(), String> {
         let Some(mut cut) = self.cut else {
             return Ok(());
         };
@@ -302,14 +295,13 @@ fn prepare_forest_geometry(
     namespace: &Path,
     authored: &[&Path],
     world_bytes: u64,
-    projected: &Arc<WorldIndex>,
-    surfaces: Option<&SurfaceTable>,
+    projected: &Arc<NativeWorld>,
     current: impl Fn() -> bool,
 ) -> Result<(Arc<Vfs>, ForestGeometryState), Box<dyn Error>> {
     if !source.matches_authored_mounts(mounts) {
         return Err("forest geometry repair requires the exact authored startup mounts".into());
     }
-    let world = PackedPlacementSource::load_projected(source, world_bytes, projected.clone())?
+    let world = PackedPlacementSource::load_prepared(source, world_bytes, projected.clone())?
         .world()
         .clone();
     let (expected_world, room) = policy.scope();
@@ -355,12 +347,12 @@ fn prepare_forest_geometry(
         mundus_cook::hlod::dedicated_output(&world_cache.join(profile), authored.iter().copied())?;
     let started = Instant::now();
     let repair = crate::startup::retry_cache_publication(|| {
-        mundus_cook::mesh::forest_lods::reconcile_with_surfaces(
+        mundus_cook::mesh::forest_lods::reconcile_with_world(
             mounts,
             recipe_key,
             &output,
             record_bytes,
-            surfaces,
+            Some(projected),
             &current,
         )
     })?;
@@ -587,6 +579,7 @@ mod tests {
         let start = |vfs: Arc<Vfs>, mounts: &[Mount], authored: &[&Path]| {
             let world =
                 Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+            let world = mundus_cook::records::cooked_world_view(&vfs, &world).unwrap();
             Startup::prepare_game(
                 vfs,
                 world,
@@ -598,7 +591,6 @@ mod tests {
                     scope,
                     tiers: Some(&tiers),
                     mounts,
-                    surfaces: None,
                 }),
                 None,
                 || true,
@@ -614,7 +606,21 @@ mod tests {
         let donor = stock
             .assets()
             .iter()
-            .find_map(|donor| donor.texture.as_ref().map(|texture| (donor, texture)))
+            .filter(|donor| matches!(donor.alpha, mundus_world::BaseAlpha::Opaque {}))
+            .find_map(|donor| {
+                donor
+                    .texture
+                    .as_ref()
+                    .filter(|texture| {
+                        clean
+                            .world
+                            .header()
+                            .textures
+                            .iter()
+                            .any(|entry| entry.key == texture.asset.key)
+                    })
+                    .map(|texture| (donor, texture))
+            })
             .unwrap();
         let mut texture = baseline.read(&donor.1.asset.key).unwrap();
         *texture.last_mut().unwrap() ^= 1;
@@ -691,7 +697,7 @@ mod tests {
         let denied = ForestTierPolicy::from_bytes(&serde_json::to_vec(&denied).unwrap()).unwrap();
         let blocked = Startup::prepare_game(
             modified.clone(),
-            Arc::new(WorldIndex::from_bytes(&modified.read(WORLD_INDEX_KEY).unwrap()).unwrap()),
+            control.world.clone(),
             &base,
             &authored,
             Some(&cache),
@@ -700,7 +706,6 @@ mod tests {
                 scope,
                 tiers: Some(&denied),
                 mounts: &mounts,
-                surfaces: None,
             }),
             None,
             || true,
@@ -756,13 +761,16 @@ mod tests {
     }
 
     #[test]
-    fn first_packed_page_index_above_unpaged_room_requires_canonical_authority() {
+    fn replacement_packed_page_index_requires_canonical_authority() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
         let source = Vfs::new(vec![Mount::loose(&fixture).unwrap()]);
         let world = WorldIndex::from_bytes(&source.read(WORLD_INDEX_KEY).unwrap()).unwrap();
-        // The inline-only fixture exercises the optional page writer.
-        let world = crate::test_content::inline_portal_world(world);
-        let index_bytes = serde_json::to_vec(&world).unwrap();
+        let store = mundus_records::storage::RecordStore::open_for_cooking(
+            &source,
+            &mundus_game::registry().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
         let room = &world.spawn.space;
         let scene_key = &world.space(room).unwrap().scene;
         let original = SpaceScene::from_bytes(&source.read(scene_key).unwrap()).unwrap();
@@ -785,13 +793,11 @@ mod tests {
         };
         for name in ["ordinary", "equivalent", "wrong"] {
             CookOptions {
-                placement_pages: name != "ordinary",
+                placement_pages: true,
             }
-            .cook_to(
+            .cook_to_with_catalog(
                 |key| {
-                    if key == WORLD_INDEX_KEY {
-                        Ok(index_bytes.clone())
-                    } else if name == "wrong" && key == scene_key.as_str() {
+                    if name == "wrong" && key == scene_key.as_str() {
                         Ok(different.clone())
                     } else {
                         source.read(key)
@@ -803,10 +809,27 @@ mod tests {
                     }
                     Ok(())
                 },
-                |_, _| Ok(()),
+                |key, len| {
+                    if name == "ordinary" {
+                        source.copy_exact_to(
+                            key,
+                            len,
+                            &mut mundus_cook::staged_file(&stage(name), key)?,
+                        )?;
+                    }
+                    Ok(())
+                },
+                |header| {
+                    mundus_world::records_native::NativeCatalog::build(
+                        header, &store, &source, None,
+                    )
+                    .map(Arc::new)
+                    .map_err(WorldError::Invalid)
+                },
             )
             .unwrap();
         }
+        store.stage(store.registry(), &stage("ordinary")).unwrap();
         write(
             &stage("policy"),
             POLICY_KEY,
@@ -833,7 +856,7 @@ mod tests {
             mounts(&[&base])
                 .first_packed_file_mount(&PlacementPages::index_key(&world.id, room))
                 .unwrap()
-                .is_none()
+                .is_some()
         );
         let wrong = pack("wrong");
         let inputs = mounts(&[&base, &wrong]);

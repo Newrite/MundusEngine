@@ -5,7 +5,7 @@ mod silhouette;
 #[cfg(test)]
 mod tests;
 
-pub use reconcile::{ForestGeometryRepair, reconcile, reconcile_with_surfaces};
+pub use reconcile::{ForestGeometryRepair, reconcile, reconcile_with_world};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -25,7 +25,7 @@ use mundus_world::hlod::forest_geometry::{
 };
 use mundus_world::hlod::selection::HlodDistanceBands;
 use mundus_world::{
-    BaseAlpha, MeshAsset, MeshGeometry, MeshVertex, WORLD_INDEX_KEY, WorldIndex,
+    BaseAlpha, MeshAsset, MeshGeometry, MeshVertex, NativeWorld, WORLD_INDEX_KEY, WorldIndex,
     WorldRepresentation,
 };
 
@@ -61,6 +61,15 @@ pub fn run(args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
 }
 
 pub fn cook(source: &Vfs, recipe_key: &str, destination: &Path) -> Result<(), Box<dyn Error>> {
+    cook_with_world(source, recipe_key, destination, None)
+}
+
+pub fn cook_with_world(
+    source: &Vfs,
+    recipe_key: &str,
+    destination: &Path,
+    world: Option<&Arc<NativeWorld>>,
+) -> Result<(), Box<dyn Error>> {
     if !source.is_packed_snapshot() {
         return Err("forest LOD cook requires immutable packed donors".into());
     }
@@ -74,7 +83,11 @@ pub fn cook(source: &Vfs, recipe_key: &str, destination: &Path) -> Result<(), Bo
         .collect();
     let world_bytes = bounded_record(source, WORLD_INDEX_KEY, recipe.limits.world_bytes.get())?;
     let canonical = Arc::new(WorldIndex::from_bytes(&world_bytes)?);
-    let world = crate::records::cooked_world_view(source, &canonical)?;
+    let world = match world {
+        Some(world) if world.header() == &canonical => world.clone(),
+        Some(_) => return Err("prepared forest world differs from the packed header".into()),
+        None => crate::records::cooked_world_view(source, &canonical)?,
+    };
     if world.id != recipe.world || world.representation != WorldRepresentation::Cooked {
         return Err("forest LOD recipe requires the exact cooked world".into());
     }

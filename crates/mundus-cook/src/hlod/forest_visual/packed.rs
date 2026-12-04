@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use mundus_vfs::{ResourceFingerprint, Vfs};
@@ -8,7 +9,7 @@ use mundus_world::hlod::donors::DonorResolver;
 use mundus_world::hlod::node_packet::codec::NodePacketSource;
 use mundus_world::hlod::service::HlodProductService;
 use mundus_world::hlod::{HlodLevel, HlodNode, HlodRequest};
-use mundus_world::{PackedPlacementStartup, WorldError};
+use mundus_world::{NativeWorld, PackedPlacementSource, PackedPlacementStartup, WorldError};
 
 use crate::hlod::forest_packets::{self, ForestPacketPolicy};
 use crate::hlod::forest_tiers::{ForestTierPolicy, ForestTierProgress, ForestTierWork};
@@ -39,7 +40,17 @@ pub fn cook_packed(
     cache: &Path,
     selected: Option<HlodNode>,
 ) -> Result<VisualForestCookStats, WorldError> {
-    cook(vfs, stage, cache, selected, true)
+    cook(vfs, stage, cache, selected, true, None)
+}
+
+pub fn cook_packed_with_world(
+    vfs: &Vfs,
+    stage: &Path,
+    cache: &Path,
+    selected: Option<HlodNode>,
+    world: Arc<NativeWorld>,
+) -> Result<VisualForestCookStats, WorldError> {
+    cook(vfs, stage, cache, selected, true, Some(world))
 }
 
 /// Reconcile current tiers and index only existing immutable visual bodies.
@@ -50,7 +61,7 @@ pub fn cook_catalogue(
     cache: &Path,
     selected: Option<HlodNode>,
 ) -> Result<VisualForestCookStats, WorldError> {
-    cook(vfs, stage, cache, selected, false)
+    cook(vfs, stage, cache, selected, false, None)
 }
 
 fn cook(
@@ -59,6 +70,7 @@ fn cook(
     cache: &Path,
     selected: Option<HlodNode>,
     write_bodies: bool,
+    world: Option<Arc<NativeWorld>>,
 ) -> Result<VisualForestCookStats, WorldError> {
     let lower = ForestPacketPolicy::read_optional(vfs)?
         .ok_or_else(|| invalid("visual forest requires the current forest packet policy"))?;
@@ -68,8 +80,11 @@ fn cook(
         .map_err(|error| io(PackedPlacementStartup::KEY, error))?;
     let startup = PackedPlacementStartup::from_bytes(&startup)?;
     let budget = startup.budget.per_room();
-    let mut placements =
-        crate::records::packed_placement_source(vfs, startup.budget.world_bytes.get())?;
+    let max_world_bytes = startup.budget.world_bytes.get();
+    let mut placements = match world {
+        Some(world) => PackedPlacementSource::load_prepared(vfs, max_world_bytes, world)?,
+        None => crate::records::packed_placement_source(vfs, max_world_bytes)?,
+    };
     placements.discover_geometry_changes(budget.metadata_bytes, || true)?;
     let placement_cache = cache.join("placements");
     let pages = placements

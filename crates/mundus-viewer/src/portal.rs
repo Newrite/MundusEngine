@@ -119,7 +119,7 @@ mod tests {
             world.portals.push(unrelated);
         }
         world.portals.push(second);
-        let index = SceneIndex::new(Arc::new(world));
+        let index = SceneIndex::new(crate::test_content::portal_world(Arc::new(world)));
         let pilot = Pilot {
             space: first.a.space.clone(),
             pose: first.a.pose,

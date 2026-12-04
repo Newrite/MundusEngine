@@ -9,16 +9,22 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use glam::{Mat3, Quat, Vec3};
+use mundus_records::RecordKey;
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
-    BaseAlpha, BaseGeometry, BaseObject, Bounds, GrassPatch, MeshAsset, Placement, Pose, Primitive,
-    Space, SpawnPoint, Sun, Terrain, TerrainLayout, TerrainSample, TextureAsset, TextureLayout,
-    WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WaterSurface, WorldIndex, WorldRepresentation,
+    BaseAlpha, Bounds, GrassPatch, MeshAsset, Placement, Pose, Primitive, RecordBase, Space,
+    SpawnPoint, Sun, Terrain, TerrainLayout, TerrainSample, TextureAsset, TextureLayout,
+    WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WaterSurface, WorldError, WorldIndex,
+    WorldRepresentation,
+    records_native::authoring::{
+        AuthoredGeometry, AuthoredMaterial, NativeAuthoring, open_generated_catalog,
+    },
 };
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
 
 const WORLD: &str = "exterior-stress";
+const PACKAGE: &str = "mundus.generated.exterior-stress";
 const SCENE_KEY: &str = "world/exterior-stress/scene.json";
 const PORTAL_LAB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/portal-lab");
 const ALPHA_LAB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/alpha-lab");
@@ -41,6 +47,7 @@ const USAGE: &str = "\
 streaming_stress_corpus <new-dir> [--seed N] [--width N] [--depth N]
     [--spacing METERS] [--placements N] [--textures N] [--texture-size N] [--alpha-mixed]
     [--skinned-placements N --skinned-mesh <convert-mesh-output-dir>]
+    [--previous-records <package.kdl>]
     Defaults: seed 7331, 1025×1025 samples, 2 m, 200000 placements, 96 textures at 512×512.
     Write a loose authoring mount to <new-dir>/source. Texture size must be a power of two (at least 8).
     --alpha-mixed replaces one non-landmark per group of 16 with an alpha panel when its seeded slot exists. Every eighth group uses blend.
@@ -317,19 +324,13 @@ impl Prop {
         format!("{name}-{texture:06}")
     }
 
-    fn geometry(self) -> BaseGeometry {
+    fn geometry(self, meshes: &[MeshAsset]) -> AuthoredGeometry {
         match self {
-            Self::Landmark => BaseGeometry::Primitive {
-                primitive: Primitive::Box {
-                    size: LANDMARK_SIZE,
-                },
-            },
-            Self::Obelisk => BaseGeometry::Mesh {
-                mesh: MESHES[0].into(),
-            },
-            Self::Sculpture => BaseGeometry::Mesh {
-                mesh: MESHES[1].into(),
-            },
+            Self::Landmark => AuthoredGeometry::Primitive(Primitive::Box {
+                size: LANDMARK_SIZE,
+            }),
+            Self::Obelisk => AuthoredGeometry::Mesh(meshes[0].key.clone()),
+            Self::Sculpture => AuthoredGeometry::Mesh(meshes[1].key.clone()),
         }
     }
 
@@ -380,28 +381,30 @@ impl AlphaPanel {
         }
     }
 
-    fn base(self) -> BaseObject {
+    fn base(
+        self,
+        records: &mut NativeAuthoring,
+        lattice: &RecordKey,
+    ) -> Result<RecordBase, WorldError> {
         let (color, alpha, texture) = match self {
             Self::Masked => (
                 [1.0; 3],
                 BaseAlpha::Mask { cutoff: 0.5 },
-                Some(LATTICE_TEXTURE.into()),
+                Some(lattice.clone()),
             ),
             Self::Blended => ([0.94, 0.22, 0.31], BaseAlpha::Blend { opacity: 0.55 }, None),
         };
-        BaseObject {
-            id: self.id().into(),
-            geometry: BaseGeometry::Primitive {
-                primitive: Primitive::Box { size: PANEL_SIZE },
+        records.base(
+            self.id(),
+            None,
+            AuthoredGeometry::Primitive(Primitive::Box { size: PANEL_SIZE }),
+            AuthoredMaterial {
+                color,
+                alpha,
+                base_color_texture: texture,
+                ..AuthoredMaterial::default()
             },
-            color,
-            alpha,
-            normal_texture: None,
-            metallic_roughness_texture: None,
-            base_color_texture: texture,
-            lod_materials: Default::default(),
-            origin: None,
-        }
+        )
     }
 }
 
@@ -799,10 +802,11 @@ fn load_skinned_mesh(product: &Path) -> Result<(MeshAsset, Vec<u8>), Box<dyn Err
     Ok((asset, bytes))
 }
 
-fn generate(
+fn generate_with_records(
     root: &Path,
     preset: Preset,
     skinned_options: Option<SkinnedOptions<'_>>,
+    previous: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
     let exterior = Exterior::new(preset)?;
     let selection = skinned_options
@@ -826,23 +830,22 @@ fn generate(
     let mut textures: Vec<_> = (0..preset.textures)
         .map(|slot| texture_asset(slot, preset.texture_size))
         .collect();
-    let mut base_objects: Vec<_> = textures
-        .iter()
-        .enumerate()
-        .flat_map(|(slot, texture)| {
-            Prop::ALL.map(|prop| BaseObject {
-                id: prop.id(slot as u32),
-                geometry: prop.geometry(),
-                color: [1.0; 3],
-                alpha: Default::default(),
-                normal_texture: None,
-                metallic_roughness_texture: None,
-                base_color_texture: Some(texture.id.clone()),
-                lod_materials: Default::default(),
-                origin: None,
-            })
-        })
-        .collect();
+    let mut records = NativeAuthoring::from_previous(PACKAGE.parse()?, previous)?;
+    let mut record_bases = Vec::new();
+    for (slot, texture) in textures.iter().enumerate() {
+        let texture = records.texture(&texture.id, texture)?;
+        for prop in Prop::ALL {
+            record_bases.push(records.base(
+                &prop.id(slot as u32),
+                None,
+                prop.geometry(&meshes),
+                AuthoredMaterial {
+                    base_color_texture: Some(texture.clone()),
+                    ..AuthoredMaterial::default()
+                },
+            )?);
+        }
+    }
     let lattice = preset.alpha_mixed.then(load_lattice_template).transpose()?;
     let lattice_bytes = TextureLayout::new(LATTICE_TEXTURE_SIZE, LATTICE_TEXTURE_SIZE)
         .unwrap()
@@ -850,26 +853,25 @@ fn generate(
     if let Some((_, template)) = &lattice {
         let mut texture = template.clone();
         texture.key = format!("world/{WORLD}/textures/{}.rgba8", texture.id);
+        let texture_key = records.texture(&texture.id, &texture)?;
         textures.push(texture);
-        base_objects.extend(AlphaPanel::ALL.map(AlphaPanel::base));
+        for panel in AlphaPanel::ALL {
+            record_bases.push(panel.base(&mut records, &texture_key)?);
+        }
         texture_bytes = texture_bytes
             .checked_add(lattice_bytes)
             .ok_or("unique texture byte total overflows")?;
     }
     if let Some((mesh, _)) = &skinned {
-        base_objects.push(BaseObject {
-            id: SKINNED_PROP.into(),
-            geometry: BaseGeometry::Mesh {
-                mesh: mesh.id.clone(),
+        record_bases.push(records.base(
+            SKINNED_PROP,
+            None,
+            AuthoredGeometry::Mesh(mesh.key.clone()),
+            AuthoredMaterial {
+                color: [0.94, 0.52, 0.19],
+                ..AuthoredMaterial::default()
             },
-            color: [0.94, 0.52, 0.19],
-            alpha: BaseAlpha::Opaque {},
-            normal_texture: None,
-            metallic_roughness_texture: None,
-            base_color_texture: None,
-            lod_materials: Default::default(),
-            origin: None,
-        });
+        )?);
         meshes.push(mesh.clone());
     }
     let mesh_bytes = meshes
@@ -878,7 +880,7 @@ fn generate(
         .ok_or("unique mesh byte total overflows")?;
     let index = WorldIndex {
         version: mundus_world::WORLD_INDEX_FORMAT_VERSION,
-        record_bases: Vec::new(),
+        record_bases,
         representation: WorldRepresentation::Authoring,
         id: WORLD.into(),
         spawn: SpawnPoint {
@@ -892,7 +894,6 @@ fn generate(
         }],
         portals: Vec::new(),
         textures,
-        base_objects,
         meshes,
     };
     WorldIndex::from_bytes(&serde_json::to_vec(&index)?)?;
@@ -965,6 +966,9 @@ fn generate(
     }
 
     write_record(&source, WORLD_INDEX_KEY, &index)?;
+    records.write(&source, true)?;
+    let assets = Vfs::new(vec![Mount::loose(&source)?]);
+    open_generated_catalog(&index, &assets)?;
     let scene_bytes = fs::metadata(source.join(SCENE_KEY))?.len();
     require_fresh_output(root)?;
     fs::rename(stage.path(), root)?;
@@ -1015,6 +1019,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut preset = Preset::default();
     let mut skinned_count = None;
     let mut mesh_product = None;
+    let mut previous_records = None;
     while let Some(flag) = args.next() {
         if flag == "--alpha-mixed" {
             preset.alpha_mixed = true;
@@ -1025,6 +1030,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             .ok_or_else(|| format!("{flag:?} requires a value"))?;
         if flag == "--skinned-mesh" {
             mesh_product = Some(PathBuf::from(value));
+            continue;
+        }
+        if flag == "--previous-records" {
+            previous_records = Some(PathBuf::from(value));
             continue;
         }
         let value = value.to_str().ok_or("option values must be UTF-8")?;
@@ -1048,15 +1057,38 @@ fn main() -> Result<(), Box<dyn Error>> {
         }),
         _ => return Err("--skinned-placements and --skinned-mesh must be used together".into()),
     };
-    generate(Path::new(&root), preset, skinned_options)
+    generate_with_records(
+        Path::new(&root),
+        preset,
+        skinned_options,
+        previous_records.as_deref(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use mundus_world::{
-        MeshLod, MeshSkin, MeshVertex, SkinJoint, SkinLayout, SkinRig, SpaceScene, VertexInfluences,
+        BaseGeometry, MeshLod, MeshSkin, MeshVertex, NativeWorld, SkinJoint, SkinLayout, SkinRig,
+        SpaceScene, VertexInfluences,
     };
+    use std::sync::Arc;
+
+    fn generate(
+        root: &Path,
+        preset: Preset,
+        skin: Option<SkinnedOptions<'_>>,
+    ) -> Result<(), Box<dyn Error>> {
+        generate_with_records(root, preset, skin, None)
+    }
+
+    fn generated_world(root: &Path) -> NativeWorld {
+        let assets = Vfs::new(vec![Mount::loose(&root.join("source")).unwrap()]);
+        let index =
+            Arc::new(WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+        let catalog = open_generated_catalog(&index, &assets).unwrap();
+        NativeWorld::new(index, catalog).unwrap()
+    }
 
     fn skinned_product(product: &Path, positions: [[f32; 3]; 3], rest: Pose) -> MeshAsset {
         let vertices = positions.map(|position| MeshVertex {
@@ -1348,7 +1380,7 @@ mod tests {
         .unwrap();
 
         let read = |root: &Path, key: &str| fs::read(root.join("source").join(key)).unwrap();
-        let index = WorldIndex::from_bytes(&read(&mixed, WORLD_INDEX_KEY)).unwrap();
+        let index = generated_world(&mixed);
         let original_index = WorldIndex::from_bytes(&read(&opaque, WORLD_INDEX_KEY)).unwrap();
         assert_eq!(read(&mixed, WORLD_INDEX_KEY), read(&short, WORLD_INDEX_KEY));
         assert_eq!(index.spawn, original_index.spawn);
@@ -1381,7 +1413,7 @@ mod tests {
         assert_eq!(mixed.terrain, original.terrain);
         let terrain = mixed.terrain.as_ref().unwrap();
         let base_by_id: std::collections::HashMap<_, _> = index
-            .base_objects
+            .bases()
             .iter()
             .map(|base| (base.id.as_str(), base))
             .collect();
@@ -1464,7 +1496,7 @@ mod tests {
         .unwrap();
 
         let read = |root: &Path, key: &str| fs::read(root.join("source").join(key)).unwrap();
-        let index = WorldIndex::from_bytes(&read(&low, WORLD_INDEX_KEY)).unwrap();
+        let index = generated_world(&low);
         assert_eq!(read(&low, WORLD_INDEX_KEY), read(&high, WORLD_INDEX_KEY));
         let low_scene = SpaceScene::from_bytes(&read(&low, SCENE_KEY)).unwrap();
         let high_scene = SpaceScene::from_bytes(&read(&high, SCENE_KEY)).unwrap();

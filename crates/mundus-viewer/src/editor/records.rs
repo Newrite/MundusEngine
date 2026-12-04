@@ -10,7 +10,7 @@ use mundus_records::{
     storage::{OperationDocument, PackageDocument, RecordStore, StorageError, WritablePackage},
 };
 use mundus_vfs::Vfs;
-use mundus_world::records_native::{SurfaceTable, is_native_schema};
+use mundus_world::{NativeWorld, records_native::is_native_schema};
 use serde_json::Value;
 
 use super::Editor;
@@ -68,7 +68,7 @@ struct Preview {
     action: Action,
     document: Arc<PackageDocument>,
     visible: Arc<RecordStore>,
-    surfaces: Option<Arc<SurfaceTable>>,
+    surfaces: Option<Arc<NativeWorld>>,
     dirty: bool,
 }
 
@@ -232,8 +232,7 @@ impl Workspace {
         let base = self.base.clone();
         let registry = self.registry.clone();
         let assets = self.assets.clone();
-        let world = index.3.header.clone();
-        let active_surfaces = index.4.clone();
+        let world = index.0.clone();
         let generation = self.generation;
         self.status = "Preparing record preview".into();
         self.transaction = Some(IoTaskPool::get().spawn(async move {
@@ -314,25 +313,28 @@ impl Workspace {
                         return Err(format!("Writable package did not win record {key}"));
                     }
                 }
-                let surfaces = surface_change
-                    .then(|| {
-                        mundus_cook::records::prepare_surface_preview(
-                            &assets,
-                            &world,
-                            &visible,
-                            &registry,
-                            &active_surfaces,
-                        )
-                        .map(Arc::new)
-                        .map_err(|error| error.to_string())
-                    })
-                    .transpose()?
-                    .filter(|table| **table != *active_surfaces);
-                if let Some(next) = &surfaces
-                    && !active_surfaces.changed_geometry_base_slots(next).is_empty()
-                {
-                    return Err("Object geometry changes require reopening the profile to prepare spatial pages".into());
-                }
+                let surfaces = if surface_change {
+                    let catalog = mundus_cook::records::prepare_catalog_preview(
+                        &assets, world.header(), &visible, world.catalog(),
+                    ).map_err(|error| error.to_string())?;
+                    if catalog == **world.catalog() {
+                        None
+                    } else {
+                        if !world.catalog().changed_geometry_base_slots(&catalog).is_empty() {
+                            return Err("Object geometry changes require reopening the profile to prepare spatial pages".into());
+                        }
+                        let stock = Arc::new(NativeWorld::new(world.header().clone(), Arc::new(catalog))
+                            .map_err(|error| error.to_string())?);
+                        let next = mundus_cook::mesh::vegetation::open(&assets, &stock)
+                            .map_err(|error| error.to_string())?
+                            .ok_or("Changed vegetation inputs require reopening the profile for preparation")?;
+                        if world.meshes() != next.meshes() || world.textures() != next.textures()
+                            || world.render_bases().iter().zip(next.render_bases()).any(|(old, new)| old.geometry != new.geometry) {
+                            return Err("Changed render geometry requires reopening the profile for preparation".into());
+                        }
+                        Some(next)
+                    }
+                } else { None };
                 let dirty = document != *writable.document();
                 Ok(Work::Preview(Box::new(Preview {
                     action,
@@ -515,7 +517,7 @@ fn selected_material<'a>(
 
 fn material_for_base<'a>(index: &'a SceneIndex, base: &str) -> Option<&'a RecordKey> {
     let slot = *index.2.bases.get(base)?;
-    index.4.material_key(slot, 0)
+    index.0.catalog().material_key(slot, 0)
 }
 
 /// Inspect a visible native mesh by its authored ID through the admitted draws.

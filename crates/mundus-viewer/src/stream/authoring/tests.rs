@@ -11,7 +11,7 @@ fn authored_pose_edit_rebuilds_only_the_affected_static_instance_group() {
         "../../../../../data/portal-lab/world/portal-lab/index.json"
     ))
     .unwrap();
-    let index = SceneIndex::new(Arc::new(world));
+    let index = SceneIndex::new(crate::test_content::portal_world(Arc::new(world)));
     let records = [1.0, 2.0, 130.0, 131.0]
         .into_iter()
         .enumerate()
@@ -220,7 +220,6 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
         rig_bytes: 1,
     });
     index.meshes[slot].lods.truncate(1);
-    let asset = index.meshes[slot].clone();
     let fixture_rig = || SkinRig {
         joints: (0..joint_count)
             .map(|i| SkinJoint {
@@ -248,9 +247,11 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
         }],
     };
     let rig = fixture_rig();
+    let backed = write_weighted_fixture(&fixture, &mut index, &rig);
+    let asset = index.meshes[slot].clone();
     let main = index.spawn.space.clone();
     let target = index.portals[0].endpoints(&main).unwrap().1.space.clone();
-    let mut app = test_app(&fixture, layer.path(), &index);
+    let mut app = test_app(backed.path(), layer.path(), &index);
     app.add_plugins(TransformPlugin)
         .insert_resource(Time::<Real>::default())
         .insert_resource(crate::skin::SkinClock(0.25))
@@ -263,7 +264,7 @@ fn weighted_draws_stage_whole_placed_rigs_and_hold_optional_admission_until_rele
     until(&mut app, &|s| s.resident.contains_key(&main));
     let mut geometry = MeshStream::new(
         Arc::new(Vfs::new(vec![])),
-        Arc::new(index),
+        app.world().resource::<SceneIndex>().0.clone(),
         default(),
         Duration::ZERO,
         None,
@@ -572,7 +573,19 @@ fn oversized_main_room_exits_before_any_weighted_placement_is_published() {
         palette_translation_bound: 2.0,
     });
     mesh.lods.truncate(1);
-    let mut app = test_app(&fixture, layer.path(), &index);
+    let rig = mundus_world::SkinRig {
+        joints: (0..4)
+            .map(|i| mundus_world::SkinJoint {
+                parent: (i > 0).then_some(0),
+                rest: mundus_world::Pose::IDENTITY,
+            })
+            .collect(),
+        duration: 1.0,
+        tracks: Vec::new(),
+        playback: default(),
+    };
+    let backed = write_weighted_fixture(&fixture, &mut index, &rig);
+    let mut app = test_app(backed.path(), layer.path(), &index);
     app.world_mut()
         .resource_mut::<Stream>()
         .skin_settings
@@ -625,12 +638,13 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
             },
         })
         .collect();
-    let slots = &app.world().resource::<SceneIndex>().2;
+    let scene_index = app.world().resource::<SceneIndex>();
+    let slots = &scene_index.2;
     let slot = slots.meshes["sculpture"];
-    let mut prepared = prepare(scene, space.bounds, false, &index, slots).unwrap();
+    let mut prepared = prepare(scene, space.bounds, false, &scene_index.0, slots).unwrap();
     prepared.static_batches = batches::BatchPlan::build(
         &prepared.placements,
-        &index,
+        &scene_index.0,
         slots,
         batches::BatchSettings {
             origin: [0.; 3],
@@ -661,7 +675,6 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
                     raw_bytes: 0,
                     result: Ok(LoadedRoom::Admission(prepared, None)),
                     direct_surface_bases: default(),
-                    track_record_surfaces: false,
                 }
             }),
         });
@@ -669,7 +682,7 @@ fn spatial_batches_bind_confirmed_near_far_shadow_and_portal_handles() {
     until(&mut app, &|s| s.resident.contains_key(main));
     let mut geometry = MeshStream::new(
         Arc::new(Vfs::new(vec![])),
-        Arc::new(index.clone()),
+        app.world().resource::<SceneIndex>().0.clone(),
         default(),
         Duration::ZERO,
         None,
@@ -905,7 +918,7 @@ fn grouped_binding_skips_unchanged_handles_and_rebinds_reopened_entities() {
     until(&mut app, &|s| s.resident.contains_key(main));
     let mut geometry = MeshStream::new(
         Arc::new(Vfs::new(vec![])),
-        Arc::new(index.clone()),
+        app.world().resource::<SceneIndex>().0.clone(),
         default(),
         Duration::ZERO,
         None,
@@ -967,6 +980,9 @@ fn grouped_binding_skips_unchanged_handles_and_rebinds_reopened_entities() {
 #[test]
 fn shared_demand_matches_full_placement_scan_for_main_portal_and_prefetch() {
     use crate::texture::TextureView;
+    use mundus_world::records_native::authoring::{
+        AuthoredGeometry, AuthoredMaterial, NativeAuthoring,
+    };
 
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let base = tempfile::tempdir().unwrap();
@@ -975,15 +991,30 @@ fn shared_demand_matches_full_placement_scan_for_main_portal_and_prefetch() {
         &fs::read(fixture.join(mundus_world::WORLD_INDEX_KEY)).unwrap(),
     )
     .unwrap();
-    let jamb = index
-        .base_objects
-        .iter()
-        .find(|b| b.id == "courtyard-portal-jamb-east")
-        .unwrap();
-    let mut accent = jamb.clone();
-    accent.id = "alternate-jamb".into();
-    accent.color = [0.2, 0.3, 0.4];
-    index.base_objects.push(accent);
+    let stock = crate::test_content::portal_world(Arc::new(index.clone()));
+    let jamb = &stock.bases()[stock.base_slot("courtyard-portal-jamb-east").unwrap()];
+    let BaseGeometry::Primitive { primitive } = jamb.geometry else {
+        panic!("Portal Lab jamb primitive");
+    };
+    let package = crate::test_content::portal_document();
+    let mut author = NativeAuthoring::new(package.id.clone(), Some(package)).unwrap();
+    index.record_bases.push(
+        author
+            .base(
+                "alternate-jamb",
+                None,
+                AuthoredGeometry::Primitive(primitive),
+                AuthoredMaterial {
+                    color: [0.2, 0.3, 0.4],
+                    alpha: jamb.alpha,
+                    base_color_texture: Some("mundus.base:0x20".parse().unwrap()),
+                    ..default()
+                },
+            )
+            .unwrap(),
+    );
+    author.write(base.path(), false).unwrap();
+    copy_fixture_payloads(&fixture, base.path(), &index);
     for space in &index.spaces {
         let raw = fs::read(fixture.join(&space.scene)).unwrap();
         let mut scene = SpaceScene::from_bytes(&raw).unwrap();
@@ -1029,7 +1060,7 @@ fn shared_demand_matches_full_placement_scan_for_main_portal_and_prefetch() {
         let mut seen = std::collections::HashSet::new();
         let start = room.placements.assets.len() - scene.placements.len();
         for (ordinal, p) in scene.placements.iter().enumerate() {
-            let base = &scene_index.0.base_objects[model.bases[&p.base]];
+            let base = &scene_index.0.render_bases()[model.bases[&p.base]];
             let pose = transform(p.pose);
             let (bounds, mesh) = match &base.geometry {
                 BaseGeometry::Primitive { primitive } => {
@@ -1205,10 +1236,88 @@ fn shared_demand_matches_full_placement_scan_for_main_portal_and_prefetch() {
     );
 }
 
+fn copy_fixture_payloads(source: &Path, destination: &Path, index: &mundus_world::WorldIndex) {
+    for key in index
+        .meshes
+        .iter()
+        .map(|mesh| &mesh.key)
+        .chain(index.textures.iter().map(|texture| &texture.key))
+    {
+        copy_fixture_file(source, destination, key);
+    }
+}
+
+fn copy_fixture_file(source: &Path, destination: &Path, key: &str) {
+    let path = destination.join(key);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::copy(source.join(key), path).unwrap();
+}
+
+fn write_weighted_fixture(
+    source: &Path,
+    index: &mut mundus_world::WorldIndex,
+    rig: &mundus_world::SkinRig,
+) -> tempfile::TempDir {
+    let fixture = tempfile::tempdir().unwrap();
+    copy_fixture_payloads(source, fixture.path(), index);
+    copy_fixture_file(
+        source,
+        fixture.path(),
+        mundus_records::storage::AUTHORING_KEY,
+    );
+    for space in &index.spaces {
+        copy_fixture_file(source, fixture.path(), &space.scene);
+    }
+    let stock = crate::test_content::portal_world(Arc::new(
+        mundus_world::WorldIndex::from_bytes(
+            &fs::read(source.join(mundus_world::WORLD_INDEX_KEY)).unwrap(),
+        )
+        .unwrap(),
+    ));
+    let source_mesh = &stock.meshes()[stock.mesh_slot("sculpture").unwrap()];
+    let target_mesh = index
+        .meshes
+        .iter_mut()
+        .find(|mesh| mesh.id == "sculpture")
+        .unwrap();
+    let source_bytes = fs::read(source.join(&source_mesh.key)).unwrap();
+    let range = source_mesh.range(0).unwrap();
+    let lod = &source_bytes[range.start as usize..range.end as usize];
+    let stride = if source_mesh.tangents { 48 } else { 32 };
+    let vertices_end = source_mesh.lods[0].vertices as usize * stride;
+    let rig_bytes = serde_json::to_vec(rig).unwrap();
+    target_mesh.skin.as_mut().unwrap().rig_bytes = rig_bytes.len() as u64;
+    let mut weighted = Vec::new();
+    for vertex in lod[..vertices_end].chunks_exact(stride) {
+        weighted.extend_from_slice(vertex);
+        weighted.extend_from_slice(&[0; 8]);
+        for weight in [1.0_f32, 0.0, 0.0, 0.0] {
+            weighted.extend_from_slice(&weight.to_le_bytes());
+        }
+    }
+    weighted.extend_from_slice(&lod[vertices_end..]);
+    weighted.extend_from_slice(&rig_bytes);
+    assert_eq!(weighted.len() as u64, target_mesh.byte_len().unwrap());
+    fs::write(fixture.path().join(&target_mesh.key), weighted).unwrap();
+    fs::write(
+        fixture.path().join(mundus_world::WORLD_INDEX_KEY),
+        serde_json::to_vec(&index).unwrap(),
+    )
+    .unwrap();
+    fixture
+}
+
 pub(crate) fn test_app(base: &Path, layer: &Path, index: &mundus_world::WorldIndex) -> App {
     IoTaskPool::get_or_init(|| bevy::tasks::TaskPoolBuilder::new().num_threads(2).build());
     let (vfs, editor) = open_editor(&[Source::Loose(base.to_owned())], layer);
     assert_eq!(editor.world.resident_scene_count(), 0);
+    let native = Arc::new(
+        editor
+            .world
+            .index()
+            .with_header(Arc::new(index.clone()))
+            .unwrap(),
+    );
     let mut stream = Stream::new(vfs, Duration::from_millis(12));
     // These fixtures exercise the authored whole-room owner retained by ray views.
     stream.ray_environment = Some(crate::rtgi::environment::EnvironmentBudget::new(0));
@@ -1225,7 +1334,7 @@ pub(crate) fn test_app(base: &Path, layer: &Path, index: &mundus_world::WorldInd
         crossings: 0,
         blocked: 0,
     })
-    .insert_resource(SceneIndex::new(Arc::new(index.clone())))
+    .insert_resource(SceneIndex::new(native))
     .insert_resource(editor)
     .insert_resource(stream)
     .init_resource::<Assets<StandardWaterMaterial>>()

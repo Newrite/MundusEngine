@@ -8,18 +8,23 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use glam::{Mat3, Quat, Vec2, Vec3};
 use mundus_vfs::{Mount, Vfs, publish};
 use mundus_world::{
-    BaseAlpha, BaseGeometry, BaseObject, Bounds, GrassPatch, LodCategories, MeshAsset,
-    PackedPlacementStartup, Placement, Pose, Space, SpaceScene, SpawnPoint, Sun, Terrain,
-    TerrainLayout, TerrainSample, TextureAsset, TextureLayout, WORLD_FORMAT_VERSION,
-    WORLD_INDEX_FORMAT_VERSION, WORLD_INDEX_KEY, WaterSurface, WorldIndex, WorldRepresentation,
+    BaseAlpha, Bounds, GrassPatch, LodCategories, MeshAsset, NativeWorld, PackedPlacementStartup,
+    Placement, Pose, RecordBase, Space, SpaceScene, SpawnPoint, Sun, Terrain, TerrainLayout,
+    TerrainSample, TextureAsset, TextureLayout, WORLD_FORMAT_VERSION, WORLD_INDEX_FORMAT_VERSION,
+    WORLD_INDEX_KEY, WaterSurface, WorldIndex, WorldRepresentation,
+    records_native::authoring::{
+        AuthoredGeometry, AuthoredMaterial, NativeAuthoring, open_generated_catalog,
+    },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 const WORLD: &str = "coastal-highlands";
+const PACKAGE: &str = "mundus.generated.coastal-highlands";
 const SCENE: &str = "world/coastal-highlands/scene.json";
 const LOD_CATEGORIES: &[u8] =
     include_bytes!("../../../data/coastal-lod-categories/lod-categories/coastal-highlands.json");
@@ -113,7 +118,7 @@ struct Vegetation<'a> {
 struct SceneAssets {
     meshes: Vec<MeshAsset>,
     textures: Vec<TextureAsset>,
-    bases: Vec<BaseObject>,
+    bases: Vec<RecordBase>,
 }
 
 fn read_record<T: DeserializeOwned>(path: &Path) -> Result<T, Box<dyn Error>> {
@@ -255,6 +260,7 @@ fn convert_assets(
     out: &Path,
     scratch: &Path,
     assets: &[Asset],
+    records: &mut NativeAuthoring,
 ) -> Result<SceneAssets, Box<dyn Error>> {
     let mut catalog = SceneAssets {
         meshes: Vec::with_capacity(assets.len()),
@@ -294,28 +300,29 @@ fn convert_assets(
                 format!("texture payload and PNG dimensions disagree: {}", asset.id).into(),
             );
         }
-        catalog.textures.push(TextureAsset {
+        let texture = TextureAsset {
             format: mundus_world::TextureFormat::BaseColorSrgb,
             id: asset.id.clone(),
             key,
             width,
             height,
-        });
-        catalog.bases.push(BaseObject {
-            id: asset.id.clone(),
-            geometry: BaseGeometry::Mesh {
-                mesh: mesh.id.clone(),
-            },
-            color: [1.0; 3],
-            alpha: asset
-                .alpha_cutoff
-                .map_or_else(BaseAlpha::default, |cutoff| BaseAlpha::Mask { cutoff }),
-            normal_texture: None,
-            metallic_roughness_texture: None,
-            base_color_texture: Some(asset.id.clone()),
-            lod_materials: Default::default(),
-            origin: None,
-        });
+        };
+        let texture_key = records.texture(&asset.id, &texture)?;
+        catalog.bases.push(
+            records.base(
+                &asset.id,
+                None,
+                AuthoredGeometry::Mesh(mesh.key.clone()),
+                AuthoredMaterial {
+                    alpha: asset
+                        .alpha_cutoff
+                        .map_or_else(BaseAlpha::default, |cutoff| BaseAlpha::Mask { cutoff }),
+                    base_color_texture: Some(texture_key),
+                    ..AuthoredMaterial::default()
+                },
+            )?,
+        );
+        catalog.textures.push(texture);
         catalog.meshes.push(mesh);
     }
     Ok(catalog)
@@ -1170,7 +1177,12 @@ fn cook_lod_category_overlay(output: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
+fn generate(
+    assets_folder: &Path,
+    cooker: &Path,
+    output: &Path,
+    previous: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
     ready_destination(output)?;
     PackedPlacementStartup::from_bytes(PACKED_PLACEMENT_STARTUP)?;
     let assets_folder = assets_folder.canonicalize()?;
@@ -1193,12 +1205,14 @@ fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Bo
     let products = tempfile::Builder::new()
         .prefix(".coastal-assets-")
         .tempdir_in(parent)?;
+    let mut records = NativeAuthoring::from_previous(PACKAGE.parse()?, previous)?;
     let assets = convert_assets(
         &cooker,
         &assets_folder,
         stage.path(),
         products.path(),
         &asset_set.assets,
+        &mut records,
     )?;
     let terrain = terrain();
     let land = terrain_evidence(&terrain);
@@ -1233,7 +1247,7 @@ fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Bo
     });
     let index = WorldIndex {
         version: WORLD_INDEX_FORMAT_VERSION,
-        record_bases: Vec::new(),
+        record_bases: assets.bases,
         representation: WorldRepresentation::Authoring,
         id: WORLD.into(),
         spawn: SpawnPoint {
@@ -1247,7 +1261,6 @@ fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Bo
         }],
         portals: Vec::new(),
         textures: assets.textures,
-        base_objects: assets.bases,
         meshes: assets.meshes,
     };
     let scene = SpaceScene {
@@ -1267,7 +1280,7 @@ fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Bo
         water_surfaces: vec![water()],
     };
     write_record(stage.path(), WORLD_INDEX_KEY, &index)?;
-    LodCategories::from_bytes(&index, LOD_CATEGORIES)?;
+    records.write(stage.path(), true)?;
     write_lod_categories(stage.path())?;
     record_file(stage.path(), PackedPlacementStartup::KEY)?.write_all(PACKED_PLACEMENT_STARTUP)?;
     for (key, bytes) in FOREST_SETTINGS {
@@ -1285,9 +1298,15 @@ fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Bo
             "vegetation_evidence": density_summary,
         }),
     )?;
-    let validated_index = WorldIndex::from_bytes(&fs::read(stage.path().join(WORLD_INDEX_KEY))?)?;
+    let validated_index = Arc::new(WorldIndex::from_bytes(&fs::read(
+        stage.path().join(WORLD_INDEX_KEY),
+    )?)?);
+    let vfs = Vfs::new(vec![Mount::loose(stage.path())?]);
+    let catalog = open_generated_catalog(&validated_index, &vfs)?;
+    let world = NativeWorld::new(validated_index, catalog)?;
+    LodCategories::from_bytes(&world, LOD_CATEGORIES)?;
     let validated_scene = SpaceScene::from_bytes(&fs::read(stage.path().join(SCENE))?)?;
-    validated_index.check_scene(&validated_scene)?;
+    world.check_scene(&validated_scene)?;
     ready_destination(output)?;
     fs::rename(stage.path(), output)?;
 
@@ -1305,7 +1324,7 @@ fn generate(assets_folder: &Path, cooker: &Path, output: &Path) -> Result<(), Bo
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    const USAGE: &str = "usage: coastal_highlands --assets <dcc> --cooker <mundus-cook-exe> --output <new-authoring-dir>\n       coastal_highlands --lod-category-overlay <new-pack-dir>";
+    const USAGE: &str = "usage: coastal_highlands --assets <dcc> --cooker <mundus-cook-exe> --output <new-authoring-dir> [--previous-records <package.kdl>]\n       coastal_highlands --lod-category-overlay <new-pack-dir>";
     let args: Vec<_> = env::args_os().skip(1).collect();
     if let [flag, output] = args.as_slice()
         && flag == "--lod-category-overlay"
@@ -1319,6 +1338,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         cooker,
         output_flag,
         output,
+        extra @ ..,
     ] = args.as_slice()
     else {
         return Err(USAGE.into());
@@ -1326,5 +1346,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     if assets_flag != "--assets" || cooker_flag != "--cooker" || output_flag != "--output" {
         return Err(USAGE.into());
     }
-    generate(Path::new(assets), Path::new(cooker), Path::new(output))
+    let previous = match extra {
+        [] => None,
+        [flag, path] if flag == "--previous-records" => Some(Path::new(path)),
+        _ => return Err(USAGE.into()),
+    };
+    generate(
+        Path::new(assets),
+        Path::new(cooker),
+        Path::new(output),
+        previous,
+    )
 }

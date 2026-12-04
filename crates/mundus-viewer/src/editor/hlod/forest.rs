@@ -488,12 +488,12 @@ impl DiffInput {
             BTreeSet::new()
         } else {
             let before: BTreeMap<_, _> = before_world
-                .base_objects
+                .render_bases()
                 .iter()
                 .map(|base| (base.id.as_str(), base))
                 .collect();
             next_world
-                .base_objects
+                .render_bases()
                 .iter()
                 .filter(|base| self.policy.includes_base(&base.id))
                 .filter(|base| before.get(base.id.as_str()).copied() != Some(*base))

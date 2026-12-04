@@ -1091,7 +1091,10 @@ fn movement_waits_for_the_diagonal_edge_core_and_keeps_rotation_when_held() {
         "../../../../data/portal-lab/world/portal-lab/index.json"
     ))
     .unwrap();
-    f.world.insert_resource(SceneIndex::new(Arc::new(index)));
+    f.world
+        .insert_resource(SceneIndex::new(crate::test_content::portal_world(
+            Arc::new(index),
+        )));
     let target = Transform::from_translation(proposed).with_rotation(Quat::from_rotation_y(0.7));
     f.world.insert_resource(Motion(Some(target)));
     f.world.insert_resource(f.rooms);
@@ -1200,7 +1203,7 @@ fn motion_publication_leaves_portal_crossings_to_the_portal_guard() {
     index.spaces[0].id = "yard".into();
     index.portals[0].a.space = "yard".into();
     index.portals[0].a.pose.translation = [1., 1.65, 16.];
-    let index = crate::SceneIndex::new(Arc::new(index));
+    let index = crate::SceneIndex::new(crate::test_content::portal_world(Arc::new(index)));
     for x in [1., 4.] {
         let pilot = Pilot {
             space: "yard".into(),
@@ -1456,7 +1459,10 @@ fn held_portal_requests_the_actual_exit_when_its_mapped_eye_is_many_cells_away()
     let frame = crate::pose(Transform::IDENTITY);
     index.portals[0].a.pose = frame;
     index.portals[0].b.pose = frame;
-    f.world.insert_resource(SceneIndex::new(Arc::new(index)));
+    f.world
+        .insert_resource(SceneIndex::new(crate::test_content::portal_world(
+            Arc::new(index),
+        )));
     f.world.insert_resource(Pilot {
         space: "courtyard".into(),
         pose: crate::pose(Transform::from_translation(entry)),

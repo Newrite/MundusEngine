@@ -18,7 +18,7 @@ use bevy::{
     prelude::*,
     render::view::screenshot::{Screenshot, ScreenshotCaptured},
 };
-use mundus_world::{Placement, Pose, TerrainBrush, TerrainEdit, TerrainLod, WorldIndex};
+use mundus_world::{NativeWorld, Placement, Pose, TerrainBrush, TerrainEdit, TerrainLod};
 
 use super::{
     contains_pixel_variation,
@@ -221,7 +221,11 @@ pub(crate) struct TerrainEditRoute {
 }
 
 impl TerrainEditRoute {
-    pub(crate) fn new(directory: &Path, index: &WorldIndex, expect_hold: bool) -> io::Result<Self> {
+    pub(crate) fn new(
+        directory: &Path,
+        index: &NativeWorld,
+        expect_hold: bool,
+    ) -> io::Result<Self> {
         if index.id != "portal-lab" || index.spawn.space != SPACE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

@@ -1,5 +1,9 @@
 use super::*;
 use mundus_vfs::publish;
+use mundus_world::{
+    BaseAlpha, Primitive, RecordBase,
+    records_native::authoring::{AuthoredGeometry, AuthoredMaterial, NativeAuthoring},
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -20,6 +24,62 @@ fn pack(root: &Path, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
             .write_all(bytes)
             .unwrap();
     }
+    if let Some((_, bytes)) = files.iter().find(|(key, _)| *key == WORLD_INDEX_KEY) {
+        let mut world = WorldIndex::from_bytes(bytes).unwrap();
+        let mut records = NativeAuthoring::new("test.shadow".parse().unwrap(), None).unwrap();
+        let texture = records.texture("mask", &world.textures[0]).unwrap();
+        crate::staged_file(dir.path(), "mask.rgba8")
+            .unwrap()
+            .write_all(&[0, 0, 0, 255])
+            .unwrap();
+        let mesh = |slot: usize| AuthoredGeometry::Mesh(world.meshes[slot].key.clone());
+        let receiver = records
+            .base("receiver", None, mesh(0), AuthoredMaterial::default())
+            .unwrap();
+        let material = records
+            .material(
+                "masked",
+                AuthoredMaterial {
+                    alpha: BaseAlpha::Mask { cutoff: 0.5 },
+                    base_color_texture: Some(texture),
+                    ..AuthoredMaterial::default()
+                },
+            )
+            .unwrap();
+        let tiers = if world.meshes[0].lods.len() > 1 {
+            BTreeMap::from([(1, material.clone())])
+        } else {
+            BTreeMap::new()
+        };
+        let definition = records.object("masked", mesh(0), material, &tiers).unwrap();
+        let masked = RecordBase {
+            id: "masked".into(),
+            definition,
+            origin: None,
+        };
+        let solid = records
+            .base(
+                "solid-box",
+                None,
+                AuthoredGeometry::Primitive(Primitive::Box { size: [1.0; 3] }),
+                AuthoredMaterial::default(),
+            )
+            .unwrap();
+        let other = (world.meshes.len() > 1).then(|| {
+            records
+                .base("other-base", None, mesh(1), AuthoredMaterial::default())
+                .unwrap()
+        });
+        world.record_bases = [receiver, masked, solid].into_iter().chain(other).collect();
+        fs::write(
+            dir.path().join(WORLD_INDEX_KEY),
+            serde_json::to_vec(&world).unwrap(),
+        )
+        .unwrap();
+        records.write(dir.path(), false).unwrap();
+        let authored = Vfs::new(vec![Mount::loose(dir.path()).unwrap()]);
+        crate::records::stage_authored_fixture(&authored, dir.path());
+    }
     let path = root.join(name);
     publish(&Vfs::new(vec![Mount::loose(dir.path()).unwrap()]), &path).unwrap();
     path
@@ -35,11 +95,7 @@ fn world() -> Value {
         json!([{"vertices":4,"indices":6,"error":0},{"vertices":3,"indices":3,"error":0.2}]);
     record["textures"] =
         json!([{"id":"mask","key":"mask.rgba8","width":1,"height":1,"format":"base_color_srgb"}]);
-    let mut masked = record["base_objects"][0].clone();
-    masked["id"] = json!("masked");
-    masked["alpha"] = json!({"mode":"mask","cutoff":0.5});
-    masked["base_color_texture"] = json!("mask");
-    record["base_objects"].as_array_mut().unwrap().push(masked);
+    record["record_bases"] = json!([]);
     record
 }
 
@@ -70,6 +126,55 @@ fn open(roots: &[&Path]) -> ShadowCompiler {
         1 << 20,
     )
     .unwrap()
+}
+
+fn material_overlay(root: &Path, compiler: &ShadowCompiler) -> PathBuf {
+    use mundus_records::{
+        Operation, authoring,
+        storage::{OperationDocument, PackageDocument, stage_overlay_document},
+    };
+
+    let (registry, store) = crate::records::open_catalog(&compiler.source)
+        .unwrap()
+        .unwrap();
+    let mut document = PackageDocument::empty("test.shadow-mod".parse().unwrap());
+    document.requires.insert("mundus.core".parse().unwrap(), 1);
+    document.requires.insert("test.shadow".parse().unwrap(), 1);
+    for (base, path, value) in [
+        ("receiver", "/color", json!([0.3, 0.2, 0.1])),
+        ("masked", "/alpha/cutoff", json!(0.87)),
+    ] {
+        let slot = compiler.world.base_slot(base).unwrap();
+        let key = compiler
+            .world
+            .catalog()
+            .material_key(slot, 0)
+            .unwrap()
+            .clone();
+        let mut body = store.view(&key).unwrap().to_document();
+        *body.pointer_mut(path).unwrap() = value;
+        document.records.push(OperationDocument {
+            key,
+            schema: "mundus.native.material".parse().unwrap(),
+            version: 1,
+            editor_id: None,
+            op: Operation::Put,
+            value: Some(body),
+        });
+    }
+    let source = root.join("material-source");
+    let stage = root.join("material-stage");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("Override.kdl"), authoring::render(&document)).unwrap();
+    let source = Vfs::new(vec![Mount::loose(&source).unwrap()]);
+    stage_overlay_document(&source, "Override.kdl", &registry, &stage).unwrap();
+    crate::staged_file(&stage, "mask.rgba8")
+        .unwrap()
+        .write_all(&[0, 0, 0, 127])
+        .unwrap();
+    let overlay = root.join("material");
+    publish(&Vfs::new(vec![Mount::loose(&stage).unwrap()]), &overlay).unwrap();
+    overlay
 }
 
 fn grid(side: u32) -> (Value, Vec<u8>) {
@@ -507,7 +612,7 @@ fn same_recipe_packed_override_identifies_its_actual_payload() {
 #[test]
 fn interrupted_and_denied_prewarm_retry_and_overlays_resolve_changed_products() {
     let temp = tempfile::tempdir().unwrap();
-    let mut record = world();
+    let record = world();
     let mut body = mesh();
     let base = pack(
         temp.path(),
@@ -540,20 +645,7 @@ fn interrupted_and_denied_prewarm_retry_and_overlays_resolve_changed_products() 
     );
     let first = prewarm(&output, std::slice::from_ref(&base), || true).unwrap();
     assert_eq!((first.built, first.reused), (2, 0));
-    record["base_objects"][0]["color"] = json!([0.3, 0.2, 0.1]);
-    record["base_objects"]
-        .as_array_mut()
-        .unwrap()
-        .last_mut()
-        .unwrap()["alpha"]["cutoff"] = json!(0.87);
-    let overlay = pack(
-        temp.path(),
-        "material",
-        &[
-            (WORLD_INDEX_KEY, &serde_json::to_vec(&record).unwrap()),
-            ("mask.rgba8", &[0, 0, 0, 127]),
-        ],
-    );
+    let overlay = material_overlay(temp.path(), &compiler);
     let warm = prewarm(&output, &[base.clone(), overlay.clone()], || true).unwrap();
     assert_eq!((warm.built, warm.reused, warm.source_bytes), (0, 2, 0));
     body[..4].copy_from_slice(&0.25f32.to_le_bytes());
@@ -588,8 +680,17 @@ fn interrupted_and_denied_prewarm_retry_and_overlays_resolve_changed_products() 
 
 #[test]
 fn stock_fallback_for_unknown_material_behavior() {
-    let record = WorldIndex::from_bytes(&serde_json::to_vec(&world()).unwrap()).unwrap();
-    let mut base = record.base_objects[0].clone();
+    let temp = tempfile::tempdir().unwrap();
+    let packed = pack(
+        temp.path(),
+        "base",
+        &[
+            (WORLD_INDEX_KEY, &serde_json::to_vec(&world()).unwrap()),
+            (MESH_KEY, &mesh()),
+        ],
+    );
+    let compiler = open(&[&packed]);
+    let mut base = compiler.world.bases()[0].clone();
     base.alpha = mundus_world::BaseAlpha::Blend { opacity: 0.3 };
     assert_eq!(ShadowLayout::for_base(&base), Err(SourceRaster::Blended));
     base.alpha = mundus_world::BaseAlpha::Mask { cutoff: 0.5 };
@@ -598,7 +699,7 @@ fn stock_fallback_for_unknown_material_behavior() {
         Err(SourceRaster::MissingMask)
     );
     assert_eq!(
-        ShadowLayout::for_base(&record.base_objects[1]),
+        ShadowLayout::for_base(&compiler.world.bases()[2]),
         Err(SourceRaster::Primitive)
     );
 }
@@ -611,13 +712,6 @@ fn sparse_reconciliation_preserves_other_products_across_writers_and_edits() {
     other_mesh["id"] = json!("other");
     other_mesh["key"] = json!("other.mesh");
     record["meshes"].as_array_mut().unwrap().push(other_mesh);
-    let mut other_base = record["base_objects"][0].clone();
-    other_base["id"] = json!("other-base");
-    other_base["geometry"]["mesh"] = json!("other");
-    record["base_objects"]
-        .as_array_mut()
-        .unwrap()
-        .push(other_base);
     let mut other_body = mesh();
     other_body[..4].copy_from_slice(&0.5f32.to_le_bytes());
     let base = pack(

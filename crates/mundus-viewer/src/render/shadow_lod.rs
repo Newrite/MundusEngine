@@ -206,7 +206,7 @@ pub(crate) fn install(
         .world()
         .resource::<crate::SceneIndex>()
         .0
-        .base_objects
+        .render_bases()
         .iter()
         .any(|base| !base.lod_materials.is_empty());
     configure_lod_schedule(

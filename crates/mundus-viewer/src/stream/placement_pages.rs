@@ -2266,8 +2266,8 @@ fn detach_model_page(
 pub(super) fn read_room(
     vfs: &Vfs,
     space: &mundus_world::Space,
-    world: &Arc<mundus_world::WorldIndex>,
-    effective: &Arc<mundus_world::WorldIndex>,
+    world: &Arc<mundus_world::NativeWorld>,
+    effective: &Arc<mundus_world::NativeWorld>,
     slots: &crate::ModelSlots,
     ray: Option<&crate::rtgi::environment::EnvironmentBudget>,
     selected: Option<Arc<PlacementPages>>,
@@ -2293,16 +2293,13 @@ pub(super) fn read_room(
         }
         Err(error) => return Err(error.to_string()),
     };
-    pages
-        .set_surface_world(world, effective)
-        .map_err(|error| error.to_string())?;
     prepare_page_room(pages, space, effective, slots, ray).map(Some)
 }
 
 fn prepare_page_room(
     pages: Arc<PlacementPages>,
     space: &mundus_world::Space,
-    world: &mundus_world::WorldIndex,
+    world: &mundus_world::NativeWorld,
     slots: &crate::ModelSlots,
     ray: Option<&crate::rtgi::environment::EnvironmentBudget>,
 ) -> Result<PreparedRoom, String> {
@@ -2331,7 +2328,7 @@ fn prepare_page_room(
 pub(super) fn prepare_authoring(
     scene: &SpaceScene,
     space: &mundus_world::Space,
-    world: &mundus_world::WorldIndex,
+    world: &mundus_world::NativeWorld,
     slots: &crate::ModelSlots,
     forest: Option<Arc<GroupPlacementBases>>,
 ) -> Result<PreparedPageSource, String> {
@@ -2764,7 +2761,7 @@ fn start_pages(
 
 fn prepare_page(
     page: WorkerPage,
-    world: &mundus_world::WorldIndex,
+    world: &mundus_world::NativeWorld,
     slots: &crate::ModelSlots,
     settings: batches::BatchSettings,
     delay: Duration,
@@ -2872,8 +2869,8 @@ fn prepare_page(
                     if let Ok(members) = coverage.membership(&records, &source, id)
                         && records.iter().zip(&members).all(|(placement, &donor)| {
                             !donor || !matches!(
-                                &world.base_objects[slots.bases[&placement.base]].geometry,
-                                BaseGeometry::Mesh { mesh } if world.meshes[slots.meshes[mesh]].skin.is_some()
+                                &world.render_bases()[slots.bases[&placement.base]].geometry,
+                                BaseGeometry::Mesh { mesh } if world.meshes()[slots.meshes[mesh]].skin.is_some()
                             )
                         })
                     {
@@ -3636,12 +3633,14 @@ mod tests {
             .unwrap()
             .unwrap();
         let scene = app.world().resource::<SceneIndex>();
-        let canonical = scene.3.header.clone();
-        let spatial = scene.3.spatial.clone();
+        let canonical = scene.3.header().clone();
+        let spatial = scene.3.clone();
         let assets = app.world().resource::<Stream>().vfs.clone();
-        let next = Arc::new(
-            SurfaceTable::build(&canonical, &store, store.registry(), &assets, None).unwrap(),
+        let catalog = Arc::new(
+            mundus_world::records_native::NativeCatalog::build(&canonical, &store, &assets, None)
+                .unwrap(),
         );
+        let next = Arc::new(mundus_world::NativeWorld::new(canonical.clone(), catalog).unwrap());
         let mut meshes =
             MeshStream::for_scene(assets.clone(), scene, default(), Duration::ZERO, None).unwrap();
         let mut textures = TextureStream::new(

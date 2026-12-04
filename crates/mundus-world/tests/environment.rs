@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
-    SpaceScene, Terrain, TerrainSample, TerrainSurface, WORLD_INDEX_KEY, WorldIndex,
+    NativeWorld, SpaceScene, Terrain, TerrainSample, TerrainSurface, WORLD_INDEX_KEY, WorldIndex,
 };
 use serde_json::{Value, json};
 
@@ -20,16 +20,14 @@ fn source(key: &str) -> io::Result<Vec<u8>> {
     )
 }
 
-fn authored_scene() -> (WorldIndex, Value) {
+fn authored_scene() -> (NativeWorld, Value) {
     let index = WorldIndex::from_bytes(&source(WORLD_INDEX_KEY).unwrap()).unwrap();
     let bytes = source(&index.space("courtyard").unwrap().scene).unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let assets = Vfs::new(vec![Mount::loose(&root).unwrap()]);
-    let index = portal_lab_records::project_portal_lab(&Arc::new(index), &assets).unwrap();
-    (
-        Arc::unwrap_or_clone(index),
-        serde_json::from_slice(&bytes).unwrap(),
-    )
+    let catalog = portal_lab_records::portal_lab_catalog(&index, &assets).unwrap();
+    let index = NativeWorld::new(Arc::new(index), catalog).unwrap();
+    (index, serde_json::from_slice(&bytes).unwrap())
 }
 
 #[test]

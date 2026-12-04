@@ -348,7 +348,7 @@ impl Selection {
             .bases
             .get(id)
             .ok_or_else(|| format!("unknown ray albedo base {id}"))?;
-        let record = &index.0.base_objects[base];
+        let record = &index.0.render_bases()[base];
         let BaseGeometry::Mesh { mesh } = &record.geometry else {
             return Err(format!("ray albedo base {id} requires a cooked mesh"));
         };
@@ -359,7 +359,8 @@ impl Selection {
             .and_then(|t| index.2.textures.get(t))
             .copied()
             .ok_or_else(|| format!("ray albedo base {id} needs a streamed base color texture"))?;
-        if matches!(record.alpha, BaseAlpha::Blend { .. }) || index.0.meshes[mesh].skin.is_some() {
+        if matches!(record.alpha, BaseAlpha::Blend { .. }) || index.0.meshes()[mesh].skin.is_some()
+        {
             return Err(format!(
                 "ray albedo base {id} requires an opaque or alpha-masked rigid mesh"
             ));

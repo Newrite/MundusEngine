@@ -1,7 +1,7 @@
 use super::*;
 use bevy::{ecs::system::RunSystemOnce, tasks::TaskPool};
 use mundus_vfs::Mount;
-use mundus_world::{CookOptions, Pose, WORLD_INDEX_KEY, WorldIndex};
+use mundus_world::{CookOptions, NativeWorld, Pose, WORLD_INDEX_KEY, WorldIndex};
 use std::{fs, path::Path};
 
 fn cooked_viewer(template_id: &str) -> (tempfile::TempDir, App, String) {
@@ -43,7 +43,7 @@ fn startup_placement_cut_publishes_exact_room_arc_and_winner() {
     let resolve = || {
         StartupPlacementCut::resolve_scoped(
             vfs.clone(),
-            Some(Arc::new((*world).clone())),
+            Arc::new((*world).clone()),
             &private.path().join("derived"),
             1 << 22,
             budget,
@@ -145,7 +145,7 @@ fn startup_placement_cut_publishes_exact_room_arc_and_winner() {
 #[test]
 fn checked_geometry_replaces_lookup_authority_and_survives_room_eviction() {
     use crate::stream::placement_lookup::PlacementLookupError;
-    use mundus_world::{BaseGeometry, Bounds, PlacementLookupOutcome, PlacementResolveBudget};
+    use mundus_world::{Bounds, PlacementLookupOutcome, PlacementResolveBudget};
 
     let (fixture, mut app, space) = cooked_viewer("sculpture-west");
     let before = app.world().resource::<SceneIndex>().0.clone();
@@ -168,10 +168,10 @@ fn checked_geometry_replaces_lookup_authority_and_survives_room_eviction() {
         max_placements: 128,
         max_override_ids: 4,
     };
-    let resolve = |world: Arc<WorldIndex>, initial| {
+    let resolve = |world: Arc<NativeWorld>, initial| {
         StartupPlacementCut::resolve_scoped(
             vfs.clone(),
-            Some(world),
+            world,
             &private.path().join("derived"),
             1 << 22,
             budget,
@@ -222,16 +222,25 @@ fn checked_geometry_replaces_lookup_authority_and_survives_room_eviction() {
         std::thread::sleep(Duration::from_millis(1));
     }
 
-    let mut after = (*before).clone();
-    after
-        .base_objects
-        .iter_mut()
+    let binding = before
+        .record_bases
+        .iter()
         .find(|base| base.id == control.base)
+        .unwrap();
+    let mut document = crate::test_content::portal_document();
+    let definition = document
+        .records
+        .iter_mut()
+        .find(|row| row.key == binding.definition)
         .unwrap()
-        .geometry = BaseGeometry::Mesh {
-        mesh: "obelisk".into(),
-    };
-    let after = Arc::new(after);
+        .value
+        .as_mut()
+        .unwrap();
+    definition["visual"]["geometry"] = serde_json::json!({
+        "kind": "mesh",
+        "mesh": "world/portal-lab/meshes/obelisk.mesh",
+    });
+    let after = crate::test_content::from_document(&vfs, before.header().clone(), &document);
     let next = resolve(after.clone(), false);
     let authority = next.room(&space).unwrap().1;
     assert_ne!(authority, initial_authority);
@@ -296,7 +305,7 @@ fn checked_geometry_replaces_lookup_authority_and_survives_room_eviction() {
 fn write_canonical_scene(
     root: &Path,
     loose: &Vfs,
-    world: Arc<WorldIndex>,
+    world: Arc<NativeWorld>,
     space: &str,
 ) -> SpaceScene {
     let base = PlacementPages::read(loose, world.clone(), space).unwrap();
@@ -357,32 +366,14 @@ pub(super) fn cooked_viewer_placements(
         .iter()
         .find(|p| p.id == template_id)
         .unwrap();
-    if let Some(texture) = texture
-        && index
-            .record_bases
-            .iter()
-            .any(|base| base.id == template.base)
-    {
-        let header = Arc::new(index.clone());
-        let surfaces = crate::test_content::portal_surfaces(&header);
-        let projected = surfaces.project_world(&header);
+    if let Some(texture) = texture {
+        let native = crate::test_content::world(&source, Arc::new(index.clone()));
         assert_eq!(
-            projected
-                .base_objects
-                .iter()
-                .find(|base| base.id == template.base)
-                .unwrap()
+            native.bases()[native.base_slot(&template.base).unwrap()]
                 .base_color_texture
                 .as_deref(),
             Some(texture)
         );
-    } else if let Some(texture) = texture {
-        index
-            .base_objects
-            .iter_mut()
-            .find(|b| b.id == template.base)
-            .unwrap()
-            .base_color_texture = Some(texture.into());
     }
     scene.placements = rows(&scene, template);
     scene.sun = None;
@@ -400,7 +391,7 @@ pub(super) fn cooked_viewer_placements(
     CookOptions {
         placement_pages: true,
     }
-    .cook_to_with_projection(
+    .cook_to_with_catalog(
         |key| match key {
             WORLD_INDEX_KEY => Ok(serde_json::to_vec(&index).unwrap()),
             key if key == scene_key => Ok(serde_json::to_vec(&scene).unwrap()),
@@ -411,12 +402,17 @@ pub(super) fn cooked_viewer_placements(
             let payload = source.read_range_exact_measured(key, 0..len, len)?;
             write(key, &payload.bytes)
         },
-        |header| Ok(crate::test_content::portal_surfaces(header).project_world(header)),
+        |header| {
+            Ok(crate::test_content::world(&source, header.clone())
+                .catalog()
+                .clone())
+        },
     )
     .unwrap();
     let vfs = Arc::new(Vfs::new(vec![Mount::loose(scratch.path()).unwrap()]));
     assert!(vfs.read(&scene_key).is_err());
-    let index = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let header = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let index = crate::test_content::world(&source, header);
     IoTaskPool::get_or_init(TaskPool::new);
     let mut app = App::new();
     app.insert_resource(SceneIndex::new(index.clone()))

@@ -20,7 +20,7 @@ pub(super) struct MainDetail {
 }
 
 impl MainDetail {
-    pub(super) fn new(index: &mundus_world::WorldIndex, slots: &HashMap<String, usize>) -> Self {
+    pub(super) fn new(index: &mundus_world::NativeWorld, slots: &HashMap<String, usize>) -> Self {
         let mut detail = Self::default();
         detail.update_material_slots(index, slots);
         detail
@@ -28,12 +28,12 @@ impl MainDetail {
 
     pub(super) fn update_material_slots(
         &mut self,
-        index: &mundus_world::WorldIndex,
+        index: &mundus_world::NativeWorld,
         slots: &HashMap<String, usize>,
     ) {
         self.material_slots.clear();
         self.material_slots
-            .extend(index.base_objects.iter().filter_map(|base| {
+            .extend(index.render_bases().iter().filter_map(|base| {
                 let BaseGeometry::Mesh { mesh } = &base.geometry else {
                     return None;
                 };
@@ -182,7 +182,7 @@ impl MeshStream {
         // Authored tiers include optional middle detail even before it is ready.
         // Its residency offer can change while the selected draw stays the same.
         limits.extend(
-            self.index.meshes[slot]
+            self.index.meshes()[slot]
                 .lods
                 .iter()
                 .filter_map(|lod| lod_pixel_limit(lod.error, spatial.diameter, window)),
@@ -242,7 +242,7 @@ impl MeshStream {
                 )
             })?;
             for &slot in category.mesh_slots() {
-                let mesh = &self.index.meshes[slot];
+                let mesh = &self.index.meshes()[slot];
                 if mesh.skin.is_some() || self.coarse(slot) != 2 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -256,7 +256,7 @@ impl MeshStream {
             let slots: HashSet<_> = category.mesh_slots().iter().copied().collect();
             let singleton_bases = self
                 .index
-                .base_objects
+                .render_bases()
                 .iter()
                 .filter_map(|base| {
                     let BaseGeometry::Mesh { mesh } = &base.geometry else {
@@ -342,7 +342,7 @@ impl MeshStream {
         if pixels == 0 || !visual.shared(spatial).any(|(tier, _)| tier == source) {
             return (None, 0);
         }
-        let lods = &self.index.meshes[source.slot].lods;
+        let lods = &self.index.meshes()[source.slot].lods;
         let fits = |tier: usize| lods[tier].error * pixels as f32 <= spatial.diameter;
         let target = visual.select(spatial, middle, None, fits);
         let savings = middle
@@ -372,7 +372,7 @@ impl MeshStream {
         instances: usize,
     ) -> (Option<AssetId<Mesh>>, u64) {
         let level = usize::from(level);
-        let lods = &self.index.meshes[source.slot].lods;
+        let lods = &self.index.meshes()[source.slot].lods;
         if !visual.shared(spatial).any(|(tier, _)| tier == source) || level >= lods.len() {
             return (None, 0);
         }
@@ -405,7 +405,7 @@ impl MeshStream {
         else {
             return 0;
         };
-        let lods = &self.index.meshes[middle.tier.slot].lods;
+        let lods = &self.index.meshes()[middle.tier.slot].lods;
         u64::from(
             lods[fallback]
                 .indices
@@ -431,7 +431,7 @@ impl MeshStream {
                 active.allocation.tier.level + 1
             },
         };
-        let asset = &self.index.meshes[slot];
+        let asset = &self.index.meshes()[slot];
         if !active.allocation.authored_bytes_current
             || tier.level >= self.coarse(slot)
             || (!material_replacement
@@ -462,7 +462,7 @@ impl MeshStream {
         if pixels == 0 || source.level >= lod.tier.level {
             return 0;
         }
-        let asset = &self.index.meshes[lod.tier.slot];
+        let asset = &self.index.meshes()[lod.tier.slot];
         let target = &asset.lods[lod.tier.level];
         if target.error * pixels as f32 > spatial.diameter {
             return 0;
@@ -636,7 +636,8 @@ impl MeshStream {
         };
         warn!(
             "optional main LOD {} of {} failed GPU validation",
-            r.tier.level, self.index.meshes[r.tier.slot].id
+            r.tier.level,
+            self.index.meshes()[r.tier.slot].id
         );
         self.fail_main_detail(r.tier);
         if r.owner == Owner::Shadow || r.origin == Owner::Shadow {

@@ -1,9 +1,15 @@
 use super::*;
 use bevy::tasks::{IoTaskPool, TaskPool};
-use mundus_world::{Bounds, MeshLod, Pose, SpawnPoint, WorldRepresentation};
+use mundus_world::{Bounds, MeshLod, Pose, SpawnPoint, WorldIndex, WorldRepresentation};
 
 pub(super) fn stream() -> MeshStream {
     stream_with_evidence(None)
+}
+
+pub(super) fn edit_mesh_headers(stream: &mut MeshStream, edit: impl FnOnce(&mut Vec<MeshAsset>)) {
+    let mut header = stream.index.header().as_ref().clone();
+    edit(&mut header.meshes);
+    stream.index = Arc::new(stream.index.with_header(Arc::new(header)).unwrap());
 }
 
 fn stream_with_evidence(evidence: Option<(&Path, MeshAttachments)>) -> MeshStream {
@@ -37,12 +43,11 @@ fn stream_with_evidence(evidence: Option<(&Path, MeshAttachments)>) -> MeshStrea
         spaces: vec![],
         portals: vec![],
         textures: vec![],
-        base_objects: vec![],
         meshes: vec![mesh],
     };
     let mut stream = MeshStream::new(
         Arc::new(Vfs::new(vec![])),
-        Arc::new(index),
+        crate::test_content::portal_world(Arc::new(index)),
         Budgets::default(),
         Duration::ZERO,
         evidence,
@@ -73,8 +78,8 @@ fn records_lod_override_reaches_ordinary_mesh_and_shadow_classification() {
     };
     use mundus_vfs::Mount;
     use mundus_world::{
-        WORLD_INDEX_KEY,
-        records_native::{self, SurfaceTable},
+        NativeWorld, WORLD_INDEX_KEY,
+        records_native::{self, NativeCatalog},
     };
     use serde_json::{Value, json};
 
@@ -116,14 +121,15 @@ fn records_lod_override_reaches_ordinary_mesh_and_shadow_classification() {
     let store = RecordStore::open_for_cooking(&records, &registry)
         .unwrap()
         .unwrap();
-    let surfaces =
-        Arc::new(SurfaceTable::build(&canonical, &store, &registry, &assets, None).unwrap());
-    let scene = crate::SceneIndex::with_surfaces(canonical.clone(), surfaces);
+    let catalog = Arc::new(NativeCatalog::build(&canonical, &store, &assets, None).unwrap());
+    let scene = crate::SceneIndex::new(Arc::new(
+        NativeWorld::new(canonical.clone(), catalog).unwrap(),
+    ));
     let mesh_slot = scene.2.meshes["sculpture"];
     let base_slot = scene.2.bases["sculpture"];
 
-    assert!(Arc::ptr_eq(&scene.3.header, &canonical));
-    assert_eq!(scene.0.base_objects[base_slot].lod_materials.len(), 1);
+    assert!(Arc::ptr_eq(scene.0.header(), &canonical));
+    assert_eq!(scene.0.render_bases()[base_slot].lod_materials.len(), 1);
     let mut meshes =
         MeshStream::for_scene(assets, &scene, default(), Duration::ZERO, None).unwrap();
     assert!(Arc::ptr_eq(&meshes.index, &scene.0));
@@ -801,7 +807,7 @@ fn exact_and_intermediate_ready_swaps_share_time_and_resume_with_the_same_handle
         if slot != 0 {
             let mut asset = s.index.meshes[0].clone();
             asset.id = format!("mesh-{slot}");
-            Arc::make_mut(&mut s.index).meshes.push(asset);
+            edit_mesh_headers(&mut s, |meshes| meshes.push(asset));
         }
         s.demand.insert(
             slot,
@@ -852,7 +858,7 @@ fn deferred_exact_swaps_leave_free_capacity_available_to_cold_coarse() {
     for slot in 0..3 {
         if slot != 0 {
             let asset = s.index.meshes[0].clone();
-            Arc::make_mut(&mut s.index).meshes.push(asset);
+            edit_mesh_headers(&mut s, |meshes| meshes.push(asset));
         }
         s.demand.insert(
             slot,
@@ -996,7 +1002,7 @@ fn cold_coarse_and_other_active_detail_preempt_standby_with_deferred_gpu_release
         let mut s = stream();
         let mut second = s.index.meshes[0].clone();
         second.id = "second".into();
-        Arc::make_mut(&mut s.index).meshes.push(second);
+        edit_mesh_headers(&mut s, |meshes| meshes.push(second));
         let mut meshes = Assets::default();
         s.demand.get_mut(&0).unwrap().spatial = true;
         s.confirm_test_lod(&mut meshes, 0, 2);
@@ -1045,7 +1051,7 @@ fn retained_details_share_headroom_and_removed_spatial_groups_park_their_tier() 
     let mut s = stream().with_memory(account.clone());
     let mut second = s.index.meshes[0].clone();
     second.id = "second".into();
-    Arc::make_mut(&mut s.index).meshes.push(second);
+    edit_mesh_headers(&mut s, |meshes| meshes.push(second));
     let mut meshes = Assets::default();
     let bytes = s.mesh_range(Tier { slot: 0, level: 0 }).bytes;
     let mut handles = Vec::new();
@@ -1163,7 +1169,7 @@ fn cold_coverage_uses_spare_headroom_while_an_unrelated_mesh_retires() {
 
     let mut asset = s.index.meshes[0].clone();
     asset.id = "cold".into();
-    Arc::make_mut(&mut s.index).meshes.push(asset);
+    edit_mesh_headers(&mut s, |meshes| meshes.push(asset));
     s.demand.insert(
         1,
         Demand {
@@ -1224,7 +1230,7 @@ fn distinct_coverage_jobs_stage_together_and_publish_out_of_order() {
 
     let mut second = stream.index.meshes[0].clone();
     second.id = "second".to_owned();
-    Arc::make_mut(&mut stream.index).meshes.push(second);
+    edit_mesh_headers(&mut stream, |meshes| meshes.push(second));
     stream.demand.insert(1, stream.demand[&0]);
     let first = Tier { slot: 0, level: 2 };
     let second = Tier { slot: 1, level: 2 };
@@ -1278,7 +1284,7 @@ fn ready_publications_share_the_frame_budget_and_keep_priority() {
     let mut skins = Assets::default();
     let mut second = stream.index.meshes[0].clone();
     second.id = "second".to_owned();
-    Arc::make_mut(&mut stream.index).meshes.push(second);
+    edit_mesh_headers(&mut stream, |meshes| meshes.push(second));
     stream.demand.insert(1, stream.demand[&0]);
     let ordinary = Tier { slot: 0, level: 2 };
     let coverage = Tier { slot: 1, level: 2 };
@@ -1405,7 +1411,7 @@ fn shadow_read_is_bounded_camera_invisible_and_promotes_the_same_allocation() {
     // main intermediate is still wanted. Bytes remain charged until release.
     s.retired.clear(); // ACK the previous visible fine mesh.
     let second = s.index.meshes[0].clone();
-    Arc::make_mut(&mut s.index).meshes.push(second);
+    edit_mesh_headers(&mut s, |meshes| meshes.push(second));
     s.demand.insert(
         1,
         Demand {
@@ -1430,7 +1436,7 @@ fn covered_portal_allows_shadow_prefetch_and_adopts_its_upload() {
     let mut s = stream();
     let mut meshes = Assets::default();
     let other = s.index.meshes[0].clone();
-    Arc::make_mut(&mut s.index).meshes.push(other);
+    edit_mesh_headers(&mut s, |meshes| meshes.push(other));
     s.confirm_test_lod(&mut meshes, 0, 2);
     s.confirm_test_lod(&mut meshes, 0, 0);
     s.demand.insert(
@@ -1667,7 +1673,7 @@ fn sampled_mesh_changes_preserve_full_demand_and_binding_wakeups() {
     let mut full = stream();
     for geometry in [&mut incremental, &mut full] {
         let asset = geometry.index.meshes[0].clone();
-        Arc::make_mut(&mut geometry.index).meshes = vec![asset; 4];
+        edit_mesh_headers(geometry, |meshes| *meshes = vec![asset; 4]);
     }
     let mut projected = PlacementDemand::default();
     projected.meshes.entry(0).or_default().main = Some(0);
@@ -1695,7 +1701,7 @@ fn projected_coarse_reads_precede_caster_only_reads() {
     let (_, account) = crate::memory::install(&mut App::new(), Default::default());
     let mut stream = stream().with_memory(account);
     let asset = stream.index.meshes[0].clone();
-    Arc::make_mut(&mut stream.index).meshes.push(asset);
+    edit_mesh_headers(&mut stream, |meshes| meshes.push(asset));
     let mut projected = PlacementDemand::default();
     projected.meshes.entry(0).or_default().main = Some(0);
     projected.meshes.entry(1).or_default().main = Some(50);
@@ -1721,7 +1727,7 @@ fn coverage_wave_protects_multiple_misses_and_rebuilds_after_real_admission() {
     let mut occupants: Vec<_> = (0..4).map(|_| texture.reserve(bytes).unwrap()).collect();
     stream = stream.with_memory(mesh.clone());
     let asset = stream.index.meshes[0].clone();
-    Arc::make_mut(&mut stream.index).meshes = vec![asset; 4];
+    edit_mesh_headers(&mut stream, |meshes| *meshes = vec![asset; 4]);
     let mut projected = PlacementDemand::default();
     for slot in 0..4 {
         projected.meshes.entry(slot).or_default().main = Some(0);
@@ -1769,7 +1775,7 @@ fn coverage_wave_keeps_an_exact_lead_when_combined_host_peaks_do_not_fit() {
     let occupant = texture.reserve(range.bytes * 3).unwrap();
     stream = stream.with_memory(mesh.clone());
     let asset = stream.index.meshes[0].clone();
-    Arc::make_mut(&mut stream.index).meshes = vec![asset; 3];
+    edit_mesh_headers(&mut stream, |meshes| *meshes = vec![asset; 3]);
     let mut projected = PlacementDemand::default();
     for slot in 0..3 {
         projected.meshes.entry(slot).or_default().main = Some(0);
@@ -1823,7 +1829,7 @@ fn deferred_detail_yields_to_feasible_uncovered_main_coarse_after_acknowledgment
 
     let mut asset = stream.index.meshes[0].clone();
     asset.id = "cold".to_owned();
-    Arc::make_mut(&mut stream.index).meshes.push(asset);
+    edit_mesh_headers(&mut stream, |meshes| meshes.push(asset));
     let cold = Tier { slot: 1, level: 2 };
     let cold_range = stream.mesh_range(cold);
     let _cold_payload = mount_test_tier(&mut stream, cold, &cold_range);
@@ -2044,13 +2050,16 @@ fn weighted_mesh_preserves_palette_indices_weights_and_inverse_bindposes() {
 #[test]
 fn weighted_admission_separates_rig_reads_from_gpu_geometry_and_rejects_oversized_palettes() {
     let mut s = stream();
-    let asset = &mut Arc::get_mut(&mut s.index).unwrap().meshes[0];
-    asset.lods.truncate(1);
-    asset.skin = Some(mundus_world::SkinLayout {
-        joint_count: 2,
-        rig_bytes: 123,
-        palette_translation_bound: 4.0,
+    edit_mesh_headers(&mut s, |meshes| {
+        let asset = &mut meshes[0];
+        asset.lods.truncate(1);
+        asset.skin = Some(mundus_world::SkinLayout {
+            joint_count: 2,
+            rig_bytes: 123,
+            palette_translation_bound: 4.0,
+        });
     });
+    let asset = &s.index.meshes()[0];
     let vertex_bytes = u64::from(asset.lods[0].vertices) * 56;
     let gpu = vertex_bytes + u64::from(asset.lods[0].indices) * 4;
     let tier = Tier { slot: 0, level: 0 };
@@ -2074,11 +2083,9 @@ fn weighted_admission_separates_rig_reads_from_gpu_geometry_and_rejects_oversize
     s.budgets.read_bytes -= 1;
     assert!(s.check_main_budget().is_err());
 
-    Arc::get_mut(&mut s.index).unwrap().meshes[0]
-        .skin
-        .as_mut()
-        .unwrap()
-        .joint_count = MAX_JOINTS as u32 + 1;
+    edit_mesh_headers(&mut s, |meshes| {
+        meshes[0].skin.as_mut().unwrap().joint_count = MAX_JOINTS as u32 + 1;
+    });
     let Err(error) = MeshStream::new(s.vfs, s.index, s.budgets, Duration::ZERO, None) else {
         panic!("expected to reject over-limit rig before streaming");
     };

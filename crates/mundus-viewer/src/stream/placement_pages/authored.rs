@@ -1,7 +1,7 @@
 use super::PageDescriptor;
 use crate::ModelSlots;
 use mundus_world::hlod::{HlodLevel, HlodNode, donors::geometry::GroupPlacementBases};
-use mundus_world::{Bounds, Placement, PlacementPageId, Space, WorldIndex};
+use mundus_world::{Bounds, NativeWorld, Placement, PlacementPageId, Space};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
@@ -49,7 +49,7 @@ impl Catalog {
     pub(super) fn new(
         placements: &[Placement],
         space: &Space,
-        world: &WorldIndex,
+        world: &NativeWorld,
         slots: &ModelSlots,
         forest_bases: Option<Arc<GroupPlacementBases>>,
     ) -> Result<Self, String> {
@@ -109,9 +109,7 @@ impl Catalog {
             .map(|(index, (descriptor, ordinals, forest_bounds))| {
                 for &ordinal in &ordinals {
                     by_ordinal[ordinal] = index;
-                    if slots.track_record_surfaces
-                        && let Some(&base) = slots.bases.get(&placements[ordinal].base)
-                    {
+                    if let Some(&base) = slots.bases.get(&placements[ordinal].base) {
                         let pages = by_base.entry(base).or_default();
                         if pages.last() != Some(&index) {
                             pages.push(index);
@@ -183,7 +181,7 @@ impl Catalog {
         &mut self,
         placements: &[Placement],
         space: &Space,
-        world: &WorldIndex,
+        world: &NativeWorld,
         slots: &ModelSlots,
         revision: u64,
     ) -> Result<Vec<usize>, String> {
@@ -285,19 +283,19 @@ impl Catalog {
 fn bounds(
     placement: &Placement,
     space: &Space,
-    world: &WorldIndex,
+    world: &NativeWorld,
     slots: &ModelSlots,
 ) -> Result<Bounds, String> {
     placement
         .bounds_in_space(
             space,
-            |base| {
+            |base| slots.bases.get(base).map(|&index| &world.bases()[index]),
+            |mesh| {
                 slots
-                    .bases
-                    .get(base)
-                    .map(|&index| &world.base_objects[index])
+                    .meshes
+                    .get(mesh)
+                    .and_then(|&index| world.header().meshes.get(index))
             },
-            |mesh| slots.meshes.get(mesh).map(|&index| &world.meshes[index]),
         )
         .map_err(|error| error.to_string())
 }

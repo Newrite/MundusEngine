@@ -1,4 +1,4 @@
-package "mundus.base" version=1 release=1 next="0x24" {
+package "mundus.base" version=1 release=1 next="0x9c" {
     requires "mundus.core" 1
     put "mundus.base:0x1" "mundus.native.material" version=1 {
         list "color" {
@@ -34,13 +34,13 @@ package "mundus.base" version=1 release=1 next="0x24" {
             field "material" "mundus.base:0x1"
         }
     }
-    put "mundus.base:0x20" "mundus.native.texture" version=1 {
-        field "world" "portal-lab"
-        field "legacyId" "mosaic"
+    put "mundus.base:0x20" "mundus.native.texture" version=2 editor-id="texture:mosaic" {
+        field "payload" "world/portal-lab/textures/mosaic.rgba8"
+        field "interpretation" "base_color_srgb"
     }
-    put "mundus.base:0x21" "mundus.native.texture" version=1 {
-        field "world" "portal-lab"
-        field "legacyId" "solar"
+    put "mundus.base:0x21" "mundus.native.texture" version=2 editor-id="texture:solar" {
+        field "payload" "world/portal-lab/textures/solar.rgba8"
+        field "interpretation" "base_color_srgb"
     }
     put "mundus.base:0x22" "mundus.native.base-object" version=2 {
         struct "visual" {
@@ -60,6 +60,1140 @@ package "mundus.base" version=1 release=1 next="0x24" {
             item 0.26
             item 0.38
             item 0.45
+        }
+    }
+    put "mundus.base:0x24" "mundus.native.material" version=1 editor-id="material:courtyard-basin-base" {
+        list "color" {
+            item 0.18
+            item 0.28
+            item 0.37
+        }
+    }
+    put "mundus.base:0x25" "mundus.native.material" version=1 editor-id="material:courtyard-basin-marker" {
+        list "color" {
+            item 0.54
+            item 0.66
+            item 0.68
+        }
+    }
+    put "mundus.base:0x26" "mundus.native.material" version=1 editor-id="material:courtyard-basin-orb" {
+        list "color" {
+            item 0.53
+            item 0.82
+            item 0.77
+        }
+    }
+    put "mundus.base:0x27" "mundus.native.material" version=1 editor-id="material:courtyard-basin-rim" {
+        list "color" {
+            item 0.23
+            item 0.62
+            item 0.57
+        }
+    }
+    put "mundus.base:0x28" "mundus.native.material" version=1 editor-id="material:courtyard-courtyard-cap-east" {
+        list "color" {
+            item 0.23
+            item 0.62
+            item 0.57
+        }
+    }
+    put "mundus.base:0x29" "mundus.native.material" version=1 editor-id="material:courtyard-courtyard-cap-west" {
+        list "color" {
+            item 0.23
+            item 0.62
+            item 0.57
+        }
+    }
+    put "mundus.base:0x2a" "mundus.native.material" version=1 editor-id="material:courtyard-courtyard-column-east" {
+        list "color" {
+            item 0.18
+            item 0.28
+            item 0.37
+        }
+    }
+    put "mundus.base:0x2b" "mundus.native.material" version=1 editor-id="material:courtyard-courtyard-column-west" {
+        list "color" {
+            item 0.18
+            item 0.28
+            item 0.37
+        }
+    }
+    put "mundus.base:0x2c" "mundus.native.material" version=1 editor-id="material:courtyard-garden-edge-east" {
+        list "color" {
+            item 0.54
+            item 0.66
+            item 0.68
+        }
+    }
+    put "mundus.base:0x2d" "mundus.native.material" version=1 editor-id="material:courtyard-garden-edge-north" {
+        list "color" {
+            item 0.54
+            item 0.66
+            item 0.68
+        }
+    }
+    put "mundus.base:0x2e" "mundus.native.material" version=1 editor-id="material:courtyard-garden-edge-south" {
+        list "color" {
+            item 0.54
+            item 0.66
+            item 0.68
+        }
+    }
+    put "mundus.base:0x2f" "mundus.native.material" version=1 editor-id="material:courtyard-plaza-wall-east" {
+        list "color" {
+            item 0.18
+            item 0.28
+            item 0.37
+        }
+    }
+    put "mundus.base:0x30" "mundus.native.material" version=1 editor-id="material:courtyard-plaza-wall-south" {
+        list "color" {
+            item 0.18
+            item 0.28
+            item 0.37
+        }
+    }
+    put "mundus.base:0x31" "mundus.native.material" version=1 editor-id="material:courtyard-plaza-wall-west" {
+        list "color" {
+            item 0.18
+            item 0.28
+            item 0.37
+        }
+    }
+    put "mundus.base:0x32" "mundus.native.material" version=1 editor-id="material:courtyard-portal-jamb-east" {
+        list "color" {
+            item 0.83
+            item 0.92
+            item 0.92
+        }
+        field "baseColorTexture" "mundus.base:0x20"
+    }
+    put "mundus.base:0x33" "mundus.native.material" version=1 editor-id="material:courtyard-portal-jamb-west" {
+        list "color" {
+            item 0.23
+            item 0.62
+            item 0.57
+        }
+    }
+    put "mundus.base:0x34" "mundus.native.material" version=1 editor-id="material:courtyard-portal-lintel" {
+        list "color" {
+            item 0.23
+            item 0.62
+            item 0.57
+        }
+    }
+    put "mundus.base:0x35" "mundus.native.material" version=1 editor-id="material:courtyard-portal-wall-east" {
+        list "color" {
+            item 0.54
+            item 0.66
+            item 0.68
+        }
+    }
+    put "mundus.base:0x36" "mundus.native.material" version=1 editor-id="material:courtyard-portal-wall-lintel" {
+        list "color" {
+            item 0.54
+            item 0.66
+            item 0.68
+        }
+    }
+    put "mundus.base:0x37" "mundus.native.material" version=1 editor-id="material:courtyard-portal-wall-west" {
+        list "color" {
+            item 0.54
+            item 0.66
+            item 0.68
+        }
+    }
+    put "mundus.base:0x38" "mundus.native.material" version=1 editor-id="material:courtyard-spillway-bank-east" {
+        list "color" {
+            item 0.23
+            item 0.47
+            item 0.49
+        }
+    }
+    put "mundus.base:0x39" "mundus.native.material" version=1 editor-id="material:courtyard-spillway-bank-north" {
+        list "color" {
+            item 0.23
+            item 0.47
+            item 0.49
+        }
+    }
+    put "mundus.base:0x3a" "mundus.native.material" version=1 editor-id="material:courtyard-spillway-bank-south" {
+        list "color" {
+            item 0.23
+            item 0.47
+            item 0.49
+        }
+    }
+    put "mundus.base:0x3b" "mundus.native.material" version=1 editor-id="material:courtyard-spillway-bank-west" {
+        list "color" {
+            item 0.23
+            item 0.47
+            item 0.49
+        }
+    }
+    put "mundus.base:0x3c" "mundus.native.material" version=1 editor-id="material:courtyard-spillway-bed" {
+        list "color" {
+            item 0.19
+            item 0.26
+            item 0.29
+        }
+    }
+    put "mundus.base:0x3d" "mundus.native.material" version=1 editor-id="material:courtyard-walkway" {
+        list "color" {
+            item 0.38
+            item 0.53
+            item 0.55
+        }
+    }
+    put "mundus.base:0x3e" "mundus.native.material" version=1 editor-id="material:courtyard-walkway-inlay-left" {
+        list "color" {
+            item 0.23
+            item 0.62
+            item 0.57
+        }
+    }
+    put "mundus.base:0x3f" "mundus.native.material" version=1 editor-id="material:courtyard-walkway-inlay-right" {
+        list "color" {
+            item 0.23
+            item 0.62
+            item 0.57
+        }
+    }
+    put "mundus.base:0x40" "mundus.native.material" version=1 editor-id="material:observatory-alcove-center" {
+        list "color" {
+            item 0.74
+            item 0.4
+            item 0.23
+        }
+    }
+    put "mundus.base:0x41" "mundus.native.material" version=1 editor-id="material:observatory-alcove-north" {
+        list "color" {
+            item 0.55
+            item 0.3
+            item 0.24
+        }
+    }
+    put "mundus.base:0x42" "mundus.native.material" version=1 editor-id="material:observatory-alcove-south" {
+        list "color" {
+            item 0.55
+            item 0.3
+            item 0.24
+        }
+    }
+    put "mundus.base:0x43" "mundus.native.material" version=1 editor-id="material:observatory-far-globe-north" {
+        list "color" {
+            item 0.26
+            item 0.55
+            item 0.38
+        }
+    }
+    put "mundus.base:0x44" "mundus.native.material" version=1 editor-id="material:observatory-far-globe-south" {
+        list "color" {
+            item 0.91
+            item 0.72
+            item 0.49
+        }
+    }
+    put "mundus.base:0x45" "mundus.native.material" version=1 editor-id="material:observatory-far-plinth-north" {
+        list "color" {
+            item 0.74
+            item 0.4
+            item 0.23
+        }
+    }
+    put "mundus.base:0x46" "mundus.native.material" version=1 editor-id="material:observatory-far-plinth-south" {
+        list "color" {
+            item 0.74
+            item 0.4
+            item 0.23
+        }
+    }
+    put "mundus.base:0x47" "mundus.native.material" version=1 editor-id="material:observatory-floor" {
+        list "color" {
+            item 0.49
+            item 0.29
+            item 0.23
+        }
+    }
+    put "mundus.base:0x48" "mundus.native.material" version=1 editor-id="material:observatory-gallery-frieze" {
+        list "color" {
+            item 0.95
+            item 0.62
+            item 0.24
+        }
+    }
+    put "mundus.base:0x49" "mundus.native.material" version=1 editor-id="material:observatory-gallery-runner" {
+        list "color" {
+            item 0.58
+            item 0.38
+            item 0.25
+        }
+    }
+    put "mundus.base:0x4a" "mundus.native.material" version=1 editor-id="material:observatory-gallery-wall-east" {
+        list "color" {
+            item 0.24
+            item 0.15
+            item 0.2
+        }
+    }
+    put "mundus.base:0x4b" "mundus.native.material" version=1 editor-id="material:observatory-gallery-wall-north" {
+        list "color" {
+            item 0.55
+            item 0.3
+            item 0.24
+        }
+    }
+    put "mundus.base:0x4c" "mundus.native.material" version=1 editor-id="material:observatory-gallery-wall-south" {
+        list "color" {
+            item 0.55
+            item 0.3
+            item 0.24
+        }
+    }
+    put "mundus.base:0x4d" "mundus.native.material" version=1 editor-id="material:observatory-mid-column" {
+        list "color" {
+            item 0.74
+            item 0.4
+            item 0.23
+        }
+    }
+    put "mundus.base:0x4e" "mundus.native.material" version=1 editor-id="material:observatory-mid-column-cap" {
+        list "color" {
+            item 0.95
+            item 0.62
+            item 0.24
+        }
+    }
+    put "mundus.base:0x4f" "mundus.native.material" version=1 editor-id="material:observatory-near-column" {
+        list "color" {
+            item 0.92
+            item 0.88
+            item 0.83
+        }
+        field "baseColorTexture" "mundus.base:0x20"
+    }
+    put "mundus.base:0x50" "mundus.native.material" version=1 editor-id="material:observatory-near-column-cap" {
+        list "color" {
+            item 0.95
+            item 0.62
+            item 0.24
+        }
+    }
+    put "mundus.base:0x51" "mundus.native.material" version=1 editor-id="material:observatory-near-column-foot" {
+        list "color" {
+            item 0.24
+            item 0.15
+            item 0.2
+        }
+    }
+    put "mundus.base:0x52" "mundus.native.material" version=1 editor-id="material:observatory-orrery-arm" {
+        list "color" {
+            item 0.24
+            item 0.15
+            item 0.2
+        }
+    }
+    put "mundus.base:0x53" "mundus.native.material" version=1 editor-id="material:observatory-orrery-axis" {
+        list "color" {
+            item 0.91
+            item 0.72
+            item 0.49
+        }
+    }
+    put "mundus.base:0x54" "mundus.native.material" version=1 editor-id="material:observatory-orrery-moon-north" {
+        list "color" {
+            item 0.26
+            item 0.55
+            item 0.38
+        }
+    }
+    put "mundus.base:0x55" "mundus.native.material" version=1 editor-id="material:observatory-orrery-moon-south" {
+        list "color" {
+            item 0.91
+            item 0.72
+            item 0.49
+        }
+    }
+    put "mundus.base:0x56" "mundus.native.material" version=1 editor-id="material:observatory-orrery-platform" {
+        list "color" {
+            item 0.24
+            item 0.15
+            item 0.2
+        }
+    }
+    put "mundus.base:0x57" "mundus.native.material" version=1 editor-id="material:observatory-orrery-stem" {
+        list "color" {
+            item 0.95
+            item 0.62
+            item 0.24
+        }
+    }
+    put "mundus.base:0x58" "mundus.native.material" version=1 editor-id="material:observatory-orrery-step" {
+        list "color" {
+            item 0.74
+            item 0.4
+            item 0.23
+        }
+    }
+    put "mundus.base:0x59" "mundus.native.material" version=1 editor-id="material:observatory-orrery-sun" {
+        list "color" {
+            item 0.97
+            item 0.88
+            item 0.72
+        }
+        field "baseColorTexture" "mundus.base:0x21"
+    }
+    put "mundus.base:0x5a" "mundus.native.material" version=1 editor-id="material:observatory-portal-jamb-north" {
+        list "color" {
+            item 0.95
+            item 0.62
+            item 0.24
+        }
+    }
+    put "mundus.base:0x5b" "mundus.native.material" version=1 editor-id="material:observatory-portal-jamb-south" {
+        list "color" {
+            item 0.95
+            item 0.62
+            item 0.24
+        }
+    }
+    put "mundus.base:0x5c" "mundus.native.material" version=1 editor-id="material:observatory-portal-lintel" {
+        list "color" {
+            item 0.95
+            item 0.62
+            item 0.24
+        }
+    }
+    put "mundus.base:0x5d" "mundus.native.material" version=1 editor-id="material:observatory-portal-wall-lintel" {
+        list "color" {
+            item 0.55
+            item 0.3
+            item 0.24
+        }
+    }
+    put "mundus.base:0x5e" "mundus.native.material" version=1 editor-id="material:observatory-portal-wall-north" {
+        list "color" {
+            item 0.55
+            item 0.3
+            item 0.24
+        }
+    }
+    put "mundus.base:0x5f" "mundus.native.material" version=1 editor-id="material:observatory-portal-wall-south" {
+        list "color" {
+            item 0.55
+            item 0.3
+            item 0.24
+        }
+    }
+    put "mundus.base:0x60" "mundus.native.base-object" version=2 editor-id="object:courtyard-basin-base" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "cylinder"
+                field "radiusMeters" 1.8
+                field "heightMeters" 0.44
+            }
+            field "material" "mundus.base:0x24"
+        }
+    }
+    put "mundus.base:0x61" "mundus.native.base-object" version=2 editor-id="object:courtyard-basin-marker" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "cylinder"
+                field "radiusMeters" 0.18
+                field "heightMeters" 0.7
+            }
+            field "material" "mundus.base:0x25"
+        }
+    }
+    put "mundus.base:0x62" "mundus.native.base-object" version=2 editor-id="object:courtyard-basin-orb" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "sphere"
+                field "radiusMeters" 0.2
+            }
+            field "material" "mundus.base:0x26"
+        }
+    }
+    put "mundus.base:0x63" "mundus.native.base-object" version=2 editor-id="object:courtyard-basin-rim" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "cylinder"
+                field "radiusMeters" 1.62
+                field "heightMeters" 0.16
+            }
+            field "material" "mundus.base:0x27"
+        }
+    }
+    put "mundus.base:0x64" "mundus.native.base-object" version=2 editor-id="object:courtyard-courtyard-cap-east" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "cylinder"
+                field "radiusMeters" 0.48
+                field "heightMeters" 0.19
+            }
+            field "material" "mundus.base:0x28"
+        }
+    }
+    put "mundus.base:0x65" "mundus.native.base-object" version=2 editor-id="object:courtyard-courtyard-cap-west" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "cylinder"
+                field "radiusMeters" 0.48
+                field "heightMeters" 0.19
+            }
+            field "material" "mundus.base:0x29"
+        }
+    }
+    put "mundus.base:0x66" "mundus.native.base-object" version=2 editor-id="object:courtyard-courtyard-column-east" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "cylinder"
+                field "radiusMeters" 0.37
+                field "heightMeters" 2.6
+            }
+            field "material" "mundus.base:0x2a"
+        }
+    }
+    put "mundus.base:0x67" "mundus.native.base-object" version=2 editor-id="object:courtyard-courtyard-column-west" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "cylinder"
+                field "radiusMeters" 0.37
+                field "heightMeters" 2.6
+            }
+            field "material" "mundus.base:0x2b"
+        }
+    }
+    put "mundus.base:0x68" "mundus.native.base-object" version=2 editor-id="object:courtyard-garden-edge-east" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.23
+                    item 0.22
+                    item 4.12
+                }
+            }
+            field "material" "mundus.base:0x2c"
+        }
+    }
+    put "mundus.base:0x69" "mundus.native.base-object" version=2 editor-id="object:courtyard-garden-edge-north" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 6.35
+                    item 0.22
+                    item 0.27
+                }
+            }
+            field "material" "mundus.base:0x2d"
+        }
+    }
+    put "mundus.base:0x6a" "mundus.native.base-object" version=2 editor-id="object:courtyard-garden-edge-south" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 6.35
+                    item 0.22
+                    item 0.27
+                }
+            }
+            field "material" "mundus.base:0x2e"
+        }
+    }
+    put "mundus.base:0x6b" "mundus.native.base-object" version=2 editor-id="object:courtyard-plaza-wall-east" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.4
+                    item 2.6
+                    item 12.2
+                }
+            }
+            field "material" "mundus.base:0x2f"
+        }
+    }
+    put "mundus.base:0x6c" "mundus.native.base-object" version=2 editor-id="object:courtyard-plaza-wall-south" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 20.2
+                    item 1.5
+                    item 0.3
+                }
+            }
+            field "material" "mundus.base:0x30"
+        }
+    }
+    put "mundus.base:0x6d" "mundus.native.base-object" version=2 editor-id="object:courtyard-plaza-wall-west" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.4
+                    item 2.6
+                    item 12.2
+                }
+            }
+            field "material" "mundus.base:0x31"
+        }
+    }
+    put "mundus.base:0x6e" "mundus.native.base-object" version=2 editor-id="object:courtyard-portal-jamb-east" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.3
+                    item 3.3
+                    item 0.25
+                }
+            }
+            field "material" "mundus.base:0x32"
+        }
+    }
+    put "mundus.base:0x6f" "mundus.native.base-object" version=2 editor-id="object:courtyard-portal-jamb-west" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.3
+                    item 3.3
+                    item 0.25
+                }
+            }
+            field "material" "mundus.base:0x33"
+        }
+    }
+    put "mundus.base:0x70" "mundus.native.base-object" version=2 editor-id="object:courtyard-portal-lintel" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 3.1
+                    item 0.34
+                    item 0.25
+                }
+            }
+            field "material" "mundus.base:0x34"
+        }
+    }
+    put "mundus.base:0x71" "mundus.native.base-object" version=2 editor-id="object:courtyard-portal-wall-east" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 9.25
+                    item 5.5
+                    item 0.5
+                }
+            }
+            field "material" "mundus.base:0x35"
+        }
+    }
+    put "mundus.base:0x72" "mundus.native.base-object" version=2 editor-id="object:courtyard-portal-wall-lintel" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 2.5
+                    item 2.2
+                    item 0.5
+                }
+            }
+            field "material" "mundus.base:0x36"
+        }
+    }
+    put "mundus.base:0x73" "mundus.native.base-object" version=2 editor-id="object:courtyard-portal-wall-west" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 9.25
+                    item 5.5
+                    item 0.5
+                }
+            }
+            field "material" "mundus.base:0x37"
+        }
+    }
+    put "mundus.base:0x74" "mundus.native.base-object" version=2 editor-id="object:courtyard-spillway-bank-east" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.15
+                    item 0.29
+                    item 4.36
+                }
+            }
+            field "material" "mundus.base:0x38"
+        }
+    }
+    put "mundus.base:0x75" "mundus.native.base-object" version=2 editor-id="object:courtyard-spillway-bank-north" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 1.33
+                    item 0.29
+                    item 0.17
+                }
+            }
+            field "material" "mundus.base:0x39"
+        }
+    }
+    put "mundus.base:0x76" "mundus.native.base-object" version=2 editor-id="object:courtyard-spillway-bank-south" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 1.33
+                    item 0.15
+                    item 0.17
+                }
+            }
+            field "material" "mundus.base:0x3a"
+        }
+    }
+    put "mundus.base:0x77" "mundus.native.base-object" version=2 editor-id="object:courtyard-spillway-bank-west" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.15
+                    item 0.29
+                    item 4.36
+                }
+            }
+            field "material" "mundus.base:0x3b"
+        }
+    }
+    put "mundus.base:0x78" "mundus.native.base-object" version=2 editor-id="object:courtyard-spillway-bed" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 1.45
+                    item 0.07
+                    item 4.2
+                }
+            }
+            field "material" "mundus.base:0x3c"
+        }
+    }
+    put "mundus.base:0x79" "mundus.native.base-object" version=2 editor-id="object:courtyard-walkway" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 2.0
+                    item 0.07
+                    item 11.7
+                }
+            }
+            field "material" "mundus.base:0x3d"
+        }
+    }
+    put "mundus.base:0x7a" "mundus.native.base-object" version=2 editor-id="object:courtyard-walkway-inlay-left" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.06
+                    item 0.01
+                    item 11.7
+                }
+            }
+            field "material" "mundus.base:0x3e"
+        }
+    }
+    put "mundus.base:0x7b" "mundus.native.base-object" version=2 editor-id="object:courtyard-walkway-inlay-right" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.06
+                    item 0.01
+                    item 11.7
+                }
+            }
+            field "material" "mundus.base:0x3f"
+        }
+    }
+    put "mundus.base:0x7c" "mundus.native.base-object" version=2 editor-id="object:observatory-alcove-center" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.14
+                    item 2.7
+                    item 2.1
+                }
+            }
+            field "material" "mundus.base:0x40"
+        }
+    }
+    put "mundus.base:0x7d" "mundus.native.base-object" version=2 editor-id="object:observatory-alcove-north" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.14
+                    item 2.7
+                    item 2.1
+                }
+            }
+            field "material" "mundus.base:0x41"
+        }
+    }
+    put "mundus.base:0x7e" "mundus.native.base-object" version=2 editor-id="object:observatory-alcove-south" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.14
+                    item 2.7
+                    item 2.1
+                }
+            }
+            field "material" "mundus.base:0x42"
+        }
+    }
+    put "mundus.base:0x7f" "mundus.native.base-object" version=2 editor-id="object:observatory-far-globe-north" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "sphere"
+                field "radiusMeters" 0.59
+            }
+            field "material" "mundus.base:0x43"
+        }
+    }
+    put "mundus.base:0x80" "mundus.native.base-object" version=2 editor-id="object:observatory-far-globe-south" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "sphere"
+                field "radiusMeters" 0.69
+            }
+            field "material" "mundus.base:0x44"
+        }
+    }
+    put "mundus.base:0x81" "mundus.native.base-object" version=2 editor-id="object:observatory-far-plinth-north" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 1.25
+                    item 0.78
+                    item 1.25
+                }
+            }
+            field "material" "mundus.base:0x45"
+        }
+    }
+    put "mundus.base:0x82" "mundus.native.base-object" version=2 editor-id="object:observatory-far-plinth-south" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 1.3
+                    item 0.62
+                    item 1.3
+                }
+            }
+            field "material" "mundus.base:0x46"
+        }
+    }
+    put "mundus.base:0x83" "mundus.native.base-object" version=2 editor-id="object:observatory-floor" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 20.0
+                    item 0.4
+                    item 17.4
+                }
+            }
+            field "material" "mundus.base:0x47"
+        }
+    }
+    put "mundus.base:0x84" "mundus.native.base-object" version=2 editor-id="object:observatory-gallery-frieze" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.1
+                    item 0.13
+                    item 16.0
+                }
+            }
+            field "material" "mundus.base:0x48"
+        }
+    }
+    put "mundus.base:0x85" "mundus.native.base-object" version=2 editor-id="object:observatory-gallery-runner" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 18.2
+                    item 0.068
+                    item 2.45
+                }
+            }
+            field "material" "mundus.base:0x49"
+        }
+    }
+    put "mundus.base:0x86" "mundus.native.base-object" version=2 editor-id="object:observatory-gallery-wall-east" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.4
+                    item 5.5
+                    item 17.4
+                }
+            }
+            field "material" "mundus.base:0x4a"
+        }
+    }
+    put "mundus.base:0x87" "mundus.native.base-object" version=2 editor-id="object:observatory-gallery-wall-north" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 19.0
+                    item 4.5
+                    item 0.4
+                }
+            }
+            field "material" "mundus.base:0x4b"
+        }
+    }
+    put "mundus.base:0x88" "mundus.native.base-object" version=2 editor-id="object:observatory-gallery-wall-south" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 19.0
+                    item 4.5
+                    item 0.4
+                }
+            }
+            field "material" "mundus.base:0x4c"
+        }
+    }
+    put "mundus.base:0x89" "mundus.native.base-object" version=2 editor-id="object:observatory-mid-column" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "cylinder"
+                field "radiusMeters" 0.48
+                field "heightMeters" 3.0
+            }
+            field "material" "mundus.base:0x4d"
+        }
+    }
+    put "mundus.base:0x8a" "mundus.native.base-object" version=2 editor-id="object:observatory-mid-column-cap" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "cylinder"
+                field "radiusMeters" 0.6
+                field "heightMeters" 0.18
+            }
+            field "material" "mundus.base:0x4e"
+        }
+    }
+    put "mundus.base:0x8b" "mundus.native.base-object" version=2 editor-id="object:observatory-near-column" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "cylinder"
+                field "radiusMeters" 0.35
+                field "heightMeters" 2.68
+            }
+            field "material" "mundus.base:0x4f"
+        }
+    }
+    put "mundus.base:0x8c" "mundus.native.base-object" version=2 editor-id="object:observatory-near-column-cap" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "cylinder"
+                field "radiusMeters" 0.46
+                field "heightMeters" 0.16
+            }
+            field "material" "mundus.base:0x50"
+        }
+    }
+    put "mundus.base:0x8d" "mundus.native.base-object" version=2 editor-id="object:observatory-near-column-foot" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.92
+                    item 0.28
+                    item 0.92
+                }
+            }
+            field "material" "mundus.base:0x51"
+        }
+    }
+    put "mundus.base:0x8e" "mundus.native.base-object" version=2 editor-id="object:observatory-orrery-arm" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.09
+                    item 0.09
+                    item 1.95
+                }
+            }
+            field "material" "mundus.base:0x52"
+        }
+    }
+    put "mundus.base:0x8f" "mundus.native.base-object" version=2 editor-id="object:observatory-orrery-axis" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "cylinder"
+                field "radiusMeters" 0.11
+                field "heightMeters" 2.04
+            }
+            field "material" "mundus.base:0x53"
+        }
+    }
+    put "mundus.base:0x90" "mundus.native.base-object" version=2 editor-id="object:observatory-orrery-moon-north" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "sphere"
+                field "radiusMeters" 0.22
+            }
+            field "material" "mundus.base:0x54"
+        }
+    }
+    put "mundus.base:0x91" "mundus.native.base-object" version=2 editor-id="object:observatory-orrery-moon-south" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "sphere"
+                field "radiusMeters" 0.19
+            }
+            field "material" "mundus.base:0x55"
+        }
+    }
+    put "mundus.base:0x92" "mundus.native.base-object" version=2 editor-id="object:observatory-orrery-platform" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "cylinder"
+                field "radiusMeters" 1.24
+                field "heightMeters" 0.42
+            }
+            field "material" "mundus.base:0x56"
+        }
+    }
+    put "mundus.base:0x93" "mundus.native.base-object" version=2 editor-id="object:observatory-orrery-stem" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "cylinder"
+                field "radiusMeters" 0.34
+                field "heightMeters" 0.82
+            }
+            field "material" "mundus.base:0x57"
+        }
+    }
+    put "mundus.base:0x94" "mundus.native.base-object" version=2 editor-id="object:observatory-orrery-step" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "cylinder"
+                field "radiusMeters" 0.95
+                field "heightMeters" 0.16
+            }
+            field "material" "mundus.base:0x58"
+        }
+    }
+    put "mundus.base:0x95" "mundus.native.base-object" version=2 editor-id="object:observatory-orrery-sun" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "sphere"
+                field "radiusMeters" 0.56
+            }
+            field "material" "mundus.base:0x59"
+        }
+    }
+    put "mundus.base:0x96" "mundus.native.base-object" version=2 editor-id="object:observatory-portal-jamb-north" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.25
+                    item 3.3
+                    item 0.3
+                }
+            }
+            field "material" "mundus.base:0x5a"
+        }
+    }
+    put "mundus.base:0x97" "mundus.native.base-object" version=2 editor-id="object:observatory-portal-jamb-south" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.25
+                    item 3.3
+                    item 0.3
+                }
+            }
+            field "material" "mundus.base:0x5b"
+        }
+    }
+    put "mundus.base:0x98" "mundus.native.base-object" version=2 editor-id="object:observatory-portal-lintel" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.25
+                    item 0.34
+                    item 3.1
+                }
+            }
+            field "material" "mundus.base:0x5c"
+        }
+    }
+    put "mundus.base:0x99" "mundus.native.base-object" version=2 editor-id="object:observatory-portal-wall-lintel" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.5
+                    item 2.2
+                    item 2.5
+                }
+            }
+            field "material" "mundus.base:0x5d"
+        }
+    }
+    put "mundus.base:0x9a" "mundus.native.base-object" version=2 editor-id="object:observatory-portal-wall-north" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.5
+                    item 5.5
+                    item 7.4
+                }
+            }
+            field "material" "mundus.base:0x5e"
+        }
+    }
+    put "mundus.base:0x9b" "mundus.native.base-object" version=2 editor-id="object:observatory-portal-wall-south" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.5
+                    item 5.5
+                    item 7.4
+                }
+            }
+            field "material" "mundus.base:0x5f"
         }
     }
 }

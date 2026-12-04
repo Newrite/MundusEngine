@@ -16,7 +16,7 @@ use crate::{
     },
 };
 use bevy::prelude::*;
-use mundus_world::{Bounds, Pose, Sun, TerrainLayout, WorldIndex};
+use mundus_world::{Bounds, NativeWorld, Pose, Sun, TerrainLayout};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -66,13 +66,13 @@ pub(super) struct Input {
     pub sun: Option<Sun>,
     pub region: Region,
     pub terrain: Option<(TerrainRayKey, Arc<TerrainRayGeometry>)>,
-    index: Arc<WorldIndex>,
+    index: Arc<NativeWorld>,
     root: Entity,
     revision: u64,
 }
 
 impl Input {
-    pub(super) fn uses_index(&self, index: &Arc<WorldIndex>) -> bool {
+    pub(super) fn uses_index(&self, index: &Arc<NativeWorld>) -> bool {
         Arc::ptr_eq(index, &self.index)
     }
 
@@ -89,7 +89,7 @@ impl Input {
         &self,
         root: Entity,
         revision: u64,
-        index: &Arc<WorldIndex>,
+        index: &Arc<NativeWorld>,
         manifest: &Arc<Manifest>,
         region: Region,
         key: Option<&TerrainRayKey>,
@@ -234,6 +234,7 @@ pub(super) fn update(
 mod tests {
     use super::*;
     use crate::stream::{test_editor_app, wait_for_editor_stream};
+    use mundus_world::WorldIndex;
     use std::{fs, path::Path};
 
     #[test]

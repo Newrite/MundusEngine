@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use mundus_records::{RecordType, RecordView, ReferenceView, StructView, ValueView};
 
-use super::{BASE_OBJECT_SCHEMA, MATERIAL_SCHEMA, TEXTURE_SCHEMA, validate_export_ids};
-use crate::{BaseAlpha, Primitive, validate_payload_key};
+use super::{BASE_OBJECT_SCHEMA, MATERIAL_SCHEMA, TEXTURE_SCHEMA};
+use crate::{BaseAlpha, Primitive, TextureFormat, validate_payload_key};
 
 /// Renderer-owned bindings for a complete native surface.
 pub struct Material<'a> {
@@ -185,26 +185,37 @@ fn check_fields(fields: StructView<'_>, allowed: &[u16], path: &str) -> Result<(
     Ok(())
 }
 
-/// Stable companion address of a world texture descriptor.
-pub struct TextureExport<'a> {
-    pub world: &'a str,
-    pub legacy_id: &'a str,
+/// A texture resource address and its intended interpretation.
+pub struct Texture<'a> {
+    pub payload: &'a str,
+    pub interpretation: TextureFormat,
 }
 
-impl RecordType for TextureExport<'_> {
+impl RecordType for Texture<'_> {
     const SCHEMA: &'static str = TEXTURE_SCHEMA;
+    const VERSION: u32 = 2;
     const OWNER: Option<&'static str> = Some("mundus.core");
 }
 
-impl<'a> TextureExport<'a> {
+impl<'a> Texture<'a> {
     pub(super) fn project(view: RecordView<'a>) -> Result<Self, String> {
         view.require_binding::<Self>()
             .map_err(|error| error.to_string())?;
         let fields = view.fields();
-        let world = required(fields, 1, "world", ValueView::as_str)?;
-        let legacy_id = required(fields, 2, "legacyId", ValueView::as_str)?;
-        validate_export_ids(world, legacy_id)?;
-        Ok(Self { world, legacy_id })
+        check_fields(fields, &[3, 4], "texture")?;
+        let payload = required(fields, 3, "payload", ValueView::as_str)?;
+        let interpretation = match required(fields, 4, "interpretation", ValueView::as_str)? {
+            "base_color_srgb" => TextureFormat::BaseColorSrgb,
+            "normal_xy" => TextureFormat::NormalXy,
+            "metallic_roughness" => TextureFormat::MetallicRoughness,
+            value => return Err(format!("unknown texture interpretation {value}")),
+        };
+        validate_payload_key(payload, interpretation.extension())
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            payload,
+            interpretation,
+        })
     }
 }
 

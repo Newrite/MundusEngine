@@ -649,7 +649,7 @@ pub(super) mod tests {
         CookOptions {
             placement_pages: true,
         }
-        .cook_to(
+        .cook_to_with_catalog(
             |key| {
                 let bytes = source.read(key)?;
                 if key != "world/portal-lab/spaces/courtyard.json" {
@@ -675,6 +675,11 @@ pub(super) mod tests {
                 source.copy_exact_to(key, len, &mut file(key)?)?;
                 Ok(())
             },
+            |header| {
+                crate::records::authoring_world_view(&source, header)
+                    .map(|world| world.catalog().clone())
+                    .map_err(|error| WorldError::Invalid(error.to_string()))
+            },
         )
         .unwrap();
         file(POLICY_KEY)
@@ -698,10 +703,12 @@ pub(super) mod tests {
             )
             .unwrap();
         let packed = root.join("packed");
+        crate::records::stage_authored_fixture(&source, &stage);
         mundus_vfs::publish(&Vfs::new(vec![Mount::loose(&stage).unwrap()]), &packed).unwrap();
         let vfs = Vfs::new(vec![Mount::packed(&packed).unwrap()]);
         let world = WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap();
-        let pages = PlacementPages::read(&vfs, Arc::new(world), SPACE).unwrap();
+        let world = crate::records::cooked_world_view(&vfs, &Arc::new(world)).unwrap();
+        let pages = PlacementPages::read(&vfs, world, SPACE).unwrap();
         let policy = ForestPacketPolicy::read_optional(&vfs).unwrap().unwrap();
         (vfs, pages, policy)
     }

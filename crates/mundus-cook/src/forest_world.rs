@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::error::Error;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use mundus_cook::hlod::forest_packets::{self, ForestPacketPolicy};
 use mundus_cook::hlod::forest_tiers::canopy::ForestCanopyRecipe;
@@ -17,7 +18,7 @@ use mundus_world::hlod::forest_canopy::{FOREST_CANOPY_RECIPE_BYTES, FOREST_CANOP
 use mundus_world::hlod::forest_geometry::FOREST_RECIPE_BYTES;
 use mundus_world::hlod::node_packet::codec::NodePacketSource;
 use mundus_world::hlod::selection::HlodDistanceBands;
-use mundus_world::{PackedPlacementStartup, PlacementPages};
+use mundus_world::{NativeWorld, PackedPlacementStartup, PlacementPages};
 
 pub(super) const RECIPE_KEY: &str = "settings/forest-far-lods.json";
 const BANDS_KEY: &str = "settings/forest-spatial-bands.json";
@@ -64,6 +65,7 @@ pub(super) fn stage_settings(
 
 pub(super) fn publish_world(
     staged: Vfs,
+    effective: Arc<NativeWorld>,
     destination: &Path,
 ) -> Result<PublishStats, Box<dyn Error>> {
     let work = tempfile::Builder::new()
@@ -74,7 +76,12 @@ pub(super) fn publish_world(
     let baseline = Mount::packed(&baseline)?;
     let source = Vfs::new(vec![baseline.clone()]);
     let forest = work.path().join("forest");
-    mundus_cook::mesh::forest_lods::cook(&source, RECIPE_KEY, &forest)?;
+    mundus_cook::mesh::forest_lods::cook_with_world(
+        &source,
+        RECIPE_KEY,
+        &forest,
+        Some(&effective),
+    )?;
 
     let forest = Mount::packed(&forest)?;
     for key in Vfs::new(vec![forest.clone()]).keys()? {
@@ -85,17 +92,17 @@ pub(super) fn publish_world(
         }
     }
     let combined = Vfs::new(vec![baseline.clone(), forest.clone()]);
-    verify(&combined)?;
+    verify(&combined, effective.clone())?;
     let visual = work.path().join("visual");
     std::fs::create_dir(&visual)?;
     let cache = destination.join(".cook-cache").join("forest-visual");
-    let stats = forest_visual::cook_packed(&combined, &visual, &cache, None)?;
+    let stats = forest_visual::cook_packed_with_world(&combined, &visual, &cache, None, effective)?;
     println!("Visual forest cook {stats:?}");
     let combined = Vfs::new(vec![baseline, forest, Mount::loose(&visual)?]);
     Ok(publish(&combined, destination)?)
 }
 
-fn verify(vfs: &Vfs) -> Result<(), Box<dyn Error>> {
+fn verify(vfs: &Vfs, effective: Arc<NativeWorld>) -> Result<(), Box<dyn Error>> {
     let tiers = ForestTierPolicy::read(vfs, forest_tiers::POLICY_KEY)?;
     let packets = ForestPacketPolicy::read_optional(vfs)?.ok_or("missing forest packet policy")?;
     let (world, space) = tiers.scope();
@@ -105,8 +112,11 @@ fn verify(vfs: &Vfs) -> Result<(), Box<dyn Error>> {
     }
     packets.read_main_view(vfs)?;
     let grants = PackedPlacementStartup::from_bytes(&PackedPlacementStartup::read_bytes(vfs)?)?;
-    let source =
-        mundus_cook::records::packed_placement_source(vfs, grants.budget.world_bytes.get())?;
+    let source = mundus_world::PackedPlacementSource::load_prepared(
+        vfs,
+        grants.budget.world_bytes.get(),
+        effective,
+    )?;
     let pages = PlacementPages::read(vfs, source.world().clone(), space)?;
     let (assets, index) = pages.derived_source();
     let resolver = DonorResolver::new(assets, index);

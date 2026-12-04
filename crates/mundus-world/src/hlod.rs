@@ -9,10 +9,9 @@ use std::sync::Arc;
 use mundus_vfs::{ResourceFingerprint, Vfs};
 
 use crate::placement_pages::{CELL_METERS, placement_cell};
-use crate::records::GeometryLookup;
 use crate::{
-    BaseGeometry, Bounds, Placement, PlacementMarker, PlacementPageId, PlacementPages, SpaceScene,
-    WorldError, WorldIndex, invalid, resource_io, validate_id,
+    Bounds, NativeWorld, Placement, PlacementMarker, PlacementPageId, PlacementPages, SpaceScene,
+    WorldError, invalid, resource_io, validate_id,
 };
 
 pub mod cache;
@@ -386,7 +385,7 @@ impl HlodPlan {
     }
 
     pub fn for_resident(
-        world: &WorldIndex,
+        world: &NativeWorld,
         source: HlodResidentPlacements<'_>,
         scope: HlodScope,
         request: HlodRequest,
@@ -687,11 +686,11 @@ fn page_receipts(
             hash_string(&mut authority, id);
             let signature = match validation.entry(id.as_str()) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(base_bounds_fingerprint(world, &geometry, id)?)
-                }
+                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                    crate::placement_pages::placement_geometry(world, &geometry, id)?,
+                ),
             };
-            authority.update(signature.as_bytes());
+            authority.update(signature);
         }
         catalog.entry(page.id.cell).or_default().push(PageReceipt {
             id: page.id,
@@ -704,30 +703,6 @@ fn page_receipts(
         });
     }
     Ok(catalog)
-}
-
-fn base_bounds_fingerprint(
-    world: &WorldIndex,
-    geometry: &GeometryLookup,
-    id: &str,
-) -> Result<blake3::Hash, WorldError> {
-    let base = geometry
-        .base(world, id)
-        .ok_or_else(|| invalid(format!("unknown HLOD base object {id}")))?;
-    let mesh = match &base.geometry {
-        BaseGeometry::Primitive { .. } => None,
-        BaseGeometry::Mesh { mesh } => {
-            let mesh = geometry
-                .mesh(world, mesh)
-                .ok_or_else(|| invalid(format!("unknown HLOD mesh {mesh}")))?;
-            Some((mesh.bounds, mesh.skin))
-        }
-    };
-    let bytes = serde_json::to_vec(&(&base.geometry, mesh)).map_err(|source| WorldError::Json {
-        record: "HLOD placement bounds inputs",
-        source,
-    })?;
-    Ok(blake3::hash(&bytes))
 }
 
 fn edited_cells(edits: &[HlodPlacementEdit<'_>]) -> Result<BTreeSet<[i128; 2]>, WorldError> {

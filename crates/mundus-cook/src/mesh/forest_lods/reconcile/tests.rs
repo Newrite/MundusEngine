@@ -27,6 +27,7 @@ fn repairs_only_effective_mod_donors_and_reopens_without_writes() {
     let mount = Mount::packed(&base).unwrap();
     let source = Vfs::new(vec![mount.clone()]);
     let world = Arc::new(WorldIndex::from_bytes(&source.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let world = crate::records::cooked_world_view(&source, &world).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let output =
         crate::hlod::dedicated_output(&temp.path().join("derived"), [&base as &Path]).unwrap();
@@ -50,8 +51,8 @@ fn repairs_only_effective_mod_donors_and_reopens_without_writes() {
             .find(|asset| asset.base == base)
             .unwrap()
     };
-    let oak = before("valley-oak-crown");
-    let alder = before("woody-alder-crown");
+    let oak = before("valley-oak-trunk");
+    let alder = before("woody-alder-trunk");
     let oak_mod = texture_mod(&source, oak, &temp.path().join("oak"));
     let alder_mod = texture_mod(&source, alder, &temp.path().join("alder"));
     let modified = [mount.clone(), oak_mod.clone()];

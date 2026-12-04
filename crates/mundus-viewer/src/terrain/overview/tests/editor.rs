@@ -43,7 +43,6 @@ impl Harness {
             portals: vec![],
             textures: vec![],
             meshes: vec![],
-            base_objects: vec![],
         };
         let scene = SpaceScene {
             version: WORLD_FORMAT_VERSION,

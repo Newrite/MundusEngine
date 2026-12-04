@@ -68,7 +68,7 @@ use forest_projection::ForestProjectionVisits;
 use forest_source::ForestPageResidual;
 use mundus_vfs::Vfs;
 use mundus_world::hlod::{HlodNode, donors::geometry::GroupPlacementBases};
-use mundus_world::records_native::{SurfaceTable, TextureVersion};
+use mundus_world::records_native::{NativeCatalog, TextureVersion};
 use mundus_world::{
     BaseAlpha, BaseGeometry, LoadedAuthoringScene, Placement, PlacementPageId, PlacementPages,
     Primitive, SpaceScene, Sun, TextureFormat,
@@ -157,7 +157,7 @@ impl PreparedPlacements {
 
     fn new(
         records: Vec<Placement>,
-        world: &mundus_world::WorldIndex,
+        world: &mundus_world::NativeWorld,
         slots: &crate::ModelSlots,
         editor: bool,
     ) -> Result<Self, String> {
@@ -169,7 +169,7 @@ impl PreparedPlacements {
             .iter()
             .enumerate()
             .map(|(ordinal, p)| {
-                let base = &world.base_objects[slots.bases[&p.base]];
+                let base = &world.render_bases()[slots.bases[&p.base]];
                 let pose = transform(p.pose);
                 let (bounds, mesh) = match &base.geometry {
                     BaseGeometry::Primitive { primitive } => {
@@ -177,7 +177,7 @@ impl PreparedPlacements {
                     }
                     BaseGeometry::Mesh { mesh } => {
                         let slot = slots.meshes[mesh];
-                        let asset = &world.meshes[slot];
+                        let asset = &world.meshes()[slot];
                         let bounds = if let Some(layout) = asset.skin {
                             pose_bytes += u128::from(crate::skin::pose_bytes(layout.joint_count));
                             let local = asset
@@ -668,7 +668,6 @@ struct LoadResult {
     raw_bytes: usize,
     result: Result<LoadedRoom, String>,
     direct_surface_bases: records_materials::DirectSurfaceBases,
-    track_record_surfaces: bool,
 }
 
 #[expect(
@@ -741,7 +740,7 @@ pub struct Stream {
 /// One immutable prelaunch cut; unselected spaces retain their ordinary catalog path.
 pub(crate) struct StartupPlacementCut {
     vfs: Arc<Vfs>,
-    world: Arc<mundus_world::WorldIndex>,
+    world: Arc<mundus_world::NativeWorld>,
     rooms: BTreeMap<String, EffectivePlacementSource>,
     pub(crate) receipts: BTreeMap<String, StartupPlacementReceipt>,
 }
@@ -788,29 +787,25 @@ impl StartupPlacementCut {
     /// Select affected rooms using the exact authenticated world before resolving them.
     pub(crate) fn resolve_scoped(
         vfs: Arc<Vfs>,
-        projected: Option<Arc<mundus_world::WorldIndex>>,
+        world: Arc<mundus_world::NativeWorld>,
         cache_root: &std::path::Path,
         max_world_bytes: u64,
         budget: mundus_world::PlacementResolveBudget,
         select_rooms: impl FnOnce(
-            &mundus_world::WorldIndex,
+            &mundus_world::NativeWorld,
             &Vfs,
             BTreeSet<String>,
         ) -> Result<StartupPlacementRooms, String>,
         current: impl Fn() -> bool,
     ) -> Result<Self, String> {
-        let mut source = match projected {
-            Some(world) => {
-                mundus_world::PackedPlacementSource::load_projected(&vfs, max_world_bytes, world)
-            }
-            None => mundus_world::PackedPlacementSource::load(&vfs, max_world_bytes),
-        }
-        .map_err(|e| e.to_string())?
-        .with_lookup();
-        let changed_geometry = source
+        let mut source =
+            mundus_world::PackedPlacementSource::load_prepared(&vfs, max_world_bytes, world)
+                .map_err(|e| e.to_string())?
+                .with_lookup();
+        let discovery = source
             .discover_geometry_changes(budget.metadata_bytes, &current)
             .map_err(|error| error.to_string())?;
-        let scope = select_rooms(source.world(), &vfs, changed_geometry)?;
+        let scope = select_rooms(source.world(), &vfs, discovery.changed_rooms)?;
         let mut rooms = BTreeMap::new();
         let mut receipts = BTreeMap::new();
         for (id, cooked) in scope {
@@ -863,7 +858,7 @@ impl StartupPlacementCut {
         })
     }
 
-    pub(crate) fn world(&self) -> &Arc<mundus_world::WorldIndex> {
+    pub(crate) fn world(&self) -> &Arc<mundus_world::NativeWorld> {
         &self.world
     }
 
@@ -1520,7 +1515,7 @@ impl Stream {
     /// Consume the verified room set once, before a room worker can observe it.
     pub(crate) fn install_effective_placements(
         &mut self,
-        world: &Arc<mundus_world::WorldIndex>,
+        world: &Arc<mundus_world::NativeWorld>,
         cut: StartupPlacementCut,
     ) -> Result<(), String> {
         if self.effective_placements.is_some()
@@ -2720,7 +2715,7 @@ impl Stream {
         material
     }
 
-    pub(crate) fn initialize_record_texture_versions(&mut self, surfaces: &SurfaceTable) {
+    pub(crate) fn initialize_record_texture_versions(&mut self, surfaces: &NativeCatalog) {
         self.placement_assets.texture_versions.extend(
             surfaces
                 .texture_versions()
@@ -5070,8 +5065,7 @@ pub fn stream_spaces(
     };
     let vfs = Arc::clone(&stream.vfs);
     let slots = Arc::clone(&index.2);
-    let track_record_surfaces = input.is_some() && slots.track_record_surfaces;
-    let canonical = Arc::clone(&index.3.spatial);
+    let canonical = Arc::clone(&index.3);
     let index = Arc::clone(&index.0);
     let capacity =
         if input.is_some() || index.representation == mundus_world::WorldRepresentation::Cooked {
@@ -5153,25 +5147,17 @@ pub fn stream_spaces(
                 }
                 Ok(loaded)
             });
-            let direct_surface_bases = if track_record_surfaces {
-                match &result {
-                    Ok(LoadedRoom::Admission(room, _)) if room.page_source.is_none() => {
-                        records_materials::DirectSurfaceBases::collect(
-                            &room.placements.records,
-                            &slots,
-                        )
-                    }
-                    Ok(LoadedRoom::Refresh(poses)) => poses.direct_surface_bases(&slots),
-                    _ => default(),
+            let direct_surface_bases = match &result {
+                Ok(LoadedRoom::Admission(room, _)) if room.page_source.is_none() => {
+                    records_materials::DirectSurfaceBases::collect(&room.placements.records, &slots)
                 }
-            } else {
-                default()
+                Ok(LoadedRoom::Refresh(poses)) => poses.direct_surface_bases(&slots),
+                _ => default(),
             };
             LoadResult {
                 raw_bytes,
                 result,
                 direct_surface_bases,
-                track_record_surfaces,
             }
         }),
     };
@@ -5229,7 +5215,7 @@ fn spawn_placements(
          deferred,
          shared: &mut PlacementAssets,
          materials: &mut Assets<StandardMaterial>| {
-            let base = &index.0.base_objects[base_slot];
+            let base = &index.0.render_bases()[base_slot];
             (!base.lod_materials.is_empty()).then(|| {
                 let id = index.2.lod_material_profiles[&base_slot];
                 let (profile, _) = material_profiles.entry((id, deferred)).or_insert_with(|| {
@@ -5266,7 +5252,7 @@ fn spawn_placements(
     for (batch_index, batch) in batches.groups.into_iter().enumerate() {
         let p = &prepared.records[batch.first];
         let base_slot = index.2.bases[&p.base];
-        let base = &index.0.base_objects[base_slot];
+        let base = &index.0.render_bases()[base_slot];
         let subject = prepared.index.subject(batch.first);
         let mat = shared.material(
             base.color,
@@ -5403,13 +5389,13 @@ fn spawn_placements(
             static_draws.start + batch
         } else {
             let base_slot = index.2.bases[&p.base];
-            let base = &index.0.base_objects[base_slot];
+            let base = &index.0.render_bases()[base_slot];
             let forest_deferred = deferred
                 && forest_singletons.is_some_and(|bases| bases.contains(&p.base))
                 && p.marker.is_none()
                 && subject
                     .mesh
-                    .is_some_and(|slot| index.0.meshes[slot].skin.is_none())
+                    .is_some_and(|slot| index.0.meshes()[slot].skin.is_none())
                 && matches!(base.alpha, BaseAlpha::Opaque {} | BaseAlpha::Mask { .. });
             deferred_singletons += usize::from(forest_deferred);
             let mat = shared.material(
@@ -5433,7 +5419,7 @@ fn spawn_placements(
             };
             if let Some(proofs) = &mut packed_shadow_proofs {
                 let logical_mesh = subject.mesh.filter(|&slot| {
-                    index.0.meshes[slot].skin.is_none()
+                    index.0.meshes()[slot].skin.is_none()
                         && p.marker.is_none()
                         && !matches!(base.alpha, BaseAlpha::Blend { .. })
                 });
@@ -5504,7 +5490,7 @@ fn spawn_placements(
                         entity.insert((bounds, NoAutoAabb));
                         group.installed_skins = Some(0);
                     } else {
-                        let local = index.0.meshes[slot].bounds;
+                        let local = index.0.meshes()[slot].bounds;
                         entity.insert(bevy::camera::primitives::Aabb::from_min_max(
                             local.min.into(),
                             local.max.into(),
@@ -5621,7 +5607,7 @@ fn spawn_placements(
 fn read_runtime(
     vfs: &Vfs,
     space: &mundus_world::Space,
-    index: &mundus_world::WorldIndex,
+    index: &mundus_world::NativeWorld,
     slots: &crate::ModelSlots,
     budget: Option<&crate::rtgi::environment::EnvironmentBudget>,
 ) -> Result<PreparedRoom, String> {
@@ -5639,13 +5625,8 @@ fn read_runtime(
             bytes.len() as u64,
         )
     };
-    scene
-        .check_in_space(
-            space,
-            index.representation,
-            |id| slots.bases.get(id).map(|&i| &index.base_objects[i]),
-            |id| slots.meshes.get(id).map(|&i| &index.meshes[i]),
-        )
+    index
+        .check_scene(&scene)
         .map_err(|e| format!("{key}: {e}"))?;
     let mut room = prepare(scene, space.bounds, false, index, slots)?;
     if let Some(budget) = budget
@@ -5686,7 +5667,7 @@ fn read_runtime(
 pub(crate) fn read_mounted_skin_test_scene(
     vfs: &Vfs,
     space: &mundus_world::Space,
-    index: &mundus_world::WorldIndex,
+    index: &mundus_world::NativeWorld,
     slots: &ModelSlots,
     budget: &crate::rtgi::environment::EnvironmentBudget,
 ) -> Option<Arc<crate::rtgi::MountedSkinScene>> {
@@ -5699,7 +5680,7 @@ fn prepare(
     scene: SpaceScene,
     bounds: mundus_world::Bounds,
     editor: bool,
-    index: &mundus_world::WorldIndex,
+    index: &mundus_world::NativeWorld,
     slots: &crate::ModelSlots,
 ) -> Result<PreparedRoom, String> {
     #[cfg(feature = "tracy")]
@@ -6304,11 +6285,10 @@ mod tests {
 
     #[test]
     fn placement_ray_preserves_authored_mesh_endpoints_at_f32_extremes() {
-        let world = mundus_world::WorldIndex::from_bytes(include_bytes!(
+        let mut world = mundus_world::WorldIndex::from_bytes(include_bytes!(
             "../../../data/portal-lab/world/portal-lab/index.json"
         ))
         .unwrap();
-        let mut world = crate::test_content::inline_portal_world(world);
         let cases = [
             (
                 "sculpture",
@@ -6339,7 +6319,7 @@ mod tests {
                 }
             })
             .collect();
-        let scene = SceneIndex::new(Arc::new(world));
+        let scene = SceneIndex::new(crate::test_content::portal_world(Arc::new(world)));
         let editor = PreparedPlacements::new(records.clone(), &scene.0, &scene.2, true).unwrap();
         let runtime = PreparedPlacements::new(records, &scene.0, &scene.2, false).unwrap();
         for (ordinal, (_, min, max, z)) in cases.into_iter().enumerate() {

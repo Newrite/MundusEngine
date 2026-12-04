@@ -81,8 +81,7 @@ impl Worker {
 
 pub(super) struct Rebuild {
     recipe: Option<Arc<HlodCookRecipe>>,
-    surfaces: Arc<mundus_world::records_native::SurfaceTable>,
-    source_header: Option<Arc<mundus_world::WorldIndex>>,
+    native_world: Option<Arc<mundus_world::NativeWorld>>,
     forest: Option<forest::Rebuild>,
     target: HlodProductTarget,
     output: PathBuf,
@@ -128,8 +127,7 @@ impl Rebuild {
     ) -> Self {
         Self {
             recipe: recipe.map(Arc::new),
-            surfaces: Arc::default(),
-            source_header: None,
+            native_world: None,
             forest: forest.map(|(policy, store)| forest::Rebuild::new(policy, store)),
             target,
             output,
@@ -315,20 +313,37 @@ impl Rebuild {
         };
     }
 
-    pub(super) fn set_surfaces(
+    pub(super) fn set_world(
         &mut self,
-        header: Arc<mundus_world::WorldIndex>,
-        surfaces: Arc<mundus_world::records_native::SurfaceTable>,
-        world: &WorldEditor,
+        next: &Arc<mundus_world::NativeWorld>,
+        editor: &WorldEditor,
     ) {
-        self.source_header = Some(header);
-        if Arc::ptr_eq(&self.surfaces, &surfaces) {
+        let previous = self.native_world.as_ref().unwrap_or(editor.index());
+        if Arc::ptr_eq(previous, next) {
             return;
         }
-        let changed = self.surfaces.changed_base_slots(&surfaces, world.index());
-        self.surfaces = surfaces;
-        if !changed.is_empty() {
-            self.invalidate(world.scene_revision(self.space()));
+        let changed = previous.catalog().changed_base_slots(next.catalog());
+        let uses_changed = |id: &str| {
+            next.base_slot(id)
+                .is_some_and(|slot| changed.contains(&slot))
+        };
+        let affected = !changed.is_empty()
+            && if let Some(pages) = &self.pages {
+                pages
+                    .pages()
+                    .iter()
+                    .any(|page| page.bases.iter().any(|base| uses_changed(base)))
+            } else {
+                editor.scene(self.space()).is_none_or(|scene| {
+                    scene
+                        .placements
+                        .iter()
+                        .any(|placement| uses_changed(&placement.base))
+                })
+            };
+        self.native_world = Some(next.clone());
+        if affected {
+            self.invalidate(editor.scene_revision(self.space()));
         }
     }
 
@@ -499,8 +514,7 @@ impl Rebuild {
         let output = self.output.clone();
         let sequence = self.sequence.clone();
         let verified = self.verified.clone();
-        let surfaces = Arc::clone(&self.surfaces);
-        let header = self.source_header.clone();
+        let native = self.native_world.as_ref().unwrap_or(world.index()).clone();
         let forest = self.forest.as_ref().map(forest::Rebuild::diff_input);
         self.source_issued = true;
         self.status = "Resolving current editor HLOD placement pages".into();
@@ -509,17 +523,8 @@ impl Rebuild {
             Worker::Source(IoTaskPool::get().spawn(async move {
                 let footprint = forest.as_ref().map(|input| input.footprint(&snapshot));
                 let current = || sequence.load(Ordering::Acquire) == request.sequence;
-                let (resolved, proof) = source.resolve(
-                    verified,
-                    &target,
-                    &output,
-                    snapshot,
-                    source::RecordInputs {
-                        header: header.as_deref(),
-                        surfaces: &surfaces,
-                    },
-                    current,
-                )?;
+                let (resolved, proof) =
+                    source.resolve(verified, &target, &output, snapshot, &native, current)?;
                 let forest = forest
                     .zip(footprint)
                     .map(|(input, footprint)| input.changes(&resolved.pages, footprint, current))

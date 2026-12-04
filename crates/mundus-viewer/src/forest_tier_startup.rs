@@ -17,7 +17,7 @@ use mundus_world::hlod::forest_geometry::ForestGeometry;
 use mundus_world::hlod::node_packet::tier::{NodeTierPlan, NodeTierSlab};
 use mundus_world::hlod::selection::HlodDistanceBands;
 use mundus_world::hlod::{HlodNode, HlodRequest};
-use mundus_world::{PlacementPages, WorldError, WorldIndex};
+use mundus_world::{NativeWorld, PlacementPages, WorldError};
 
 use crate::forest_spatial::{ForestSpatialIndex, ForestSpatialTiers, ForestTierScope};
 use crate::forest_startup::ForestStartup;
@@ -95,7 +95,7 @@ pub(crate) struct CurrentForestTiers<'a> {
     pub(crate) authority: [u8; 32],
     pub(crate) request: HlodRequest,
     pub(crate) vfs: &'a Arc<Vfs>,
-    pub(crate) world: &'a Arc<WorldIndex>,
+    pub(crate) world: &'a Arc<NativeWorld>,
     pub(crate) geometry_manifest: ResourceFingerprint,
     pub(crate) geometry: &'a Arc<ForestGeometry>,
     pub(crate) spatial: Option<ForestSpatialTiers<'a>>,

@@ -994,7 +994,9 @@ mod tests {
         let (mut stream, mut assets, _) = retained();
         let end = RETAINED_RECLAIM_PROBES_PER_UPDATE;
         let asset = stream.index.meshes[0].clone();
-        Arc::make_mut(&mut stream.index).meshes = vec![asset; end + 1];
+        super::super::tests::edit_mesh_headers(&mut stream, |meshes| {
+            *meshes = vec![asset; end + 1];
+        });
         for slot in 1..=end {
             stream.demand.insert(
                 slot,

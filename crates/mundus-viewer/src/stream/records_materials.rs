@@ -1,8 +1,6 @@
 use std::collections::{BTreeSet, hash_map::Entry};
 
-use super::{
-    Arc, LoadResult, LoadedRoom, MeshStream, SceneIndex, Stream, SurfaceTable, TextureStream,
-};
+use super::{Arc, LoadResult, LoadedRoom, MeshStream, SceneIndex, Stream, TextureStream};
 use bevy::log::info;
 use mundus_world::Placement;
 
@@ -36,7 +34,7 @@ impl LoadResult {
         }
         match &self.result {
             Ok(LoadedRoom::Admission(room, _)) => match &room.page_source {
-                Some(pages) => !self.track_record_surfaces || pages.uses_record_surfaces(changed),
+                Some(pages) => pages.uses_record_surfaces(changed),
                 None => self.direct_surface_bases.affected(changed),
             },
             Ok(LoadedRoom::Refresh(_)) => self.direct_surface_bases.affected(changed),
@@ -54,15 +52,14 @@ pub(crate) fn apply_record_surfaces(
     stream: &mut Stream,
     textures: &mut TextureStream,
     geometry: &mut MeshStream,
-    surfaces: Arc<SurfaceTable>,
+    world: Arc<mundus_world::NativeWorld>,
 ) {
-    let changed = index.4.changed_base_slots(&surfaces, &index.3.header);
-    for (slot, version) in surfaces.preview_texture_versions() {
+    let surfaces = world.catalog();
+    let changed = index.0.catalog().changed_base_slots(surfaces);
+    for (slot, version) in surfaces.texture_versions() {
         let revision = match stream.placement_assets.texture_versions.entry(slot) {
             Entry::Occupied(entry) if entry.get().0 == version => continue,
             Entry::Occupied(entry) => entry.get().1 + 1,
-            // The slot may already have an inline-world consumer whose
-            // backing was acquired before Records first referenced it.
             Entry::Vacant(_) => 1,
         };
         stream
@@ -72,12 +69,12 @@ pub(crate) fn apply_record_surfaces(
         textures.invalidate_source(slot);
     }
     if changed.is_empty() {
-        index.4 = surfaces;
+        index.0 = world;
         return;
     }
 
-    let mut next = SceneIndex::with_surfaces(Arc::clone(&index.3.header), surfaces);
-    next.3.spatial = index.3.spatial.clone();
+    let mut next = SceneIndex::new(world);
+    next.3 = index.3.clone();
     // Former profile IDs belong to the previous scene. The shared index is
     // keyed by the actual recipe and can still serve those active draws.
     stream

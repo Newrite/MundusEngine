@@ -3,11 +3,12 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
+use mundus_cook::records::{authoring_world_view, cooked_world_view};
 use mundus_cook::source_provenance::AuthoringProvenance;
 use mundus_vfs::{Mount, ResourceFingerprint, Vfs};
 use mundus_world::{
-    BaseAlpha, BaseGeometry, LodCategories, MeshAsset, Placement, PlacementPages, SpaceScene,
-    TextureFormat, WORLD_INDEX_KEY, WorldIndex, WorldRepresentation,
+    BaseAlpha, BaseGeometry, LodCategories, MeshAsset, NativeWorld, Placement, PlacementPages,
+    SpaceScene, TextureFormat, WORLD_INDEX_KEY, WorldIndex, WorldRepresentation,
 };
 use serde::Serialize;
 
@@ -16,15 +17,18 @@ use super::{Error, ROUTE_BAND_METERS, ROUTE_ZONES, Route, WORLD, assets::PREFIX}
 pub fn verify(authoring_path: &Path, packed_path: &Path) -> Result<(), Error> {
     let authoring = Vfs::new(vec![Mount::loose(authoring_path)?]);
     let packed = Vfs::new(vec![Mount::packed(packed_path)?]);
-    let source_index = WorldIndex::from_bytes(&authoring.read(WORLD_INDEX_KEY)?)?;
-    let index = Arc::new(WorldIndex::from_bytes(&packed.read(WORLD_INDEX_KEY)?)?);
+    let source_header = Arc::new(WorldIndex::from_bytes(&authoring.read(WORLD_INDEX_KEY)?)?);
+    let cooked_header = Arc::new(WorldIndex::from_bytes(&packed.read(WORLD_INDEX_KEY)?)?);
+    let source_index = authoring_world_view(&authoring, &source_header)?;
+    let index = cooked_world_view(&packed, &cooked_header)?;
     if index.id != WORLD
         || source_index.id != WORLD
         || source_index.representation != WorldRepresentation::Authoring
         || index.representation != WorldRepresentation::Cooked
-        || !index.meshes.starts_with(&source_index.meshes)
-        || !index.textures.starts_with(&source_index.textures)
-        || source_index.base_objects.len() != index.base_objects.len()
+        || source_index.meshes != index.meshes
+        || source_index.textures != index.textures
+        || source_index.record_bases != index.record_bases
+        || source_index.catalog() != index.catalog()
     {
         return Err("packed resource descriptors differ from the Coastal authoring mount".into());
     }
@@ -133,8 +137,8 @@ struct VegetationUsage {
 fn verify_vegetation(
     authoring: &Vfs,
     packed: &Vfs,
-    source: &WorldIndex,
-    cooked: &WorldIndex,
+    source: &NativeWorld,
+    cooked: &NativeWorld,
     source_keys: &Fingerprints,
     pack_keys: &Fingerprints,
 ) -> Result<VegetationUsage, Error> {
@@ -153,11 +157,11 @@ fn verify_vegetation(
             );
         }
     }
-    let variant_meshes = &cooked.meshes[source.meshes.len()..];
-    let variant_textures = &cooked.textures[source.textures.len()..];
+    let variant_meshes = &cooked.meshes()[source.meshes.len()..];
+    let variant_textures = &cooked.textures()[source.textures.len()..];
     if variant_meshes.is_empty()
         && variant_textures.is_empty()
-        && source.base_objects == cooked.base_objects
+        && source.bases() == cooked.render_bases()
     {
         return Ok(VegetationUsage::default());
     }
@@ -167,11 +171,15 @@ fn verify_vegetation(
         return Err("vegetation source index differs from the ordinary cook provenance".into());
     }
     let derived: BTreeMap<_, _> = provenance.derived_assets().collect();
+    let catalogue = mundus_cook::mesh::vegetation::CATALOG_KEY;
     let derived_keys = variant_meshes
         .iter()
         .map(|mesh| &mesh.key)
         .chain(variant_textures.iter().map(|texture| &texture.key));
-    if derived.len() != variant_meshes.len() + variant_textures.len()
+    if derived.len() != variant_meshes.len() + variant_textures.len() + 1
+        || !derived
+            .get(catalogue)
+            .is_some_and(|stamp| pack_keys.get(catalogue) == Some(stamp))
         || !derived_keys.into_iter().all(|key| {
             !source_keys.contains_key(key)
                 && derived
@@ -212,7 +220,7 @@ fn verify_vegetation(
     let mut used_textures = HashSet::new();
     let mut used_meshes = HashMap::new();
     let mut bases = 0;
-    for (base, cooked_base) in source.base_objects.iter().zip(&cooked.base_objects) {
+    for (base, cooked_base) in source.bases().iter().zip(cooked.render_bases()) {
         if base == cooked_base {
             continue;
         }
@@ -409,7 +417,7 @@ struct PlacementUsage {
 }
 
 fn usage(
-    index: &WorldIndex,
+    index: &NativeWorld,
     pages: &PlacementPages,
     placements: &[Placement],
 ) -> Result<PlacementUsage, Error> {
@@ -419,7 +427,7 @@ fn usage(
             .ok_or("packed placement pages need a terrain layout")?,
     )?;
     let bases: HashMap<_, _> = index
-        .base_objects
+        .bases()
         .iter()
         .filter(|base| base.id.starts_with(PREFIX))
         .map(|base| (base.id.as_str(), base))

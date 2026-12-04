@@ -106,7 +106,6 @@ fn prepare(root: &Path, dimensions: [u32; 2]) -> Result<(), Box<dyn Error>> {
         }],
         portals: Vec::new(),
         textures: Vec::new(),
-        base_objects: Vec::new(),
         meshes: Vec::new(),
     };
     let grid = TerrainGrid {

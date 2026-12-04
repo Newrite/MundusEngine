@@ -16,9 +16,9 @@ use mundus_cook::staged_file;
 use mundus_vfs::{Mount, ResourceFingerprint, Vfs, publish};
 use mundus_world::hlod::HlodNode;
 use mundus_world::hlod::forest_geometry::far_forest_level;
-use mundus_world::records_native::SurfaceTable;
 use mundus_world::{
-    CookOptions, PackedPlacementStartup, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldError, WorldIndex,
+    CookOptions, NativeWorld, PackedPlacementStartup, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldError,
+    WorldIndex, records_native::NativeCatalog,
 };
 
 mod forest_canopy_command;
@@ -45,6 +45,12 @@ fn run() -> Result<(), Box<dyn Error>> {
     if let [command, rest @ ..] = args.as_slice() {
         if records_command::handles(command) {
             return records_command::run(command, rest);
+        }
+        if command == Path::new("records-allocate") {
+            return mundus_cook::records::allocate::run(rest);
+        }
+        if command == Path::new("records-write") {
+            return mundus_cook::records::allocate::write(rest);
         }
         if command == Path::new("records-pack") {
             let [source, destination] = rest else {
@@ -271,27 +277,26 @@ fn run_world(
     });
     let mut prepared = None;
     let project = |world: &Arc<WorldIndex>| {
-        let Some((registry, store)) = &catalog else {
+        let Some((_, store)) = &catalog else {
             if world.record_bases.is_empty() {
-                return Ok(Arc::clone(world));
+                return Ok(Arc::default());
             }
             return Err(WorldError::Invalid(format!(
                 "world {} requires an accepted Records profile for record_bases",
                 world.id
             )));
         };
-        let native = records::prepare_surfaces(
+        let native = records::prepare_catalog(
             effective_assets.as_ref().unwrap_or(&base),
             world,
             store,
-            registry,
             surface_cache.as_deref(),
         )
         .map_err(|source| WorldError::Io {
             key: WORLD_INDEX_KEY.to_owned(),
             source,
         })?;
-        let effective = native.table.project_world(world);
+        let effective = Arc::clone(&native.catalog);
         prepared = Some(native);
         Ok(effective)
     };
@@ -310,11 +315,14 @@ fn run_world(
         )
     };
     if loose {
-        options.cook_to_with_projection(read, write, copy, project)?;
+        options.cook_to_with_catalog(read, write, copy, project)?;
         stage_vegetation(
             stage.path(),
             None,
-            prepared.as_ref().map(|native| &native.table),
+            prepared
+                .as_ref()
+                .map(|native| Arc::clone(&native.catalog))
+                .unwrap_or_default(),
         )?;
         stage_records(prepared)?;
         require_fresh_destination(destination)?;
@@ -327,26 +335,26 @@ fn run_world(
         let forest = options.placement_pages
             && forest_world::stage_settings(&base, stage.path(), provenance.as_ref())?;
         let mut cache = ProductCache::open(product_cache.clone())?;
-        options.cook_cached_to_with_projection(
+        options.cook_cached_to_with_catalog(
             read,
             write,
             copy,
             |product, key, compile| cache.product(product, key, compile),
             project,
         )?;
-        let vegetation = stage_vegetation(
+        let (vegetation, effective) = stage_vegetation(
             stage.path(),
             Some(&mut cache),
-            prepared.as_ref().map(|native| &native.table),
+            prepared
+                .as_ref()
+                .map(|native| Arc::clone(&native.catalog))
+                .unwrap_or_default(),
         )?;
         stage_records(prepared)?;
         if let Some(provenance) = provenance {
             let mut provenance = provenance.into_inner();
             for (key, fingerprint) in vegetation.assets {
                 provenance.observe_derived_asset(&key, fingerprint);
-            }
-            if let Some(index) = vegetation.index {
-                provenance.observe_cooked_index(index);
             }
             staged_file(stage.path(), source_provenance::KEY)?
                 .write_all(&provenance.to_bytes()?)?;
@@ -356,7 +364,7 @@ fn run_world(
         let staged = Vfs::new(vec![Mount::loose(stage.path())?]);
         let start = Instant::now();
         let stats = if forest {
-            forest_world::publish_world(staged, destination)?
+            forest_world::publish_world(staged, effective, destination)?
         } else {
             publish(&staged, destination)?
         };
@@ -416,7 +424,7 @@ fn stage_records(
         mundus_records::Registry,
         mundus_records::storage::RecordStore,
     )>,
-    prepared: Option<records::PreparedSurfaces>,
+    prepared: Option<records::PreparedCatalog>,
     cache: Option<&Path>,
     embed_profile: bool,
 ) -> Result<(), Box<dyn Error>> {
@@ -426,8 +434,8 @@ fn stage_records(
     let staged = Vfs::new(vec![Mount::loose(stage)?]);
     let world = WorldIndex::from_bytes(&staged.read(WORLD_INDEX_KEY)?)?;
     let prepared = match prepared {
-        Some(prepared) if prepared.matches(assets, &world, store, registry)? => prepared,
-        _ => records::prepare_surfaces(assets, &world, store, registry, cache)?,
+        Some(prepared) if prepared.matches(assets, &world, store)? => prepared,
+        _ => records::prepare_catalog(assets, &world, store, cache)?,
     };
     println!(
         "Native surface product {:?}, {} texture inputs, {} product bytes.",
@@ -483,65 +491,30 @@ fn pack_records_overlay(source: &Path, destination: &Path) -> Result<(), Box<dyn
 fn stage_vegetation(
     stage: &Path,
     cache: Option<&mut ProductCache>,
-    surfaces: Option<&SurfaceTable>,
-) -> Result<mesh::vegetation::Prepared, Box<dyn Error>> {
+    catalog: Arc<NativeCatalog>,
+) -> Result<(mesh::vegetation::Prepared, Arc<NativeWorld>), Box<dyn Error>> {
     let source = Vfs::new(vec![Mount::loose(stage)?]);
-    let authored_index = source.read(mundus_world::WORLD_INDEX_KEY)?;
-    let mut world = mundus_world::WorldIndex::from_bytes(&authored_index)?;
+    let header = Arc::new(WorldIndex::from_bytes(&source.read(WORLD_INDEX_KEY)?)?);
+    let world = Arc::new(NativeWorld::new(header, catalog)?);
     let output = tempfile::Builder::new()
         .prefix(".vegetation-")
         .tempdir_in(stage.parent().ok_or("expected a cook staging parent")?)?;
-    let prepared = mesh::vegetation::prepare_with_surfaces(
-        &source,
-        &mut world,
-        output.path(),
-        cache,
-        surfaces,
-    )?;
-    if let Some(index) = prepared.index {
-        fit_cooked_world_grants(stage, authored_index.len() as u64, index.len)?;
-        let products = Vfs::new(vec![Mount::loose(output.path())?]);
-        for key in products.keys()? {
-            let destination = stage.join(&key);
-            fs::create_dir_all(destination.parent().expect("path inside stage"))?;
-            fs::copy(output.path().join(key), destination)?;
-        }
-        println!(
-            "Vegetation LODs for {} bases: {} trimmed, {} opaque",
-            prepared.bases, prepared.trimmed, prepared.opaque
-        );
+    let prepared = mesh::vegetation::prepare(&source, &world, output.path(), cache)?;
+    if prepared.assets.is_empty() {
+        return Ok((prepared, world));
     }
-    Ok(prepared)
-}
-
-fn fit_cooked_world_grants(
-    stage: &Path,
-    source_bytes: u64,
-    cooked_bytes: u64,
-) -> Result<(), Box<dyn Error>> {
-    // Preserve each budget for the input records, adding only the measured
-    // index overhead generated by this cook.
-    for (key, field) in [
-        (PackedPlacementStartup::KEY, "/budget/world_bytes"),
-        (forest_world::RECIPE_KEY, "/limits/world_bytes"),
-    ] {
-        let path = stage.join(key);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        let mut policy: serde_json::Value = serde_json::from_slice(&bytes)?;
-        let limit = policy
-            .pointer_mut(field)
-            .ok_or("missing world metadata grant")?;
-        let granted = limit.as_u64().ok_or("invalid world metadata grant")?;
-        if source_bytes <= granted && cooked_bytes > granted {
-            *limit = cooked_bytes.into();
-            fs::write(path, serde_json::to_vec(&policy)?)?;
-        }
+    for (key, _) in &prepared.assets {
+        let destination = stage.join(key);
+        fs::create_dir_all(destination.parent().expect("path inside stage"))?;
+        fs::copy(output.path().join(key), destination)?;
     }
-    Ok(())
+    println!(
+        "Vegetation LODs for {} bases: {} trimmed, {} opaque",
+        prepared.bases, prepared.trimmed, prepared.opaque
+    );
+    let effective = mesh::vegetation::open(&source, &world)?
+        .ok_or("just-prepared vegetation catalogue is incomplete")?;
+    Ok((prepared, effective))
 }
 
 struct SourcePayload<'a> {

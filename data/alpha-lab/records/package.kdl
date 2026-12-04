@@ -1,0 +1,180 @@
+package "mundus.alpha-lab" version=1 release=1 next="0x12" {
+    requires "mundus.core" 1
+    put "mundus.alpha-lab:0x1" "mundus.native.texture" version=2 editor-id="texture:jade-lattice" {
+        field "payload" "world/alpha-lab/textures/jade-lattice.rgba8"
+        field "interpretation" "base_color_srgb"
+    }
+    put "mundus.alpha-lab:0x2" "mundus.native.material" version=1 editor-id="material:cream-inlay" {
+        list "color" {
+            item 0.94
+            item 0.91
+            item 0.72
+        }
+    }
+    put "mundus.alpha-lab:0x3" "mundus.native.material" version=1 editor-id="material:cyan-glass" {
+        list "color" {
+            item 0.09
+            item 0.72
+            item 0.94
+        }
+        struct "alpha" {
+            field "mode" "blend"
+            field "opacity" 0.55
+        }
+    }
+    put "mundus.alpha-lab:0x4" "mundus.native.material" version=1 editor-id="material:display-plinth" {
+        list "color" {
+            item 0.19
+            item 0.29
+            item 0.32
+        }
+    }
+    put "mundus.alpha-lab:0x5" "mundus.native.material" version=1 editor-id="material:gallery-floor" {
+        list "color" {
+            item 0.2
+            item 0.25
+            item 0.3
+        }
+    }
+    put "mundus.alpha-lab:0x6" "mundus.native.material" version=1 editor-id="material:glass-plinth" {
+        list "color" {
+            item 0.23
+            item 0.32
+            item 0.38
+        }
+    }
+    put "mundus.alpha-lab:0x7" "mundus.native.material" version=1 editor-id="material:lattice-panel" {
+        list "color" {
+            item 1.0
+            item 1.0
+            item 1.0
+        }
+        struct "alpha" {
+            field "mode" "mask"
+            field "cutoff" 0.5
+        }
+        field "baseColorTexture" "mundus.alpha-lab:0x1"
+    }
+    put "mundus.alpha-lab:0x8" "mundus.native.material" version=1 editor-id="material:rose-glass" {
+        list "color" {
+            item 0.94
+            item 0.22
+            item 0.31
+        }
+        struct "alpha" {
+            field "mode" "blend"
+            field "opacity" 0.55
+        }
+    }
+    put "mundus.alpha-lab:0x9" "mundus.native.material" version=1 editor-id="material:slate-backdrop" {
+        list "color" {
+            item 0.1
+            item 0.16
+            item 0.23
+        }
+    }
+    put "mundus.alpha-lab:0xa" "mundus.native.base-object" version=2 editor-id="object:cream-inlay" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 0.25
+                    item 3.05
+                    item 0.05
+                }
+            }
+            field "material" "mundus.alpha-lab:0x2"
+        }
+    }
+    put "mundus.alpha-lab:0xb" "mundus.native.base-object" version=2 editor-id="object:cyan-glass" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 2.25
+                    item 2.45
+                    item 0.045
+                }
+            }
+            field "material" "mundus.alpha-lab:0x3"
+        }
+    }
+    put "mundus.alpha-lab:0xc" "mundus.native.base-object" version=2 editor-id="object:display-plinth" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 3.25
+                    item 0.38
+                    item 0.56
+                }
+            }
+            field "material" "mundus.alpha-lab:0x4"
+        }
+    }
+    put "mundus.alpha-lab:0xd" "mundus.native.base-object" version=2 editor-id="object:gallery-floor" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 11.0
+                    item 0.3
+                    item 11.5
+                }
+            }
+            field "material" "mundus.alpha-lab:0x5"
+        }
+    }
+    put "mundus.alpha-lab:0xe" "mundus.native.base-object" version=2 editor-id="object:glass-plinth" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 2.3
+                    item 0.42
+                    item 0.46
+                }
+            }
+            field "material" "mundus.alpha-lab:0x6"
+        }
+    }
+    put "mundus.alpha-lab:0xf" "mundus.native.base-object" version=2 editor-id="object:lattice-panel" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 3.2
+                    item 2.6
+                    item 0.055
+                }
+            }
+            field "material" "mundus.alpha-lab:0x7"
+        }
+    }
+    put "mundus.alpha-lab:0x10" "mundus.native.base-object" version=2 editor-id="object:rose-glass" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 2.25
+                    item 2.45
+                    item 0.045
+                }
+            }
+            field "material" "mundus.alpha-lab:0x8"
+        }
+    }
+    put "mundus.alpha-lab:0x11" "mundus.native.base-object" version=2 editor-id="object:slate-backdrop" {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" {
+                    item 9.1
+                    item 3.55
+                    item 0.3
+                }
+            }
+            field "material" "mundus.alpha-lab:0x9"
+        }
+    }
+}

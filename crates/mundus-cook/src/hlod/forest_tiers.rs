@@ -199,7 +199,7 @@ impl ForestTierPolicy {
     pub fn open_geometry(
         &self,
         vfs: Arc<Vfs>,
-        world: Arc<mundus_world::WorldIndex>,
+        world: Arc<mundus_world::NativeWorld>,
     ) -> Result<Option<ForestGeometry>, WorldError> {
         ForestGeometry::open(
             vfs,

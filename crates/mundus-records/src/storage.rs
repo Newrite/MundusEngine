@@ -594,6 +594,14 @@ impl RecordStore {
         Self::open_with_mode(vfs, registry, OpenMode::Cooker)
     }
 
+    /// Validate one detached authoring package with the same compiler and
+    /// effective-link checks used by the normal store opener.
+    pub fn validate_authoring(text: &str, registry: &Registry) -> Result<(), StorageError> {
+        let source = Source::Authored(AUTHORING_KEY.into(), text.as_bytes().to_vec());
+        Self::resolve(Inputs::decode(vec![source], registry)?, None, OpenMode::Runtime)?;
+        Ok(())
+    }
+
     /// Open an independent editable view of a checked authoring or packed profile.
     pub fn open_for_editing(vfs: &Vfs, registry: &Registry) -> Result<Option<Self>, StorageError> {
         Self::open_with_mode(vfs, registry, OpenMode::Editor)

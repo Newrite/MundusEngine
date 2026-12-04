@@ -1,7 +1,6 @@
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
-use std::sync::Arc;
 
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
@@ -13,7 +12,7 @@ use mundus_world::{
 
 #[path = "../../mundus-world/examples/support/portal_lab.rs"]
 mod portal_lab_records;
-use portal_lab_records::project_portal_lab;
+use portal_lab_records::portal_lab_catalog;
 
 #[test]
 fn cooks_identical_packed_and_loose_snapshots() {
@@ -434,7 +433,6 @@ fn write_overview_source(source: &Path) -> (TerrainLayout, Terrain) {
             }],
             portals: Vec::new(),
             textures: Vec::new(),
-            base_objects: Vec::new(),
             meshes: Vec::new(),
         },
     );
@@ -786,7 +784,7 @@ fn editor_layer_reaches_runtime_only_after_successful_cook() {
     let new_index = read_index(&new);
     assert_eq!(new_index.portals[0], edited_portal);
     assert_eq!(new_index.textures, original.textures);
-    assert_eq!(new_index.base_objects, original.base_objects);
+    assert_eq!(new_index.record_bases, original.record_bases);
     assert_eq!(new_index.meshes, original.meshes);
     assert_texture_payloads(&new_index, &authoring, &new);
     let new_scene = read_scene(&new, &courtyard.scene);
@@ -860,13 +858,9 @@ fn warmed_scene_cache_keeps_valid_textures_and_rejects_invalid_payloads_or_refer
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().join("source");
     let pack = scratch.path().join("pack");
-    // Exercise the inline v9 path. The native path checks resources earlier.
-    let authoring = copy_fixture_matching(&source, |key| !key.starts_with("records/"));
+    let authoring = copy_fixture(&source);
     let index_path = source.join(WORLD_INDEX_KEY);
-    let mut index = Arc::unwrap_or_clone(
-        project_portal_lab(&Arc::new(read_index(&authoring)), &authoring).unwrap(),
-    );
-    fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+    let mut index = read_index(&authoring);
     let texture_key = index.textures[0].key.clone();
     let texture_path = source.join(&texture_key);
 
@@ -901,15 +895,12 @@ fn warmed_scene_cache_keeps_valid_textures_and_rejects_invalid_payloads_or_refer
     assert_eq!(fs::read(pack.join("active.idx")).unwrap(), catalog);
 
     fs::write(&texture_path, bytes).unwrap();
-    index.textures[0].id = "renamed".to_owned();
+    index.textures[0].key = "world/portal-lab/textures/unreferenced.rgba8".to_owned();
     fs::write(index_path, serde_json::to_vec(&index).unwrap()).unwrap();
     let result = cook(&source, &pack, None);
     assert!(!result.status.success());
     let error = String::from_utf8_lossy(&result.stderr);
-    assert!(
-        error.contains("references unknown texture \"mosaic\""),
-        "{error}"
-    );
+    assert!(error.contains(&texture_key), "{error}");
     assert_eq!(fs::read(pack.join("active.idx")).unwrap(), catalog);
 }
 
@@ -972,24 +963,15 @@ fn warmed_scene_cache_rechecks_only_scenes_using_changed_mesh_bounds() {
     assert_eq!(fs::read(pack.join("active.idx")).unwrap(), catalog);
 }
 
-fn copy_fixture(destination: &Path) -> Vfs {
-    copy_fixture_matching(destination, |_| true)
-}
-
 fn open_editor(vfs: &Vfs) -> WorldEditor {
-    WorldEditor::open_with_projection(|key| vfs.read(key), |world| project_portal_lab(world, vfs))
+    WorldEditor::open_with_catalog(|key| vfs.read(key), |world| portal_lab_catalog(world, vfs))
         .unwrap()
 }
 
-fn copy_fixture_matching(destination: &Path, include: impl Fn(&str) -> bool) -> Vfs {
+fn copy_fixture(destination: &Path) -> Vfs {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
     let authoring = Vfs::new(vec![Mount::loose(&fixture).unwrap()]);
-    for key in authoring
-        .keys()
-        .unwrap()
-        .into_iter()
-        .filter(|key| include(key))
-    {
+    for key in authoring.keys().unwrap() {
         let path = destination.join(&key);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, authoring.read(&key).unwrap()).unwrap();

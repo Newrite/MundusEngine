@@ -191,7 +191,7 @@ fn candidate(
     let index = &*sources.index;
     let base = index
         .0
-        .base_objects
+        .render_bases()
         .get(*index.2.bases.get(&bound.record.base)?)?;
     let material = sources.materials.get(material_id)?;
     if material.alpha_mode != AlphaMode::Opaque {
@@ -202,7 +202,7 @@ fn candidate(
     let mut bindings = Vec::with_capacity(3);
     let expected = MaterialTextures::for_base(base, &index.2);
     for (role, slot) in expected.iter() {
-        let asset = index.0.textures.get(slot)?;
+        let asset = index.0.textures().get(slot)?;
         let demand = sources.textures.startup_main_target(slot);
         let allocation = sources.textures.confirmed_tail(slot);
         let cpu_matches = allocation.is_some_and(|(image, _, mip)| {

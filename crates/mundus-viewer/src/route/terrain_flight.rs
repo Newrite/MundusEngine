@@ -22,7 +22,7 @@ use bevy::{
     time::Real,
 };
 use mundus_vfs::Vfs;
-use mundus_world::{Pose, Space, SpaceScene, TerrainLayout, WorldIndex, WorldRepresentation};
+use mundus_world::{NativeWorld, Pose, Space, SpaceScene, TerrainLayout, WorldRepresentation};
 
 use crate::{
     Pilot,
@@ -624,7 +624,7 @@ impl TerrainFlightRoute {
     pub(crate) fn new(
         directory: &Path,
         vfs: &Vfs,
-        index: &WorldIndex,
+        index: &NativeWorld,
         laps: Option<NonZeroU16>,
         speed: Option<f32>,
         camera: FlightCamera,
@@ -1640,7 +1640,7 @@ pub(crate) fn record(
 
 #[cfg(test)]
 mod tests {
-    use mundus_world::{Bounds, SpawnPoint};
+    use mundus_world::{Bounds, SpawnPoint, WorldIndex};
 
     use super::*;
 
@@ -2039,9 +2039,9 @@ mod tests {
             spaces: vec![space],
             portals: Vec::new(),
             textures: Vec::new(),
-            base_objects: Vec::new(),
             meshes: Vec::new(),
         };
+        let index = crate::test_content::world(&vfs, std::sync::Arc::new(index));
         for (subdir, camera, expected_pitch, profile, height, rise) in [
             (
                 "level",

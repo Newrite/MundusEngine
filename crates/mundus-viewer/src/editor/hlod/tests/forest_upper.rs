@@ -40,8 +40,8 @@ fn full_forest_reseals_after_competing_source(after_commit: bool) {
     let tiers = ForestTierPolicy::read_optional(&assets).unwrap().unwrap();
     let lower = ForestPacketPolicy::read_optional(&assets).unwrap().unwrap();
     let (world, space) = tiers.scope();
-    let world_index =
-        Arc::new(WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let header = Arc::new(WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let world_index = crate::test_content::world(&assets, header);
     let scene = SpaceScene::from_bytes(
         &fs::read(raw.join(&world_index.space(space).unwrap().scene)).unwrap(),
     )
@@ -76,7 +76,6 @@ fn full_forest_reseals_after_competing_source(after_commit: bool) {
                 scope: (world, space),
                 tiers: Some(&tiers),
                 mounts,
-                surfaces: None,
             }),
             None,
             || true,
@@ -190,7 +189,8 @@ fn packed_startup_recovers_a_damaged_private_tier_body() {
     let tiers = ForestTierPolicy::read_optional(&assets).unwrap().unwrap();
     let lower = ForestPacketPolicy::read_optional(&assets).unwrap().unwrap();
     let scope = tiers.scope();
-    let world = Arc::new(WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let header = Arc::new(WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let world = crate::test_content::world(&assets, header);
     let game = Startup::prepare_game(
         assets,
         world,
@@ -202,7 +202,6 @@ fn packed_startup_recovers_a_damaged_private_tier_body() {
             scope,
             tiers: Some(&tiers),
             mounts: &mounts,
-            surfaces: None,
         }),
         None,
         || true,
@@ -307,7 +306,8 @@ fn seedless_editor_moves_and_restores_current_upper_tiers_in_the_game_store() {
     let new_path = ForestTierPolicy::affected_tiers([2, 0]).unwrap();
     let affected: BTreeSet<_> = old_path.into_iter().chain(new_path).collect();
     assert_eq!(affected.len(), 5);
-    let world = Arc::new(WorldIndex::from_bytes(&packed.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let header = Arc::new(WorldIndex::from_bytes(&packed.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let world = crate::test_content::world(&packed, header);
     let start = || {
         Startup::prepare_game(
             packed.clone(),
@@ -320,7 +320,6 @@ fn seedless_editor_moves_and_restores_current_upper_tiers_in_the_game_store() {
                 scope,
                 tiers: Some(&tiers),
                 mounts: &mounts,
-                surfaces: None,
             }),
             None,
             || true,
@@ -361,7 +360,15 @@ fn seedless_editor_moves_and_restores_current_upper_tiers_in_the_game_store() {
     assert!(cold.publication.is_some());
 
     let loose = Arc::new(Vfs::new(vec![Mount::loose(&raw).unwrap()]));
-    let world = WorldEditor::open_index(|key| loose.read(key)).unwrap();
+    let world = WorldEditor::open_index_with_catalog(
+        |key| loose.read(key),
+        |header| {
+            Ok(crate::test_content::world(&loose, header.clone())
+                .catalog()
+                .clone())
+        },
+    )
+    .unwrap();
     let mut editor = Editor::new(world, temp.path().join("edits"));
     let editor_policy = ForestPacketPolicy::read_editor_optional(&loose, None)
         .unwrap()
@@ -564,7 +571,8 @@ fn editor_undo_restores_baked_canopy_and_private_ordinary_tier() {
         source_generation: 1,
         sequence: 1,
     };
-    let world = Arc::new(WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let header = Arc::new(WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let world = crate::test_content::world(&assets, header);
     let pages = PlacementPages::read(&assets, world, scope.1).unwrap();
     let bake = temp.path().join("bake");
     let prepare = |pages, output, with_canopy, request| {
@@ -652,7 +660,15 @@ fn editor_undo_restores_baked_canopy_and_private_ordinary_tier() {
     let cache = temp.path().join("cache");
     let output = forest_product_store(&cache, &baseline, &[&baseline, &raw]).unwrap();
     let loose = Arc::new(Vfs::new(vec![Mount::loose(&raw).unwrap()]));
-    let world = WorldEditor::open_index(|key| loose.read(key)).unwrap();
+    let world = WorldEditor::open_index_with_catalog(
+        |key| loose.read(key),
+        |header| {
+            Ok(crate::test_content::world(&loose, header.clone())
+                .catalog()
+                .clone())
+        },
+    )
+    .unwrap();
     let mut editor = Editor::new(world, temp.path().join("edits"));
     let editor_policy = ForestPacketPolicy::read_editor_optional(&loose, None)
         .unwrap()
@@ -778,6 +794,11 @@ fn fixture_with_control_root(temp: &Path, control_root: bool) -> (PathBuf, PathB
 }
 
 fn fixture_with_options(temp: &Path, control_root: bool, canopy: bool) -> (PathBuf, PathBuf) {
+    use mundus_records::storage::RecordStore;
+    use mundus_world::records_native::authoring::{
+        AuthoredGeometry, AuthoredMaterial, NativeAuthoring,
+    };
+
     let stock = PathBuf::from(
         std::env::var_os("MUNDUS_COASTAL_FOREST_PACK")
             .expect("ordinary cooked Coastal forest pack"),
@@ -788,9 +809,10 @@ fn fixture_with_options(temp: &Path, control_root: bool, canopy: bool) -> (PathB
         .collect();
     let stock = Arc::new(Vfs::new(mounts));
     let mut world = WorldIndex::from_bytes(&stock.read(WORLD_INDEX_KEY).unwrap()).unwrap();
+    let source_world = crate::test_content::world(&stock, Arc::new(world.clone()));
     let policy = ForestTierPolicy::read_optional(&stock).unwrap().unwrap();
     let geometry = policy
-        .open_geometry(stock.clone(), Arc::new(world.clone()))
+        .open_geometry(stock.clone(), source_world.clone())
         .unwrap()
         .unwrap();
     let donor = geometry
@@ -799,10 +821,27 @@ fn fixture_with_options(temp: &Path, control_root: bool, canopy: bool) -> (PathB
         .find(|asset| asset.texture.is_some())
         .unwrap();
     let texture = &donor.texture.as_ref().unwrap().asset;
+    let base = &source_world.bases()[source_world.base_slot(&donor.base).unwrap()];
     world.representation = WorldRepresentation::Authoring;
-    world.base_objects.retain(|base| base.id == donor.base);
     world.meshes.retain(|mesh| mesh.id == donor.source_mesh);
     world.textures.retain(|asset| asset.id == texture.id);
+    let mut author = NativeAuthoring::new("test.forest-fixture".parse().unwrap(), None).unwrap();
+    let color = author.texture(&texture.id, texture).unwrap();
+    world.record_bases = vec![
+        author
+            .base(
+                &donor.base,
+                base.origin.clone(),
+                AuthoredGeometry::Mesh(world.meshes[0].key.clone()),
+                AuthoredMaterial {
+                    color: base.color,
+                    alpha: base.alpha,
+                    base_color_texture: Some(color),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+    ];
     let room = world.spawn.space.clone();
     let scene_key = &world.space(&room).unwrap().scene;
     let placement = |id: &str, translation| Placement {
@@ -851,6 +890,7 @@ fn fixture_with_options(temp: &Path, control_root: bool, canopy: bool) -> (PathB
     for key in [&world.meshes[0].key, &texture.key] {
         record(key, &stock.read(key).unwrap());
     }
+    author.write(&raw, false).unwrap();
     let mut recipe: Value = serde_json::from_slice(&stock.read(RECIPE).unwrap()).unwrap();
     recipe["assets"]
         .as_array_mut()
@@ -893,7 +933,7 @@ fn fixture_with_options(temp: &Path, control_root: bool, canopy: bool) -> (PathB
     CookOptions {
         placement_pages: true,
     }
-    .cook_to(
+    .cook_to_with_catalog(
         |key| {
             let bytes = loose.read(key)?;
             provenance.borrow_mut().observe_record(key, &bytes);
@@ -907,8 +947,18 @@ fn fixture_with_options(temp: &Path, control_root: bool, canopy: bool) -> (PathB
                 .observe_asset(key, loose.resource_fingerprint(key, len)?.fingerprint);
             Ok(())
         },
+        |header| {
+            Ok(crate::test_content::world(&loose, header.clone())
+                .catalog()
+                .clone())
+        },
     )
     .unwrap();
+    let registry = mundus_game::registry().unwrap();
+    let store = RecordStore::open_for_cooking(&loose, &registry)
+        .unwrap()
+        .unwrap();
+    store.stage(&registry, &stage).unwrap();
     write(
         &stage,
         PROVENANCE_KEY,

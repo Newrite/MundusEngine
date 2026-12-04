@@ -97,7 +97,7 @@ impl MeshStream {
 
     pub(crate) fn caster_asset(&self, id: AssetId<Mesh>) -> Option<(&MeshAsset, usize)> {
         let tier = self.compact_shadow_sources.as_ref()?.get(&id)?.tier;
-        Some((self.index.meshes.get(tier.slot)?, tier.level))
+        Some((self.index.meshes().get(tier.slot)?, tier.level))
     }
 
     pub(crate) fn is_far_vegetation_caster(&self, id: AssetId<Mesh>) -> bool {
@@ -110,7 +110,7 @@ impl MeshStream {
     pub(crate) fn compact_shadow_ticket(&self, id: AssetId<Mesh>) -> Option<ShadowMeshTicket> {
         let source = self.compact_shadow_sources.as_ref()?.get(&id)?.clone();
         Some(ShadowMeshTicket {
-            asset: Arc::new(self.index.meshes.get(source.tier.slot)?.clone()),
+            asset: Arc::new(self.index.meshes().get(source.tier.slot)?.clone()),
             vfs: self.vfs.clone(),
             far_vegetation: self.has_far_vegetation_caster(source.tier.slot),
             source,

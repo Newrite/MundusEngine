@@ -14,8 +14,8 @@ use mundus_vfs::{Mount, PublicationGuard, ResourceFingerprint, Vfs};
 use mundus_world::hlod::service::HlodProductTarget;
 use mundus_world::placement_overrides::{self, PlacementOverride};
 use mundus_world::{
-    EditorPlacementSource, PackedPlacementSource, ResolvedPlacements, WORLD_INDEX_KEY, WorldError,
-    WorldIndex, records_native::SurfaceTable,
+    EditorPlacementSource, NativeWorld, PackedPlacementSource, ResolvedPlacements, WORLD_INDEX_KEY,
+    WorldError,
 };
 
 use super::RebuildError;
@@ -33,18 +33,11 @@ pub(super) struct Source {
 
 pub(super) struct Verified {
     baseline: PackedPlacementSource,
-    header: Arc<WorldIndex>,
-    surfaces: Arc<SurfaceTable>,
     unmodified: Vfs,
     world: ResourceFingerprint,
     scene: ResourceFingerprint,
     files: Vec<(PathBuf, FileStamp)>,
     pub(super) forest_tiers: Option<Arc<ForestTierPolicy>>,
-}
-
-pub(super) struct RecordInputs<'a> {
-    pub(super) header: Option<&'a WorldIndex>,
-    pub(super) surfaces: &'a Arc<SurfaceTable>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -110,7 +103,7 @@ impl Source {
         &self,
         target: &HlodProductTarget,
         snapshot: &EditorPlacementSource,
-        records: &RecordInputs<'_>,
+        native: &Arc<NativeWorld>,
         current: impl Fn() -> bool,
     ) -> Result<Verified, String> {
         let pack =
@@ -118,38 +111,32 @@ impl Source {
         let pack = Vfs::new(vec![pack]);
         let provenance = AuthoringProvenance::read(&pack, self.grant.provenance_bytes.get())
             .map_err(|error| error.to_string())?;
-        let mut world_grant = self.grant.world_bytes.get();
-        if let Some(derived) = provenance.cooked_index() {
-            if snapshot.world.len > world_grant
-                || pack
-                    .resource_fingerprint(WORLD_INDEX_KEY, 0)
-                    .map_err(|error| error.to_string())?
-                    .fingerprint
-                    != derived
-            {
-                return Err("derived editor catalog differs from its cooker provenance".into());
-            }
-            world_grant = world_grant.max(derived.len);
+        let world_grant = self.grant.world_bytes.get();
+        if snapshot.world.len > world_grant {
+            return Err("editor header exceeds its source grant".into());
         }
-        let mut header = None;
-        let baseline = PackedPlacementSource::load_with_projection(&pack, world_grant, |packed| {
-            if !packed.record_bases.is_empty() || records.surfaces.has_record_bases() {
-                let editor = records.header.ok_or_else(|| {
-                    WorldError::Invalid("editor HLOD requires an accepted Records projection".into())
-                })?;
-                if packed.record_bases != editor.record_bases
-                    || packed.base_objects != editor.base_objects
-                    || packed.meshes != editor.meshes
-                    || packed.textures != editor.textures
-                {
-                    return Err(WorldError::Invalid(
-                        "editor Records projection differs from the packed HLOD base and asset slots"
-                            .into(),
-                    ));
-                }
+        let baseline = PackedPlacementSource::load_with_native(&pack, world_grant, |packed| {
+            if packed.record_bases != native.header().record_bases
+                || packed.meshes != native.header().meshes
+                || packed.textures != native.header().textures
+            {
+                return Err(WorldError::Invalid(
+                    "editor bindings or resources differ from the packed HLOD baseline".into(),
+                ));
             }
-            header = Some(packed.clone());
-            Ok(records.surfaces.project_world(packed))
+            let stock = Arc::new(NativeWorld::new(packed.clone(), native.catalog().clone())?);
+            let cooked = mundus_cook::mesh::vegetation::open(&pack, &stock)
+                .map_err(|error| WorldError::Invalid(error.to_string()))?
+                .ok_or_else(|| WorldError::Invalid("packed vegetation needs preparation".into()))?;
+            if cooked.meshes() != native.meshes()
+                || cooked.textures() != native.textures()
+                || cooked.render_bases() != native.render_bases()
+            {
+                return Err(WorldError::Invalid(
+                    "effective editor render bindings differ from the packed HLOD baseline".into(),
+                ));
+            }
+            Ok(cooked)
         })
         .map_err(|error| error.to_string())?;
         let world = baseline.world();
@@ -172,18 +159,39 @@ impl Source {
                 format!("ordinary cooked baseline contains placement overrides: {error}")
             })?;
         let assets: BTreeSet<_> = world
+            .header()
             .meshes
             .iter()
             .map(|mesh| mesh.key.as_str())
-            .chain(world.textures.iter().map(|texture| texture.key.as_str()))
+            .chain(
+                world
+                    .header()
+                    .textures
+                    .iter()
+                    .map(|texture| texture.key.as_str()),
+            )
             .collect();
-        let declared: BTreeSet<_> = provenance
-            .assets()
-            .chain(provenance.derived_assets())
-            .map(|(key, _)| key)
-            .collect();
-        if provenance.assets().count() > self.grant.asset_resources.get() || assets != declared {
+        let declared: BTreeSet<_> = provenance.assets().map(|(key, _)| key).collect();
+        if assets.len() > self.grant.asset_resources.get() || assets != declared {
             return Err("editor baseline asset coverage differs or exceeds its grant".into());
+        }
+        let derived: BTreeSet<_> = provenance.derived_assets().map(|(key, _)| key).collect();
+        for key in world.meshes()[world.header().meshes.len()..]
+            .iter()
+            .map(|mesh| mesh.key.as_str())
+            .chain(
+                world.textures()[world.header().textures.len()..]
+                    .iter()
+                    .map(|texture| texture.key.as_str()),
+            )
+        {
+            if !derived.contains(key)
+                || !derived.contains(mundus_cook::mesh::vegetation::CATALOG_KEY)
+            {
+                return Err(format!(
+                    "editor HLOD render asset lacks cooker provenance: {key}"
+                ));
+            }
         }
         for (key, expected) in provenance.derived_assets() {
             if !current()
@@ -250,8 +258,6 @@ impl Source {
         };
         Ok(Verified {
             baseline,
-            header: header.expect("verified placement loader read its packed header"),
-            surfaces: Arc::clone(records.surfaces),
             unmodified: pack,
             world: snapshot.world,
             scene: snapshot.scene,
@@ -266,12 +272,12 @@ impl Source {
         target: &HlodProductTarget,
         output: &Path,
         snapshot: EditorPlacementSource,
-        records: RecordInputs<'_>,
+        native: &Arc<NativeWorld>,
         current: impl Fn() -> bool,
     ) -> Result<(ResolvedPlacements, Arc<Verified>), RebuildError> {
         let verified = match known {
             Some(verified) => verified,
-            None => Arc::new(self.verify(target, &snapshot, &records, &current)?),
+            None => Arc::new(self.verify(target, &snapshot, native, &current)?),
         };
         if verified.world != snapshot.world
             || verified.scene != snapshot.scene
@@ -279,6 +285,36 @@ impl Source {
         {
             return Err("editor raw source changed since the cooked baseline was verified".into());
         }
+
+        // A live records preview can rebind surfaces to the same authenticated
+        // spatial source. Keep prior readers pinned to the original snapshot.
+        let previous = verified.baseline.world();
+        let rebound = if Arc::ptr_eq(previous.catalog(), native.catalog()) {
+            None
+        } else {
+            if previous.header().record_bases != native.header().record_bases
+                || !previous
+                    .catalog()
+                    .changed_geometry_base_slots(native.catalog())
+                    .is_empty()
+                || previous.meshes() != native.meshes()
+                || previous.textures() != native.textures()
+                || previous
+                    .render_bases()
+                    .iter()
+                    .map(|base| &base.geometry)
+                    .ne(native.render_bases().iter().map(|base| &base.geometry))
+            {
+                return Err("editor preview changed spatial bindings or derived resources".into());
+            }
+            let cooked = Arc::new(native.with_header(previous.header().clone())?);
+            Some(PackedPlacementSource::load_prepared(
+                &verified.unmodified,
+                self.grant.world_bytes.get(),
+                cooked,
+            )?)
+        };
+        let baseline = rebound.as_ref().unwrap_or(&verified.baseline);
 
         let staged = override_pack(
             target,
@@ -293,21 +329,13 @@ impl Source {
             None => verified.unmodified.clone(),
         };
         let verify_source = || verified.current();
-        let pages = verified.baseline.resolve_guarded(
+        let pages = baseline.resolve_guarded(
             &target.space,
             &overrides,
             &output.join("editor-placement-source"),
             self.grant.placement(),
             PublicationGuard::new(&current, &verify_source),
         )?;
-        if !Arc::ptr_eq(&verified.surfaces, records.surfaces) {
-            let (_, spatial) = pages.pages.source();
-            let effective = records.surfaces.project_world(&verified.header);
-            pages
-                .pages
-                .set_surface_world(spatial, &effective)
-                .map_err(|error| error.to_string())?;
-        }
         if !verified.current() {
             return Err("editor raw source changed during placement resolution".into());
         }

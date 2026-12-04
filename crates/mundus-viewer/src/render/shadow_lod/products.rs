@@ -21,7 +21,7 @@ use mundus_cook::mesh::shadow::{
 };
 use mundus_vfs::Vfs;
 use mundus_world::{
-    WorldIndex, hlod::donors::geometry::GroupPlacementBases, shadow_geometry::ShadowLayout,
+    NativeWorld, hlod::donors::geometry::GroupPlacementBases, shadow_geometry::ShadowLayout,
 };
 
 use crate::{
@@ -129,7 +129,7 @@ impl PreparedForestCasters {
 pub(crate) fn prewarm_forest(
     paths: &Paths,
     source: &Vfs,
-    world: &WorldIndex,
+    world: &NativeWorld,
     bases: &GroupPlacementBases,
     host_grant: u64,
     current: impl Fn() -> bool,
@@ -302,25 +302,27 @@ fn request(
         std::cmp::Reverse((alternate, discovers_far_caster, saved, indices))
     });
     let Some((key, ticket, layout, work, staging, may_generate)) =
-        candidates.into_iter().find_map(|(key, _, _, _, _, max_bytes)| {
-            let ticket = meshes.compact_shadow_ticket(key.mesh)?;
-            let layout = layout(key);
-            let work = ShadowWork::for_asset(&ticket.asset, layout, ticket.far_vegetation)?;
-            let may_generate = products
-                .prepared_forest
-                .as_ref()
-                .is_none_or(|prepared| !prepared.contains(&ticket.asset.id, layout));
-            // A sealed recipe only reads its header and the selected tier.
-            // The header range bound also covers one integrity-block scratch.
-            let scratch = if may_generate {
-                work.working_bytes
-            } else {
-                max_bytes.checked_add(work.product_header_bytes)?
-            };
-            let peak = ticket.capture_bytes().checked_add(scratch)?;
-            let staging = products.account.reserve_staged(0, peak, 0)?;
-            Some((key, ticket, layout, work, staging, may_generate))
-        })
+        candidates
+            .into_iter()
+            .find_map(|(key, _, _, _, _, max_bytes)| {
+                let ticket = meshes.compact_shadow_ticket(key.mesh)?;
+                let layout = layout(key);
+                let work = ShadowWork::for_asset(&ticket.asset, layout, ticket.far_vegetation)?;
+                let may_generate = products
+                    .prepared_forest
+                    .as_ref()
+                    .is_none_or(|prepared| !prepared.contains(&ticket.asset.id, layout));
+                // A sealed recipe only reads its header and the selected tier.
+                // The header range bound also covers one integrity-block scratch.
+                let scratch = if may_generate {
+                    work.working_bytes
+                } else {
+                    max_bytes.checked_add(work.product_header_bytes)?
+                };
+                let peak = ticket.capture_bytes().checked_add(scratch)?;
+                let staging = products.account.reserve_staged(0, peak, 0)?;
+                Some((key, ticket, layout, work, staging, may_generate))
+            })
     else {
         return;
     };

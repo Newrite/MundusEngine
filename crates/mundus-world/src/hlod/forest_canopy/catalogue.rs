@@ -302,7 +302,7 @@ impl CanopyCatalogueRecord {
             .pages
             .source()
             .1
-            .base_objects
+            .render_bases()
             .iter()
             .map(|base| base.id.as_str())
             .collect();

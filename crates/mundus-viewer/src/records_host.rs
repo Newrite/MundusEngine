@@ -14,7 +14,7 @@ use mundus_records::{
     storage::{RecordStore, StorageError, WritablePackage},
 };
 use mundus_vfs::{Mount, Vfs};
-use mundus_world::{WorldIndex, records_native::SurfaceTable};
+use mundus_world::{WorldIndex, records_native::NativeCatalog};
 
 use crate::{editor, game_definitions};
 
@@ -33,12 +33,10 @@ impl SessionRecords {
     }
 }
 pub(super) struct Prepared {
-    pub surfaces: Arc<SurfaceTable>,
+    pub catalog: Arc<NativeCatalog>,
     pub editor: Option<editor::records::Workspace>,
     pub game: Option<game_definitions::Panel>,
     store: Arc<RecordStore>,
-    registry: Arc<Registry>,
-    cache: Option<PathBuf>,
 }
 
 impl Prepared {
@@ -81,19 +79,19 @@ impl Prepared {
                         },
                     };
                     let bindings: Vec<_> = self
-                        .surfaces
+                        .catalog
                         .base_slots(key)
                         .iter()
                         .map(|&slot| {
-                            let binding = &header.record_bases[slot - header.base_objects.len()];
+                            let binding = &header.record_bases[slot];
                             json!({"id": binding.id, "slot": slot, "origin": binding.origin})
                         })
                         .collect();
                     let color = self
-                        .surfaces
+                        .catalog
                         .base_slots(key)
                         .first()
-                        .and_then(|&slot| self.surfaces.prepared_material(slot, 0))
+                        .and_then(|&slot| self.catalog.prepared_material(slot, 0))
                         .map(|material| material.surface().color);
                     json!({"key": key, "provider": snapshot.package(winner.provider), "status": "found",
                         "geometry": geometry, "material": object.material.key(), "bindings": bindings,
@@ -101,22 +99,6 @@ impl Prepared {
                 }
             };
             println!("OBJECT_RECEIPT {receipt}");
-        }
-        Ok(())
-    }
-
-    /// Vegetation startup can supply or retire geometry tiers while preserving
-    /// the layer authority. Recheck the surfaces against the final native inputs.
-    pub fn reconcile(&mut self, world: &WorldIndex, assets: &Arc<Vfs>) -> io::Result<()> {
-        self.surfaces = Arc::new(prepare_surfaces(
-            assets,
-            world,
-            &self.store,
-            &self.registry,
-            self.cache.as_deref(),
-        )?);
-        if let Some(editor) = &mut self.editor {
-            editor.set_prepared_assets(assets.clone());
         }
         Ok(())
     }
@@ -213,10 +195,10 @@ pub(super) fn open(
             WritablePackage::open_vfs_overlay(user_dir, id, &registry)?
         };
         let visible = Arc::new(base.with_writable(editable.document(), &registry)?);
-        let surfaces = Arc::new(prepare_surfaces(assets, header, &visible, &registry, None)?);
+        let catalog = prepare_catalog(assets, header, &visible, None)?;
         crate::startup::require_current(&current)?;
         return Ok(Some(Prepared {
-            surfaces,
+            catalog,
             editor: Some(editor::records::Workspace::new(
                 base,
                 visible.clone(),
@@ -227,8 +209,6 @@ pub(super) fn open(
             )),
             game: None,
             store: visible,
-            registry,
-            cache: None,
         }));
     }
 
@@ -237,17 +217,9 @@ pub(super) fn open(
         None if portable_cache.is_some() => {
             portable_cache.expect("available").join("RecordsSurfaces")
         }
-        None => {
-            crate::placement_startup::native_cache_root(input_paths)?.join("records-surfaces-v3")
-        }
+        None => crate::placement_startup::native_cache_root(input_paths)?.join("records-native-v4"),
     };
-    let surfaces = Arc::new(prepare_surfaces(
-        assets,
-        header,
-        &base,
-        &registry,
-        Some(&cache),
-    )?);
+    let catalog = prepare_catalog(assets, header, &base, Some(&cache))?;
     let native_prepare_us = native_started.elapsed().as_micros();
     crate::startup::require_current(&current)?;
     let game = game_definitions::Panel::open(
@@ -261,24 +233,21 @@ pub(super) fn open(
     )?;
     crate::startup::require_current(&current)?;
     Ok(Some(Prepared {
-        surfaces,
+        catalog,
         editor: None,
         game,
         store: base,
-        registry,
-        cache: Some(cache),
     }))
 }
 
-fn prepare_surfaces(
+fn prepare_catalog(
     assets: &Vfs,
     world: &WorldIndex,
     store: &RecordStore,
-    registry: &Registry,
     cache: Option<&Path>,
-) -> io::Result<SurfaceTable> {
+) -> io::Result<Arc<NativeCatalog>> {
     let started = Instant::now();
-    let prepared = mundus_cook::records::prepare_surfaces(assets, world, store, registry, cache)?;
+    let prepared = mundus_cook::records::prepare_catalog(assets, world, store, cache)?;
     eprintln!(
         "mundus_records event=native_surfaces status={:?} record_bindings={} texture_dependencies={} elapsed_us={}",
         prepared.status,
@@ -286,7 +255,7 @@ fn prepare_surfaces(
         prepared.texture_count,
         started.elapsed().as_micros(),
     );
-    Ok(prepared.table)
+    Ok(prepared.catalog)
 }
 
 fn with_overlays(base: &[Mount], overlays: &[PathBuf]) -> io::Result<Vfs> {
@@ -311,7 +280,7 @@ mod tests {
     };
     use mundus_world::WORLD_INDEX_KEY;
 
-    fn data_only_store(amount: u32, editing: bool) -> (RecordStore, RecordKey) {
+    fn data_only_store(amount: u32) -> (RecordStore, RecordKey) {
         let mut package = PackageDocument::empty("test.session".parse().unwrap());
         let schema_text = r#"
 record "test.session.definition" 1 {
@@ -332,12 +301,7 @@ record "test.session.definition" 1 {
         });
         let bytes = mrec::encode(&package, &schemas, &imports, &registry).unwrap();
         let source = vec![("Session.mrec".into(), bytes)];
-        let accepted = if editing {
-            RecordStore::from_packed_for_editing(source)
-        } else {
-            RecordStore::from_packed(source)
-        }
-        .unwrap();
+        let accepted = RecordStore::from_packed(source).unwrap();
         (accepted, key)
     }
 
@@ -347,9 +311,10 @@ record "test.session.definition" 1 {
         let assets = Arc::new(Vfs::new(vec![Mount::loose(&source).unwrap()]));
         let header = WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap();
         let directory = tempfile::tempdir().unwrap();
+        let missing = header.record_bases.first().unwrap().definition.to_string();
         for (installed_records, diagnostic) in [
             (None, "records profile is unavailable"),
-            (Some((data_only_store(10, false).0, 0)), "mundus.base:0x10"),
+            (Some((data_only_store(10).0, 0)), missing.as_str()),
         ] {
             let error = open(
                 Inputs {
@@ -376,10 +341,12 @@ record "test.session.definition" 1 {
 
     #[test]
     fn host_keeps_data_only_definitions_without_a_weapon_panel() {
-        let (store, key) = data_only_store(10, false);
+        let (store, key) = data_only_store(10);
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/alpha-lab");
         let assets = Arc::new(Vfs::new(vec![Mount::loose(&source).unwrap()]));
         let directory = tempfile::tempdir().unwrap();
+        let mut header = WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap();
+        header.record_bases.clear();
         let prepared = open(
             Inputs {
                 installed: None,
@@ -388,7 +355,7 @@ record "test.session.definition" 1 {
                 assets: &assets,
                 base_mounts: &[],
                 overlay_paths: &[],
-                header: &WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap(),
+                header: &header,
                 authoring: false,
                 writable: None,
                 weapon_queries: &[],
@@ -411,7 +378,7 @@ record "test.session.definition" 1 {
             old_fields.field(&amount).unwrap().unwrap().as_u32(),
             Some(10)
         );
-        let (updated, same_key) = data_only_store(20, false);
+        let (updated, same_key) = data_only_store(20);
         assert_eq!(key, same_key);
         app.world_mut()
             .resource_mut::<SessionRecords>()
@@ -427,21 +394,30 @@ record "test.session.definition" 1 {
     }
     #[test]
     fn packed_world_opens_records_workspace_independently_of_world_authoring() {
-        let (store, _) = data_only_store(10, true);
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/alpha-lab");
         let source = Vfs::new(vec![Mount::loose(&source).unwrap()]);
+        let registry = mundus_game::registry().unwrap();
+        let store = RecordStore::open_for_cooking(&source, &registry)
+            .unwrap()
+            .unwrap();
         let staged = tempfile::tempdir().unwrap();
         let write_file = |key: &str| mundus_cook::staged_file(staged.path(), key);
         mundus_world::CookOptions {
             placement_pages: true,
         }
-        .cook_to(
+        .cook_to_with_catalog(
             |key| source.read(key),
             |key, bytes| std::io::Write::write_all(&mut write_file(key)?, bytes),
             |key, len| source.copy_exact_to(key, len, &mut write_file(key)?),
+            |header| {
+                NativeCatalog::build(header, &store, &source, None)
+                    .map(Arc::new)
+                    .map_err(mundus_world::WorldError::Invalid)
+            },
         )
         .unwrap();
 
+        store.stage(store.registry(), staged.path()).unwrap();
         let packed = tempfile::tempdir().unwrap();
         mundus_vfs::publish(
             &Vfs::new(vec![Mount::loose(staged.path()).unwrap()]),
@@ -449,9 +425,16 @@ record "test.session.definition" 1 {
         )
         .unwrap();
         let assets = Arc::new(Vfs::new(vec![Mount::packed(packed.path()).unwrap()]));
-        let error = mundus_world::WorldEditor::open_index(|key| assets.read(key))
-            .err()
-            .expect("packed input must remain outside world authoring");
+        let error = mundus_world::WorldEditor::open_index_with_catalog(
+            |key| assets.read(key),
+            |header| {
+                NativeCatalog::build(header, &store, &assets, None)
+                    .map(Arc::new)
+                    .map_err(mundus_world::WorldError::Invalid)
+            },
+        )
+        .err()
+        .expect("packed input must remain outside world authoring");
         assert!(error.to_string().contains("cooked world index"), "{error}");
 
         let writable = tempfile::tempdir().unwrap();

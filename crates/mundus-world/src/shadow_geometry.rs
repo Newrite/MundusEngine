@@ -9,7 +9,7 @@ use mundus_vfs::{ResourceFingerprint, Vfs};
 
 use crate::{
     BaseAlpha, BaseGeometry, BaseObject, Bounds, LodCategories, MeshAsset, MeshGeometry, MeshLod,
-    WorldError, WorldIndex, invalid, resource_io,
+    NativeWorld, WorldError, invalid, resource_io,
 };
 
 const MAGIC: &[u8; 8] = b"MCAST003";
@@ -35,7 +35,7 @@ pub enum SourceRaster {
 }
 
 /// Shared cooker/live source policy for standalone opaque forest casters.
-pub fn far_vegetation_slots(world: &WorldIndex, categories: &LodCategories) -> BTreeSet<usize> {
+pub fn far_vegetation_slots(world: &NativeWorld, categories: &LodCategories) -> BTreeSet<usize> {
     let Some(category) = categories.category("forest-tree") else {
         return BTreeSet::new();
     };
@@ -43,17 +43,17 @@ pub fn far_vegetation_slots(world: &WorldIndex, categories: &LodCategories) -> B
         .mesh_slots()
         .iter()
         .copied()
-        .map(|slot| (world.meshes[slot].id.as_str(), slot))
+        .map(|slot| (world.meshes()[slot].id.as_str(), slot))
         .collect();
     world
-        .base_objects
+        .render_bases()
         .iter()
         .filter_map(|base| {
             let BaseGeometry::Mesh { mesh } = &base.geometry else {
                 return None;
             };
             let slot = *forest.get(mesh.as_str())?;
-            let tier = world.meshes[slot].lods.len() - 1;
+            let tier = world.meshes()[slot].lods.len() - 1;
             base.material_at(tier).alpha.is_opaque().then_some(slot)
         })
         .collect()

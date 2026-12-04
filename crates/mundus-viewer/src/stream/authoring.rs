@@ -11,7 +11,7 @@ use bevy::{
 };
 use mundus_vfs::Vfs;
 use mundus_world::hlod::{HlodLevel, HlodNode, donors::geometry::GroupPlacementBases};
-use mundus_world::{AuthoringSceneRequest, Placement, SpaceScene, WorldIndex};
+use mundus_world::{AuthoringSceneRequest, NativeWorld, Placement, SpaceScene};
 use std::{
     fs::File,
     io::{self, BufWriter, Write},
@@ -99,7 +99,7 @@ struct BatchRefresh {
 }
 
 impl DrawSnapshot {
-    fn refresh_batches(&self, records: &[Placement], world: &WorldIndex) -> Vec<BatchRefresh> {
+    fn refresh_batches(&self, records: &[Placement], world: &NativeWorld) -> Vec<BatchRefresh> {
         let Some(layout) = &self.layout else {
             return Vec::new();
         };
@@ -156,7 +156,7 @@ impl EditorInput {
         self,
         vfs: &Vfs,
         space: &mundus_world::Space,
-        index: &WorldIndex,
+        index: &NativeWorld,
         slots: &ModelSlots,
         raw_bytes: &mut usize,
         budget: Option<&crate::rtgi::environment::EnvironmentBudget>,
@@ -221,7 +221,7 @@ impl PoseRefresh {
     pub(super) fn new(
         mut placements: PreparedPlacements,
         previous: Option<DrawSnapshot>,
-        world: &WorldIndex,
+        world: &NativeWorld,
         slots: &ModelSlots,
     ) -> Self {
         let batches = previous.as_ref().map_or_else(Vec::new, |snapshot| {

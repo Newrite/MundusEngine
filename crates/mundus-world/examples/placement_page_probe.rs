@@ -4,8 +4,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use mundus_records::{Registry, storage::RecordStore};
 use mundus_vfs::{Mount, Vfs};
-use mundus_world::{Bounds, PlacementPages, Space, SpaceScene, WORLD_INDEX_KEY, WorldIndex};
+use mundus_world::{
+    Bounds, NativeWorld, PlacementPages, Space, SpaceScene, WORLD_INDEX_KEY, WorldIndex,
+    WorldRepresentation,
+    records_native::{self, NativeCatalog},
+};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -20,7 +25,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let vfs = Vfs::new(vec![mount]);
     println!("mount_ms={:.3}", start.elapsed().as_secs_f64() * 1000.0);
-    let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?);
+    let header = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY)?)?);
+    let catalog = if header.record_bases.is_empty() {
+        NativeCatalog::default()
+    } else {
+        let mut registry = Registry::new();
+        let records = if header.representation == WorldRepresentation::Authoring {
+            records_native::register(&mut registry).map_err(std::io::Error::other)?;
+            RecordStore::open_for_cooking(&vfs, &registry)?
+        } else {
+            RecordStore::open(&vfs, &registry)?
+        }
+        .ok_or("bound world requires an active Records profile")?;
+        NativeCatalog::build(&header, &records, &vfs, None).map_err(std::io::Error::other)?
+    };
+    let world = Arc::new(NativeWorld::new(header, Arc::new(catalog))?);
     let space = world
         .space(&world.spawn.space)
         .ok_or("unknown spawn space")?;
@@ -50,7 +69,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn probe_near(vfs: &Vfs, world: Arc<WorldIndex>, space: &Space) -> Result<(), Box<dyn Error>> {
+fn probe_near(vfs: &Vfs, world: Arc<NativeWorld>, space: &Space) -> Result<(), Box<dyn Error>> {
     const RADIUS: f32 = 128.0;
     let [x, _, z] = world.spawn.pose.translation;
     let window = Bounds {
@@ -86,7 +105,7 @@ fn probe_near(vfs: &Vfs, world: Arc<WorldIndex>, space: &Space) -> Result<(), Bo
     Ok(())
 }
 
-fn verify_all(vfs: &Vfs, world: Arc<WorldIndex>, space: &Space) -> Result<(), Box<dyn Error>> {
+fn verify_all(vfs: &Vfs, world: Arc<NativeWorld>, space: &Space) -> Result<(), Box<dyn Error>> {
     let pages = PlacementPages::read(vfs, world, &space.id)?;
     let mut scene = SpaceScene::from_bytes(&vfs.read(&space.scene)?)?;
     let placements = std::mem::take(&mut scene.placements);

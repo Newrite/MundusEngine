@@ -252,6 +252,7 @@ mod tests {
             ))
             .unwrap(),
         );
+        let index = crate::test_content::portal_world(index);
         let mut meshes = crate::geometry::MeshStream::new(
             Arc::new(Vfs::new(Vec::new())),
             index.clone(),
@@ -262,7 +263,7 @@ mod tests {
         .unwrap();
         let index = crate::SceneIndex::new(index);
         let slot = index.2.meshes["sculpture"];
-        let mut base = index.0.base_objects[index.2.bases["sculpture"]].clone();
+        let mut base = index.0.render_bases()[index.2.bases["sculpture"]].clone();
         base.alpha = BaseAlpha::Mask { cutoff: 0.4 };
         base.base_color_texture = None;
         base.lod_materials.insert(

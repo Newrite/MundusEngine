@@ -8,7 +8,7 @@ use crate::terrain::ray::{TerrainRayGeometry, TerrainRayKey};
 use bevy::{mesh::VertexAttributeValues, prelude::*};
 use mundus_vfs::Vfs;
 use mundus_world::{
-    BaseGeometry, Bounds, PlacementPages, Pose, Primitive, Space, SpaceScene, Sun, WorldIndex,
+    BaseGeometry, Bounds, NativeWorld, PlacementPages, Pose, Primitive, Space, SpaceScene, Sun,
 };
 use std::sync::Arc;
 use std::{collections::HashMap, io, time::Instant};
@@ -78,7 +78,7 @@ pub(super) struct Room {
 struct Builder<'a> {
     material: Option<super::albedo::Selection>,
     vfs: &'a Vfs,
-    world: &'a WorldIndex,
+    world: &'a NativeWorld,
     remaining: u64,
     keys: HashMap<Product, usize>,
     payload_read: u64,
@@ -98,7 +98,7 @@ impl Builder<'_> {
         } else {
             let (positions, indices) = match key {
                 Product::Mesh(slot) | Product::MaskedMesh(slot) => {
-                    let asset = &self.world.meshes[slot];
+                    let asset = &self.world.meshes()[slot];
                     let range = asset.range(0).ok_or("invalid mesh LOD0 layout")?;
                     let total = asset.byte_len().ok_or("invalid mesh payload length")?;
                     let read_bound =
@@ -227,7 +227,7 @@ impl Builder<'_> {
     }
 
     fn skin(&mut self, lease: &PoseLease, bounds: Bounds, color: [f32; 3]) -> Result<(), String> {
-        let asset = &self.world.meshes[lease.source().1];
+        let asset = &self.world.meshes()[lease.source().1];
         let range = asset.range(0).ok_or("invalid skinned LOD0 layout")?;
         let full = asset.byte_len().ok_or("invalid skinned payload length")?;
         let read_bound =
@@ -357,7 +357,7 @@ fn mounted(placements: Vec<mundus_world::Placement>, slots: &ModelSlots) -> Vec<
 
 pub(super) fn load(
     vfs: &Vfs,
-    world: &WorldIndex,
+    world: &NativeWorld,
     slots: &ModelSlots,
     space: &Space,
     settings: Settings,
@@ -382,8 +382,8 @@ pub(super) fn load(
         .check_in_space(
             space,
             world.representation,
-            |id| slots.bases.get(id).map(|&i| &world.base_objects[i]),
-            |id| slots.meshes.get(id).map(|&i| &world.meshes[i]),
+            |id| slots.bases.get(id).map(|&i| &world.render_bases()[i]),
+            |id| slots.meshes.get(id).map(|&i| &world.meshes()[i]),
         )
         .map_err(|e| e.to_string())?;
     if scene.terrain.is_some()
@@ -424,7 +424,7 @@ pub(super) enum HitMaterial {
 
 pub(super) fn paged(
     vfs: &Vfs,
-    world: &WorldIndex,
+    world: &NativeWorld,
     slots: &ModelSlots,
     space: &Space,
     settings: Settings,
@@ -514,7 +514,7 @@ pub(super) fn paged(
 
 pub(super) fn mounted_skin(
     vfs: &Vfs,
-    world: &WorldIndex,
+    world: &NativeWorld,
     slots: &ModelSlots,
     space: &Space,
     settings: Settings,
@@ -545,7 +545,7 @@ pub(super) fn mounted_skin(
 
 pub(super) fn authored(
     vfs: &Vfs,
-    world: &WorldIndex,
+    world: &NativeWorld,
     slots: &ModelSlots,
     space: &Space,
     settings: Settings,
@@ -599,7 +599,7 @@ struct Read<'a> {
 
 fn assemble(
     vfs: &Vfs,
-    world: &WorldIndex,
+    world: &NativeWorld,
     slots: &ModelSlots,
     space: &Space,
     settings: Settings,
@@ -671,7 +671,7 @@ fn assemble(
     };
     for (ordinal, p) in placements.iter().enumerate() {
         let base_slot = p.base;
-        let base = &world.base_objects[base_slot];
+        let base = &world.render_bases()[base_slot];
         if p.bounds.is_some_and(|bounds| {
             !Vec3::from_array(bounds.min).is_finite() || !Vec3::from_array(bounds.max).is_finite()
         }) {
@@ -692,7 +692,7 @@ fn assemble(
             BaseGeometry::Primitive { primitive } => (*primitive).into(),
             BaseGeometry::Mesh { mesh } => {
                 let i = slots.meshes[mesh];
-                let asset = &world.meshes[i];
+                let asset = &world.meshes()[i];
                 if let Some(pose) = skin_pose.filter(|lease| lease.source() == (ordinal, i))
                     && let Some(bounds) = p.bounds
                     && base.alpha.is_opaque()
@@ -805,7 +805,10 @@ mod tests {
     use super::*;
     use crate::SceneIndex;
     use mundus_vfs::Mount;
-    use mundus_world::{MeshAsset, Placement, SkinLayout, WORLD_INDEX_KEY};
+    use mundus_world::{
+        MeshAsset, Placement, SkinLayout, WORLD_INDEX_KEY, WorldIndex,
+        records_native::authoring::{AuthoredGeometry, AuthoredMaterial, NativeAuthoring},
+    };
     use std::{fs, path::Path, sync::Arc};
 
     #[test]
@@ -831,17 +834,34 @@ mod tests {
             }),
             ..world.meshes[0].clone()
         };
-        // The actor payload is deliberately absent. Any attempt to trace its
-        // rest triangles, even as a fallback, must fail this test.
+        // The actor has a checked backing while the native catalogue is built.
+        // The RTGI reader below sees only the scene and static assets: trying
+        // to open the actor's rest triangles would still fail.
         actor.validate().unwrap();
-        let mut base = world.base_objects[0].clone();
-        base.id = actor.id.clone();
-        base.geometry = BaseGeometry::Mesh {
-            mesh: actor.id.clone(),
-        };
-        world.base_objects.push(base);
+        let package = NativeAuthoring::read(&fixture).unwrap().unwrap();
+        let mut author = NativeAuthoring::new(package.id.clone(), Some(package)).unwrap();
+        world.record_bases.push(
+            author
+                .base(
+                    &actor.id,
+                    None,
+                    AuthoredGeometry::Mesh(actor.key.clone()),
+                    AuthoredMaterial::default(),
+                )
+                .unwrap(),
+        );
         world.meshes.push(actor.clone());
-        let index = SceneIndex::new(Arc::new(world));
+        let backing = tempfile::tempdir().unwrap();
+        let payload = backing.path().join(&actor.key);
+        fs::create_dir_all(payload.parent().unwrap()).unwrap();
+        fs::write(payload, vec![0; actor.byte_len().unwrap() as usize]).unwrap();
+        let assets = Vfs::new(vec![
+            Mount::loose(&fixture).unwrap(),
+            Mount::loose(backing.path()).unwrap(),
+        ]);
+        let native =
+            crate::test_content::from_document(&assets, Arc::new(world), &author.into_document());
+        let index = SceneIndex::new(native);
         let space = index.space("wall").unwrap();
         let mut raster = SpaceScene::from_bytes(&original.read(&space.scene).unwrap()).unwrap();
         let baseline = load(&original, &index.0, &index.2, space, Settings::default()).unwrap();
@@ -862,7 +882,7 @@ mod tests {
         fs::write(&room_path, serde_json::to_vec(&raster).unwrap()).unwrap();
         fs::write(
             overlay.path().join(WORLD_INDEX_KEY),
-            serde_json::to_vec(index.0.as_ref()).unwrap(),
+            serde_json::to_vec(index.0.header().as_ref()).unwrap(),
         )
         .unwrap();
         let loose = Vfs::new(vec![
@@ -949,19 +969,27 @@ mod tests {
         use mundus_world::{BaseAlpha, WORLD_INDEX_KEY};
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
         let vfs = Vfs::new(vec![Mount::loose(&path).unwrap()]);
-        let world = WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap();
-        let mut world = crate::test_content::inline_portal_world(world);
-        let base = world
-            .base_objects
-            .iter()
-            .find(|base| base.id == "sculpture")
-            .unwrap();
-        let mut mask = base.clone();
-        mask.id = "masked-sculpture".into();
-        mask.alpha = BaseAlpha::Mask { cutoff: 0.4 };
-        mask.base_color_texture = Some("mosaic".into());
-        world.base_objects.push(mask);
-        let index = SceneIndex::new(Arc::new(world));
+        let mut world = WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap();
+        let package = crate::test_content::portal_document();
+        let mut author = NativeAuthoring::new(package.id.clone(), Some(package)).unwrap();
+        world.record_bases.push(
+            author
+                .base(
+                    "masked-sculpture",
+                    None,
+                    AuthoredGeometry::Mesh("world/portal-lab/meshes/sculpture.mesh".into()),
+                    AuthoredMaterial {
+                        color: [0.8, 0.6, 0.4],
+                        alpha: BaseAlpha::Mask { cutoff: 0.4 },
+                        base_color_texture: Some("mundus.base:0x20".parse().unwrap()),
+                        ..default()
+                    },
+                )
+                .unwrap(),
+        );
+        let native =
+            crate::test_content::from_document(&vfs, Arc::new(world), &author.into_document());
+        let index = SceneIndex::new(native);
         let space = index.space("observatory").unwrap();
         let mut raster = SpaceScene::from_bytes(&vfs.read(&space.scene).unwrap()).unwrap();
         let mut placement = raster
@@ -1069,9 +1097,8 @@ mod tests {
     fn mounted_geometry_preserves_placement_transform_and_cooked_triangles() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
         let vfs = Vfs::new(vec![Mount::loose(&path).unwrap()]);
-        let index = SceneIndex::new(Arc::new(
-            WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap(),
-        ));
+        let header = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+        let index = SceneIndex::new(crate::test_content::world(&vfs, header));
         let read = |name, settings| {
             load(
                 &vfs,

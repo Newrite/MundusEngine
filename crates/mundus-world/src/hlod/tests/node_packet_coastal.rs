@@ -17,8 +17,8 @@ use crate::hlod::service::{HlodProductService, HlodProductTarget, HlodPublicatio
 use crate::hlod::{HlodLevel, HlodNode, HlodReadBudget};
 use crate::placement_overrides::{self, PlacementOverride};
 use crate::{
-    BaseAlpha, Bounds, PackedPlacementSource, Placement, PlacementPages, PlacementResolveBudget,
-    WORLD_INDEX_KEY, WorldIndex,
+    BaseAlpha, Bounds, NativeWorld, PackedPlacementSource, Placement, PlacementPages,
+    PlacementResolveBudget,
 };
 
 const FOREST_BASES: [&str; 12] = [
@@ -47,7 +47,8 @@ fn cooked_coastal_forest_packet_batch_reconciles_packed_mod_pair() {
     let space = "coastal-highlands";
     let mounts = [Mount::packed(&root.join("world-pack")).unwrap()];
     let vfs = Vfs::new(mounts.clone().into());
-    let placement_source = PackedPlacementSource::load(&vfs, 8 << 20).unwrap();
+    let world = NativeWorld::test_open_packed(&vfs);
+    let placement_source = PackedPlacementSource::load_prepared(&vfs, 8 << 20, world).unwrap();
     let resolve_grant = PlacementResolveBudget {
         source_bytes: 256 << 20,
         metadata_bytes: 64 << 20,
@@ -314,7 +315,7 @@ fn cooked_coastal_forest_node_packets() {
             .map(|path| Mount::packed(path).unwrap())
             .collect(),
     );
-    let world = Arc::new(WorldIndex::from_bytes(&vfs.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let world = NativeWorld::test_open_packed(&vfs);
     let pages = PlacementPages::read(&vfs, world.clone(), "coastal-highlands").unwrap();
     let (vfs, world) = pages.source();
     let resolver = DonorResolver::new(vfs, world);
@@ -488,7 +489,7 @@ fn cooked_coastal_forest_node_packets() {
 fn coastal_catalogs_without_bodies(
     temporary: &Path,
     roots: [PathBuf; 1],
-    world: Arc<WorldIndex>,
+    world: Arc<NativeWorld>,
 ) -> PlacementPages {
     let mut links = Vec::new();
     let mounts: Vec<_> = roots
@@ -568,7 +569,7 @@ fn verify_rows(
         let (texture, body) = bucket.texture.as_ref().expect("real Coastal tree texture");
         assert_catalog_only(warm_vfs, &texture.key, *body);
         let authored = world
-            .base_objects
+            .render_bases()
             .iter()
             .find(|entry| entry.id == bucket.mesh.id)
             .unwrap();

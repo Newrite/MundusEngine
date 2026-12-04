@@ -1,19 +1,20 @@
 use super::{
-    BTreeMap, BTreeSet, BoundMaterial, LodMaterial, PreparedGeometry, PreparedMaterial,
-    PreparedObject, ResourceFingerprint, SurfaceTable, TextureVersion, WorldIndex,
+    BTreeMap, BTreeSet, BoundMaterial, NativeCatalog, PreparedGeometry, PreparedObject,
+    ResourceFingerprint, TextureVersion, WorldIndex,
+    inputs::{LayoutProofs, MaterialInput},
 };
 use mundus_records::{LocalId, PackageId, RecordKey};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Prepared {
     version: u32,
     packages: Vec<PackageId>,
-    recipes: Vec<LodMaterial>,
+    recipes: Vec<MaterialInput>,
     materials: Vec<(Key, u32)>,
     objects: Vec<ObjectRow>,
     textures: Vec<(u32, TextureVersion)>,
@@ -53,7 +54,7 @@ fn stable_key(key: Key, packages: &[PackageId]) -> Result<RecordKey, String> {
     Ok(RecordKey::new(package.clone(), local))
 }
 
-impl SurfaceTable {
+impl NativeCatalog {
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         let materials: BTreeMap<_, _> = self
             .definitions
@@ -94,7 +95,7 @@ impl SurfaceTable {
             .map(|(key, recipe)| {
                 let slot = *recipe_slots.entry(Arc::as_ptr(recipe)).or_insert_with(|| {
                     let slot = recipes.len();
-                    recipes.push(recipe.surface().clone());
+                    recipes.push(recipe.input());
                     slot
                 });
                 Ok((prepared_key(key, &packages)?, narrow(slot)?))
@@ -158,31 +159,15 @@ impl SurfaceTable {
                 return Err("invalid or duplicate prepared mesh slot".into());
             }
         }
-        let texture_slots: BTreeMap<_, _> = world
-            .textures
-            .iter()
-            .enumerate()
-            .map(|(slot, asset)| (asset.id.as_str(), slot))
-            .collect();
         let mut used_textures = BTreeSet::new();
         let recipes = prepared
             .recipes
             .into_iter()
-            .map(|surface| {
-                let textures = super::surface_texture_versions(&surface, |name| {
-                    let slot = texture_slots
-                        .get(name)
-                        .ok_or("unknown prepared texture ID")?;
-                    used_textures.insert(*slot);
-                    table
-                        .texture_versions
-                        .get(slot)
-                        .copied()
-                        .ok_or_else(|| format!("missing version for prepared texture {name}"))
-                })?;
+            .map(|input| {
+                used_textures.extend(input.textures.into_iter().flatten());
                 Ok(table
                     .materials
-                    .intern(PreparedMaterial { surface, textures }))
+                    .intern(input.prepare(world, &table.texture_versions)?))
             })
             .collect::<Result<Vec<_>, String>>()?;
         if used_textures.len() != table.texture_versions.len() {
@@ -210,12 +195,6 @@ impl SurfaceTable {
             return Err("duplicate or unordered prepared material ID".into());
         }
 
-        let textures = super::texture_formats(world);
-        let bindings: BTreeMap<_, _> = world
-            .record_bases
-            .iter()
-            .map(|binding| (&binding.definition, binding))
-            .collect();
         let mut used_materials = BTreeSet::new();
         let mut used_meshes = BTreeSet::new();
         let mut material_at = |slot: u32| {
@@ -227,9 +206,6 @@ impl SurfaceTable {
         };
         for row in prepared.objects {
             let key = stable_key(row.key, &prepared.packages)?;
-            let binding = bindings
-                .get(&key)
-                .ok_or("unexpected prepared object definition")?;
             let mut tiers = BTreeMap::new();
             for (tier, material) in row.tiers {
                 if tier == 0
@@ -245,7 +221,6 @@ impl SurfaceTable {
                 material: material_at(row.material)?,
                 tiers,
             };
-            Self::validate_object(world, binding, &object, &textures)?;
             if let Some(slot) = object.geometry.mesh_slot() {
                 if !table.mesh_versions.contains_key(&slot) {
                     return Err("missing prepared mesh version".into());
@@ -260,7 +235,17 @@ impl SurfaceTable {
         {
             return Err("unused prepared asset binding".into());
         }
-        table.bind_spatial_slots(world)?;
+        table.bind_spatial_slots(world, |binding, error| {
+            format!(
+                "{} base {} ({}): {error}",
+                world.id, binding.id, binding.definition
+            )
+        })?;
+        table.layouts = LayoutProofs::read(
+            world,
+            table.mesh_versions.keys().copied(),
+            table.texture_versions.keys().copied(),
+        )?;
         Ok(table)
     }
 }
