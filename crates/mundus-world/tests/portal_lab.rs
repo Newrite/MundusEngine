@@ -157,7 +157,11 @@ fn scene_terrain_matches_the_index_representation() {
     let authored = SpaceScene::from_bytes(&source(&space.scene).unwrap()).unwrap();
     let mut cooked_index = index.clone();
     cooked_index.representation = WorldRepresentation::Cooked;
-    assert!(native(cooked_index.clone()).check_scene(&authored).is_err());
+    assert!(
+        native(cooked_index.clone())
+            .check_scene(space, &authored)
+            .is_err()
+    );
 
     let mut record = serde_json::to_value(&authored).unwrap();
     let terrain = &record["terrain"];
@@ -174,8 +178,10 @@ fn scene_terrain_matches_the_index_representation() {
     record.as_object_mut().unwrap().remove("terrain");
     let runtime = serde_json::to_vec(&record).unwrap();
     let decoded = SpaceScene::from_bytes(&runtime).unwrap();
-    native(cooked_index.clone()).check_scene(&decoded).unwrap();
-    assert!(native(index.clone()).check_scene(&decoded).is_err());
+    native(cooked_index.clone())
+        .check_scene(space, &decoded)
+        .unwrap();
+    assert!(native(index.clone()).check_scene(space, &decoded).is_err());
     assert!(
         open_editor(|key| {
             if key == space.scene {
@@ -300,7 +306,7 @@ fn cooks_a_minimal_index_with_separate_scene_payloads() {
     }
     for space in &index.spaces {
         let scene = SpaceScene::from_bytes(&cooked[&space.scene]).unwrap();
-        native(index.clone()).check_scene(&scene).unwrap();
+        native(index.clone()).check_scene(space, &scene).unwrap();
         assert!(scene.terrain.is_none());
         assert!(
             cooked.contains_key(&mundus_world::PlacementPages::index_key(
@@ -337,8 +343,16 @@ fn cooks_a_minimal_index_with_separate_scene_payloads() {
     assert_eq!(cooked.len(), expected_keys);
     let courtyard = SpaceScene::from_bytes(&cooked[&index.spaces[0].scene]).unwrap();
     let observatory = SpaceScene::from_bytes(&cooked[&index.spaces[1].scene]).unwrap();
-    assert!(native(index.clone()).check_scene(&courtyard).is_ok());
-    assert!(native(index.clone()).check_scene(&observatory).is_ok());
+    assert!(
+        native(index.clone())
+            .check_scene(&index.spaces[0], &courtyard)
+            .is_ok()
+    );
+    assert!(
+        native(index.clone())
+            .check_scene(&index.spaces[1], &observatory)
+            .is_ok()
+    );
     let west = courtyard
         .placements
         .iter()
@@ -635,7 +649,7 @@ fn rejects_duplicate_geometry_and_dangling_references() {
     let mut scene = SpaceScene::from_bytes(&source(&index.spaces[0].scene).unwrap()).unwrap();
     scene.placements[0].base = "missing".into();
     let error = native(index.clone())
-        .check_scene(&scene)
+        .check_scene(&index.spaces[0], &scene)
         .unwrap_err()
         .to_string();
     assert!(

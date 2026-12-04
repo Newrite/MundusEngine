@@ -1305,8 +1305,11 @@ fn generate(
     let catalog = open_generated_catalog(&validated_index, &vfs)?;
     let world = NativeWorld::new(validated_index, catalog)?;
     LodCategories::from_bytes(&world, LOD_CATEGORIES)?;
-    let validated_scene = SpaceScene::from_bytes(&fs::read(stage.path().join(SCENE))?)?;
-    world.check_scene(&validated_scene)?;
+    let space = world
+        .space(WORLD)
+        .ok_or("missing generated Coastal Highlands space")?;
+    let validated_scene = SpaceScene::from_bytes(&fs::read(stage.path().join(&space.scene))?)?;
+    world.check_scene(space, &validated_scene)?;
     ready_destination(output)?;
     fs::rename(stage.path(), output)?;
 

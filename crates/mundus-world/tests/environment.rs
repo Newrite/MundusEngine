@@ -33,6 +33,7 @@ fn authored_scene() -> (NativeWorld, Value) {
 #[test]
 fn rejects_invalid_environment_records_and_out_of_bounds_geometry() {
     let (index, base) = authored_scene();
+    let space = index.space("courtyard").unwrap();
     for (path, value, message) in [
         ("/sun/direction", json!([0.0, 0.0, 0.0]), "sun"),
         ("/sun/shadow_distance", json!(-1.0), "sun"),
@@ -67,7 +68,7 @@ fn rejects_invalid_environment_records_and_out_of_bounds_geometry() {
         let mut invalid = base.clone();
         *invalid.pointer_mut(path).unwrap() = value;
         let scene = SpaceScene::from_bytes(&serde_json::to_vec(&invalid).unwrap()).unwrap();
-        let error = index.check_scene(&scene).unwrap_err();
+        let error = index.check_scene(space, &scene).unwrap_err();
         assert!(error.to_string().contains(message), "{path}: {error}");
     }
     for field in ["water_surfaces", "grass_patches"] {
@@ -80,7 +81,7 @@ fn rejects_invalid_environment_records_and_out_of_bounds_geometry() {
     let mut large = base;
     large["grass_patches"][0]["density"] = json!(1.0e37);
     let scene = SpaceScene::from_bytes(&serde_json::to_vec(&large).unwrap()).unwrap();
-    index.check_scene(&scene).unwrap();
+    index.check_scene(space, &scene).unwrap();
 }
 
 #[test]

@@ -1403,8 +1403,9 @@ mod tests {
         let original = SpaceScene::from_bytes(&read(&opaque, SCENE_KEY)).unwrap();
         let mixed = SpaceScene::from_bytes(&read(&mixed, SCENE_KEY)).unwrap();
         let short = SpaceScene::from_bytes(&read(&short, SCENE_KEY)).unwrap();
-        index.check_scene(&mixed).unwrap();
-        index.check_scene(&short).unwrap();
+        let space = index.space(WORLD).unwrap();
+        index.check_scene(space, &mixed).unwrap();
+        index.check_scene(space, &short).unwrap();
         assert_eq!(short.placements, mixed.placements[..43]);
         assert_eq!(mixed.placements.len(), 156);
         assert_eq!(mixed.sun, original.sun);
@@ -1500,8 +1501,9 @@ mod tests {
         assert_eq!(read(&low, WORLD_INDEX_KEY), read(&high, WORLD_INDEX_KEY));
         let low_scene = SpaceScene::from_bytes(&read(&low, SCENE_KEY)).unwrap();
         let high_scene = SpaceScene::from_bytes(&read(&high, SCENE_KEY)).unwrap();
-        index.check_scene(&low_scene).unwrap();
-        index.check_scene(&high_scene).unwrap();
+        let space = index.space(WORLD).unwrap();
+        index.check_scene(space, &low_scene).unwrap();
+        index.check_scene(space, &high_scene).unwrap();
         assert_eq!(low_scene.terrain, high_scene.terrain);
         assert_eq!(low_scene.sun, high_scene.sun);
         assert_eq!(low_scene.grass_patches, high_scene.grass_patches);

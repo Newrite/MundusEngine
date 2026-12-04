@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let scene = SpaceScene::from_bytes(&bytes)?;
             let decode_secs = start.elapsed().as_secs_f64();
             let start = Instant::now();
-            world.check_scene(&scene)?;
+            world.check_scene(space, &scene)?;
             println!(
                 "bytes={} rows={} read_ms={:.3} decode_ms={:.3} validate_ms={:.3}",
                 bytes.len(),

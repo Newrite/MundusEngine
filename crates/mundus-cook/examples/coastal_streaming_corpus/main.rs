@@ -246,7 +246,11 @@ fn generate(input: &Path, output: &Path, options: Options) -> Result<(), Error> 
     let authored = Arc::new(WorldIndex::from_bytes(&fs::read(&index_path)?)?);
     let vfs = Vfs::new(vec![Mount::loose(&authoring)?]);
     let catalog = open_generated_catalog(&authored, &vfs)?;
-    NativeWorld::new(authored, catalog)?.check_scene(&scene)?;
+    let world = NativeWorld::new(authored, catalog)?;
+    let space = world
+        .space(WORLD)
+        .ok_or("missing generated Coastal Highlands space")?;
+    world.check_scene(space, &scene)?;
     write_json(&scene_path, &scene)?;
     settings::fit_authoring_grants(&authoring, &index, scene.placements.len())?;
     write_json(

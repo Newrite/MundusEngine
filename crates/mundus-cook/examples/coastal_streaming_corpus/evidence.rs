@@ -91,11 +91,11 @@ pub fn verify(authoring_path: &Path, packed_path: &Path) -> Result<(), Error> {
     }
 
     let placements = PlacementPages::read(&packed, Arc::clone(&index), WORLD)?;
-    let scene_key = &source_index
+    let source_space = source_index
         .space(WORLD)
-        .ok_or("missing Coastal source space")?
-        .scene;
-    let source_scene = SpaceScene::from_bytes(&authoring.read(scene_key)?)?;
+        .ok_or("missing Coastal source space")?;
+    let source_scene = SpaceScene::from_bytes(&authoring.read(&source_space.scene)?)?;
+    source_index.check_scene(source_space, &source_scene)?;
     let usage = usage(&index, &placements, &source_scene.placements)?;
     if usage.meshes != meshes.payloads.len() || usage.textures != textures.payloads.len() {
         return Err("some generated resources have no packed placements".into());

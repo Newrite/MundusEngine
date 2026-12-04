@@ -227,7 +227,7 @@ fn prepare(
     scene.placements = keep;
     let other_grass = scene.grass_patches.len();
     scene.grass_patches.clear();
-    original.check_scene(&scene)?;
+    original.check_scene(space, &scene)?;
 
     let pose = [
         (bounds.min[0] + bounds.max[0]) * 0.5,

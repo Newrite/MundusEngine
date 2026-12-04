@@ -5697,7 +5697,7 @@ fn read_runtime(
         )
     };
     index
-        .check_scene(&scene)
+        .check_scene(space, &scene)
         .map_err(|e| format!("{key}: {e}"))?;
     let mut room = prepare(scene, space.bounds, false, index, slots)?;
     if let Some(budget) = budget
@@ -6105,6 +6105,53 @@ impl PlacementAssets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_runtime_checks_the_space_requested_from_loose_and_unpaged_packed_mounts() {
+        use mundus_vfs::Mount;
+        use mundus_world::{WORLD_INDEX_KEY, WorldIndex, WorldRepresentation};
+        use std::{fs, path::Path};
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+        let assets = Vfs::new(vec![Mount::loose(&fixture).unwrap()]);
+        let mut header = WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap();
+        header.representation = WorldRepresentation::Cooked;
+        let index = SceneIndex::new(crate::test_content::world(&assets, Arc::new(header)));
+        let courtyard = index.space("courtyard").unwrap();
+        let observatory = index.space("observatory").unwrap();
+        let mut scene = SpaceScene::from_bytes(&assets.read(&courtyard.scene).unwrap()).unwrap();
+        scene.terrain_pages = scene.terrain.take().as_ref().map(Into::into);
+        let courtyard_bytes = serde_json::to_vec(&scene).unwrap();
+        let observatory_bytes = assets.read(&observatory.scene).unwrap();
+
+        let scratch = tempfile::tempdir().unwrap();
+        let loose_root = scratch.path().join("loose");
+        let pack = scratch.path().join("pack");
+        let courtyard_path = loose_root.join(&courtyard.scene);
+        fs::create_dir_all(courtyard_path.parent().unwrap()).unwrap();
+        fs::write(loose_root.join(&observatory.scene), &observatory_bytes).unwrap();
+        for (payload, swapped) in [(&observatory_bytes, true), (&courtyard_bytes, false)] {
+            fs::write(&courtyard_path, payload).unwrap();
+            let loose = Vfs::new(vec![Mount::loose(&loose_root).unwrap()]);
+            mundus_vfs::publish(&loose, &pack).unwrap();
+            let packed = Vfs::new(vec![Mount::packed(&pack).unwrap()]);
+            for vfs in [loose, packed] {
+                read_runtime(&vfs, observatory, &index.0, &index.2, None).unwrap();
+                let result = read_runtime(&vfs, courtyard, &index.0, &index.2, None);
+                if swapped {
+                    let error = result
+                        .err()
+                        .expect("accepted observatory at the courtyard key");
+                    assert!(
+                        error.contains("belongs to observatory, expected courtyard"),
+                        "{error}"
+                    );
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
+    }
 
     #[test]
     fn terrain_preview_survives_a_temporarily_uncovered_eye() {

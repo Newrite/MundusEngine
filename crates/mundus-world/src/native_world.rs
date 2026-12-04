@@ -6,8 +6,8 @@ use std::{
 };
 
 use crate::{
-    BaseAlpha, BaseGeometry, BaseObject, LodMaterial, MeshAsset, Portal, SpaceScene, TextureAsset,
-    TextureFormat, WorldError, WorldIndex, invalid, records::validate_base_materials,
+    BaseAlpha, BaseGeometry, BaseObject, LodMaterial, MeshAsset, Portal, Space, SpaceScene,
+    TextureAsset, TextureFormat, WorldError, WorldIndex, invalid, records::validate_base_materials,
     records_native::NativeCatalog,
 };
 
@@ -231,9 +231,10 @@ impl NativeWorld {
         })
     }
 
-    pub fn check_scene(&self, scene: &SpaceScene) -> Result<(), WorldError> {
+    /// Validate the payload read for the requested space against stock geometry.
+    pub fn check_scene(&self, expected: &Space, scene: &SpaceScene) -> Result<(), WorldError> {
         scene.check_in_space(
-            self.require_space(&scene.space)?,
+            expected,
             self.representation,
             |id| self.geometry.base(self, id),
             |id| self.geometry.mesh(self, id),

@@ -1001,7 +1001,7 @@ mod tests {
         placement.id = "masked-sculpture-instance".into();
         placement.base = "masked-sculpture".into();
         raster.placements.push(placement);
-        index.0.check_scene(&raster).unwrap();
+        index.0.check_scene(space, &raster).unwrap();
         let selection =
             super::super::albedo::Selection::resolve(&index, "masked-sculpture").unwrap();
         let mesh = selection.mesh;

@@ -429,7 +429,8 @@ fn spatial_validation_reads_only_the_resolved_geometry() {
     let mut source = native_only(BASE);
     let original = project(&canonical, &source, None).unwrap();
     let native = NativeWorld::new(canonical.clone(), Arc::new(original)).unwrap();
-    native.check_scene(&scene).unwrap();
+    let courtyard = native.space("courtyard").unwrap();
+    native.check_scene(courtyard, &scene).unwrap();
     let sculpture = slot(&canonical, "sculpture");
     value_mut(&mut source, "mundus.base:0x10")["visual"]["geometry"] =
         json!({"kind": "sphere", "radiusMeters": 100.0});
@@ -445,7 +446,7 @@ fn spatial_validation_reads_only_the_resolved_geometry() {
             primitive: Primitive::Sphere { radius: 100.0 },
         }
     );
-    assert!(resolved.check_scene(&scene).is_err());
+    assert!(resolved.check_scene(courtyard, &scene).is_err());
 }
 
 #[test]

@@ -175,7 +175,7 @@ fn prepare(root: &Path, space_count: usize) -> Result<(), Box<dyn Error>> {
     for space in &index.spaces {
         let bytes = generated.read(&space.scene)?;
         scene_bytes += bytes.len();
-        effective.check_scene(&SpaceScene::from_bytes(&bytes)?)?;
+        effective.check_scene(space, &SpaceScene::from_bytes(&bytes)?)?;
     }
 
     let final_space = &index.spaces[space_count - 1].id;
