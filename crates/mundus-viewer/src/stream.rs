@@ -240,6 +240,18 @@ struct RoomView {
     shadows: bool,
 }
 
+pub(crate) struct LocalProbeRoom {
+    pub root: Entity,
+    pub placement_revision: u64,
+    pub sun_revision: u64,
+    pub page_revision: Option<u64>,
+}
+
+pub(crate) enum LocalProbeHold {
+    Coverage,
+    Budget,
+}
+
 pub(crate) enum PlacementCoverageBlocker {
     RoomRevision,
     NoDemand,
@@ -362,6 +374,7 @@ struct PlacementDraws {
     detail_offers: Vec<(usize, Tier, u64)>,
     texture_bindings: Vec<TextureBinding>,
     texture_slots: Vec<usize>,
+    has_blended_draws: bool,
     mesh_groups: BTreeMap<usize, MeshGroup>,
     material_lod_draws: HashMap<usize, MaterialLodDraw>,
     root: Entity,
@@ -412,6 +425,13 @@ impl StaticDraws {
 }
 
 impl PlacementDraws {
+    fn forward_primitives(&self) -> bool {
+        !self.has_blended_draws
+            && self.mesh_groups.is_empty()
+            && self.texture_slots.is_empty()
+            && self.skinned_root.is_none()
+    }
+
     fn independent_rigid_draws(&self) -> bool {
         self.static_draws.counts.is_empty()
             && self.skinned_root.is_none()
@@ -441,6 +461,7 @@ impl PlacementDraws {
             detail_offers: Vec::new(),
             texture_bindings: Vec::new(),
             texture_slots: Vec::new(),
+            has_blended_draws: false,
             mesh_groups: BTreeMap::new(),
             material_lod_draws: HashMap::new(),
             root,
@@ -1096,20 +1117,48 @@ impl Stream {
         }
     }
 
-    /// Whole-room capture admission. Paged terrain/placements and assets with
-    /// view-dependent LOD need a separate probe residency owner before capture.
-    pub(crate) fn local_probe_room(&self, space: &str) -> Option<(Entity, u64, usize)> {
-        let room = self.resident.get(space)?;
-        room.ready_view()?;
-        (room.terrain.is_none()
-            && room.pages.is_none()
-            && room.placements.mesh_groups.is_empty()
-            && room.placements.texture_slots.is_empty())
-        .then_some((
-            room.root,
-            room.revision.max(room.sun_revision),
-            room.placements.assets.len(),
-        ))
+    /// Capture can reuse the ordinary stream only when the complete forward
+    /// primitive room is ready for the current eye, including off-screen pages.
+    pub(crate) fn local_probe_room(
+        &self,
+        space: &str,
+        eye: Entity,
+        admits: impl FnOnce(usize) -> bool,
+    ) -> Result<LocalProbeRoom, LocalProbeHold> {
+        let room = self.resident.get(space).ok_or(LocalProbeHold::Coverage)?;
+        let view = room.prepared_view().ok_or(LocalProbeHold::Coverage)?;
+        if view.camera != eye || room.terrain.is_some() || !room.placements.forward_primitives() {
+            return Err(LocalProbeHold::Coverage);
+        }
+        let page_draws = room
+            .pages
+            .as_ref()
+            .map_or(Some(0), PageRoom::local_probe_placement_count)
+            .ok_or(LocalProbeHold::Coverage)?;
+        let draws = room
+            .placements
+            .assets
+            .len()
+            .checked_add(page_draws)
+            .ok_or(LocalProbeHold::Budget)?;
+        if !admits(draws) {
+            return Err(LocalProbeHold::Budget);
+        }
+        let page_revision = room
+            .pages
+            .as_ref()
+            .map(|pages| {
+                pages
+                    .local_probe_coverage(view)
+                    .ok_or(LocalProbeHold::Coverage)
+            })
+            .transpose()?;
+        Ok(LocalProbeRoom {
+            root: room.root,
+            placement_revision: room.revision,
+            sun_revision: room.sun_revision,
+            page_revision,
+        })
     }
 
     pub(crate) fn room_revision(&self, space: &str) -> u64 {
@@ -5223,6 +5272,7 @@ fn spawn_placements(
     let _zone = info_span!("streaming.update.placement_draws.commands").entered();
     let mut assets = Vec::new();
     let mut texture_bindings = Vec::new();
+    let mut has_blended_draws = false;
     let mut material_pairs = std::collections::HashSet::new();
     let mut mesh_groups = BTreeMap::<usize, MeshGroup>::new();
     let mut material_lod_draws = HashMap::new();
@@ -5408,6 +5458,8 @@ fn spawn_placements(
         } else {
             let base_slot = index.2.bases[&p.base];
             let base = &index.0.render_bases()[base_slot];
+            let blended = matches!(base.alpha, BaseAlpha::Blend { .. });
+            has_blended_draws |= blended;
             let forest_deferred = deferred
                 && forest_singletons.is_some_and(|bases| bases.contains(&p.base))
                 && p.marker.is_none()
@@ -5470,7 +5522,7 @@ fn spawn_placements(
             if let Some(tag) = pick_tag(ordinal) {
                 entity.insert(MeshTag::new(tag));
             }
-            if matches!(base.alpha, BaseAlpha::Blend { .. }) {
+            if blended {
                 entity.insert(NotShadowCaster);
             }
             let draw = assets.len();
@@ -5614,6 +5666,7 @@ fn spawn_placements(
         detail_offers: Vec::new(),
         texture_slots,
         texture_bindings,
+        has_blended_draws,
         mesh_groups,
         material_lod_draws,
         assets,

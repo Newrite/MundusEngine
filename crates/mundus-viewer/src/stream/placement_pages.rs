@@ -1660,6 +1660,36 @@ impl PageRoom {
                 .is_some_and(|d| d.required.iter().all(|&i| self.prepared(i)))
     }
 
+    pub(super) fn local_probe_placement_count(&self) -> Option<usize> {
+        let source = self.packed_source()?;
+        if self.resident.len() != source.pages().len() {
+            return None;
+        }
+        usize::try_from(source.placement_count()).ok()
+    }
+
+    pub(super) fn local_probe_coverage(&self, view: RoomView) -> Option<u64> {
+        for row in self.packed_source()?.pages() {
+            let page = self.resident.get(&row.id)?;
+            let revision = self
+                .packed_surface_revisions
+                .get(&row.id)
+                .copied()
+                .unwrap_or(0);
+            if page.revision != revision
+                || !matches!(page.preparation, Preparation::Ready(ready) if ready == view)
+                || page.omission.is_some()
+                || page.donor.is_some()
+                || !page.draws.forward_primitives()
+                || !page.draws.static_draws.counts.is_empty()
+                || page.draws.assets.len() != row.placement_count
+            {
+                return None;
+            }
+        }
+        Some(self.shadow_revision.load(Ordering::Acquire))
+    }
+
     pub(super) fn first_page_outside_main_color(
         &self,
         mut pages: impl Iterator<Item = PlacementPageId>,
@@ -4333,6 +4363,121 @@ mod tests {
             pages.resident.get_mut(&id).unwrap().preparation = room.preparation;
             pages.spatial.changed(id);
         }
+    }
+
+    #[test]
+    fn scene_probe_requires_all_current_forward_primitive_pages() {
+        use super::super::{
+            LocalProbeHold,
+            placement_page_tests::{cooked_viewer_material, until},
+        };
+
+        let (_fixture, mut app, space) = cooked_viewer_material("basin-orb", None);
+        until(&mut app, |world| {
+            world
+                .resource::<Stream>()
+                .resident
+                .get(&space)
+                .is_some_and(|room| {
+                    room.pages
+                        .as_ref()
+                        .is_some_and(|pages| pages.resident.len() >= 2)
+                })
+        });
+        let (root, offscreen, view) = {
+            let mut stream = app.world_mut().resource_mut::<Stream>();
+            stream.mark_test_view_ready(&space);
+            let room = stream.resident.get_mut(&space).unwrap();
+            let view = room.prepared_view().unwrap();
+            let pages = room.pages.as_mut().unwrap();
+            for page in pages.resident.values_mut() {
+                page.preparation = Preparation::Ready(view);
+            }
+            let offscreen: [PlacementPageId; 2] = pages
+                .packed_source()
+                .unwrap()
+                .pages()
+                .iter()
+                .filter(|row| !pages.resident.contains_key(&row.id))
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            (room.root, offscreen, view)
+        };
+        {
+            let stream = app.world().resource::<Stream>();
+            assert!(stream.ready(&space));
+            assert!(matches!(
+                stream.local_probe_room(&space, view.camera, |_| unreachable!()),
+                Err(LocalProbeHold::Coverage)
+            ));
+        }
+
+        for id in offscreen {
+            assert!(publish_test_page(app.world_mut(), &space, id, 0));
+        }
+        let mut stream = app.world_mut().resource_mut::<Stream>();
+        assert!(matches!(
+            stream.local_probe_room(&space, view.camera, |draws| draws == 4),
+            Err(LocalProbeHold::Coverage)
+        ));
+        let pages = stream
+            .resident
+            .get_mut(&space)
+            .unwrap()
+            .pages
+            .as_mut()
+            .unwrap();
+        for id in offscreen {
+            pages.resident.get_mut(&id).unwrap().preparation = Preparation::Ready(view);
+        }
+        assert!(matches!(
+            stream.local_probe_room(&space, view.camera, |_| false),
+            Err(LocalProbeHold::Budget)
+        ));
+        let Ok(owner) = stream.local_probe_room(&space, view.camera, |draws| draws == 4) else {
+            panic!("the full prepared room is eligible for a cubemap");
+        };
+        assert_eq!(owner.root, root);
+        assert!(owner.page_revision.is_some());
+
+        let [far, _] = offscreen;
+        {
+            let page = stream
+                .resident
+                .get_mut(&space)
+                .unwrap()
+                .pages
+                .as_mut()
+                .unwrap()
+                .resident
+                .get_mut(&far)
+                .unwrap();
+            page.draws.has_blended_draws = true;
+        }
+        assert!(matches!(
+            stream.local_probe_room(&space, view.camera, |_| true),
+            Err(LocalProbeHold::Coverage)
+        ));
+        let pages = stream
+            .resident
+            .get_mut(&space)
+            .unwrap()
+            .pages
+            .as_mut()
+            .unwrap();
+        pages
+            .resident
+            .get_mut(&far)
+            .unwrap()
+            .draws
+            .has_blended_draws = false;
+        pages.packed_surface_revisions.insert(far, 1);
+        assert!(matches!(
+            stream.local_probe_room(&space, view.camera, |_| true),
+            Err(LocalProbeHold::Coverage)
+        ));
     }
 
     #[test]

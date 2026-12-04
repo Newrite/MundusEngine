@@ -1,7 +1,10 @@
-//! Local reflection capture for fully resident rooms. Current admission accepts
-//! immutable primitive geometry; streamed assets require six-face residency.
+//! Local reflection capture for fully resident rooms with forward primitives.
+//! Paged rooms require all stock draws, including those outside the main view.
 use super::{Aperture, MainEye};
-use crate::{Pilot, stream::Stream};
+use crate::{
+    Pilot,
+    stream::{LocalProbeHold, Stream},
+};
 use bevy::ecs::system::SystemParam;
 use bevy::{
     camera::{
@@ -148,7 +151,9 @@ impl Quality {
 #[derive(PartialEq, Eq, Clone, Copy)]
 struct Owner {
     root: Entity,
-    revision: u64,
+    placement_revision: u64,
+    sun_revision: u64,
+    page_revision: Option<u64>,
     eye: Entity,
     crossings: u32,
     lighting: u64,
@@ -314,20 +319,22 @@ fn update(
         Err("dynamic sky or deferred donor")
     } else {
         stream
-            .local_probe_room(&site.space)
-            .ok_or("waiting for full forward primitive coverage")
-            .and_then(|(root, revision, draws)| {
-                if !quality.admits(draws, shadow_pixels) {
-                    return Err("estimated time or memory exceeds budget");
-                }
-                Ok(Owner {
-                    root,
-                    revision,
-                    eye: *eye,
-                    crossings: pilot.crossings,
-                    lighting: state.lighting,
-                    sky: sky_ids,
-                })
+            .local_probe_room(&site.space, *eye, |draws| {
+                quality.admits(draws, shadow_pixels)
+            })
+            .map_err(|hold| match hold {
+                LocalProbeHold::Coverage => "waiting for full forward primitive coverage",
+                LocalProbeHold::Budget => "estimated time or memory exceeds budget",
+            })
+            .map(|room| Owner {
+                root: room.root,
+                placement_revision: room.placement_revision,
+                sun_revision: room.sun_revision,
+                page_revision: room.page_revision,
+                eye: *eye,
+                crossings: pilot.crossings,
+                lighting: state.lighting,
+                sky: sky_ids,
             })
     };
     let hold = admitted.as_ref().err().copied();
