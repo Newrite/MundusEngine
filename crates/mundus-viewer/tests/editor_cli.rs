@@ -5,6 +5,7 @@ use std::{fs, process::Command};
 fn editor_rejects_ambiguous_baselines_before_touching_saved_edits() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source");
+    let another_source = temp.path().join("another-source");
     let user = temp.path().join("user");
     let output = user.join(USER_LAYER_KEY);
     let claimed_base = source.join(USER_LAYER_KEY);
@@ -12,18 +13,23 @@ fn editor_rejects_ambiguous_baselines_before_touching_saved_edits() {
     fs::create_dir_all(claimed_base.parent().unwrap()).unwrap();
     fs::write(&output, b"retained edits").unwrap();
     fs::write(&claimed_base, b"misplaced user layer").unwrap();
-    for flag in [None, Some("--pack"), Some("--loose")] {
+    for (sources, diagnostic) in [
+        (&[][..], "exactly one --loose"),
+        (&[("--pack", &source)][..], "exactly one --loose"),
+        (
+            &[("--loose", &source), ("--loose", &another_source)][..],
+            "exactly one --loose",
+        ),
+        (&[("--loose", &source)][..], "already contains a user layer"),
+    ] {
         let mut cli = Command::new(env!("CARGO_BIN_EXE_mundus-viewer"));
-        if let Some(flag) = flag {
-            cli.arg(flag).arg(&source);
+        for (flag, source) in sources {
+            cli.arg(flag).arg(source);
         }
         let result = cli.arg("--editor").arg(&user).output().unwrap();
         assert!(!result.status.success());
         let reason = String::from_utf8_lossy(&result.stderr);
-        assert!(
-            reason.contains("baseline") || reason.contains("already contains a user layer"),
-            "{reason}"
-        );
+        assert!(reason.contains(diagnostic), "{reason}");
         assert_eq!(fs::read(&output).unwrap(), b"retained edits");
     }
 }

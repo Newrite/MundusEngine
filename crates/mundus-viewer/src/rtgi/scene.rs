@@ -1064,7 +1064,7 @@ mod tests {
                 || masked.first_face + faces <= plain.first_face
         );
         assert_eq!(room.materials.len(), room.instances.len() * 32);
-        for (geometry, kind, cutoff) in [(plain, 0, 0.0), (masked, 5, 0.4)] {
+        for (geometry, kind, cutoff) in [(plain, 1, 0.0), (masked, 5, 0.4)] {
             // The TLAS custom index is the instance ordinal. A room may append
             // portal slabs after the authored placements.
             let mut surfaces = room

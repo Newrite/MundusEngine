@@ -222,6 +222,11 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         hlod_recipe_root,
         overrides,
     } = options;
+    let editor_baseline = match (installed.as_ref(), user_dir.as_deref()) {
+        (None, Some(directory)) => Some((launch::world_editor_source(&sources)?, directory)),
+        _ => None,
+    };
+    let loose_editor = editor_baseline.is_some();
     let lookup_only = !placement_lookups.is_empty();
     if records_editor_proof.is_some() && user_dir.is_none() {
         return Err("--records-editor-proof requires --editor".into());
@@ -318,6 +323,10 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         // World/terrain editing is opened only through the separate authored-source workflow.
         let mounts = prepared.asset_mounts;
         (Arc::new(mundus_vfs::Vfs::new(mounts.clone())), mounts)
+    } else if let Some((source, directory)) = editor_baseline {
+        let inputs = launch::open_inputs(&sources)?;
+        launch::validate_world_editor_baseline(source, directory, &inputs.0)?;
+        inputs
     } else {
         launch::open_inputs(&sources)?
     };
@@ -334,10 +343,24 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             "startup-turn requires a packed game flight without capture, atlas export, or sun controls".into(),
         );
     }
+    let (quality, lighting) = config::quality::QualityProfile::open(
+        &vfs,
+        user_dir.as_deref(),
+        settings.lighting_from_config.then_some(settings.lighting),
+    )?;
+    if capture_spawn_ao && !lighting.ambient_occlusion.enabled {
+        return Err("--capture-spawn-ao requires lighting.ambient_occlusion.enabled".into());
+    }
+    if capture_spawn_wait_sun_fog
+        && (!lighting.volumetric_fog.enabled || lighting.volumetric_fog.extinction_per_meter == 0.0)
+    {
+        return Err(
+            "--capture-spawn-wait-sun-fog requires enabled fog with positive extinction".into(),
+        );
+    }
     let header = Arc::new(WorldIndex::from_bytes(
         &vfs.read(mundus_world::WORLD_INDEX_KEY)?,
     )?);
-    let loose_editor = installed.is_none() && user_dir.is_some();
     let records_input_paths: Vec<_> = sources
         .iter()
         .map(Source::path)
@@ -422,7 +445,6 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     }
     let mut author = if loose_editor {
         Some(launch::open_world_editor(
-            &sources,
             user_dir.as_deref().expect("loose editor directory"),
             &vfs,
             |_| Ok(catalog.clone()),
@@ -448,21 +470,6 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     let terrain_omission = config::c3_terrain_omission_enabled(&vfs, probe_policy_pack.as_deref())?;
     if terrain_omission && settings.static_shadow_lod.is_none() {
         return Err("C3 terrain omission requires static_shadow_lod settings".into());
-    }
-    let (quality, lighting) = config::quality::QualityProfile::open(
-        &vfs,
-        user_dir.as_deref(),
-        settings.lighting_from_config.then_some(settings.lighting),
-    )?;
-    if capture_spawn_ao && !lighting.ambient_occlusion.enabled {
-        return Err("--capture-spawn-ao requires lighting.ambient_occlusion.enabled".into());
-    }
-    if capture_spawn_wait_sun_fog
-        && (!lighting.volumetric_fog.enabled || lighting.volumetric_fog.extinction_per_meter == 0.0)
-    {
-        return Err(
-            "--capture-spawn-wait-sun-fog requires enabled fog with positive extinction".into(),
-        );
     }
     let mut water_settings = settings
         .exterior_view

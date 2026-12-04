@@ -76,26 +76,44 @@ pub(super) fn open_inputs(sources: &[Source]) -> io::Result<(Arc<Vfs>, Vec<Mount
     Ok((Arc::new(Vfs::new(mounts.clone())), mounts))
 }
 
-pub(super) fn open_world_editor(
-    sources: &[Source],
-    directory: &Path,
-    assets: &Vfs,
-    project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeCatalog>, mundus_world::WorldError>,
-) -> Result<editor::Editor, Box<dyn Error>> {
+pub(super) fn world_editor_source(sources: &[Source]) -> Result<&Path, Box<dyn Error>> {
     let [Source::Loose(source)] = sources else {
         return Err(
             "editor requires exactly one --loose AUTHORING_DIR as its original baseline".into(),
         );
     };
-    match assets.read(USER_LAYER_KEY) {
+    Ok(source)
+}
+
+pub(super) fn validate_world_editor_baseline(
+    source: &Path,
+    directory: &Path,
+    assets: &Vfs,
+) -> Result<(), Box<dyn Error>> {
+    match assets.resource_len(USER_LAYER_KEY) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
         Ok(_) => return Err("authoring source already contains a user layer; use separate authoring and edit directories".into()),
     }
-    fs::create_dir_all(directory)?;
-    if source.canonicalize()? == directory.canonicalize()? {
-        return Err("authoring source and writable user layer must be separate directories".into());
+    match directory.canonicalize() {
+        Ok(directory) if source.canonicalize()? == directory => {
+            return Err(
+                "authoring source and writable user layer must be separate directories".into(),
+            );
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
+    Ok(())
+}
+
+pub(super) fn open_world_editor(
+    directory: &Path,
+    assets: &Vfs,
+    project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeCatalog>, mundus_world::WorldError>,
+) -> Result<editor::Editor, Box<dyn Error>> {
+    fs::create_dir_all(directory)?;
     let user = Vfs::new(vec![Mount::loose(directory)?]);
     let world = WorldEditor::open_index_with_catalog(
         |key| {

@@ -1228,6 +1228,24 @@ impl Stream {
                 .is_some()
     }
 
+    pub(crate) fn initial_terrain_coverage(
+        &self,
+        space: &str,
+        eye: Vec3,
+        terrain: &crate::terrain::TerrainStream,
+    ) -> crate::terrain::StartupTerrainCoverage {
+        let Some(room) = self.resident.get(space) else {
+            return default();
+        };
+        if room.terrain.is_none() {
+            return crate::terrain::StartupTerrainCoverage {
+                ready: true,
+                ..default()
+            };
+        }
+        terrain.revealed_coverage(space, eye)
+    }
+
     pub(crate) fn motion_ready(&self, space: &str) -> bool {
         self.aperture_ready
             && self
@@ -6648,6 +6666,57 @@ mod tests {
             pages: None,
             direct_surface_bases: default(),
         }
+    }
+
+    #[test]
+    fn initial_terrain_coverage_requires_a_room_and_waits_for_its_authored_terrain() {
+        use crate::terrain::{PageData, PageSource, TerrainStream};
+        use mundus_world::{Bounds, TerrainLayout};
+
+        let vfs = Arc::new(Vfs::new(vec![]));
+        let mut stream = Stream::new(vfs.clone(), Duration::ZERO);
+        let terrain = TerrainStream::new(
+            vfs,
+            default(),
+            default(),
+            crate::config::DEFAULT_TERRAIN_DETAIL_RADIUS_METERS,
+            Duration::ZERO,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !stream
+                .initial_terrain_coverage("gallery", Vec3::ZERO, &terrain)
+                .ready
+        );
+
+        let root = Entity::PLACEHOLDER;
+        stream
+            .resident
+            .insert("gallery".into(), empty_test_room(root, 1));
+        let coverage = stream.initial_terrain_coverage("gallery", Vec3::ZERO, &terrain);
+        assert!(coverage.ready);
+        assert_eq!(coverage.near_required, 0);
+
+        let source = Arc::new(PageSource::new(
+            TerrainLayout {
+                origin: [0.; 2],
+                spacing: 1.,
+                dimensions: [TerrainLayout::PAGE_CELLS + 1; 2],
+            },
+            PageData::Cooked,
+            vec![],
+            Bounds {
+                min: [-1024.; 3],
+                max: [1024.; 3],
+            },
+        ));
+        stream.register_test_terrain("yard", root, source);
+        assert!(
+            !stream
+                .initial_terrain_coverage("yard", Vec3::ZERO, &terrain)
+                .ready
+        );
     }
 
     #[test]

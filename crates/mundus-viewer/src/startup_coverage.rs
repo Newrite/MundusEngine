@@ -473,7 +473,8 @@ pub(crate) fn sample(
         .then(Instant::now);
     let space = &pilot.space;
     let evaluated = projected.evaluated_for(&stream, space);
-    let terrain = terrain.revealed_coverage(space, Vec3::from_array(pilot.pose.translation));
+    let terrain =
+        stream.initial_terrain_coverage(space, Vec3::from_array(pilot.pose.translation), &terrain);
     let eye = camera.single().ok();
     let camera = eye.map(|(_, render)| render.id());
     let color_pages_published = evaluated && stream.startup_color_pages_published(space);
