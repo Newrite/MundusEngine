@@ -9,6 +9,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from native_record_authoring import DEFAULT_COOKER, add_visual_records
+
 
 WIDTH, HEIGHT = 960, 720
 SLOPE = 0.6
@@ -21,6 +23,7 @@ BOX_SIZE = np.array((0.75, 0.12, 0.026))
 BOXES = {"opaque": np.array((0.72, 0.045, 0.0)), "alpha": np.array((-0.72, 0.045, 0.0))}
 CASES = {"smooth": (0.0, False), "blockers": (0.0, True), "edge": (-2.43, True)}
 ARMS = ("off", "off-repeat", "contact")
+CONTACT_PACKAGE = "mundus.contact-terrain"
 
 
 def sha(path):
@@ -49,25 +52,18 @@ def alpha_texture():
     return data
 
 
-def write_case(root, x, blockers):
+def write_case(root, x, blockers, cooker):
     scene_key = "world/contact-terrain/spaces/witness.json"
     texture_key = "world/contact-terrain/textures/slot.rgba8"
-    materials = [
-        {"id": "opaque-plate", "geometry": {"kind": "primitive", "primitive": {"shape": "box", "size": BOX_SIZE.tolist()}},
-         "color": [0.62, 0.46, 0.25]},
-        {"id": "alpha-plate", "geometry": {"kind": "primitive", "primitive": {"shape": "box", "size": BOX_SIZE.tolist()}},
-         "color": [0.85, 0.85, 0.85], "base_color_texture": "slot", "alpha": {"mode": "mask", "cutoff": 0.5}},
-    ]
     index = {
-        "version": 9, "representation": "authoring", "id": "contact-terrain",
+        "version": 10, "representation": "authoring", "id": "contact-terrain",
         "record_bases": [],
         "spawn": {"space": "witness", "pose": {"translation": camera(x).tolist(),
                                                   "rotation": [-math.sin(PITCH / 2), 0, 0, math.cos(PITCH / 2)]}},
         "spaces": [{"id": "witness", "scene": scene_key, "bounds": {"min": [-9, -7, -9], "max": [9, 7, 9]}}],
-        "portals": [], "meshes": [], "base_objects": materials if blockers else [],
+        "portals": [], "meshes": [],
         "textures": [{"id": "slot", "key": texture_key, "format": "base_color_srgb", "width": 64, "height": 64}] if blockers else [],
     }
-    save(root / "world" / "portal-lab" / "index.json", index)
     # h(z) is an exact continuous plane before integer-grid triangulation.
     dim = 65
     scene = {
@@ -88,6 +84,25 @@ def write_case(root, x, blockers):
         path = root / texture_key
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(alpha_texture())
+        add_visual_records(
+            cooker, root, index, CONTACT_PACKAGE, textures=("slot",),
+            materials={
+                "opaque-plate": {"color": [0.62, 0.46, 0.25]},
+                "alpha-plate": {
+                    "color": [0.85, 0.85, 0.85],
+                    "baseColorTexture": "slot",
+                    "alpha": {"mode": "mask", "cutoff": 0.5},
+                },
+            },
+            objects={
+                f"{kind}-plate": {
+                    "geometry": {"kind": "box", "sizeMeters": BOX_SIZE.tolist()},
+                    "material": f"{kind}-plate",
+                }
+                for kind in BOXES
+            },
+        )
+    save(root / "world" / "portal-lab" / "index.json", index)
 
 
 def intersection(origin, direction, center, padding=0.0):
@@ -149,10 +164,10 @@ def regions(name):
     return masks
 
 
-def generate(out):
+def generate(out, cooker):
     out.mkdir(parents=True, exist_ok=False)
     for name, (x, blockers) in CASES.items():
-        write_case(out / "worlds" / name, x, blockers)
+        write_case(out / "worlds" / name, x, blockers, cooker)
     for arm in ("off", "contact"):
         save(out / f"{arm}.json", {
             "dlaa": True, "camera_far_meters": 24.0,
@@ -166,7 +181,8 @@ def generate(out):
     if any(count < 32 for areas in region_counts.values() for count in areas.values()):
         raise ValueError(f"Insufficient projected witness coverage: {region_counts}")
     save(out / "inputs.json", {"sha256": pins, "region_counts": region_counts,
-                               "expected_arms": list(ARMS), "resolution": [WIDTH, HEIGHT]})
+                               "expected_arms": list(ARMS), "resolution": [WIDTH, HEIGHT],
+                               "cooker_sha256": sha(cooker)})
     print(json.dumps(region_counts, indent=2))
 
 
@@ -234,9 +250,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("generate", "verify"))
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--cooker", type=Path, default=DEFAULT_COOKER,
+                        help="mundus-cook for generating the fixture's Records ledger")
     args = parser.parse_args()
     if args.action == "generate":
-        generate(args.directory.resolve())
+        generate(args.directory.resolve(), args.cooker.resolve(strict=True))
         return 0
     return 0 if verify(args.directory.resolve()) else 1
 

@@ -10,7 +10,8 @@ import math
 from pathlib import Path
 import re
 
-from capture_editor_picking import HEIGHT, NEAR, WIDTH, write_json
+from capture_editor_picking import HEIGHT, NEAR, VEGETATION_CATALOG, WIDTH, sha256, write_json
+from native_record_authoring import inspect_objects
 from summarize_presentmon import stats, summarize
 
 
@@ -159,10 +160,16 @@ def mesh_hit_depths(source, mesh, placement_pose, camera_pose, pixel):
     return found
 
 
-def verify_coastal_geometry(rows, source, world, placements, effective=None):
-    definitions = json.loads((effective / "world/portal-lab/index.json").read_bytes()) if effective else world
-    meshes = {mesh["id"]: mesh for mesh in definitions["meshes"] if not mesh.get("skin")}
-    bases = {base["id"]: base["geometry"] for base in definitions["base_objects"]}
+def verify_coastal_geometry(rows, source, world, placements, viewer, effective=None):
+    selected = {placements[row["placement"]]["base"] for row in rows
+                if (row.get("placement") or "").startswith("tree-") and row.get("sampled_depth")}
+    authored = inspect_objects(viewer, source, world, selected)
+    meshes = {mesh["key"]: mesh for mesh in world["meshes"] if not mesh.get("skin")}
+    variants = {}
+    if effective:
+        catalog = json.loads((effective / VEGETATION_CATALOG).read_bytes())
+        variants = {base: group["product"]["mesh"] for group in catalog["groups"]
+                    if group["product"] is not None for base in group["base_ids"]}
     checked = set()
     for row in rows:
         if row.get("placement") is None or not row.get("sampled_depth") or row["placement"] in checked:
@@ -170,11 +177,14 @@ def verify_coastal_geometry(rows, source, world, placements, effective=None):
         placement = placements[row["placement"]]
         if not placement["id"].startswith("tree-"):
             continue
-        mesh_id = bases[placement["base"]].get("mesh")
-        mesh = meshes.get(mesh_id)
+        base = placement["base"]
+        mesh = variants.get(base)
+        mounted = effective if mesh is not None else source
         if mesh is None:
-            continue
-        mounted = effective if effective and (effective / mesh["key"]).is_file() else source
+            geometry = authored[base]["geometry"]
+            if geometry["kind"] != "mesh":
+                raise ValueError(f"missing authored tree mesh binding: {authored[base]}")
+            mesh = meshes[geometry["mesh"]]
         hits = mesh_hit_depths(mounted, mesh, placement["pose"], world["spawn"]["pose"], row["pixel"])
         if not hits:
             continue
@@ -184,7 +194,7 @@ def verify_coastal_geometry(rows, source, world, placements, effective=None):
         # A miss here stays visible in the report, including for manufactured LODs.
         if math.isclose(depth, sampled, rel_tol=0.00015):
             row["independent_authored_triangle"] = {
-                "mesh": mesh_id, "level": level, "depth": depth, "generated": mounted == effective,
+                "mesh": mesh["id"], "level": level, "depth": depth, "generated": mounted == effective,
                 "axial_error_m": abs(NEAR / sampled - NEAR / depth),
             }
             checked.add(row["placement"])
@@ -252,7 +262,12 @@ def check(directory, baseline, comparison=None):
             report["accepted_tree_clicks"] = sum((r.get("placement") or "").startswith("tree-") for r in rows)
             if not run["settings"].get("MUNDUS_C3_RECEIVER_FIXTURE"):
                 effective = directory / run["effective_meshes"] if run.get("effective_meshes") else None
-                report["independent_authored_tree_matches"] = verify_coastal_geometry(rows, source, world, by_id, effective)
+                viewer = Path(run["argv"][0])
+                if sha256(viewer) != run["binary_sha256"]:
+                    raise ValueError("checked object lookup requires the captured viewer binary")
+                report["independent_authored_tree_matches"] = verify_coastal_geometry(
+                    rows, source, world, by_id, viewer, effective,
+                )
             if comparison:
                 report["matched_coastal"] = compare_coastal(comparison, directory, rows, run)
         if run["settings"].get("MUNDUS_PLACEMENT_PAGE_RECEIPTS"):

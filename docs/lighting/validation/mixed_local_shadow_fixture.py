@@ -12,7 +12,8 @@ from local_shadow_motion_fixture import (
     POINT, POINT_DYNAMIC, POINT_LIT, SPACE, SPOT, SPOT_DYNAMIC, SPOT_LIT,
     cook_fixture_mesh, prepare, segment,
 )
-from local_spot_fixture import INDEX_KEY, pose, write_json
+from local_spot_fixture import INDEX_KEY, SOURCE_PACKAGE, pose, write_json
+from native_record_authoring import add_visual_records
 
 
 BANDS = {
@@ -57,11 +58,13 @@ def rock_geometry(rings=16, slices=24):
     return dict(vertices=vertices, indices=indices)
 
 
-def add_bands(scene, index, count):
+def add_bands(scene, index, count, source, cooker):
+    materials = {}
+    objects = {}
     for band, (name, axes) in enumerate(BANDS.items()):
         base = f"mixed-{name}"
-        index["base_objects"].append(dict(id=base, geometry=dict(kind="mesh", mesh="mixed-shadow-rock"),
-                                          color=[0.06 + 0.01 * band, 0.072, 0.081]))
+        materials[base] = {"color": [0.06 + 0.01 * band, 0.072, 0.081]}
+        objects[base] = {"geometry": {"kind": "mesh", "mesh": KEY}, "material": base}
         rng = random.Random(31940 + band)
         lattice = list(product(*([a + (b - a) * i / (n - 1) for i in range(n)] for a, b, n in axes)))
         rng.shuffle(lattice)
@@ -70,6 +73,7 @@ def add_bands(scene, index, count):
             angle = rng.uniform(-math.pi, math.pi) * 0.5
             place["rotation"] = [0, math.sin(angle), 0, math.cos(angle)]
             scene["placements"].append(dict(id=f"{base}-{i:03}", base=base, pose=place))
+    add_visual_records(cooker, source, index, SOURCE_PACKAGE, materials=materials, objects=objects)
 
 
 def add_calibration_steps(motion):
@@ -99,7 +103,7 @@ def generate(root, cooker, instances_per_band):
     geometry = rock_geometry()
     cook_fixture_mesh(root, authoring, index, cooker,
                       dict(id="mixed-shadow-rock", key=KEY, geometry=geometry), "mixed-shadow-rock")
-    add_bands(scene, index, instances_per_band)
+    add_bands(scene, index, instances_per_band, authoring, cooker)
     write_json(authoring, INDEX_KEY, index)
     write_json(authoring, scene_key, scene)
     motion = json.loads((root / "motion.json").read_bytes())

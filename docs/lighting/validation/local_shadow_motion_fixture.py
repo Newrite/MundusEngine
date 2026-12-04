@@ -5,9 +5,11 @@ from copy import deepcopy
 import json
 import math
 from pathlib import Path
+import shutil
 import subprocess
 
-from local_spot_fixture import INDEX_KEY, SCENE_KEY, SOURCE, pose, write_json
+from local_spot_fixture import INDEX_KEY, SCENE_KEY, SOURCE, SOURCE_PACKAGE, pose, write_json
+from native_record_authoring import DEFAULT_COOKER, add_visual_records
 
 
 SPACE = "local-shadow-motion"
@@ -109,7 +111,6 @@ def grouped_blockers(root, source, index, scene, cooker, compact_tier, generated
         mesh["authored_lods"] = [dict(geometry=box_geometry(grid), error=error)
                                  for grid, error in zip(GROUP_GRIDS[1:], errors)]
     cook_fixture_mesh(root, source, index, cooker, mesh, "blocker")
-    index["base_objects"][1]["geometry"] = dict(kind="mesh", mesh=GROUP_MESH)
     groups = []
     for placement in scene["placements"][1:3]:
         x, y, z = placement["pose"]["translation"]
@@ -119,17 +120,17 @@ def grouped_blockers(root, source, index, scene, cooker, compact_tier, generated
     return groups
 
 
-def prepare(root, cooker=None, compact_tier=False, generated_tier=False, retained_layer=False):
+def prepare(root, cooker=None, compact_tier=False, generated_tier=False, retained_layer=False,
+            ledger_cooker=DEFAULT_COOKER):
     root.mkdir(parents=True, exist_ok=False)
     source = root / "authoring"
+    shutil.copytree(SOURCE / "records", source / "records")
     index = json.loads((SOURCE / INDEX_KEY).read_text(encoding="utf-8"))
     scene = json.loads((SOURCE / SCENE_KEY).read_text(encoding="utf-8"))
     index["id"] = SPACE
     index["spawn"]["space"] = SPACE
     scene_key = f"world/{SPACE}/scene.json"
     index["spaces"][0].update(id=SPACE, scene=scene_key)
-    index["base_objects"][1]["geometry"]["primitive"]["size"] = STATIC_SIZE
-    index["base_objects"][1]["color"] = [0.01] * 3
     scene.update(space=SPACE, sun=None)
     scene["placements"] = scene["placements"][:1]
     for name, origin, patch in (("point-static", POINT, POINT_STATIC),
@@ -181,15 +182,21 @@ def prepare(root, cooker=None, compact_tier=False, generated_tier=False, retaine
     step("settled-return", spot_pair)
 
     groups = grouped_blockers(root, source, index, scene, cooker, compact_tier, generated_tier) if cooker else None
+    blocker_geometry = ({"kind": "mesh", "mesh": f"assets/{GROUP_MESH}.mesh"} if groups is not None
+                        else {"kind": "box", "sizeMeters": STATIC_SIZE})
+    materials = {"roof": {"color": [0.01] * 3}}
+    objects = {"roof": {"geometry": blocker_geometry, "material": "roof"}}
     if retained_layer:
         # Closed boxes behind the point light, outside both the main eye and the spot cone.
         # A different material keeps this independently identified pair in its own group.
-        base = deepcopy(index["base_objects"][1])
-        base.update(id="retained-control", color=[0.035] * 3)
-        index["base_objects"].append(base)
+        name = "retained-control"
+        materials[name] = {"color": [0.035] * 3}
+        objects[name] = {"geometry": blocker_geometry, "material": name}
         control = [[POINT[0], POINT[1] - 0.19, 1.87], [POINT[0], POINT[1] + 0.19, 1.87]]
         for i, location in enumerate(control):
-            scene["placements"].append(dict(id=f"retained-control-{i}", base=base["id"], pose=pose(*location)))
+            scene["placements"].append(dict(id=f"retained-control-{i}", base=name, pose=pose(*location)))
+    add_visual_records(cooker or ledger_cooker, source, index, SOURCE_PACKAGE,
+                       materials=materials, objects=objects)
     write_json(source, INDEX_KEY, index)
     write_json(source, scene_key, scene)
     write_json(source, f"local-lights/{SPACE}.json", lights)
@@ -222,6 +229,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--grouped-cooker", type=Path, help="mundus-cook executable for the grouped rigid mesh arm")
+    parser.add_argument("--cooker", type=Path, default=DEFAULT_COOKER,
+                        help="mundus-cook for the ungrouped fixture's Records ledger")
     tier_arm = parser.add_mutually_exclusive_group()
     tier_arm.add_argument("--compact-tier", action="store_true", help="require independent authored compact tiers")
     tier_arm.add_argument("--generated-tier", action="store_true", help="require an automatic compact tier and exact fallback")
@@ -229,4 +238,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if (args.compact_tier or args.generated_tier or args.retained_layer) and args.grouped_cooker is None:
         parser.error("local tier and retained-layer witnesses require --grouped-cooker")
-    prepare(args.directory, args.grouped_cooker, args.compact_tier, args.generated_tier, args.retained_layer)
+    prepare(args.directory, args.grouped_cooker, args.compact_tier, args.generated_tier,
+            args.retained_layer, args.cooker)

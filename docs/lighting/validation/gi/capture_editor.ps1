@@ -1,14 +1,18 @@
 param(
     [ValidateSet('Lane','RayGroup','RayGroupAdaptive','RayGroupPrepared')][string]$TraceTrial,
     [Parameter(Mandatory)][string]$Viewer,
+    [string]$Cook,
     [Parameter(Mandatory)][string]$OutputDirectory,
     [switch]$Cut
 )
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath $Viewer).Path
+if (!$Cook) { $Cook = Join-Path (Split-Path $exe) 'mundus-cook.exe' }
+$cooker = (Resolve-Path -LiteralPath $Cook).Path
+$env:MUNDUS_DIAGNOSTIC_VIEWER = $exe
 $mode = @()
 if ($Cut) { $mode += '--cut' }
-python -B (Join-Path $PSScriptRoot 'prepare_editor.py') $OutputDirectory @mode
+python -B (Join-Path $PSScriptRoot 'prepare_editor.py') $OutputDirectory --cooker $cooker @mode
 if ($LASTEXITCODE -ne 0) { throw 'Editor fixture preflight failed.' }
 $out = (Resolve-Path -LiteralPath $OutputDirectory).Path
 if ($TraceTrial) {
@@ -26,7 +30,7 @@ $env:WGPU_BACKEND = 'vulkan'
 $env:RUST_LOG = 'info,wgpu_core=warn,wgpu_hal=error'
 if ($TraceTrial) { $env:RUST_LOG += ',mundus_viewer::rtgi::gpu::batches=debug' }
 $env:NO_COLOR = '1'
-$inputs = @($exe, (Join-Path (Split-Path $exe) 'nvngx_dlss.dll'),
+$inputs = @($exe, $cooker, (Join-Path (Split-Path $exe) 'nvngx_dlss.dll'),
     (Join-Path $out 'normal.json'), (Join-Path $out 'muted.json'))
 if ($Cut) {
     $inputs += @($PSCommandPath)

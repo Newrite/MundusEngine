@@ -10,7 +10,8 @@ from statistics import median
 from compare_hdr import fields, signature
 from compare_wall import ARMS, JOB, need, series, ulp16
 from prepare_skin import BRANCH_DIGEST, PLACEMENTS, padded_actor, predict
-from wall_geometry import CONFIG, SOURCE, geometry
+from wall_geometry import CONFIG, SOURCE, diagnostic_viewer, geometry
+from native_record_authoring import inspect_objects
 
 
 VARIANTS = ("original", "clear", "crossing")
@@ -55,9 +56,11 @@ def pin(root):
         index, scene = (read(source / WORLD / f) for f in ("index.json", "wall.json"))
         envelope = None
         if variant in PLACEMENTS:
-            placement, mesh, base = scene["placements"].pop(), index["meshes"].pop(), index["base_objects"].pop()
+            accepted = inspect_objects(diagnostic_viewer(), source, index, ("animated-branch",))["animated-branch"]
+            placement, mesh, base = scene["placements"].pop(), index["meshes"].pop(), index["record_bases"].pop()
             need(placement["id"] == placement["base"] == base["id"] == "animated-branch" and
-                 base["geometry"] == {"kind": "mesh", "mesh": mesh["id"]} and mesh["key"] == BRANCH.as_posix()
+                 accepted["geometry"] == {"kind": "mesh", "mesh": mesh["key"]} and
+                 mesh["key"] == BRANCH.as_posix()
                  and mesh["skin"]["joint_count"] == 5 and placement["pose"]["translation"] == PLACEMENTS[variant]
                  and digest(source / BRANCH) == digest(root / variant / "loose" / BRANCH) == BRANCH_DIGEST,
                  f"{variant} actor input or cooked payload changed")

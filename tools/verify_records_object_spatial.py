@@ -1,12 +1,12 @@
 """Focused packed acceptance for the native ObjectDefinition spatial cut."""
 
 import hashlib
-import re
 import shutil
 from pathlib import Path
 
 from verify_records_slice import MATERIAL, ROOT, SOURCE, WORLD, assert_color, dump, read, receipts
 from bench.check_placement_lookup import receipts as lookup_receipts
+from native_record_authoring import add_visual_records
 
 
 WORLD_ID = "portal-lab"
@@ -62,29 +62,23 @@ def material_put(key):
 '''
 
 
-def author_fixture(source):
+def author_fixture(source, cooker):
     shutil.copytree(SOURCE, source)
     world = read(source / WORLD)
-    assert world["version"] == 9, world["version"]
+    assert world["version"] == 10 and "base_objects" not in world, world
     bindings = {binding["id"]: binding for binding in world["record_bases"]}
     assert bindings["sculpture"]["definition"] == SCULPTURE
     assert bindings["obelisk"]["definition"] == OBELISK
-    assert set(bindings).isdisjoint(base["id"] for base in world["base_objects"])
 
-    # Allocate the independent control definition from this fixture's copied
-    # ledger. Give the alias its own spatial name and provenance under 0x10.
-    package = source / "records/package.kdl"
-    text = package.read_text(encoding="utf-8").rstrip()
-    ledger = re.search(r'next="(0x[0-9a-fA-F]+)"', text)
-    assert ledger is not None and text.endswith("}")
-    local_id = int(ledger[1], 16)
-    control_key = f"mundus.base:0x{local_id:x}"
-    text = text[:ledger.start(1)] + f"0x{local_id + 1:x}" + text[ledger.end(1):]
-    package.write_text(text[:-1] + object_put(control_key, sphere(0.25)) + "}\n", encoding="utf-8")
-    world["record_bases"].extend([
+    add_visual_records(cooker, source, world, "mundus.base", materials={}, objects={
+        "records-control-base": {"geometry": {"kind": "sphere", "radiusMeters": 0.25},
+                                 "material_key": MATERIAL},
+    })
+    control = next(binding for binding in world["record_bases"] if binding["id"] == "records-control-base")
+    control["origin"] = "acceptance/control"
+    world["record_bases"].append(
         {"id": "sculpture-alias", "definition": SCULPTURE, "origin": "acceptance/alias"},
-        {"id": "records-control-base", "definition": control_key, "origin": "acceptance/control"},
-    ])
+    )
     control_scene = f"{SCENE}/{CONTROL}.json"
     world["spaces"].append(dict(id=CONTROL, scene=control_scene,
                                 bounds=dict(min=[-2, -2, -2], max=[2, 2, 2])))
@@ -109,7 +103,7 @@ def author_fixture(source):
         "max_override_ids": 16, "max_rooms": 3,
     }})
     assert not (source / "placement-overrides").exists()
-    return control_key
+    return control["definition"]
 
 
 def hash_pack(path):
@@ -159,19 +153,32 @@ def seed_per_id_mod(check, root, source, out):
     add_mod(check, root, "PerId", "", assets=overlay)
 
 
+def seed_origin_mod(check, root, source, out):
+    cooked = out / "origin-cooked-header"
+    check.run("object-cook-origin-header", [check.cook, "--loose", source, cooked])
+    world = read(cooked / WORLD)
+    assert world["representation"] == "cooked" and world["version"] == 10, world
+    alias = next(row for row in world["record_bases"] if row["id"] == "sculpture-alias")
+    assert alias["origin"] == "acceptance/alias", alias
+    alias["origin"] = "acceptance/alias-origin-only"
+    overlay = out / "origin-only-source"
+    dump(overlay / WORLD, world)
+    add_mod(check, root, "Origin", "", assets=overlay)
+
+
 def run_objects(check, root, name, expected, *, profile, cwd):
     args = [root / "Game.exe", "--profile", profile]
     for key in expected:
         args += ["--lookup-object", key]
     log = check.run("object-" + name, args, cwd=cwd)
-    results = {row["key"]: row for row in receipts(log.read_text(encoding="utf-8"), "OBJECT_RECEIPT")}
+    text = log.read_text(encoding="utf-8")
+    assert "stage_started stage=initial_streaming" not in text, text
+    results = {row["key"]: row for row in receipts(text, "OBJECT_RECEIPT")}
     assert results.keys() == expected.keys(), results
     for key, (provider, mesh_key, material) in expected.items():
         row = results[key]
         assert row["status"] == "found" and row["provider"] == provider and row["material"] == material, row
         assert row["geometry"] == {"kind": "mesh", "mesh": mesh_key}, row
-        if "placement_rows_read" in row:
-            assert row["placement_rows_read"] == 0, row
     return results
 
 
@@ -196,8 +203,10 @@ def run_placements(check, root, name, profile, cache, queries, *, statuses=None)
 def assert_placement(row, original, mesh_bounds=None):
     assert row["placement"]["base"] == original["base"], row
     assert row["placement"]["id"] == original["id"], row
-    assert row["placement"].get("marker") == original.get("marker"), row
-    assert row["placement"].get("origin") == original.get("origin"), row
+    for field in ("marker", "origin"):
+        assert (field in row["placement"]) == (field in original), row
+        if field in original:
+            assert row["placement"][field] == original[field], row
     for field in ("translation", "rotation"):
         assert_color(row["placement"]["pose"][field], original["pose"][field])
     if mesh_bounds:
@@ -215,27 +224,39 @@ def assert_same_products(before, after):
         assert before[field] and before[field] == after[field], (field, before, after)
 
 
-def verify_empty_bindings_and_old_header(check, out):
-    source = ROOT / "data/alpha-lab"
-    world = read(source / WORLD)
-    assert world["version"] == 9 and world["record_bases"] == [], world
-    stage = out / "alpha-loose"
-    check.run("object-alpha-loose", [check.cook, "--loose", source, stage])
+def verify_strict_world_headers(check, out):
+    alpha = ROOT / "data/alpha-lab"
+    header = read(alpha / WORLD)
+    assert header["version"] == 10 and header["record_bases"] and "base_objects" not in header, header
+    world = dict(header, record_bases=[], textures=[], meshes=[])
+    source = out / "empty-authoring"
+    dump(source / WORLD, world)
+    for space in world["spaces"]:
+        scene = read(alpha / space["scene"])
+        dump(source / space["scene"], dict(scene, placements=[]))
+    stage = out / "empty-loose"
+    check.run("object-empty-loose", [check.cook, "--loose", source, stage])
     cooked = read(stage / WORLD)
-    assert cooked["version"] == 9 and cooked["record_bases"] == [], cooked
+    assert cooked["version"] == 10 and cooked["record_bases"] == [], cooked
+    assert not (stage / "records").exists(), stage
 
-    old = out / "old-world"
-    old_index = dict(world, version=8)
-    del old_index["record_bases"]
-    dump(old / WORLD, old_index)
-    log = check.run("object-reject-world-v8", [check.cook, old, out / "unsupported"], success=False)
-    text = log.read_text(encoding="utf-8").lower()
-    assert "version 8" in text and "expected 9" in text, text
+    for version in (8, 9):
+        old = out / f"old-world-{version}"
+        dump(old / WORLD, dict(world, version=version))
+        log = check.run(f"object-reject-world-v{version}", [check.cook, old, out / f"unsupported-{version}"],
+                        success=False)
+        text = log.read_text(encoding="utf-8").lower()
+        assert f"version {version}" in text and "expected 10" in text, text
     missing_bindings = out / "missing-bindings"
-    dump(missing_bindings / WORLD, dict(old_index, version=9))
+    dump(missing_bindings / WORLD, {key: value for key, value in world.items() if key != "record_bases"})
     log = check.run("object-reject-missing-bindings", [check.cook, missing_bindings,
                     out / "unsupported-missing-bindings"], success=False)
     assert "missing field `record_bases`" in log.read_text(encoding="utf-8"), log
+
+    inline = out / "inline-v10"
+    dump(inline / WORLD, dict(world, base_objects=[]))
+    log = check.run("object-reject-inline", [check.cook, inline, out / "unsupported-inline"], success=False)
+    assert "unknown field `base_objects`" in log.read_text(encoding="utf-8"), log
 
 
 def verify_pose_recook(check, out, root, source, rows, sculpture, mesh_bounds, cwd):
@@ -282,7 +303,7 @@ def verify_pose_recook(check, out, root, source, rows, sculpture, mesh_bounds, c
 def verify(check):
     out = check.out / "spatial"
     out.mkdir()
-    verify_empty_bindings_and_old_header(check, out)
+    verify_strict_world_headers(check, out)
     _, unindexed = run_placements(check, check.out / "packed-only", "ordinary-packed", "Base",
                                   Path("Cache/PlacementUnused"), [(COURTYARD, "sculpture-west")],
                                   statuses=["index_unavailable"])
@@ -291,7 +312,7 @@ def verify(check):
                     f"{COURTYARD}/sculpture-west"], success=False)
     assert "requires packed Game input" in log.read_text(encoding="utf-8")
     source, installation = out / "source", out / "install"
-    control_key = author_fixture(source)
+    control_key = author_fixture(source, check.cook)
     check.run("object-install", [check.cook, "records-install", installation, source])
     base = read(installation / "Profiles/Default/Profile.json")
     assert base["packages"] == ["Data/Core", "Data/Game"], base
@@ -316,12 +337,22 @@ def verify(check):
 ''', compile_ok=False)
     text = old_schema.read_text(encoding="utf-8").lower()
     assert "version" in text and "mundus.native.base-object" in text, text
+    old_texture = add_mod(check, installation, "OldTexture",
+                          f'''    put "mundus.base:0x20" "mundus.native.texture" version=1 {{
+        field "world" "{WORLD_ID}"
+        field "legacyId" "mosaic"
+    }}
+''', compile_ok=False)
+    text = old_texture.read_text(encoding="utf-8").lower()
+    assert "version" in text and "mundus.native.texture" in text, text
     seed_per_id_mod(check, installation, source, out)
+    seed_origin_mod(check, installation, source, out)
 
     profiles = {
         "Control": ["Control"],
         "Geometry": ["Control", "Geometry"],
         "RGB": ["Control", "Geometry", "RGB"],
+        "Origin": ["Control", "Geometry", "Origin"],
         "GeometryPaint": ["Geometry", "Paint"],
         "PaintGeometry": ["Paint", "Geometry"],
         "BadGeometry": ["BadGeometry"],
@@ -331,8 +362,9 @@ def verify(check):
     for profile, mods in profiles.items():
         packages = [*base["packages"], *[f"Data/Mods/{mod}" for mod in mods]]
         dump(installation / f"Profiles/{profile}/Profile.json", dict(base, packages=packages))
-        if profile != "PerId":
-            assert all(not read(installation / path / "Manifest.json").get("assets") for path in packages[2:])
+        assets = [mod for mod, path in zip(mods, packages[2:], strict=True)
+                  if read(installation / path / "Manifest.json").get("assets")]
+        assert assets == ([profile] if profile in ("PerId", "Origin") else []), assets
 
     # One relocated installation serves the entire matrix. Detach KDL from
     # the installed profile while retaining separate fixtures and evidence.
@@ -360,12 +392,14 @@ def verify(check):
 
     warm_rows, warm = run_placements(check, root, "geometry-repeat", "Geometry", cache, query)
     rgb_rows, rgb = run_placements(check, root, "rgb-only", "RGB", cache, query)
-    for followup in (warm, rgb):
+    origin_rows, origin = run_placements(check, root, "origin-only", "Origin", cache, query)
+    for followup in (warm, rgb, origin):
         assert followup.keys() == geometry.keys(), followup
         for room in geometry:
             assert_same_products(geometry[room], followup[room])
     for key in geo_rows:
-        assert warm_rows[key]["authority"] == rgb_rows[key]["authority"] == geo_rows[key]["authority"], key
+        assert (warm_rows[key]["authority"] == rgb_rows[key]["authority"] == origin_rows[key]["authority"]
+                == geo_rows[key]["authority"]), key
 
     per_id_queries = (*SCULPTURE_PLACEMENTS, *CONTROLS,
                       (OBSERVATORY, "far-globe-south"), (OBSERVATORY, "not-authored"))
@@ -385,7 +419,7 @@ def verify(check):
         after_bounds = original_meshes[OBELISK_MESH] if changed else None
         if key in stock_rows:
             assert_placement(stock_rows[key], original, before_bounds)
-        for rows in (geo_rows, warm_rows, rgb_rows):
+        for rows in (geo_rows, warm_rows, rgb_rows, origin_rows):
             assert_placement(rows[key], original, after_bounds)
 
     bindings = {binding["id"]: binding for binding in read(source / WORLD)["record_bases"]}
@@ -423,6 +457,13 @@ def verify(check):
         SCULPTURE: ("acceptance.geometry", OBELISK_MESH, MATERIAL),
         OBELISK: ("mundus.base", OBELISK_MESH, MATERIAL),
     }, profile="RGB", cwd=unrelated)
+    origin_objects = run_objects(check, root, "origin-binding", {
+        SCULPTURE: ("acceptance.geometry", OBELISK_MESH, MATERIAL),
+    }, profile="Origin", cwd=unrelated)
+    before_binding, before_alias = geometry_wins[SCULPTURE]["bindings"]
+    assert origin_objects[SCULPTURE]["bindings"] == [
+        before_binding, dict(before_alias, origin="acceptance/alias-origin-only"),
+    ], origin_objects
     for key in (SCULPTURE, OBELISK):
         assert_color(geometry_wins[key]["surface_color"], [0.8, 0.6, 0.4])
         assert_color(rgb_objects[key]["surface_color"], [0.2, 0.7, 0.9])
@@ -448,12 +489,13 @@ def verify(check):
     assert hash_pack(root / "Data/Game/Assets") == original_pack, "spatial proof changed the shipped world pack"
     dump(out / "proof.json", {
         "pack_sha256": original_pack, "control_cold": seed, "geometry_cold": geometry,
-        "geometry_repeat": warm, "rgb_only": rgb, "per_id_control": per_id, "after_rejection": recovered,
+        "geometry_repeat": warm, "rgb_only": rgb, "origin_only": origin, "per_id_control": per_id,
+        "after_rejection": recovered,
         "stock_lookup": [{"space": space, "id": key, **row}
                          for (space, key), row in stock_rows.items()],
         "geometry_lookup": [{"space": space, "id": key, **row}
                             for (space, key), row in geo_rows.items()],
         "stock_objects": stock | {floor: floor_object},
         "geometry_then_paint": painted, "paint_then_geometry": geometry_wins,
-        "rgb_objects": rgb_objects, "pose_recook": pose,
+        "rgb_objects": rgb_objects, "origin_objects": origin_objects, "pose_recook": pose,
     })

@@ -1,4 +1,5 @@
 """Prepare a packed-room source and independently check its two reference rays."""
+import argparse
 import copy
 import itertools
 import json
@@ -31,17 +32,25 @@ def hits(point, direction, blocker, radii):
 
 
 here = Path(__file__).resolve().parent
-out = Path(sys.argv[1])
+root = here.parents[3]
+sys.path.insert(0, str(root / "tools"))
+from native_record_authoring import DEFAULT_COOKER, add_visual_records
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("output", type=Path)
+parser.add_argument("--cooker", type=Path, default=DEFAULT_COOKER)
+args = parser.parse_args()
+out = args.output
 out.mkdir(parents=True, exist_ok=False)
 src = out / "source"
-shutil.copytree(here.parents[3] / "data/rtgi-wall", src)
+shutil.copytree(root / "data/rtgi-wall", src)
 room_dir = src / "world/portal-lab"
 world = json.loads((room_dir / "index.json").read_text(encoding="utf8"))
 room = json.loads((room_dir / "wall.json").read_text(encoding="utf8"))
 world["id"] = "rt-sun-segments"
 world["spaces"][0]["bounds"]["max"][1] = 16
 room["placements"] = [p for p in room["placements"] if p["id"] != "offscreen-wall"]
-world["base_objects"] = [b for b in world["base_objects"] if b["id"] != "donor"]
+world["record_bases"] = [b for b in world["record_bases"] if b["id"] != "donor"]
 # Both reference receiver pixels lie beyond the stock raster shadow range.
 room["sun"]["shadow_distance"] = 1.0
 
@@ -59,8 +68,11 @@ for vertex in vertices:
     scaled.extend(struct.pack("<8f", *position, *vertex[3:]))
 (src / mesh["key"]).write_bytes(scaled + payload[24 * 32:])
 world["meshes"].append(mesh)
-shade = next(b for b in world["base_objects"] if b["id"] == "shade")
-shade["geometry"] = {"kind": "mesh", "mesh": "opaque-blocker"}
+add_visual_records(
+    args.cooker, src, world, "mundus.rtgi-wall", materials={},
+    objects={"shade": {"geometry": {"kind": "mesh", "mesh": mesh["key"]},
+                       "material_key": "mundus.rtgi-wall:0x3"}},
+)
 
 eye = world["spawn"]["pose"]["translation"]
 direction = room["sun"]["direction"]

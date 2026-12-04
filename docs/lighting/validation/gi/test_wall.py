@@ -3,8 +3,28 @@ import struct
 import tempfile
 from pathlib import Path
 from unittest import TestCase, main
+from unittest.mock import patch
 
 from compare_wall import ARMS, compare, geometry
+
+
+WALL_RECEIPTS = {
+    "receiver": {
+        "key": "mundus.rtgi-wall:0x5",
+        "geometry": {"kind": "mesh", "mesh": "world/portal-lab/meshes/receiver.mesh"},
+        "surface_color": [0.65] * 3,
+    },
+    "donor": {
+        "key": "mundus.rtgi-wall:0x4",
+        "geometry": {"kind": "box", "sizeMeters": [0.5, 7, 7]},
+        "surface_color": [0.85] * 3,
+    },
+    "shade": {
+        "key": "mundus.rtgi-wall:0x6",
+        "geometry": {"kind": "box", "sizeMeters": [0.5, 4, 2.5]},
+        "surface_color": [0] * 3,
+    },
+}
 
 
 def synthetic(root, variant, arm, expected):
@@ -39,7 +59,8 @@ def synthetic(root, variant, arm, expected):
 
 
 class WallGate(TestCase):
-    def test_registered_transfer_and_wrong_deferred_surface(self):
+    @patch("wall_geometry.wall_definitions", return_value=WALL_RECEIPTS)
+    def test_registered_transfer_and_wrong_deferred_surface(self, _definitions):
         expected = geometry()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

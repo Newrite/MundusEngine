@@ -11,7 +11,8 @@ $cooker = (Resolve-Path -LiteralPath $Cook).Path
 $source = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../../../data/rtgi-wall')).Path
 if (Test-Path -LiteralPath $OutputDirectory) { throw 'Use a fresh output directory.' }
 $out = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
-python (Join-Path $PSScriptRoot 'wall_geometry.py') | Tee-Object -FilePath (Join-Path $out 'geometry.json')
+$env:MUNDUS_DIAGNOSTIC_VIEWER = $exe
+python -B (Join-Path $PSScriptRoot 'wall_geometry.py') --viewer $exe | Tee-Object -FilePath (Join-Path $out 'geometry.json')
 if ($LASTEXITCODE -ne 0) { throw 'Fixture geometry check failed.' }
 $cfgNormal = Join-Path $out 'normal.json'
 $cfgMuted = Join-Path $out 'muted.json'
@@ -32,16 +33,14 @@ foreach ($variant in @('white','black')) {
     Copy-Item -LiteralPath $source -Destination $authored -Recurse
     $index = Join-Path $authored 'world/portal-lab/index.json'
     if ($variant -eq 'black') {
-        $world = Get-Content -Raw -LiteralPath $index | ConvertFrom-Json -AsHashtable
-        $donor = @($world.base_objects | Where-Object { $_.id -eq 'donor' })
-        if ($donor.Count -ne 1) { throw 'Expected one wall donor.' }
-        $donor[0].color = @(0,0,0)
-        $world | ConvertTo-Json -Depth 32 | Set-Content -Encoding utf8NoBOM -LiteralPath $index
+        $author = Join-Path $PSScriptRoot '../../../../tools/native_record_authoring.py'
+        python -B $author $authored mundus.rtgi-wall donor 0 0 0 --cooker $cooker
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to author the black donor material.' }
     }
     $pack = Join-Path $directory 'pack'
     & $cooker --placement-pages $authored $pack *> (Join-Path $directory 'cook.log')
     if ($LASTEXITCODE -ne 0) { throw "Fixture cook failed in $directory." }
-    $hashInputs += @($index,(Join-Path $authored 'world/portal-lab/wall.json'),(Join-Path $authored 'world/portal-lab/meshes/receiver.mesh'),(Join-Path $pack 'active.idx'))
+    $hashInputs += @($index,(Join-Path $authored 'records/package.kdl'),(Join-Path $authored 'world/portal-lab/wall.json'),(Join-Path $authored 'world/portal-lab/meshes/receiver.mesh'),(Join-Path $pack 'active.idx'))
 }
 Get-FileHash -LiteralPath $hashInputs | Select-Object Path,Hash | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'hashes.json')
 $env:WGPU_BACKEND = 'vulkan'

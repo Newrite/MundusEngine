@@ -10,6 +10,8 @@ import sys
 import numpy as np
 
 from prepare_skin import BRANCH_DIGEST, box_segment, donor_incident, donor_paths, padded_actor
+from wall_geometry import WALL_PACKAGE, diagnostic_viewer
+from native_record_authoring import DEFAULT_COOKER, add_visual_records, inspect_objects
 
 
 def read(path):
@@ -74,6 +76,7 @@ def main():
     parser.add_argument("conservative_inputs", type=Path)
     parser.add_argument("output", type=Path, help="fresh fixture directory")
     parser.add_argument("--oracle-dir", required=True, type=Path, help="streamed-skin-native evidence directory")
+    parser.add_argument("--cooker", type=Path, default=DEFAULT_COOKER)
     args = parser.parse_args()
     sys.path.insert(0, str(args.oracle_dir.resolve(strict=True)))
     source = args.output / "source"
@@ -82,12 +85,13 @@ def main():
     index = read(base / "index.json")
     scene = read(base / "wall.json")
     actor, = (p for p in scene["placements"] if p["id"] == "animated-branch")
-    material, = (b for b in index["base_objects"] if b["id"] == actor["base"])
-    mesh, = (m for m in index["meshes"] if m["id"] == material["geometry"]["mesh"])
+    accepted = inspect_objects(diagnostic_viewer(), source, index, (actor["base"],))[actor["base"]]
+    mesh, = (m for m in index["meshes"] if m["key"] == accepted["geometry"]["mesh"])
     if sha256((source / mesh["key"]).read_bytes()).hexdigest() != BRANCH_DIGEST:
         raise ValueError("expected the proved five-joint branch payload")
     actor["pose"]["translation"] = [20.25, 4, 8.5]
-    material["color"] = [0, 0, 0]
+    add_visual_records(args.cooker, source, index, WALL_PACKAGE,
+                       materials={actor["base"]: {"color": [0, 0, 0]}}, objects={})
     envelope = padded_actor(mesh, actor["pose"])
     bounds = index["spaces"][0]["bounds"]
     if not all(a <= lo < hi <= b for a, b, (lo, hi) in zip(bounds["min"], bounds["max"], envelope)):
@@ -96,7 +100,7 @@ def main():
     write(base / "wall.json", scene)
     camera_config = read(args.conservative_inputs / "whole-normal.json")["ray_irradiance"]
     rigid_index = {**index, "meshes": [m for m in index["meshes"] if m != mesh],
-                   "base_objects": [b for b in index["base_objects"] if b != material]}
+                   "record_bases": [b for b in index["record_bases"] if b["id"] != actor["base"]]}
     rigid_scene = {**scene, "placements": [p for p in scene["placements"] if p != actor]}
     prediction = independently_trace(source, rigid_index, rigid_scene, actor, mesh, envelope, camera_config)
     for label, seconds, mode in (("pose-0", 0, "held"), ("pose-05", .5, "held"),

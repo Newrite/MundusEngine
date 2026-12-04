@@ -170,10 +170,11 @@ def check_editor_receipt(directory, reopen):
             assert_color(surface["color"], [0.8, 0.6, 0.4] if caption in {
                 "baseline", "undo"} else [0.2, 0.7, 0.9])
         control = bindings["courtyard-portal-wall-west"]
-        assert control["record"] is None and control["texture"] is None, control
+        assert control["record"] and control["record"] != MATERIAL and control["texture"] is None, control
         assert_color(control["color"], [0.54, 0.66, 0.68])
         floor = bindings["courtyard-floor"]
-        assert floor["record"] and floor["record"] != MATERIAL and floor["texture"] is None, floor
+        assert floor["record"] and floor["record"] not in (MATERIAL, control["record"])
+        assert floor["texture"] is None, floor
         assert_color(floor["color"], [0.26, 0.38, 0.45])
         draws = {binding["base"]: binding for binding in frame["renderer_bindings"]}
         for base, expected in bindings.items():
@@ -193,11 +194,11 @@ def check_editor_receipt(directory, reopen):
     return proof
 
 
-def check_object_picks(out, viewer):
+def check_object_picks(out, viewer, cooker):
     from capture_editor_picking import capture, project_ray
     from verify_editor_picking import match_clicks, mesh_hit_depths
 
-    def prepare(destination):
+    def prepare(destination, _cooker):
         shutil.copytree(SOURCE, destination)
         world = read(destination / WORLD)
         camera = world["spawn"]["pose"]
@@ -222,7 +223,7 @@ def check_object_picks(out, viewer):
     directory = out / "object-picks"
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     options = argparse.Namespace(mode="portal", output=directory, config=ROOT / "config/viewer.json",
-                                 source=None, exe=viewer, pack=None, cache=None, presentmon=None,
+                                 source=None, exe=viewer, cooker=cooker, pack=None, cache=None, presentmon=None,
                                  revision=revision, settle=8.0, repeat=1, pause=1.0, deadline=90)
     capture(options, prepare=prepare)
     run = read(directory / "run.json")
@@ -315,6 +316,7 @@ class Check:
         src = self.out / "source"
         shutil.copytree(SOURCE, src)
         index = read(src / WORLD)
+        assert index["version"] == 10 and "base_objects" not in index, index
         index["spawn"]["pose"]["translation"] = [0, 1.7, 11.6]
         dump(src / WORLD, index)
         mod = self.out / "mod-source"
@@ -344,6 +346,8 @@ class Check:
         for base in ["sculpture", "obelisk", "courtyard-floor"]:
             key = migrated[base]["definition"]
             assert f'put "{key}" "mundus.native.base-object" version=2' in content
+        for texture in ("mundus.base:0x20", "mundus.base:0x21"):
+            assert f'put "{texture}" "mundus.native.texture" version=2' in content
         assert all(f'"{field}"' not in content for field in ("tierNumbers", "tierMaterials"))
         for block in re.findall(r'put "[^"]+" "mundus\.native\.base-object".*?(?=\n    put |\n})',
                                 content, re.DOTALL):
@@ -417,7 +421,7 @@ class Check:
         self.run("editor-cook", [self.cook, "records-cook", root, self.out / "source", "Data/Mods/Editor"])
         game["edited"] = capture("edited", root, "Default", "edited", card=True)
         dump(self.out / "game-materials.json", game)
-        check_object_picks(self.out, self.viewer)
+        check_object_picks(self.out, self.viewer, self.cook)
 
 
 if __name__ == "__main__":

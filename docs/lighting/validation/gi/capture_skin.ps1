@@ -5,6 +5,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath $Viewer).Path
+$env:MUNDUS_DIAGNOSTIC_VIEWER = $exe
 $fixture = (Resolve-Path -LiteralPath $Inputs).Path
 $reduce = Join-Path $PSScriptRoot 'compare_skin.py'
 if (Test-Path -LiteralPath $OutputDirectory) { throw 'Use a fresh native output directory.' }

@@ -7,7 +7,8 @@ from pathlib import Path
 import shutil
 import struct
 
-from wall_geometry import CONFIG, ROOT, SOURCE, add, geometry, intersect, linear, lobe_samples, normalize, scene_boxes
+from wall_geometry import CONFIG, ROOT, SOURCE, WALL_PACKAGE, add, geometry, intersect, linear, lobe_samples, normalize, scene_boxes
+from native_record_authoring import DEFAULT_COOKER, add_visual_records
 
 
 VARIANTS = ("opaque", "covered", "holes", "ambiguous", "batched")
@@ -146,6 +147,7 @@ def geometry_mesh(key, bounds, vertices, faces):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="fresh output directory")
+    parser.add_argument("--cooker", type=Path, default=DEFAULT_COOKER)
     args = parser.parse_args()
     original_index, original_scene, config = (read(p) for p in (SOURCE/"index.json", SOURCE/"wall.json", CONFIG))
     vertices = [(*p, -1., 0., 0., *uv) for p, uv in zip(
@@ -173,14 +175,9 @@ def main():
         if variant == "batched":
             scene["placements"].append({**card_placement, "id": "second-alpha-interposer",
                                         "pose": {**card_placement["pose"], "translation": [27., 4., 256.5]}})
-        base = {"id": SELECTED, "geometry": {"kind": "mesh", "mesh": card["id"]},
-                "color": BASE_RGB, "base_color_texture": "alpha-control"}
+        surface = {"color": BASE_RGB, "baseColorTexture": "alpha-control"}
         if variant != "opaque":
-            base["alpha"] = {"mode": "mask", "cutoff": CUTOFF}
-        index["base_objects"].append(base)
-        for item in index["base_objects"]:
-            if item["id"] == "donor":
-                item.update(geometry={"kind": "mesh", "mesh": donor["id"]}, color=DONOR_RGB)
+            surface["alpha"] = {"mode": "mask", "cutoff": CUTOFF}
         index["meshes"].extend((card, donor))
         key = "world/portal-lab/textures/alpha-control.rgba8"
         index["textures"] = [{"id": "alpha-control", "key": key, "format": "base_color_srgb", "width": SIZE, "height": SIZE}]
@@ -189,6 +186,14 @@ def main():
         (source/key).write_bytes(raw)
         (source/card["key"]).write_bytes(card_raw)
         (source/donor["key"]).write_bytes(donor_raw)
+        add_visual_records(
+            args.cooker, source, index, WALL_PACKAGE, textures=("alpha-control",),
+            materials={SELECTED: surface, "donor": {"color": DONOR_RGB}},
+            objects={
+                SELECTED: {"geometry": {"kind": "mesh", "mesh": card["key"]}, "material": SELECTED},
+                "donor": {"geometry": {"kind": "mesh", "mesh": donor["key"]}, "material": "donor"},
+            },
+        )
         write(source/"world/portal-lab/index.json", index)
         write(source/"world/portal-lab/wall.json", scene)
         if variant != "batched":

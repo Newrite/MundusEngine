@@ -11,11 +11,12 @@ import struct
 import time
 
 from capture_editor_picking import NEAR, ROOT, capture, prepare_portal, project_ray, write_json
+from native_record_authoring import DEFAULT_COOKER, add_visual_records
 from verify_editor_picking import optional
 
 
-def prepare(source, *, far):
-    prepare_portal(source)
+def prepare(source, cooker, *, far):
+    prepare_portal(source, cooker)
     world = source / "world/portal-lab"
     index_path = world / "index.json"
     index = json.loads(index_path.read_bytes())
@@ -50,14 +51,24 @@ def prepare(source, *, far):
         "id": "pick-mask", "key": texture_key, "format": "base_color_srgb",
         "width": 64, "height": 64,
     })
-    index["base_objects"].extend([
-        {"id": "pick-mask", "geometry": {"kind": "mesh", "mesh": "pick-mask"},
-         "color": [0.85, 0.75, 0.1], "alpha": {"mode": "mask", "cutoff": 0.5},
-         "base_color_texture": "pick-mask"},
-        {"id": "pick-mask-background", "geometry": {"kind": "primitive",
-          "primitive": {"shape": "box", "size": [1.70, 1.15, 0.4]}},
-         "color": [0.1, 0.72, 0.23]},
-    ])
+    add_visual_records(
+        cooker, source, index, "mundus.base", textures=("pick-mask",),
+        materials={
+            "pick-mask": {
+                "color": [0.85, 0.75, 0.1],
+                "alpha": {"mode": "mask", "cutoff": 0.5},
+                "baseColorTexture": "pick-mask",
+            },
+            "pick-mask-background": {"color": [0.1, 0.72, 0.23]},
+        },
+        objects={
+            "pick-mask": {"geometry": {"kind": "mesh", "mesh": mesh_key}, "material": "pick-mask"},
+            "pick-mask-background": {
+                "geometry": {"kind": "box", "sizeMeters": [1.70, 1.15, 0.4]},
+                "material": "pick-mask-background",
+            },
+        },
+    )
     write_json(index_path, index)
     witnesses = {
         "courtyard": [
@@ -392,6 +403,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--exe", type=Path, required=True)
+    parser.add_argument("--cooker", type=Path, default=DEFAULT_COOKER,
+                        help="mundus-cook for the fixture's Records ledger")
     parser.add_argument("--revision", required=True)
     parser.add_argument("--config", type=Path, default=ROOT / "config/viewer.json")
     parser.add_argument("--settle", type=float, default=8)

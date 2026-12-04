@@ -8,7 +8,11 @@ import struct
 
 import numpy as np
 
-from verify_terrain_contact_native import BOXES, WIDTH, HEIGHT, PITCH, SLOPE, camera, intersection, save, sha, write_case
+from native_record_authoring import DEFAULT_COOKER, add_visual_records
+from verify_terrain_contact_native import (
+    BOXES, CONTACT_PACKAGE, WIDTH, HEIGHT, PITCH, SLOPE, camera, intersection, save, sha,
+    write_case,
+)
 
 
 POSES = {"center": 0.0, "left": -0.013, "right": 0.013, "no-grass": 0.0}
@@ -22,7 +26,8 @@ FOCAL = HEIGHT / 2 / math.tan(math.pi / 8)
 RESOLUTIONS = {"960x720": (960, 720), "3440x1440": (3440, 1440)}
 HEADER = struct.Struct("<8sIIIIQ")
 TOOL_DIR = Path(__file__).resolve().parent
-TOOLS = ("verify_half_vbao_native.py", "verify_terrain_contact_native.py", "run_half_vbao_native.ps1", "replay_vbao_guides.py")
+TOOLS = ("verify_half_vbao_native.py", "verify_terrain_contact_native.py", "run_half_vbao_native.ps1",
+         "replay_vbao_guides.py", "native_record_authoring.py")
 
 
 def configure_extent(resolution):
@@ -82,16 +87,21 @@ def areas(pose):
     }, t
 
 
-def generate(out):
+def generate(out, cooker):
     out.mkdir(parents=True, exist_ok=False)
     for pose, x in POSES.items():
         world = out / "worlds" / pose
-        write_case(world, x, True)
+        write_case(world, x, True, cooker)
         index_path = world / "world/portal-lab/index.json"
         index = json.loads(index_path.read_bytes())
-        index["base_objects"].append({"id": "rock", "color": [0.36, 0.39, 0.44],
-                                      "geometry": {"kind": "primitive", "primitive": {
-                                          "shape": "sphere", "radius": ROCK_RADIUS}}})
+        add_visual_records(
+            cooker, world, index, CONTACT_PACKAGE,
+            materials={"rock": {"color": [0.36, 0.39, 0.44]}},
+            objects={"rock": {
+                "geometry": {"kind": "sphere", "radiusMeters": ROCK_RADIUS},
+                "material": "rock",
+            }},
+        )
         save(index_path, index)
         scene_path = world / index["spaces"][0]["scene"]
         scene = json.loads(scene_path.read_bytes())
@@ -120,6 +130,7 @@ def generate(out):
     pins = {path.relative_to(out).as_posix(): sha(path) for path in sorted(out.rglob("*")) if path.is_file()}
     save(out / "inputs.json", {"sha256": pins, "focal_pixels": FOCAL, "counts": counts,
                                "tools_sha256": {name: sha(TOOL_DIR / name) for name in TOOLS},
+                               "cooker_sha256": sha(cooker),
                                "camera_x": POSES, "arms": {pose: arms(pose) for pose in POSES},
                                "resolution": [WIDTH, HEIGHT]})
     print(json.dumps(counts, indent=2))
@@ -255,13 +266,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("generate", "verify"))
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--cooker", type=Path, default=DEFAULT_COOKER,
+                        help="mundus-cook for generating the fixture's Records ledger")
     parser.add_argument("--resolution", choices=RESOLUTIONS, help="viewport extent for newly generated inputs")
     args = parser.parse_args()
     out = args.directory.resolve()
     if args.action == "generate":
         if args.resolution:
             configure_extent(RESOLUTIONS[args.resolution])
-        generate(out)
+        generate(out, args.cooker.resolve(strict=True))
         return 0
     if args.resolution:
         parser.error("verify uses the resolution already pinned in inputs.json")

@@ -13,10 +13,13 @@ import struct
 import subprocess
 import time
 
+from native_record_authoring import DEFAULT_COOKER, add_visual_records
+
 
 ROOT = Path(__file__).resolve().parents[1]
 WIDTH, HEIGHT = 3440, 1440
 NEAR = 0.08
+VEGETATION_CATALOG = Path("vegetation-lods/catalog.json")
 
 
 def write_json(path, value):
@@ -33,7 +36,7 @@ def project_ray(x, y):
     return [int(WIDTH / 2 + x * focal), int(HEIGHT / 2 - y * focal)]
 
 
-def prepare_portal(source):
+def prepare_portal(source, cooker):
     shutil.copytree(ROOT / "data/portal-lab", source)
     world = source / "world/portal-lab"
     index = json.loads((world / "index.json").read_bytes())
@@ -54,12 +57,17 @@ def prepare_portal(source):
         "bounds": {"min": [-0.65, -0.65, -0.02], "max": [0.65, 0.65, 0]},
         "lods": [{"vertices": 6, "indices": 6, "error": 0}],
     })
-    index["base_objects"].extend([
-        {"id": "pick-triangle", "geometry": {"kind": "mesh", "mesh": "pick-triangle"},
-         "color": [0.9, 0.2, 0.04]},
-        {"id": "pick-box", "geometry": {"kind": "primitive", "primitive": {"shape": "box", "size": [0.4] * 3}},
-         "color": [0.05, 0.45, 0.9]},
-    ])
+    add_visual_records(
+        cooker, source, index, "mundus.base",
+        materials={
+            "pick-triangle": {"color": [0.9, 0.2, 0.04]},
+            "pick-box": {"color": [0.05, 0.45, 0.9]},
+        },
+        objects={
+            "pick-triangle": {"geometry": {"kind": "mesh", "mesh": key}, "material": "pick-triangle"},
+            "pick-box": {"geometry": {"kind": "box", "sizeMeters": [0.4] * 3}, "material": "pick-box"},
+        },
+    )
     witnesses = [
         ("pick-near", "pick-triangle", [1.60, 1.7, 5]),
         ("pick-far", "pick-triangle", [2.24, 2.05, 4]),
@@ -204,7 +212,7 @@ def wait_for_window(desktop, process, timeout):
 def effective_mesh_products():
     cache = Path(os.environ["LOCALAPPDATA"]) / "MundusEngine-HLOD"
     return {folder for folder in cache.glob("vegetation-*")
-            if (folder / "world/portal-lab/index.json").is_file()}
+            if (folder / VEGETATION_CATALOG).is_file()}
 
 
 def preserve_effective_meshes(out, previous):
@@ -214,19 +222,18 @@ def preserve_effective_meshes(out, previous):
     if len(created) != 1:
         raise RuntimeError("could not isolate the captured Editor's effective vegetation mount")
     overlay = created.pop()
-    world_key = Path("world/portal-lab/index.json")
-    world_bytes = (overlay / world_key).read_bytes()
+    catalog = (overlay / VEGETATION_CATALOG).read_bytes()
     output = out / "effective-meshes"
-    (output / world_key.parent).mkdir(parents=True)
-    (output / world_key).write_bytes(world_bytes)
-    for mesh in json.loads(world_bytes)["meshes"]:
-        key = Path(mesh["key"])
+    (output / VEGETATION_CATALOG.parent).mkdir(parents=True)
+    (output / VEGETATION_CATALOG).write_bytes(catalog)
+    keys = {group["product"]["mesh"]["key"] for group in json.loads(catalog)["groups"]
+            if group["product"] is not None}
+    for key in sorted(map(Path, keys)):
         if key.is_absolute() or ".." in key.parts:
             raise ValueError(f"effective mesh is outside the Editor mount: {key}")
-        if (overlay / key).is_file():
-            destination = output / key
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(overlay / key, destination)
+        destination = output / key
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(overlay / key, destination)
     return str(output.relative_to(out))
 
 
@@ -244,7 +251,7 @@ def capture(args, prepare=prepare_portal, drive=None):
     source = args.source
     if args.mode == "portal":
         source = out / "authoring"
-        cases = prepare(source)
+        cases = prepare(source, args.cooker)
         config.update(static_mesh_batch=True, static_mesh_batch_deferred=True)
     else:
         if source is None:
@@ -287,6 +294,8 @@ def capture(args, prepare=prepare_portal, drive=None):
     receipt = {"argv": argv, "revision": args.revision, "settings": settings,
                "binary_sha256": sha256(Path(argv[0])), "config_sha256": sha256(config_file),
                "mode": args.mode, "settle_seconds": args.settle, "repeats": args.repeat, "clicks": []}
+    if args.mode == "portal":
+        receipt["cooker_sha256"] = sha256(args.cooker)
     if args.pack:
         receipt["pack_index_sha256"] = sha256(args.pack / "active.idx")
     desktop = Desktop()
@@ -342,6 +351,8 @@ def main():
     parser.add_argument("mode", choices=("portal", "coastal"))
     parser.add_argument("output", type=Path)
     parser.add_argument("--exe", type=Path, required=True)
+    parser.add_argument("--cooker", type=Path, default=DEFAULT_COOKER,
+                        help="mundus-cook for the Portal fixture's Records ledger")
     parser.add_argument("--revision", required=True)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--source", type=Path)

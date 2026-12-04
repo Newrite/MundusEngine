@@ -3,7 +3,8 @@ param([Parameter(Mandatory)][string]$Viewer,[Parameter(Mandatory)][string]$Cook,
 $ErrorActionPreference = 'Stop'
 $exe=(Resolve-Path -LiteralPath $Viewer).Path
 $cooker=(Resolve-Path -LiteralPath $Cook).Path
-python -B (Join-Path $PSScriptRoot 'spot_fixture.py') $OutputDirectory
+$env:MUNDUS_DIAGNOSTIC_VIEWER = $exe
+python -B (Join-Path $PSScriptRoot 'spot_fixture.py') $OutputDirectory --cooker $cooker
 if ($LASTEXITCODE -ne 0) { throw 'Spot fixture preparation failed.' }
 $out=(Resolve-Path -LiteralPath $OutputDirectory).Path
 $inputs=@($exe,$cooker,(Join-Path (Split-Path $exe) 'nvngx_dlss.dll'),(Join-Path $out 'normal.json'),(Join-Path $out 'muted.json'),$PSCommandPath)

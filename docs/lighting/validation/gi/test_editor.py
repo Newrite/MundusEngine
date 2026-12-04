@@ -2,9 +2,10 @@
 import tempfile
 from pathlib import Path
 from unittest import TestCase, main
+from unittest.mock import patch
 from compare_editor import compare, latency, STAGES
 from compare_wall import ARMS
-from test_wall import synthetic
+from test_wall import WALL_RECEIPTS, synthetic
 from wall_geometry import geometry
 
 
@@ -41,7 +42,8 @@ class EditorGate(TestCase):
         with self.assertRaisesRegex(ValueError,"missing target render frame"):
             latency("Turned",receipt,change,rows[:2]+rows[3:],times,next_change)
 
-    def test_reopened_raster_requires_a_new_generation_and_saved_transfer(self):
+    @patch("wall_geometry.wall_definitions", return_value=WALL_RECEIPTS)
+    def test_reopened_raster_requires_a_new_generation_and_saved_transfer(self, _definitions):
         expected=geometry()
         with tempfile.TemporaryDirectory() as tmp:
             directory=Path(tmp)

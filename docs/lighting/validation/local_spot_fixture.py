@@ -4,9 +4,17 @@ import argparse
 from copy import deepcopy
 import json
 from pathlib import Path
+import shutil
+import sys
 
 
-SOURCE = Path(__file__).resolve().parents[3] / "data" / "volumetric-spot-lab"
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "tools"))
+from native_record_authoring import DEFAULT_COOKER, add_visual_records
+
+SOURCE = ROOT / "data" / "volumetric-spot-lab"
+SOURCE_PACKAGE = "mundus.volumetric-spot-lab"
+ROOF_MATERIAL = f"{SOURCE_PACKAGE}:0x2"
 INDEX_KEY = "world/portal-lab/index.json"
 SCENE_KEY = "world/volumetric-spot-lab/spaces/witness.json"
 WORLD = "local-shadow-priority"
@@ -26,12 +34,17 @@ def write_json(root, key, content):
     path.write_text(json.dumps(content, indent=2) + "\n", encoding="utf-8")
 
 
-def make_fixture(target, spawn, rooms, fog=False):
+def make_fixture(target, spawn, rooms, fog=False, cooker=DEFAULT_COOKER):
     index = json.loads((SOURCE / INDEX_KEY).read_text(encoding="utf-8"))
     scene = json.loads((SOURCE / SCENE_KEY).read_text(encoding="utf-8"))
     index["id"] = WORLD
     index["spawn"] = {"space": rooms[0], "pose": spawn}
-    index["base_objects"][1]["geometry"]["primitive"]["size"] = [1, 0.2, 2]
+    shutil.copytree(SOURCE / "records", target / "records")
+    add_visual_records(
+        cooker, target, index, SOURCE_PACKAGE, materials={},
+        objects={"roof": {"geometry": {"kind": "box", "sizeMeters": [1, 0.2, 2]},
+                          "material_key": ROOF_MATERIAL}},
+    )
     bounds = index["spaces"][0]["bounds"]
     index["spaces"] = []
     for room in rooms:
@@ -110,13 +123,13 @@ def prepare_capture_inputs(directory):
         })
 
 
-def prepare(directory):
+def prepare(directory, cooker=DEFAULT_COOKER):
     directory.mkdir(parents=True, exist_ok=False)
-    make_fixture(directory / "left", pose(-2.8, 1.7, 0), ["room-a"])
-    make_fixture(directory / "right", pose(2.8, 1.7, 0), ["room-a"])
-    make_fixture(directory / "backwards", pose(0, 1.7, 0, backwards=True), ["room-a"])
-    make_fixture(directory / "portal", pose(0, 1.7, -1), ["room-a", "room-b"])
-    make_fixture(directory / "fog", pose(-2.8, 1.7, 0), ["room-a"], fog=True)
+    make_fixture(directory / "left", pose(-2.8, 1.7, 0), ["room-a"], cooker=cooker)
+    make_fixture(directory / "right", pose(2.8, 1.7, 0), ["room-a"], cooker=cooker)
+    make_fixture(directory / "backwards", pose(0, 1.7, 0, backwards=True), ["room-a"], cooker=cooker)
+    make_fixture(directory / "portal", pose(0, 1.7, -1), ["room-a", "room-b"], cooker=cooker)
+    make_fixture(directory / "fog", pose(-2.8, 1.7, 0), ["room-a"], fog=True, cooker=cooker)
     settings = {
         "window": {"resolution": [1280, 720], "present_mode": "auto_vsync"},
         "exterior_atmosphere": {"exposure_ev100": 8.0},
@@ -153,4 +166,6 @@ def prepare(directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    prepare(parser.parse_args().directory)
+    parser.add_argument("--cooker", type=Path, default=DEFAULT_COOKER)
+    args = parser.parse_args()
+    prepare(args.directory, args.cooker)

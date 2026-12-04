@@ -6,12 +6,14 @@ import math
 from pathlib import Path
 import shutil
 
-from wall_geometry import CONFIG, SOURCE, add, geometry, intersect, linear, lobe_samples, normalize, scene_boxes
+from wall_geometry import CONFIG, SOURCE, WALL_PACKAGE, add, geometry, intersect, linear, lobe_samples, normalize, scene_boxes
+from native_record_authoring import DEFAULT_COOKER, add_visual_records
 
 VARIANTS=("open","blocked","offcone")
 SOURCE_LIGHT=dict(id="wall-spot",position=[22.5,4,8.5],direction=[1,0,0],color=[1,.75,.5],
                   lumens=5_000_000,range_meters=9,inner_angle_degrees=28,outer_angle_degrees=45,
                   shadows=True,volumetric=False)
+SPOT_BLOCK = {"geometry": {"kind": "box", "sizeMeters": [.125, 2, 2]}, "color": [0, 0, 0]}
 
 
 def photometry(spot, point, normal):
@@ -34,8 +36,6 @@ def records(variant):
     if variant=="offcone":
         spot["direction"]=[-1,1,0]
     if variant=="blocked":
-        index["base_objects"].append(dict(id="spot-block",color=[0,0,0],geometry=dict(
-            kind="primitive",primitive=dict(shape="box",size=[.125,2,2]))))
         scene["placements"].append(dict(id="spot-block",base="spot-block",
                                         pose=dict(translation=[23,4,8.5],rotation=[0,0,0,1])))
     return index,scene,spot
@@ -43,7 +43,7 @@ def records(variant):
 
 def expectation(variant):
     index,scene,spot=records(variant)
-    base,boxes=scene_boxes(index,scene)
+    base,boxes=scene_boxes(index,scene, {"spot-block": SPOT_BLOCK} if variant == "blocked" else None)
     expected=geometry()
     cfg=json.loads(CONFIG.read_text())["ray_irradiance"]
     bounds=expected["field"]
@@ -75,7 +75,7 @@ def expectation(variant):
     return [value*linear(c) for c in spot["color"]]
 
 
-def prepare(directory):
+def prepare(directory, cooker=DEFAULT_COOKER):
     directory.mkdir(parents=True,exist_ok=False)
     config=json.loads(CONFIG.read_text())
     config["ray_irradiance"]["receiver"]["sample_period_ms"]=1
@@ -87,6 +87,12 @@ def prepare(directory):
         target=directory/variant/"source"
         shutil.copytree(SOURCE.parents[1],target)
         index,scene,spot=records(variant)
+        if variant == "blocked":
+            add_visual_records(
+                cooker, target, index, WALL_PACKAGE,
+                materials={"spot-block": {"color": SPOT_BLOCK["color"]}},
+                objects={"spot-block": {"geometry": SPOT_BLOCK["geometry"], "material": "spot-block"}},
+            )
         for path,value in (("world/portal-lab/index.json",index),("world/portal-lab/wall.json",scene),
                            ("local-lights/wall.json",dict(version=2,space="wall",point_lights=[],spot_lights=[spot]))):
             dest=target/path
@@ -98,5 +104,6 @@ def prepare(directory):
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory",type=Path,nargs="?")
+    parser.add_argument("--cooker", type=Path, default=DEFAULT_COOKER)
     args=parser.parse_args()
-    print(json.dumps(prepare(args.directory) if args.directory else {v:expectation(v) for v in VARIANTS},indent=2))
+    print(json.dumps(prepare(args.directory, args.cooker) if args.directory else {v:expectation(v) for v in VARIANTS},indent=2))

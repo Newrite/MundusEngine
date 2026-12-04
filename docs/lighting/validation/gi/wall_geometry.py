@@ -1,13 +1,20 @@
 """Analytic preflight for the preregistered flat, axis-aligned wall fixture."""
+import argparse
+from functools import lru_cache
 import itertools
 import json
 import math
+import os
 from pathlib import Path
 import struct
+import sys
 
 ROOT = Path(__file__).resolve().parents[4]
 SOURCE = ROOT / "data/rtgi-wall/world/portal-lab"
 CONFIG = Path(__file__).with_name("wall-hdr.json")
+WALL_PACKAGE = "mundus.rtgi-wall"
+sys.path.insert(0, str(ROOT / "tools"))
+from native_record_authoring import DEFAULT_VIEWER, inspect_objects
 
 
 def add(point, direction, distance):
@@ -69,22 +76,38 @@ def receiver_panel(mesh):
     return bounds
 
 
-def scene_boxes(index, scene):
-    bases = {b["id"]: b for b in index["base_objects"]}
+def diagnostic_viewer():
+    return Path(os.environ.get("MUNDUS_DIAGNOSTIC_VIEWER", DEFAULT_VIEWER))
+
+
+@lru_cache(maxsize=1)
+def wall_definitions(viewer):
+    authored = json.loads((SOURCE / "index.json").read_text())
+    return inspect_objects(viewer, SOURCE.parents[1], authored, ("receiver", "donor", "shade"))
+
+
+def scene_boxes(index, scene, extra=None):
+    accepted = wall_definitions(diagnostic_viewer())
+    bindings = {binding["id"]: binding["definition"] for binding in index["record_bases"]}
+    assert all(bindings[name] == row["key"] for name, row in accepted.items())
+    bases = {name: {"geometry": row["geometry"], "color": row["surface_color"]}
+             for name, row in accepted.items()}
+    if extra:
+        bases.update(extra)
     mesh, = index["meshes"]
-    assert bases["receiver"]["geometry"] == {"kind": "mesh", "mesh": mesh["id"]}
+    assert bases["receiver"]["geometry"] == {"kind": "mesh", "mesh": mesh["key"]}
     panel = receiver_panel(mesh)
     boxes = {}
     for p in scene["placements"]:
         base = bases[p["base"]]
         assert p["pose"]["rotation"] == [0, 0, 0, 1]
         if p["id"] in ("inside", "outside"):
-            assert base["id"] == "receiver"
+            assert p["base"] == "receiver"
             local = panel
         else:
-            shape = base["geometry"]["primitive"]
-            assert shape["shape"] == "box"
-            local = [(-w/2, w/2) for w in shape["size"]]
+            shape = base["geometry"]
+            assert shape["kind"] == "box"
+            local = [(-w/2, w/2) for w in shape["sizeMeters"]]
         boxes[p["id"]] = [(c+lo, c+hi) for c, (lo, hi) in zip(p["pose"]["translation"], local)]
     return bases, boxes
 
@@ -182,4 +205,8 @@ def geometry(turned=False):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--viewer", type=Path, default=diagnostic_viewer())
+    args = parser.parse_args()
+    os.environ["MUNDUS_DIAGNOSTIC_VIEWER"] = str(args.viewer.resolve(strict=True))
     print(json.dumps(geometry(), indent=2))

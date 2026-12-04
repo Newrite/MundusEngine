@@ -8,7 +8,11 @@ from pathlib import Path
 import shutil
 import struct
 
-from wall_geometry import CONFIG, ROOT, SOURCE, add, intersect, linear, lobe_samples, normalize, scene_boxes
+from wall_geometry import (
+    CONFIG, ROOT, SOURCE, WALL_PACKAGE, add, diagnostic_viewer, intersect, linear, lobe_samples,
+    normalize, scene_boxes, wall_definitions,
+)
+from native_record_authoring import DEFAULT_COOKER, add_visual_records
 
 
 BRANCH_DIGEST = "90c86a855d9151d84657079b4f54775e2812aa275885676fa06f6ea5a78085b0"
@@ -63,9 +67,9 @@ def donor_paths(index, scene, config, world, field):
         yield ((origin, ray, hit[0]), (point, sun, limit)), weight * -sun[0]
 
 
-def donor_incident(index, scene, term):
-    donor, = (base for base in index["base_objects"] if base["id"] == "donor")
-    return term * linear(donor["color"][0]) * scene["sun"]["illuminance"] / math.pi
+def donor_incident(_index, scene, term):
+    donor = wall_definitions(diagnostic_viewer())["donor"]
+    return term * linear(donor["surface_color"][0]) * scene["sun"]["illuminance"] / math.pi
 
 
 def box_segment(actor, origin, ray, distance):
@@ -98,6 +102,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("branch", type=Path, help="existing converted-branch product directory")
     parser.add_argument("output", type=Path, help="fresh fixture directory")
+    parser.add_argument("--cooker", type=Path, default=DEFAULT_COOKER)
     args = parser.parse_args()
     mesh = json.loads((args.branch / "mesh.json").read_text())
     branch = (args.branch / "payload" / mesh["key"]).read_bytes()
@@ -124,11 +129,16 @@ def main():
             continue
         if not all(a <= lo < hi <= b for (a, b), (lo, hi) in zip(world, actor)):
             raise ValueError("actor envelope extends outside room")
-        base = {"id": "animated-branch", "geometry": {"kind": "mesh", "mesh": mesh["id"]}, "color": [0.94, 0.52, 0.19]}
-        placement = {"id": base["id"], "base": base["id"], "pose": pose}
-        variant_index = {**index, "meshes": [*index["meshes"], mesh], "base_objects": [*index["base_objects"], base]}
+        actor_id = "animated-branch"
+        placement = {"id": actor_id, "base": actor_id, "pose": pose}
+        variant_index = {**index, "meshes": [*index["meshes"], mesh]}
         variant_scene = {**scene, "placements": [*scene["placements"], placement]}
         (output / mesh["key"]).write_bytes(branch)
+        add_visual_records(
+            args.cooker, output, variant_index, WALL_PACKAGE,
+            materials={actor_id: {"color": [0.94, 0.52, 0.19]}},
+            objects={actor_id: {"geometry": {"kind": "mesh", "mesh": mesh["key"]}, "material": actor_id}},
+        )
         (output / "world/portal-lab/index.json").write_text(json.dumps(variant_index), encoding="utf-8")
         (output / "world/portal-lab/wall.json").write_text(json.dumps(variant_scene), encoding="utf-8")
     for name in ("whole_room", "paged"):
