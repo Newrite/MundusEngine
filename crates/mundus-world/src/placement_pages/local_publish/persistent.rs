@@ -48,6 +48,9 @@ struct PersistentState {
     space: String,
     source: [Stamp; 2],
     base_index: Stamp,
+    /// Bounds inputs for a canonical scene that was published without placement pages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    canonical_geometry: Option<BTreeMap<String, [u8; 32]>>,
     index: Stamp,
     // A bucket is selected by the first byte of the stable ID's hash. The bucket count
     // controls metadata locality, not the number of placements in a space.
@@ -56,7 +59,7 @@ struct PersistentState {
 }
 impl Record for PersistentState {
     const NAME: &'static str = "persistent placement state";
-    const CURRENT_VERSION: u32 = 2;
+    const CURRENT_VERSION: u32 = 3;
     fn version(&self) -> u32 {
         self.version
     }
@@ -80,7 +83,6 @@ impl Record for Locator {
 pub struct PackedPlacementSource {
     assets: Vfs,
     world: Arc<NativeWorld>,
-    stamp: Stamp,
     has_record_bases: bool,
     room_geometry: BTreeMap<String, Stamp>,
     retain_lookup_source: bool,
@@ -269,7 +271,7 @@ impl PackedPlacementSource {
             return Err(invalid("placement source requires immutable packed assets"));
         }
         let mut remaining = max_world_bytes;
-        let (bytes, fp) = asset(assets, WORLD_INDEX_KEY, &mut remaining)?;
+        let (bytes, _) = asset(assets, WORLD_INDEX_KEY, &mut remaining)?;
         let authored = Arc::new(WorldIndex::from_bytes(&bytes)?);
         if authored.representation != WorldRepresentation::Cooked {
             return Err(invalid(
@@ -286,7 +288,6 @@ impl PackedPlacementSource {
         Ok(Self {
             world,
             assets: assets.clone(),
-            stamp: fp.into(),
             has_record_bases,
             room_geometry: BTreeMap::new(),
             retain_lookup_source: false,
@@ -316,7 +317,9 @@ impl PackedPlacementSource {
                         discovery.changed_rooms.insert(space.id.clone());
                     }
                     discovery.metadata_bytes += bytes;
-                    self.room_geometry.insert(space.id.clone(), room);
+                    if self.has_canonical_page_index(space)? {
+                        self.room_geometry.insert(space.id.clone(), room);
+                    }
                 }
                 None => {
                     // A missing cooked product is rebuilt from the ordinary scene.
@@ -326,6 +329,21 @@ impl PackedPlacementSource {
             discovery.rooms_examined += 1;
         }
         Ok(discovery)
+    }
+
+    fn has_canonical_page_index(&self, space: &Space) -> Result<bool, WorldError> {
+        let key = PlacementPages::index_key(&self.world.id, &space.id);
+        let index = self
+            .assets
+            .first_packed_file_mount(&key)
+            .map_err(|error| resource_io(&key, error))?;
+        let scene = self
+            .assets
+            .first_packed_file_mount(&space.scene)
+            .map_err(|error| resource_io(&space.scene, error))?;
+        // A later first index is a checked candidate. Its appearance must not invalidate
+        // the cached canonical source against which its exact bytes will be compared.
+        Ok(matches!((index, scene), (Some(index), Some(scene)) if index <= scene))
     }
 
     fn room_input(
@@ -523,7 +541,7 @@ impl PackedPlacementSource {
             .map_err(|e| resource_io(&space.scene, e))?;
         let room_proof = if let Some(&room) = self.room_geometry.get(&space.id) {
             Some(room)
-        } else if self.has_record_bases {
+        } else if self.has_record_bases && self.has_canonical_page_index(space)? {
             self.room_input(
                 space,
                 &self.world.geometry_lookup(),
@@ -534,7 +552,18 @@ impl PackedPlacementSource {
         } else {
             None
         };
-        let source = [room_proof.unwrap_or(self.stamp), scene.fingerprint.into()];
+        let room =
+            match room_proof {
+                Some(proof) => proof,
+                None => ResourceFingerprint::from_bytes(&serde_json::to_vec(space).map_err(
+                    |source| WorldError::Json {
+                        record: "placement source space",
+                        source,
+                    },
+                )?)
+                .into(),
+            };
+        let source = [room, scene.fingerprint.into()];
         let prefix = space_prefix(&self.world.id, &space.id);
         let mut hash = blake3::Hasher::new_derive_key("mundus.persistent-placement-namespace/v2");
         hash.update(prefix.as_bytes());
@@ -934,6 +963,8 @@ impl Resolution<'_> {
                     .insert(p.id.clone(), id);
             },
         )?;
+        let canonical_geometry =
+            (self.owner.has_record_bases && !self.room_proof).then(|| canonical.geometry.clone());
         let canonical = (has_cooked_bodies || (self.owner.retain_lookup_source && !unmodified))
             .then_some(canonical);
         let mut stamps = BTreeMap::new();
@@ -967,6 +998,7 @@ impl Resolution<'_> {
             space: self.space.id.clone(),
             source: self.source,
             base_index: base_index.expect("canonical index emitted"),
+            canonical_geometry,
             index: index.expect("effective index emitted"),
             buckets: stamps,
             winners,
@@ -1096,10 +1128,24 @@ impl Resolution<'_> {
         if state.world != self.owner.world.id
             || state.space != self.space.id
             || state.source != self.source
+            || state.canonical_geometry.is_some()
+                != (self.owner.has_record_bases && !self.room_proof)
         {
             return Err(private(invalid(
                 "persistent placement state does not match source",
             )));
+        }
+        if let Some(proof) = &state.canonical_geometry {
+            let geometry = self.owner.world.geometry_lookup();
+            for (id, fingerprint) in proof {
+                if placement_geometry(&self.owner.world, &geometry, id).map_err(private)?
+                    != *fingerprint
+                {
+                    return Err(private(invalid(
+                        "persistent canonical placements have stale geometry",
+                    )));
+                }
+            }
         }
         if state.winners.len() > self.budget.max_override_ids {
             return Err(invalid("previous placement winners exceed grant").into());
@@ -1110,9 +1156,7 @@ impl Resolution<'_> {
         let pages = self.pages(pack, state.index)?;
         let environment = pages.environment_fingerprint().map_err(private)?;
         self.check_environment(environment, state.base_index)?;
-        let verify_canonical =
-            self.owner.has_record_bases && !self.room_proof && state.index != state.base_index;
-        let mut canonical = if self.has_cooked_bodies() || verify_canonical {
+        let mut canonical = if self.has_cooked_bodies() {
             Some(
                 read_canonical_index(&pages, state.base_index, &mut self.metadata)
                     .map_err(private)?,

@@ -586,11 +586,14 @@ fn explicit_cooked_index_and_page_require_canonical_parent_before_handoff() {
     ]);
     let scope = BTreeSet::from([index.clone(), body.clone()]);
     let good_source = load_test_world(&good, 1 << 20).unwrap();
-    assert!(
-        good_source
-            .resolve_with_cooked_candidates("coast", &good, &cache, limits(0), &scope, || true)
-            .is_ok()
-    );
+    let unchanged = good_source
+        .resolve_with_cooked_candidates("coast", &good, &cache, limits(0), &scope, || true)
+        .expect(
+            "an equivalent late index must reuse the checked canonical cache at zero source grant",
+        );
+    assert_eq!(unchanged.authority, original.authority);
+    assert_eq!(unchanged.reads.canonical_scene_bytes, 0);
+    assert!(unchanged.publication.is_none());
     let mut alternative: serde_json::Value = serde_json::from_slice(&index_bytes).unwrap();
     alternative["placement_count"] = serde_json::json!(1);
     let stale_index = layer(
@@ -624,6 +627,38 @@ fn explicit_cooked_index_and_page_require_canonical_parent_before_handoff() {
         .resolve_with_cooked_candidates("coast", &good, &cache, limits(0), &scope, || true)
         .unwrap();
     assert!(again.publication.is_none());
+}
+
+#[test]
+fn unpaged_canonical_geometry_revalidates_bases_hidden_by_removal() {
+    let temp = tempfile::tempdir().unwrap();
+    let (world, mut scene) = records();
+    scene.placements.truncate(1);
+    let assets = ordinary(&temp.path().join("source"), &world, &scene);
+    let overrides = Vfs::new(vec![mod_mount(
+        &temp.path().join("mod"),
+        &scene.placements[0].id,
+        PlacementOverride::Remove {},
+    )]);
+    let store = temp.path().join("cache");
+    let resolve = |world| {
+        PackedPlacementSource::load_prepared(&assets, 1 << 20, world)
+            .unwrap()
+            .resolve("coast", &overrides, &store, limits(1 << 20), || true)
+            .unwrap()
+    };
+    let before = resolve(world.clone());
+    assert_eq!(before.pages.placement_count(), 0);
+    let mut changed = (*world).clone();
+    changed.test_edit(|_, bases| {
+        bases[0].geometry = BaseGeometry::Primitive {
+            primitive: Primitive::Box { size: [4., 1., 1.] },
+        };
+    });
+    let after = resolve(Arc::new(changed));
+    assert_eq!(after.pages.placement_count(), 0);
+    assert!(after.reads.repaired && after.reads.canonical_scene_bytes > 0);
+    assert_ne!(before.authority, after.authority);
 }
 
 #[test]
