@@ -421,10 +421,9 @@ impl Inputs {
                 ),
                 (Source::Authored(name, bytes), None) => {
                     let document = decode_authoring(name, bytes)?;
-                    // Supply the native descriptor package to detached world
-                    // authoring. Installed profiles list Core explicitly.
+                    // Detached authoring can use the engine's seeded Core
+                    // descriptors. Installed profiles supply the Core MREC.
                     synthetic_core |= !has_core
-                        && document.id.as_str() == "mundus.base"
                         && document.requires.contains_key(&core)
                         && registry.descriptors().any(|schema| schema.owner == core);
                     (

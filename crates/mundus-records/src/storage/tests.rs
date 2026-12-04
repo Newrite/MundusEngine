@@ -280,6 +280,51 @@ fn obsolete_json_authoring_is_rejected() {
 }
 
 #[test]
+fn detached_authoring_accepts_explicit_core_dependency_for_any_origin() {
+    let source = tempdir().unwrap();
+    let core: PackageId = "mundus.core".parse().unwrap();
+    let mut registry = Registry::new();
+    let schemas = parse_schemas(
+        &core,
+        r#"
+record "mundus.test.value" 1 {
+    field 1 "number" "u16"
+}
+"#,
+    )
+    .unwrap();
+    for schema in schemas {
+        registry.register(schema).unwrap();
+    }
+    let mut authored = PackageDocument::empty("test.world".parse().unwrap());
+    authored.requires.insert(core, 1);
+    let key = authored.allocate_key().unwrap();
+    authored
+        .records
+        .push(put(key.clone(), "mundus.test.value", json!({"number": 7})));
+    write_authoring(source.path(), &authored);
+
+    let vfs = Vfs::new(vec![loose(source.path())]);
+    let store = RecordStore::open_for_cooking(&vfs, &registry)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store.view(&key).unwrap().to_document(),
+        json!({"number": 7})
+    );
+    let staged = tempdir().unwrap();
+    store.stage(&registry, staged.path()).unwrap();
+    let packed = Vfs::new(vec![loose(staged.path())]);
+    let reopened = RecordStore::open(&packed, &Registry::new())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reopened.view(&key).unwrap().to_document(),
+        json!({"number": 7})
+    );
+}
+
+#[test]
 fn writer_predecessor_and_ledger_prevent_reuse() {
     let source = tempdir().unwrap();
     let registry = registry();
