@@ -85,7 +85,7 @@ pub(super) fn world_editor_source(sources: &[Source]) -> Result<&Path, Box<dyn E
     Ok(source)
 }
 
-pub(super) fn validate_world_editor_baseline(
+pub(super) fn prepare_world_editor_baseline(
     source: &Path,
     directory: &Path,
     assets: &Vfs,
@@ -105,6 +105,8 @@ pub(super) fn validate_world_editor_baseline(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    // Quality settings and Records can open the writable mount during effective content.
+    fs::create_dir_all(directory)?;
     Ok(())
 }
 
@@ -113,7 +115,6 @@ pub(super) fn open_world_editor(
     assets: &Vfs,
     project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeCatalog>, mundus_world::WorldError>,
 ) -> Result<editor::Editor, Box<dyn Error>> {
-    fs::create_dir_all(directory)?;
     let user = Vfs::new(vec![Mount::loose(directory)?]);
     let world = WorldEditor::open_index_with_catalog(
         |key| {

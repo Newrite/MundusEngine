@@ -35,6 +35,29 @@ fn editor_rejects_ambiguous_baselines_before_touching_saved_edits() {
 }
 
 #[test]
+fn fresh_loose_editor_can_open_definitions_before_world_initialization() {
+    let output = tempfile::tempdir().unwrap();
+    let user = output.path().join("edits");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+    let result = Command::new(env!("CARGO_BIN_EXE_mundus-viewer"))
+        .arg("--loose")
+        .arg(source)
+        .arg("--editor")
+        .arg(&user)
+        .args(["--lookup-object", "mundus.base:0x10"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    assert!(stdout.contains("OBJECT_RECEIPT ") && stdout.contains("sculpture"));
+    assert!(user.is_dir());
+}
+
+#[test]
 fn terrain_edit_route_requires_an_editor_and_a_single_route() {
     let temp = tempfile::tempdir().unwrap();
     let evidence = temp.path().join("evidence");

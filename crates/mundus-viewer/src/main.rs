@@ -325,7 +325,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         (Arc::new(mundus_vfs::Vfs::new(mounts.clone())), mounts)
     } else if let Some((source, directory)) = editor_baseline {
         let inputs = launch::open_inputs(&sources)?;
-        launch::validate_world_editor_baseline(source, directory, &inputs.0)?;
+        launch::prepare_world_editor_baseline(source, directory, &inputs.0)?;
         inputs
     } else {
         launch::open_inputs(&sources)?

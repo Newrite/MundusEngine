@@ -55,7 +55,7 @@ pub(super) fn open_editor(
 ) -> (Arc<Vfs>, editor::Editor) {
     let (vfs, _) = launch::open_inputs(sources).unwrap();
     let source = launch::world_editor_source(sources).unwrap();
-    launch::validate_world_editor_baseline(source, directory, &vfs).unwrap();
+    launch::prepare_world_editor_baseline(source, directory, &vfs).unwrap();
     let editor = launch::open_world_editor(directory, &vfs, |header| {
         let native = if mundus_records::storage::advertised(&vfs).unwrap() {
             world(&vfs, header.clone())
