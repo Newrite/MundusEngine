@@ -405,9 +405,6 @@ impl Inputs {
         }
         registry.validate_links()?;
         let mut result = Self::default();
-        let mut synthetic_core = false;
-        let core: PackageId = "mundus.core".parse()?;
-        let has_core = packed.iter().flatten().any(|metadata| metadata.id == core);
         for (input, packed) in sources.iter().zip(packed) {
             let (layer, len) = match (input, packed) {
                 (Source::Packed(name, bytes), Some(metadata)) => (
@@ -421,11 +418,6 @@ impl Inputs {
                 ),
                 (Source::Authored(name, bytes), None) => {
                     let document = decode_authoring(name, bytes)?;
-                    // Detached authoring can use the engine's seeded Core
-                    // descriptors. Installed profiles supply the Core MREC.
-                    synthetic_core |= !has_core
-                        && document.requires.contains_key(&core)
-                        && registry.descriptors().any(|schema| schema.owner == core);
                     (
                         Layer::from_document(
                             &document,
@@ -441,12 +433,28 @@ impl Inputs {
             result.catalog_bytes += len as u64;
             result.layers.push(Arc::new(layer));
         }
-        if synthetic_core {
-            let doc = PackageDocument::empty(core);
-            result.layers.insert(0, writable_layer(&doc, &registry)?);
-        }
         result.registry = registry;
         Ok(result)
+    }
+
+    /// Full loose profiles and their cooked worlds need a provider for seeded
+    /// Core descriptors. A detached overlay only publishes its own packages.
+    fn with_seeded_core(mut self) -> Result<Self, StorageError> {
+        let core: PackageId = "mundus.core".parse()?;
+        if self
+            .layers
+            .iter()
+            .any(|layer| layer.package.requires.contains_key(&core))
+            && !self.layers.iter().any(|layer| layer.package.id == core)
+            && self
+                .registry
+                .descriptors()
+                .any(|schema| schema.owner == core)
+        {
+            let doc = PackageDocument::empty(core);
+            self.layers.insert(0, writable_layer(&doc, &self.registry)?);
+        }
+        Ok(self)
     }
 
     fn check_profile(&self) -> Result<(), StorageError> {
@@ -598,7 +606,8 @@ impl RecordStore {
     /// effective-link checks used by the normal store opener.
     pub fn validate_authoring(text: &str, registry: &Registry) -> Result<(), StorageError> {
         let source = Source::Authored(AUTHORING_KEY.into(), text.as_bytes().to_vec());
-        Self::resolve(Inputs::decode(vec![source], registry)?, None, OpenMode::Runtime)?;
+        let inputs = Inputs::decode(vec![source], registry)?.with_seeded_core()?;
+        Self::resolve(inputs, None, OpenMode::Runtime)?;
         Ok(())
     }
 
@@ -612,7 +621,7 @@ impl RecordStore {
         registry: &Registry,
         mode: OpenMode,
     ) -> Result<Option<Self>, StorageError> {
-        let inputs = Inputs::load_with_mode(vfs, registry, mode)?;
+        let inputs = Inputs::load_with_mode(vfs, registry, mode)?.with_seeded_core()?;
         inputs.check_profile()?;
         if inputs.layers.is_empty() {
             return Ok(None);

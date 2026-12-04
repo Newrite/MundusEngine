@@ -165,9 +165,10 @@ fn material_overlay(root: &Path, compiler: &ShadowCompiler) -> PathBuf {
     let source = root.join("material-source");
     let stage = root.join("material-stage");
     fs::create_dir(&source).unwrap();
-    fs::write(source.join("Override.kdl"), authoring::render(&document)).unwrap();
+    let key = "override.kdl";
+    fs::write(source.join(key), authoring::render(&document)).unwrap();
     let source = Vfs::new(vec![Mount::loose(&source).unwrap()]);
-    stage_overlay_document(&source, "Override.kdl", &registry, &stage).unwrap();
+    stage_overlay_document(&source, key, &registry, &stage).unwrap();
     crate::staged_file(&stage, "mask.rgba8")
         .unwrap()
         .write_all(&[0, 0, 0, 127])

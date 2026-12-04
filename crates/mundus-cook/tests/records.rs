@@ -85,8 +85,22 @@ fn records_pack_preserves_identity_when_the_manifest_file_is_renamed() {
     let key = "mundus.base:0x2".parse::<RecordKey>().unwrap();
     let mut bodies = Vec::new();
     for path in [first, second] {
-        let profile = Vfs::new(vec![base.clone(), Mount::packed(&path).unwrap()]);
+        let mount = Mount::packed(&path).unwrap();
+        let detached = Vfs::new(vec![mount.clone()]);
+        let manifest: Value =
+            serde_json::from_slice(&detached.read("records/packed/manifest.json").unwrap())
+                .unwrap();
+        let files = manifest["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "the overlay publishes only its own package");
+        let bytes = detached.read(files[0].as_str().unwrap()).unwrap();
+        let package = mundus_records::mrec::inspect(&bytes).unwrap();
+        assert_eq!(package.id.as_str(), "newrite.weapons");
+        assert!(package.schemas.is_empty());
+
+        let profile = Vfs::new(vec![base.clone(), mount]);
         let (_, store) = open_catalog(&profile).unwrap().unwrap();
+        let material = store.registry().get("mundus.native.material").unwrap();
+        assert!(package.imports.contains(&material.import()));
         let mundus_records::Lookup::Found(winner) = store.snapshot().outcome(&key) else {
             panic!("expected the original weapon key");
         };

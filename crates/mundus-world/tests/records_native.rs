@@ -582,10 +582,13 @@ fn rejects_object_links_to_other_types_and_removed_materials() {
     let error = project(&world, &source, Some(&overlay)).unwrap_err();
     assert!(error.contains("targets removed mundus.base:0x1"), "{error}");
 
-    world.record_bases[0].definition = "mundus.base:0x99".parse().unwrap();
-    let error = project(&world, &source, None).unwrap_err();
+    let missing = source.clone().allocate_key().unwrap();
+    world.record_bases[0].definition = missing.clone();
+    let error = project(&world, &source, None)
+        .err()
+        .expect("an unissued definition must reject preparation");
     assert!(
-        error.contains("mundus.base:0x99") && error.contains("ObjectDefinition is missing"),
+        error.contains(&missing.to_string()) && error.contains("ObjectDefinition is missing"),
         "{error}"
     );
 }
