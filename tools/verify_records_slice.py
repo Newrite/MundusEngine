@@ -248,7 +248,8 @@ class Check:
         self.cook = binaries / "mundus-cook.exe"
         self.viewer = binaries / "mundus-viewer.exe"
 
-    def run(self, name, args, *, window=False, success=True, open_weapon_card=False, cwd=None):
+    def run(self, name, args, *, window=False, success=True, open_weapon_card=False, cwd=None,
+            logging=None):
         args = list(map(str, args))
         log = self.out / (name + ".log")
         focus = []
@@ -260,6 +261,8 @@ class Check:
             env = dict(os.environ)
             if window:
                 env.update(WGPU_BACKEND="vulkan", RUST_LOG="info,wgpu_core=warn,wgpu_hal=error", NO_COLOR="1")
+                if logging:
+                    env["RUST_LOG"] += "," + logging
             proc = subprocess.Popen(args, cwd=cwd or self.out, env=env, stdout=stream,
                                     stderr=subprocess.STDOUT)
             try:
