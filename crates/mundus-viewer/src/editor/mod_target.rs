@@ -1,0 +1,602 @@
+//! One explicit installed authoring target for an open world.
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+};
+
+use bevy::{
+    app::AppExit,
+    prelude::*,
+    tasks::{IoTaskPool, Task, block_on, poll_once},
+};
+use bevy_egui::{EguiContexts, egui};
+use mundus_cook::records::installation::{GameRoot, InstalledPackage, ProfileDraft};
+use mundus_records::{PackageId, RecordKey, TerrainLayerKey};
+use mundus_world::Pose;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::{profiles::Selection, records::Workspace, terrain::PackageTerrainEditor};
+use crate::{Pilot, SceneIndex, stream::Stream};
+
+pub(crate) mod proof;
+
+pub(crate) const CONTINUE_PROCESS: &str = "--internal-editor-continue";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct Continuation {
+    pub draft: Selection,
+    pub folder: Option<PathBuf>,
+    pub key: Option<RecordKey>,
+    pub space: String,
+    pub pose: Pose,
+    pub edit: Option<PendingEdit>,
+    pub proof_step: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) enum PendingEdit {
+    Record {
+        key: RecordKey,
+        original: Value,
+        value: Value,
+    },
+    Template {
+        schema: String,
+    },
+    Import {
+        source: String,
+    },
+    Brush {
+        space: String,
+        center: [f32; 2],
+        radius: f32,
+        edit: BrushEdit,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) enum BrushEdit {
+    Height(f32),
+    Smooth(f32),
+    Paint(TerrainLayerKey),
+}
+
+#[derive(Clone, Resource, Default)]
+pub(crate) struct Next(Arc<Mutex<Option<Continuation>>>);
+
+impl Next {
+    pub fn take(&self) -> io::Result<Option<Continuation>> {
+        self.0
+            .lock()
+            .map(|mut next| next.take())
+            .map_err(|error| io::Error::other(error.to_string()))
+    }
+
+    pub fn launch(
+        continuation: Continuation,
+        args: &[std::ffi::OsString],
+        headless: bool,
+    ) -> Result<AppExit, Box<dyn std::error::Error>> {
+        let mut child = Command::new(std::env::current_exe()?)
+            .arg(CONTINUE_PROCESS)
+            .args(args)
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or("could not open Editor continuation pipe")?;
+        serde_json::to_writer(stdin, &continuation)?;
+        if headless && !child.wait()?.success() {
+            return Ok(AppExit::error());
+        }
+        Ok(AppExit::Success)
+    }
+}
+
+#[derive(Clone)]
+enum Destination {
+    Existing(PathBuf),
+    Create { folder: PathBuf, id: PackageId },
+    ReadOnly,
+    Reload(PathBuf),
+}
+
+#[derive(Default)]
+struct Picker {
+    folder: String,
+    id: String,
+    error: Option<String>,
+    confirm: Option<Destination>,
+    edit: Option<PendingEdit>,
+}
+
+enum Saving {
+    Applied(Destination),
+    Published(Destination),
+}
+
+#[derive(Resource)]
+pub(crate) struct Mode {
+    disk: ProfileDraft,
+    draft: Selection,
+    folder: Option<PathBuf>,
+    id: Option<PackageId>,
+    order: Vec<PackageId>,
+    catalogue: Vec<(PathBuf, Result<InstalledPackage, String>)>,
+    picker: Option<Picker>,
+    saving: Option<Saving>,
+    preparing: Option<Task<Result<Continuation, String>>>,
+    switching: bool,
+    resume: Option<PendingEdit>,
+    proof_step: usize,
+    pub(super) status: Option<String>,
+}
+
+impl Mode {
+    pub fn new(
+        disk: ProfileDraft,
+        draft: Selection,
+        active: Option<(PathBuf, PackageId)>,
+        order: Vec<PackageId>,
+        continuation: Option<&Continuation>,
+    ) -> Self {
+        let (folder, id) = active.unzip();
+        Self {
+            disk,
+            draft,
+            folder,
+            id,
+            order,
+            catalogue: Vec::new(),
+            picker: None,
+            saving: None,
+            preparing: None,
+            switching: false,
+            resume: continuation.and_then(|resume| resume.edit.clone()),
+            proof_step: continuation.map_or(0, |continuation| continuation.proof_step),
+            status: None,
+        }
+    }
+
+    fn root(&self) -> &GameRoot {
+        &self.disk.installed().root
+    }
+
+    fn in_game(&self, folder: &Path) -> bool {
+        self.disk
+            .installed()
+            .profile
+            .packages
+            .iter()
+            .any(|enabled| enabled == folder)
+    }
+
+    fn open_picker(&mut self, edit: Option<PendingEdit>) -> Result<(), String> {
+        if self.preparing.is_some() || self.saving.is_some() || self.switching {
+            return Err("An active mod change is in progress.".into());
+        }
+        self.catalogue = self
+            .root()
+            .installed_package_folders()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter(|folder| folder.starts_with("Data/Mods"))
+            .map(|folder| {
+                let package =
+                    InstalledPackage::read(self.root(), &folder).map_err(|error| error.to_string());
+                (folder, package)
+            })
+            .collect();
+        self.picker = Some(Picker { edit, ..default() });
+        Ok(())
+    }
+
+    pub(super) fn request(&mut self, edit: PendingEdit) -> Result<(), String> {
+        self.open_picker(Some(edit))
+    }
+
+    fn cancel(&mut self) {
+        self.picker = None;
+        self.status = None;
+    }
+
+    fn choose(
+        &mut self,
+        destination: Destination,
+        workspace: &Workspace,
+        terrain: Option<&PackageTerrainEditor>,
+        pilot: &Pilot,
+    ) -> Result<(), String> {
+        if workspace.busy() || terrain.is_some_and(PackageTerrainEditor::busy) {
+            return Err("Wait for the current edit or save to finish.".into());
+        }
+        if matches!(&destination, Destination::Existing(path) if Some(path) == self.folder.as_ref())
+            || matches!(&destination, Destination::ReadOnly if self.folder.is_none())
+        {
+            self.cancel();
+            return Ok(());
+        }
+        let picker = self
+            .picker
+            .as_mut()
+            .ok_or("Open the active mod picker first.")?;
+        if (picker.edit.is_none() && workspace.dirty())
+            || terrain.is_some_and(PackageTerrainEditor::dirty)
+        {
+            picker.confirm = Some(destination);
+        } else {
+            self.prepare(destination, workspace, pilot)?;
+        }
+        Ok(())
+    }
+
+    fn prepare(
+        &mut self,
+        destination: Destination,
+        workspace: &Workspace,
+        pilot: &Pilot,
+    ) -> Result<(), String> {
+        self.disk
+            .check_current()
+            .map_err(|error| error.to_string())?;
+        let disk = self.disk.clone();
+        let selection = self.draft.clone();
+        let key = workspace.selected_key();
+        let space = pilot.space.clone();
+        let pose = pilot.pose;
+        let edit = self.picker.as_ref().and_then(|picker| picker.edit.clone());
+        let proof_step = self.proof_step;
+        self.status = Some("Opening active mod…".into());
+        self.preparing = Some(IoTaskPool::get().spawn(async move {
+            let open = || -> io::Result<Continuation> {
+                let root = &disk.installed().root;
+                let folder = match destination {
+                    Destination::Create { folder, id } => {
+                        root.create_author_mod(&folder, id)?;
+                        Some(folder)
+                    }
+                    Destination::Existing(folder) | Destination::Reload(folder) => Some(folder),
+                    Destination::ReadOnly => None,
+                };
+                let mut candidate = selection.profile.clone();
+                if let Some(folder) = &folder
+                    && !candidate.packages.contains(folder)
+                {
+                    candidate.packages.push(folder.clone());
+                }
+                let candidate = root.select_profile(selection.name.clone(), candidate)?;
+                crate::records_host::validate_installed_selection(&candidate)?;
+                disk.check_current()?;
+                Ok(Continuation {
+                    draft: selection,
+                    folder,
+                    key,
+                    space,
+                    pose,
+                    edit,
+                    proof_step,
+                })
+            };
+            open().map_err(|error| error.to_string())
+        }));
+        self.picker = None;
+        Ok(())
+    }
+
+    fn save_and_switch(
+        &mut self,
+        workspace: &mut Workspace,
+        index: &SceneIndex,
+    ) -> Result<(), String> {
+        let destination = self
+            .picker
+            .as_mut()
+            .and_then(|picker| picker.confirm.take())
+            .ok_or("No pending mod change.")?;
+        if let Err(error) = workspace.apply_field_draft(index) {
+            self.picker.as_mut().expect("pending mod picker").confirm = Some(destination);
+            return Err(error);
+        }
+        self.saving = Some(Saving::Applied(destination));
+        Ok(())
+    }
+
+    fn report(&mut self, result: Result<(), String>) {
+        if let Err(error) = result {
+            if let Some(picker) = &mut self.picker {
+                picker.error = Some(error);
+            } else {
+                self.status = Some(error);
+            }
+        }
+    }
+
+    pub(super) fn editing(&self) -> bool {
+        self.preparing.is_some() || self.saving.is_some() || self.switching
+    }
+}
+
+pub(crate) fn poll(
+    mut mode: ResMut<Mode>,
+    next: Res<Next>,
+    pilot: Res<Pilot>,
+    index: Res<SceneIndex>,
+    mut workspace: ResMut<Workspace>,
+    mut terrain: Option<ResMut<PackageTerrainEditor>>,
+    mut stream: ResMut<Stream>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if let Some(edit) = mode.resume.take() {
+        match edit {
+            PendingEdit::Brush {
+                space,
+                center,
+                radius,
+                edit,
+            } => {
+                if let Some(terrain) = terrain.as_deref_mut() {
+                    let result = terrain.apply_intent(&space, center, radius, edit, &mut stream);
+                    terrain.report(result);
+                } else {
+                    mode.status = Some("The active mod cannot edit terrain in this world.".into());
+                }
+            }
+            edit => {
+                let result = workspace.apply_pending(edit, &index);
+                workspace.report(result);
+            }
+        }
+    }
+    if !workspace.busy()
+        && !terrain.as_ref().is_some_and(|terrain| terrain.busy())
+        && let Some(saving) = mode.saving.take()
+    {
+        let result = match saving {
+            Saving::Applied(destination) => (|| {
+                if workspace.has_field_draft() {
+                    return Err(format!(
+                        "Apply the edited field before switching. {}",
+                        workspace.status()
+                    ));
+                }
+                if workspace.has_applied_changes() {
+                    workspace.save()?;
+                }
+                if let Some(terrain) = terrain.as_deref_mut()
+                    && terrain.dirty()
+                {
+                    terrain.save()?;
+                }
+                mode.saving = Some(Saving::Published(destination));
+                Ok(())
+            })(),
+            Saving::Published(destination) => {
+                if workspace.dirty() || terrain.as_ref().is_some_and(|terrain| terrain.dirty()) {
+                    Err("A save failed. Resolve the error in Records or Terrain before switching, or discard the pending edits.".into())
+                } else {
+                    mode.prepare(destination, &workspace, &pilot)
+                }
+            }
+        };
+        mode.report(result);
+    }
+    if let Some(result) = mode
+        .preparing
+        .as_mut()
+        .and_then(|task| block_on(poll_once(task)))
+    {
+        mode.preparing = None;
+        match result {
+            Ok(continuation) => {
+                if let Ok(mut next) = next.0.lock() {
+                    *next = Some(continuation);
+                    mode.switching = true;
+                    exit.write(AppExit::Success);
+                } else {
+                    mode.status = Some("Could not resume the Editor with this mod.".into());
+                }
+            }
+            Err(error) => mode.status = Some(error),
+        }
+    }
+}
+
+enum Action {
+    Open,
+    Cancel,
+    Choose(Destination),
+    Create,
+    Save,
+    Discard,
+}
+
+pub(crate) fn panel(
+    mut contexts: EguiContexts,
+    mut mode: ResMut<Mode>,
+    mut workspace: ResMut<Workspace>,
+    terrain: Option<Res<PackageTerrainEditor>>,
+    pilot: Res<Pilot>,
+    index: Res<SceneIndex>,
+) -> Result {
+    let context = contexts.ctx_mut()?;
+    let mut action = None;
+    let mut viewport = egui::Ui::new(
+        context.clone(),
+        egui::Id::new("editor-world"),
+        egui::UiBuilder::new()
+            .layer_id(egui::LayerId::background())
+            .max_rect(context.viewport_rect()),
+    );
+    egui::Panel::top("active_mod").show(&mut viewport, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("Profile · {}", mode.draft.name));
+            ui.separator();
+            match (&mode.folder, &mode.id) {
+                (Some(folder), Some(id)) => {
+                    ui.strong(format!("Active mod · {id}"));
+                    if let Some(position) = mode.order.iter().position(|package| package == id) {
+                        ui.label(format!("Editor · {} of {}", position + 1, mode.order.len()));
+                    }
+                    ui.label(if mode.in_game(folder) {
+                        "Enabled in Game"
+                    } else {
+                        "Disabled in Game"
+                    });
+                }
+                _ => {
+                    ui.strong("Read only");
+                }
+            }
+            if ui
+                .add_enabled(!mode.editing(), egui::Button::new("Choose active mod…"))
+                .clicked()
+            {
+                action = Some(Action::Open);
+            }
+            if mode.picker.is_none()
+                && let Some(status) = &mode.status
+            {
+                ui.label(status);
+            }
+        });
+    });
+    let enabled = !mode.editing();
+    let Mode {
+        folder,
+        disk,
+        draft,
+        catalogue,
+        picker,
+        ..
+    } = &mut *mode;
+    let folder = folder.as_ref();
+    if let Some(picker) = picker {
+        egui::Window::new("Active mod")
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(context, |ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    if picker.confirm.is_some() {
+                        ui.label("The current target has unsaved edits.");
+                        if workspace.has_target() && ui.button("Save changes and switch").clicked() {
+                            action = Some(Action::Save);
+                        }
+                        if ui.button("Discard changes and switch").clicked() {
+                            action = Some(Action::Discard);
+                        }
+                    } else {
+                        if picker.edit.is_some() {
+                            ui.label("Choose a mod to continue editing.");
+                        }
+                        egui::ScrollArea::vertical().max_height(240.).show(ui, |ui| {
+                            for (path, package) in catalogue {
+                                ui.horizontal(|ui| {
+                                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                                    match package {
+                                        Ok(package) => {
+                                            if ui.selectable_label(folder == Some(path), name).clicked() {
+                                                action = Some(Action::Choose(Destination::Existing(path.clone())));
+                                            }
+                                            ui.label(format!("{} · release {}", package.id, package.release));
+                                            ui.label(if disk.installed().profile.packages.contains(path) { "Enabled in Game" } else { "Disabled in Game" });
+                                            ui.label(if draft.profile.packages.contains(path) { "In Editor draft" } else { "Appended while active" });
+                                        }
+                                        Err(error) => { ui.label(format!("{name} · {error}")); }
+                                    }
+                                });
+                            }
+                        });
+                        ui.separator();
+                        ui.heading("New mod");
+                        ui.label("Appended to the Editor draft while active. Enable it with Save profile in the profile browser.");
+                        ui.horizontal(|ui| {
+                            ui.label("Folder under Data/Mods");
+                            ui.text_edit_singleline(&mut picker.folder);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("PackageId");
+                            ui.text_edit_singleline(&mut picker.id);
+                        });
+                        if ui.button("Create and activate").clicked() {
+                            action = Some(Action::Create);
+                        }
+                        if let Some(folder) = folder {
+                            ui.separator();
+                            if ui.button("Reload active mod from disk").clicked() {
+                                action = Some(Action::Choose(Destination::Reload(folder.clone())));
+                            }
+                            if picker.edit.is_none() && ui.button("Switch to read only").clicked() {
+                                action = Some(Action::Choose(Destination::ReadOnly));
+                            }
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        action = Some(Action::Cancel);
+                    }
+                    if let Some(error) = &picker.error {
+                        ui.label(error);
+                    }
+                });
+            });
+    }
+    if let Some(action) = action {
+        let result = mode.dispatch(action, &mut workspace, terrain.as_deref(), &pilot, &index);
+        mode.report(result);
+    }
+    Ok(())
+}
+
+impl Mode {
+    fn dispatch(
+        &mut self,
+        action: Action,
+        workspace: &mut Workspace,
+        terrain: Option<&PackageTerrainEditor>,
+        pilot: &Pilot,
+        index: &SceneIndex,
+    ) -> Result<(), String> {
+        match action {
+            Action::Open => self.open_picker(None),
+            Action::Cancel => {
+                self.cancel();
+                Ok(())
+            }
+            Action::Choose(destination) => self.choose(destination, workspace, terrain, pilot),
+            Action::Create => {
+                let picker = self.picker.as_ref().ok_or("Open the mod picker first.")?;
+                let folder = Path::new(picker.folder.trim());
+                if !matches!(
+                    (folder.components().next(), folder.components().count()),
+                    (Some(std::path::Component::Normal(_)), 1)
+                ) {
+                    return Err("The mod folder must be a single name.".into());
+                }
+                let folder = Path::new("Data/Mods").join(folder);
+                let id = picker
+                    .id
+                    .trim()
+                    .parse::<PackageId>()
+                    .map_err(|error| error.to_string())?;
+                self.choose(
+                    Destination::Create { folder, id },
+                    workspace,
+                    terrain,
+                    pilot,
+                )
+            }
+            Action::Save => self.save_and_switch(workspace, index),
+            Action::Discard => {
+                let destination = self
+                    .picker
+                    .as_mut()
+                    .and_then(|picker| picker.confirm.take())
+                    .ok_or("No pending mod change.")?;
+                self.prepare(destination, workspace, pilot)
+            }
+        }
+    }
+}

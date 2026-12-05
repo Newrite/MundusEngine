@@ -169,16 +169,39 @@ fn main() -> Result<AppExit, Box<dyn Error>> {
         args.next();
         return editor::profiles::run_selector_process(args);
     }
-    run(args)
+    let continuation = if args
+        .peek()
+        .is_some_and(|arg| arg == editor::mod_target::CONTINUE_PROCESS)
+    {
+        args.next();
+        Some(serde_json::from_reader(std::io::stdin().lock())?)
+    } else {
+        None
+    };
+    run(args.collect(), continuation)
 }
 
-fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> {
+fn run(
+    args: Vec<OsString>,
+    continuation: Option<editor::mod_target::Continuation>,
+) -> Result<AppExit, Box<dyn Error>> {
     let launch_started = Instant::now();
-    let Some(mut options) = launch::parse_args(args)? else {
+    let Some(mut options) = launch::parse_args(args.iter().cloned())? else {
         launch::print_usage();
         return Ok(AppExit::Success);
     };
-    let selected = if options.editor_profile_proof.is_some()
+    let selected = if let Some(continuation) = &continuation {
+        if !options.editor_browse {
+            return Err("An Editor continuation requires --editor-browse".into());
+        }
+        let mut selected = continuation.draft.clone();
+        if let Some(folder) = &continuation.folder
+            && !selected.profile.packages.contains(folder)
+        {
+            selected.profile.packages.push(folder.clone());
+        }
+        Some(selected)
+    } else if options.editor_profile_proof.is_some()
         || (options.editor_browse && !options.headless && options.profile.is_none())
     {
         let root =
@@ -197,7 +220,39 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     } else {
         launch_started
     };
-    let installed = options.installed(selected)?;
+    let selected_draft = continuation
+        .as_ref()
+        .map(|session| session.draft.clone())
+        .or_else(|| selected.clone());
+    let mut installed = options.installed(selected)?;
+    use mundus_cook::records::installation::{ModTarget, ProfileDraft};
+    let disk_profile = installed
+        .as_ref()
+        .filter(|_| options.editor_browse || options.user_dir.is_some())
+        .map(|profile| ProfileDraft::open(&profile.root, &profile.name))
+        .transpose()?;
+    if let Some((selected, disk)) = selected_draft.as_ref().zip(disk_profile.as_ref()) {
+        selected.check_disk(disk)?;
+    } else if let Some(disk) = &disk_profile {
+        installed = Some(disk.installed().clone());
+    }
+    let browse_draft = selected_draft.or_else(|| {
+        installed
+            .as_ref()
+            .zip(disk_profile.as_ref())
+            .map(|(profile, disk)| {
+                let mut profile = profile.clone();
+                profile
+                    .profile
+                    .packages
+                    .clone_from(&disk.installed().profile.packages);
+                editor::profiles::Selection::from_opened(profile, disk)
+            })
+    });
+    let target_directory = continuation
+        .as_ref()
+        .and_then(|session| session.folder.clone())
+        .or_else(|| options.user_dir.clone().filter(|_| installed.is_some()));
     let portable_cache = installed
         .as_ref()
         .map(|profile| profile.root.checked_path(Path::new("Cache")))
@@ -221,6 +276,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         user_dir,
         editor_browse,
         editor_profile_proof: _,
+        editor_mod_proof,
         evidence,
         capture_spawn,
         capture_spawn_fixture,
@@ -365,7 +421,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     timeline.enter(startup::Stage::EffectiveContent);
     let mut installed_records = None;
     let mut installed_owners = None;
-    let mut writable_predecessor = None;
+    let mut installed_writable = None;
+    let mut editor_target = None;
     let mut installed_placements = Default::default();
     let mut installed_terrain = mundus_cook::terrain_input::EffectiveTerrain::default();
     let mut installed_terrain_editor = None;
@@ -374,8 +431,10 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         let open_profile = |alive: &std::sync::atomic::AtomicBool| {
             let current = || alive.load(std::sync::atomic::Ordering::Acquire);
             startup::require_current(current)?;
-            let prepared = profile
-                .open_with_budget(user_dir.as_deref(), startup::host_budget(settings.memory))?;
+            let prepared = profile.open_with_budget(
+                target_directory.as_deref(),
+                startup::host_budget(settings.memory),
+            )?;
             startup::require_current(current)?;
             Ok(prepared)
         };
@@ -390,9 +449,14 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             .into_iter()
             .map(Source::Packed)
             .collect();
+        if let Some(directory) = target_directory.as_deref() {
+            let disk = disk_profile.clone().expect("installed editor disk profile");
+            let (target, writable) = ModTarget::open(disk, profile.clone(), directory, &prepared)?;
+            editor_target = Some(Arc::new(target));
+            installed_writable = Some(writable);
+        }
         installed_records = Some((prepared.records, start.elapsed().as_micros()));
         installed_owners = Some(prepared.asset_owners);
-        writable_predecessor = prepared.writable_predecessor;
         installed_placements = prepared.placements;
         installed_terrain = prepared.terrain;
         installed_terrain_editor = prepared.terrain_editor;
@@ -502,10 +566,10 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     let prepare_records = |alive: &std::sync::atomic::AtomicBool| {
         records_host::open(
             records_host::Inputs {
-                installed: installed.as_ref(),
                 installed_records,
                 installed_owners: installed_owners.as_ref(),
-                writable_predecessor,
+                mod_target: editor_target.clone().zip(installed_writable),
+                browse: editor_browse,
                 placements: installed_placements,
                 terrain_roots,
                 portable_cache: portable_cache.as_deref(),
@@ -518,11 +582,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                         .iter()
                         .any(|source| matches!(source, Source::Loose(_)))
                     && source_header.representation == mundus_world::WorldRepresentation::Authoring,
-                writable: user_dir.as_deref().filter(|_| {
-                    installed_terrain_editor
-                        .as_ref()
-                        .is_none_or(|editor| editor.writable_records)
-                }),
+                writable: user_dir.as_deref().filter(|_| installed.is_none()),
                 weapon_queries: &weapon_lookups,
                 input_paths: &records_input_paths,
                 cache_override: records_cache.as_deref(),
@@ -606,10 +666,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             &stock_world,
             installed_terrain,
             prepared.layouts,
-            installed_terrain_editor
-                .zip(installed.clone())
-                .zip(user_dir.clone())
-                .map(|((source, profile), directory)| (profile, directory, source)),
+            editor_target.zip(installed_terrain_editor),
             package_terrain_route,
         )?
     };
@@ -1316,13 +1373,21 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         stream.trace_authoring(dir, editor)?;
     }
     app.insert_resource(Pilot {
-        space: package_terrain_route.as_ref().map_or_else(
-            || index.spawn.space.clone(),
-            |route| route.space().to_owned(),
-        ),
-        pose: edit_route
+        space: continuation
             .as_ref()
-            .map(route::TerrainEditRoute::camera)
+            .filter(|entry| index.space(&entry.space).is_some())
+            .map(|entry| entry.space.clone())
+            .unwrap_or_else(|| {
+                package_terrain_route.as_ref().map_or_else(
+                    || index.spawn.space.clone(),
+                    |route| route.space().to_owned(),
+                )
+            }),
+        pose: continuation
+            .as_ref()
+            .filter(|entry| index.space(&entry.space).is_some())
+            .map(|entry| entry.pose)
+            .or_else(|| edit_route.as_ref().map(route::TerrainEditRoute::camera))
             .or_else(|| {
                 package_terrain_route
                     .as_ref()
@@ -1664,9 +1729,50 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 .before(portal::advance),
         );
     }
+    let next_editor = editor::mod_target::Next::default();
     if let Some(records) = prepared_records {
         records.install_records(&mut app);
-        if let Some(workspace) = records.editor {
+        if let Some(mut workspace) = records.editor {
+            if editor_browse {
+                let snapshot = workspace.visible();
+                let snapshot = snapshot.snapshot();
+                let order = snapshot
+                    .load_order()
+                    .iter()
+                    .filter_map(|&symbol| snapshot.package(symbol).cloned())
+                    .collect();
+                let selection = browse_draft.expect("installed editor draft");
+                let active = continuation
+                    .as_ref()
+                    .and_then(|entry| entry.folder.clone())
+                    .zip(workspace.target_id());
+                if let Some(key) = continuation.as_ref().and_then(|entry| entry.key.clone()) {
+                    workspace.select(key);
+                }
+                app.insert_resource(next_editor.clone())
+                    .insert_resource(editor::mod_target::Mode::new(
+                        disk_profile.expect("installed editor disk profile"),
+                        selection,
+                        active,
+                        order,
+                        continuation.as_ref(),
+                    ))
+                    .add_systems(
+                        Update,
+                        editor::mod_target::poll
+                            .after(editor::records::poll)
+                            .after(editor::terrain::poll_save),
+                    )
+                    .add_systems(
+                        EguiPrimaryContextPass,
+                        (
+                            editor::terrain::browse_tools,
+                            editor::mod_target::panel
+                                .after(editor::records::panel)
+                                .after(editor::terrain::browse_tools),
+                        ),
+                    );
+            }
             app.insert_resource(workspace)
                 .add_systems(Update, editor::records::poll.before(stream::stream_spaces));
             if author.is_none() {
@@ -1722,6 +1828,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             }
             app.add_systems(EguiPrimaryContextPass, editor::terrain::panel);
         }
+    }
+    if let Some(path) = editor_mod_proof {
+        editor::mod_target::proof::install(&mut app, path)?;
     }
     if let Some(output) = records_editor_proof {
         editor::records::proof::install(&mut app, output)?;
@@ -1930,6 +2039,11 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         app.cleanup();
     }
     let exit = app.run();
+    if exit == AppExit::Success
+        && let Some(next) = next_editor.take()?
+    {
+        return editor::mod_target::Next::launch(next, &args, headless);
+    }
     if exit == AppExit::Success
         && captured.is_some_and(|complete| !complete.load(std::sync::atomic::Ordering::Relaxed))
     {

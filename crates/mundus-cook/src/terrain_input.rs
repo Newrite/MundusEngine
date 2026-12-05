@@ -164,10 +164,10 @@ pub struct TerrainEditorInput {
     pub owned: TerrainSection,
     pub blocked_heights: BTreeMap<TerrainKey, BTreeSet<[i64; 2]>>,
     pub blocked_paint: BTreeMap<TerrainKey, BTreeSet<[i64; 2]>>,
-    pub writable_records: bool,
     pub(crate) manifest: ResourceFingerprint,
     pub(crate) records: Option<ResourceFingerprint>,
     pub(crate) requires: BTreeMap<PackageId, u32>,
+    earlier: BTreeMap<PackageId, u32>,
     pub(crate) receipts: Vec<(TerrainSectionMount, ResourceFingerprint)>,
     fields: BTreeMap<TerrainKey, EditableField>,
     layers: BTreeMap<TerrainLayerKey, TerrainLayerDefinition>,
@@ -181,26 +181,61 @@ struct EditableField {
 
 impl TerrainEditorInput {
     pub fn can_reference_layer(&self, layer: &TerrainLayerKey) -> bool {
-        require_owner(&self.package, &self.requires, layer.origin()).is_ok()
+        self.can_reference_owner(layer.origin())
     }
 
     pub fn can_edit_field(&self, terrain: &TerrainKey) -> bool {
-        self.fields.contains_key(terrain)
-            && require_owner(&self.package, &self.requires, terrain.origin()).is_ok()
+        self.fields.contains_key(terrain) && self.can_reference_owner(terrain.origin())
+    }
+
+    fn can_reference_owner(&self, owner: &PackageId) -> bool {
+        owner == &self.package
+            || self.requires.contains_key(owner)
+            || self.earlier.contains_key(owner)
+    }
+
+    pub(crate) fn with_dependencies(&self, section: &TerrainSection) -> io::Result<Self> {
+        let mut next = self.clone();
+        let owners = section.terrains.iter().flat_map(|field| {
+            std::iter::once(field.terrain.origin()).chain(field.operations.iter().flat_map(
+                |operation| {
+                    match operation {
+                        TerrainOperation::Paint {
+                            weights: Some(weights),
+                            ..
+                        } => weights.as_slice(),
+                        _ => &[],
+                    }
+                    .iter()
+                    .map(|weight| weight.layer.origin())
+                },
+            ))
+        });
+        for owner in owners {
+            if owner != &self.package && !next.requires.contains_key(owner) {
+                let release = self.earlier.get(owner).ok_or_else(|| {
+                    invalid(format!(
+                        "Terrain needs {owner} before the active mod {}",
+                        self.package
+                    ))
+                })?;
+                next.requires.insert(owner.clone(), *release);
+            }
+        }
+        Ok(next)
     }
 
     pub(crate) fn new(
         package: PackageId,
-        writable_records: bool,
         manifest: ResourceFingerprint,
         requires: BTreeMap<PackageId, u32>,
     ) -> Self {
         Self {
             package,
-            writable_records,
             manifest,
             records: None,
             requires,
+            earlier: BTreeMap::new(),
             owned: TerrainSection::default(),
             blocked_heights: BTreeMap::new(),
             blocked_paint: BTreeMap::new(),
@@ -549,6 +584,15 @@ pub(crate) fn resolve(
         let capture = writable
             .as_deref()
             .is_some_and(|editor| editor.package == *provider);
+        if let Some(editor) = writable.as_deref_mut()
+            && !passed_writable
+            && !capture
+        {
+            let release = snapshot
+                .package_release(*symbol)
+                .expect("accepted package release");
+            editor.earlier.insert(provider.clone(), release);
+        }
         let Some(package) = packages.get(provider) else {
             passed_writable |= capture;
             continue;

@@ -26,7 +26,9 @@ pub const PROFILE_VERSION: u32 = 2;
 pub const DEFAULT_PROFILE: &str = "Default";
 pub const REQUIRED_PACKAGES: [&str; 2] = ["Data/Core", "Data/Game"];
 
+mod authoring;
 mod profiles;
+pub use authoring::ModTarget;
 pub use profiles::{InstalledPackage, ProfileDraft};
 pub const MANIFEST: &str = "Manifest.json";
 pub const MANIFEST_VERSION: u32 = 2;
@@ -296,8 +298,20 @@ impl GameRoot {
 }
 
 impl PackageManifest {
+    /// Serialize package publication with the installed Editor's Records and Terrain saves.
+    pub fn lock_writer(dir: &Path) -> io::Result<fs::File> {
+        authoring::lock_package_writer(dir)
+    }
+
     pub fn read(dir: &Path) -> io::Result<Self> {
-        let manifest: Self = read_json(&confined(dir, Path::new(MANIFEST))?)?;
+        Self::read_with_receipt(dir).map(|(manifest, _)| manifest)
+    }
+
+    fn read_with_receipt(dir: &Path) -> io::Result<(Self, ResourceFingerprint)> {
+        authoring::recover_records(dir)?;
+        let path = confined(dir, Path::new(MANIFEST))?;
+        let bytes = read(&path)?;
+        let manifest: Self = serde_json::from_slice(&bytes).map_err(|error| at(&path, error))?;
         if manifest.version != MANIFEST_VERSION || manifest.release == 0 {
             return Err(invalid(format!(
                 "{}: unsupported manifest version or invalid release",
@@ -349,7 +363,7 @@ impl PackageManifest {
                 )));
             }
         }
-        Ok(manifest)
+        Ok((manifest, ResourceFingerprint::from_bytes(&bytes)))
     }
 
     pub fn schema_path(&self, dir: &Path, path: &Path) -> io::Result<PathBuf> {
@@ -422,53 +436,14 @@ struct ProfileFiles {
 }
 
 impl InstalledProfile {
-    /// Publish an immutable terrain section and atomically retarget its package manifest.
-    pub fn save_terrain(
+    fn prepare_terrain_save(
         &self,
-        writable: &Path,
+        dir: &Path,
+        mut manifest: PackageManifest,
         source: &TerrainEditorInput,
         section: &TerrainSection,
-    ) -> io::Result<TerrainEditorInput> {
-        let dir = self.root.package_dir(writable)?;
-        if !dir.starts_with(self.root.path().join("Data/Mods")) {
-            return Err(invalid(
-                "terrain edits require a writable mod under Data/Mods",
-            ));
-        }
+    ) -> io::Result<(PackageManifest, TerrainEditorInput)> {
         source.validate_save(section)?;
-        let lock_path = confined(&dir, Path::new(".terrain.lock"))?;
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_path)?;
-        lock.lock()?;
-        let current = self.root.read_profile(&self.name)?.profile;
-        if current.world != self.profile.world || current.packages != self.profile.packages {
-            return Err(invalid(
-                "terrain profile World or package order changed since opening the editor",
-            ));
-        }
-        let mut manifest = PackageManifest::read(&dir)?;
-        if manifest.id != source.package || manifest_receipt(&manifest)? != source.manifest {
-            return Err(invalid(
-                "writable terrain manifest changed since opening the editor",
-            ));
-        }
-        if manifest.records.is_some() {
-            let path = manifest.records_path(&dir)?;
-            let predecessor = match read(&path) {
-                Ok(bytes) => Some(ResourceFingerprint::from_bytes(&bytes)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error),
-            };
-            if predecessor != source.records {
-                return Err(invalid(
-                    "writable Records changed since opening the terrain editor",
-                ));
-            }
-        }
         let mut writer_mount = None;
         for (descriptor, expected) in &source.receipts {
             let path = confined(&dir, &manifest.assets[descriptor.mount])?;
@@ -522,12 +497,10 @@ impl InstalledProfile {
             key: terrain_input::SECTION_KEY.to_owned(),
         };
         manifest.terrain = vec![descriptor.clone()];
-        write_json(&confined(&dir, Path::new(MANIFEST))?, &manifest)?;
         let mut next = source.clone();
-        next.manifest = manifest_receipt(&manifest)?;
         next.owned = section.clone();
         next.receipts = vec![(descriptor, fingerprint)];
-        Ok(next)
+        Ok((manifest, next))
     }
 
     fn read_profile_files(
@@ -555,15 +528,12 @@ impl InstalledProfile {
             .into_iter()
             .filter(|dir| exclude != Some(dir.as_path()))
         {
-            let manifest = PackageManifest::read(&dir)?;
+            let writing = writable == Some(dir.as_path());
+            let (manifest, receipt, records) = profile_package(&dir, writing)?;
             if writable == Some(dir.as_path()) {
                 files.terrain_editor = Some(TerrainEditorInput::new(
                     manifest.id.clone(),
-                    manifest.id.as_str() == "mundus.editor"
-                        && manifest.records.as_deref() == Some(Path::new(WRITABLE_RECORDS))
-                        && manifest.requires.is_none()
-                        && manifest.imports.is_none(),
-                    manifest_receipt(&manifest)?,
+                    receipt,
                     manifest.requires.clone().unwrap_or_default(),
                 ));
             }
@@ -597,7 +567,7 @@ impl InstalledProfile {
                     },
                 );
             }
-            if manifest.records.is_none() {
+            let Some((records, bytes, synthetic)) = records else {
                 files.inputs.push(InstalledInput::Assets(AssetPackage {
                     id: manifest.id.clone(),
                     release: manifest.release,
@@ -605,32 +575,15 @@ impl InstalledProfile {
                     manifest: ResourceFingerprint::from_bytes(&serde_json::to_vec(&manifest)?),
                 }));
                 continue;
-            }
-            let records = manifest.records_path(&dir)?;
-            let name = records.display().to_string();
-            let bytes = match read(&records) {
-                Ok(bytes) => {
-                    if writable == Some(dir.as_path()) {
-                        let fingerprint = ResourceFingerprint::from_bytes(&bytes);
-                        files.writable_predecessor = Some(fingerprint);
-                        if let Some(editor) = &mut files.terrain_editor {
-                            editor.records = Some(fingerprint);
-                        }
-                    }
-                    bytes
-                }
-                Err(error)
-                    if writable == Some(dir.as_path())
-                        && error.kind() == io::ErrorKind::NotFound =>
-                {
-                    // A newly selected workspace has a manifest but no saved layer yet.
-                    let mut empty =
-                        mundus_records::storage::PackageDocument::empty(manifest.id.clone());
-                    empty.release = manifest.release;
-                    mrec::encode(&empty, &[], &[], &Registry::new()).map_err(io::Error::other)?
-                }
-                Err(error) => return Err(error),
             };
+            if writing && !synthetic {
+                let fingerprint = ResourceFingerprint::from_bytes(&bytes);
+                files.writable_predecessor = Some(fingerprint);
+                if let Some(editor) = &mut files.terrain_editor {
+                    editor.records = Some(fingerprint);
+                }
+            }
+            let name = records.display().to_string();
             if files.manifests.insert(name.clone(), manifest).is_some() {
                 return Err(invalid(format!("multiple manifest entries for {name}")));
             }
@@ -780,10 +733,54 @@ impl InstalledProfile {
     }
 }
 
-fn manifest_receipt(manifest: &PackageManifest) -> io::Result<ResourceFingerprint> {
-    Ok(ResourceFingerprint::from_bytes(&serde_json::to_vec(
-        manifest,
-    )?))
+/// The manifest may be retargeted while a Game launch is reading the file.
+fn profile_package(
+    dir: &Path,
+    writing: bool,
+) -> io::Result<(
+    PackageManifest,
+    ResourceFingerprint,
+    Option<(PathBuf, Vec<u8>, bool)>,
+)> {
+    for _ in 0..3 {
+        let (manifest, receipt) = PackageManifest::read_with_receipt(dir)?;
+        if manifest.records.is_none() {
+            return Ok((manifest, receipt, None));
+        }
+        let path = manifest.records_path(dir)?;
+        let bytes = read(&path);
+        authoring::recover_records(dir)?;
+        let current = read(&confined(dir, Path::new(MANIFEST))?)?;
+        if ResourceFingerprint::from_bytes(&current) != receipt {
+            continue;
+        }
+        let (bytes, synthetic) = match bytes {
+            Ok(bytes) => (bytes, false),
+            Err(error)
+                if writing
+                    && error.kind() == io::ErrorKind::NotFound
+                    && manifest.id.as_str() == "mundus.editor"
+                    && manifest.records.as_deref() == Some(Path::new(WRITABLE_RECORDS))
+                    && manifest.requires.is_none()
+                    && manifest.imports.is_none() =>
+            {
+                // A legacy direct Editor directory can have a manifest but no saved layer.
+                let mut empty =
+                    mundus_records::storage::PackageDocument::empty(manifest.id.clone());
+                empty.release = manifest.release;
+                (
+                    mrec::encode(&empty, &[], &[], &Registry::new()).map_err(io::Error::other)?,
+                    true,
+                )
+            }
+            Err(error) => return Err(error),
+        };
+        return Ok((manifest, receipt, Some((path, bytes, synthetic))));
+    }
+    Err(at(
+        dir,
+        "package changed while opening; retry once its writer finishes",
+    ))
 }
 
 fn writable_terrain_mount(fingerprint: ResourceFingerprint) -> PathBuf {
@@ -805,9 +802,13 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
 }
 
 pub fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    atomic_write(path, &json_bytes(value)?)
+}
+
+fn json_bytes(value: &impl Serialize) -> io::Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
-    atomic_write(path, &bytes)
+    Ok(bytes)
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {

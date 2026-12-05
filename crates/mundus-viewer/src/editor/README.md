@@ -13,6 +13,7 @@ commands, and the separate writable user layer. [World editor model](../../../mu
   authored placement in the current room, including a member of an instanced draw.
 - [Records](records/README.md) edits native and game definitions in the mounted
   records profile. Its writable package and history belong to the content editor.
+- [Active mod](mod_target.rs) holds the named disk profile, Editor draft and selected package. Records and Terrain use the same installed publication target.
 - [Installed terrain](terrain.rs) edits the profile's accepted terrain field
   with raise/lower, smoothing, paint, undo and redo. Save terrain publishes the
   writable package's height and paint operations. Game and Editor see the same

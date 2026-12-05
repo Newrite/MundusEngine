@@ -6,7 +6,7 @@ use std::sync::Arc;
 use mundus_vfs::Vfs;
 use serde::{Deserialize, Serialize};
 
-use crate::{COMPONENTS_FIELD, Registry, SchemaId, mrec};
+use crate::{COMPONENTS_FIELD, Registry, SchemaId, SchemaImport, mrec};
 
 use super::{
     Layer, PROFILE_KEY, PackageDocument, Profile, StorageError, VERSION, invalid, optional_resource,
@@ -64,12 +64,21 @@ pub(super) fn encode_document(
     doc: &PackageDocument,
     registry: &Registry,
 ) -> Result<Vec<u8>, StorageError> {
+    encode_document_with_imports(doc, registry, &[])
+}
+
+pub(super) fn encode_document_with_imports(
+    doc: &PackageDocument,
+    registry: &Registry,
+    retained: &[SchemaImport],
+) -> Result<Vec<u8>, StorageError> {
     let schemas = registry
         .descriptors()
         .filter(|schema| schema.owner == doc.id)
         .cloned()
         .collect::<Vec<_>>();
     let mut pending = BTreeSet::new();
+    pending.extend(retained.iter().map(|import| import.id.clone()));
     for schema in &schemas {
         pending.extend(schema.referenced_types().into_iter().cloned());
     }

@@ -8,8 +8,8 @@ mod value;
 mod writable;
 
 pub use writable::{
-    WritablePackage, check_packed_publication_history, check_publication_history,
-    publish_package_file,
+    WritablePackage, WritablePublication, check_packed_publication_history,
+    check_publication_history, publish_package_file,
 };
 
 use std::collections::{BTreeMap, BTreeSet};

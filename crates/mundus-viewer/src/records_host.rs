@@ -11,7 +11,9 @@ use std::{
 };
 
 use mundus_cook::{
-    placement_input::EffectivePlacements, records::installation::InstalledProfile, resources,
+    placement_input::EffectivePlacements,
+    records::installation::{InstalledProfile, ModTarget},
+    resources,
 };
 use mundus_records::{
     PackageId, RecordKey, Registry,
@@ -208,10 +210,10 @@ fn authored_owners(store: &RecordStore) -> Providers {
 }
 
 pub(super) struct Inputs<'a> {
-    pub installed: Option<&'a InstalledProfile>,
     pub installed_records: Option<(RecordStore, u128)>,
     pub installed_owners: Option<&'a Providers>,
-    pub writable_predecessor: Option<mundus_vfs::ResourceFingerprint>,
+    pub mod_target: Option<(Arc<ModTarget>, WritablePackage)>,
+    pub browse: bool,
     pub placements: EffectivePlacements,
     pub terrain_roots: BTreeSet<RecordKey>,
     pub portable_cache: Option<&'a Path>,
@@ -257,10 +259,10 @@ pub(super) fn validate_installed_selection(profile: &InstalledProfile) -> io::Re
 
     open(
         Inputs {
-            installed: Some(profile),
             installed_records: Some((prepared.records, catalog_open_us)),
             installed_owners: Some(&prepared.asset_owners),
-            writable_predecessor: None,
+            mod_target: None,
+            browse: false,
             placements: prepared.placements,
             terrain_roots,
             portable_cache: Some(&portable_cache),
@@ -286,10 +288,10 @@ pub(super) fn open(
     current: impl Fn() -> bool,
 ) -> Result<Option<Prepared>, Box<dyn Error>> {
     let Inputs {
-        installed,
         installed_records,
         installed_owners,
-        writable_predecessor,
+        mod_target,
+        browse,
         placements,
         terrain_roots,
         portable_cache,
@@ -355,66 +357,43 @@ pub(super) fn open(
         .unwrap_or_else(|| authored_owners(&base));
     let native_started = Instant::now();
     crate::startup::require_current(&current)?;
-    if let Some(user_dir) = writable {
-        let portable = installed.is_some();
+    if browse || writable.is_some() || mod_target.is_some() {
         let base = Arc::new(base);
-        let root = input_paths
-            .first()
-            .ok_or("missing authoring baseline")?
-            .to_path_buf();
-        let overlays = overlay_paths.to_vec();
-        let installed = installed.map(|profile| {
-            (
-                profile.root.clone(),
-                profile.name.clone(),
-                profile.profile.world.clone(),
-            )
-        });
-        let writable = user_dir.to_path_buf();
-        let seed = registry.clone();
-        let open_profile = move || {
-            let context = |error: io::Error| StorageError::Invalid(error.to_string());
-            if let Some((root, name, world)) = &installed {
-                let profile = root.read_profile(name).map_err(context)?;
-                if &profile.profile.world != world {
-                    return Err(StorageError::Invalid(
-                        "The selected World changed. Reopen the editor before saving.".into(),
-                    ));
-                }
-                Ok(Arc::new(
-                    profile.open(Some(&writable)).map_err(context)?.records,
-                ))
-            } else {
-                let profile = with_overlays(&[Mount::loose(&root).map_err(context)?], &overlays)
-                    .map_err(context)?;
-                RecordStore::open_for_editing(&profile, &seed)?
-                    .map(Arc::new)
-                    .ok_or_else(|| StorageError::Invalid("records profile was removed".into()))
-            }
-        };
-        let id = "mundus.editor".parse()?;
-        let editable = if portable_cache.is_some() {
-            WritablePackage::open_with_registry(user_dir, id, &registry)?
-        } else {
-            WritablePackage::open_vfs_overlay(user_dir, id, &registry)?
-        };
-        let visible = if portable {
-            if editable.predecessor() != writable_predecessor {
-                return Err(
-                    "The writable Records package changed during startup. Reopen the editor."
-                        .into(),
-                );
-            }
-            Arc::clone(&base)
-        } else {
-            Arc::new(base.with_writable(editable.document(), &registry)?)
-        };
-        if !portable {
+        let mut editor = if let Some((target, editable)) = mod_target {
+            editor::records::Workspace::installed(base.clone(), editable, target, assets.clone())
+        } else if let Some(user_dir) = writable {
+            let root = input_paths
+                .first()
+                .ok_or("missing authoring baseline")?
+                .to_path_buf();
+            let overlays = overlay_paths.to_vec();
+            let seed = registry.clone();
+            let id = "mundus.editor".parse()?;
+            let editable = WritablePackage::open_vfs_overlay(user_dir, id, &registry)?;
+            let visible = Arc::new(base.with_writable(editable.document(), &registry)?);
             let next = resource_source.authored_layers().count();
             resource_source =
                 Arc::new(resource_source.with_authored_mount(Mount::loose(user_dir)?));
             owners.insert(editable.document().id.clone(), next..next + 1);
-        }
+            editor::records::Workspace::new(
+                base,
+                visible,
+                registry.clone(),
+                editable,
+                assets.clone(),
+                move || {
+                    let context = |error: io::Error| StorageError::Invalid(error.to_string());
+                    let source = with_overlays(&[Mount::loose(&root).map_err(context)?], &overlays)
+                        .map_err(context)?;
+                    RecordStore::open_for_editing(&source, &seed)?
+                        .map(Arc::new)
+                        .ok_or_else(|| StorageError::Invalid("records profile was removed".into()))
+                },
+            )
+        } else {
+            editor::records::Workspace::viewing(base, assets.clone())
+        };
+        let visible = editor.visible();
         let resources = Arc::new(prepare_resources(
             &resource_source,
             &owners,
@@ -433,14 +412,7 @@ pub(super) fn open(
             &bindings,
         )?;
         crate::startup::require_current(&current)?;
-        let mut editor = editor::records::Workspace::new(
-            base,
-            visible.clone(),
-            registry.clone(),
-            editable,
-            effective_assets.clone(),
-            open_profile,
-        );
+        editor.set_prepared_assets(effective_assets.clone());
         editor.set_resource_inputs(editor::records::ResourceInputs {
             header: Arc::clone(header),
             assets: resource_source,
@@ -621,10 +593,10 @@ record "test.session.definition" 1 {
         ] {
             let error = open(
                 Inputs {
-                    installed: None,
                     installed_records,
                     installed_owners: None,
-                    writable_predecessor: None,
+                    mod_target: None,
+                    browse: false,
                     placements: Default::default(),
                     terrain_roots: Default::default(),
                     portable_cache: Some(directory.path()),
@@ -658,10 +630,10 @@ record "test.session.definition" 1 {
         let header = Arc::new(header);
         let prepared = open(
             Inputs {
-                installed: None,
                 installed_records: Some((store, 0)),
                 installed_owners: None,
-                writable_predecessor: None,
+                mod_target: None,
+                browse: false,
                 placements: Default::default(),
                 terrain_roots: Default::default(),
                 portable_cache: Some(directory.path()),
@@ -754,10 +726,10 @@ record "test.session.definition" 1 {
         let writable = tempfile::tempdir().unwrap();
         let records = open(
             Inputs {
-                installed: None,
                 installed_records: Some((store, 0)),
                 installed_owners: None,
-                writable_predecessor: None,
+                mod_target: None,
+                browse: false,
                 placements: Default::default(),
                 terrain_roots: Default::default(),
                 portable_cache: Some(writable.path()),

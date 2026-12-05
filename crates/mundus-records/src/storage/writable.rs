@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use mundus_vfs::ResourceFingerprint;
 
-use crate::{IdLedger, Operation, PackageId, RecordKey, Registry, SchemaId, mrec};
+use crate::{IdLedger, Operation, PackageId, RecordKey, Registry, SchemaId, SchemaImport, mrec};
 
 use super::{PackageDocument, StorageError, VFS_WRITABLE_KEY, WRITABLE_KEY, format, invalid};
 
@@ -16,6 +16,22 @@ pub struct WritablePackage {
     path: PathBuf,
     document: PackageDocument,
     predecessor: Option<ResourceFingerprint>,
+    imports: Vec<SchemaImport>,
+}
+
+pub struct WritablePublication {
+    bytes: Vec<u8>,
+    saved: WritablePackage,
+}
+
+impl WritablePublication {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn into_saved(self) -> WritablePackage {
+        self.saved
+    }
 }
 
 impl WritablePackage {
@@ -41,14 +57,33 @@ impl WritablePackage {
     }
 
     fn open_path(path: PathBuf, id: PackageId, registry: &Registry) -> Result<Self, StorageError> {
+        Self::open_selected(path, PackageDocument::empty(id), registry, false)
+    }
+
+    /// Open a manifest's exact Records path, using its identity and dependencies
+    /// for the first Records publication of a package without a file yet.
+    pub fn open_at(
+        path: PathBuf,
+        empty: PackageDocument,
+        registry: &Registry,
+    ) -> Result<Self, StorageError> {
+        Self::open_selected(path, empty, registry, true)
+    }
+
+    fn open_selected(
+        path: PathBuf,
+        empty: PackageDocument,
+        registry: &Registry,
+        exact_release: bool,
+    ) -> Result<Self, StorageError> {
         let bytes = read_document(&path)?;
-        let (document, predecessor) = match bytes {
+        let (document, predecessor, imports) = match bytes {
             Some(bytes) => {
                 let metadata = mrec::inspect(&bytes)?;
-                if metadata.id != id {
+                if metadata.id != empty.id || (exact_release && metadata.release != empty.release) {
                     return Err(invalid(format!(
-                        "writable records package is {}, expected {id}",
-                        metadata.id
+                        "writable records package is {} release {}, expected {} release {}",
+                        metadata.id, metadata.release, empty.id, empty.release
                     )));
                 }
                 let mut registry = registry.clone();
@@ -58,15 +93,33 @@ impl WritablePackage {
                     }
                 }
                 let document = metadata.decode(&registry)?;
-                (document, Some(ResourceFingerprint::from_bytes(&bytes)))
+                (
+                    document,
+                    Some(ResourceFingerprint::from_bytes(&bytes)),
+                    metadata.imports,
+                )
             }
-            None => (PackageDocument::empty(id), None),
+            None => return Ok(Self::unpublished(path, empty)),
         };
         Ok(Self {
             path,
             document,
             predecessor,
+            imports,
         })
+    }
+
+    pub fn unpublished(path: PathBuf, document: PackageDocument) -> Self {
+        Self {
+            path,
+            document,
+            predecessor: None,
+            imports: Vec::new(),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn document(&self) -> &PackageDocument {
@@ -93,12 +146,27 @@ impl WritablePackage {
         registry: &Registry,
         current: impl FnOnce() -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
-        check_publication_history(&self.document, document)?;
-        let bytes = format::encode_document(document, registry)?;
-        publish_package_file(&self.path, self.predecessor, &bytes, current)?;
-        self.document = document.clone();
-        self.predecessor = Some(ResourceFingerprint::from_bytes(&bytes));
+        let publication = self.prepare(document, registry)?;
+        publish_package_file(&self.path, self.predecessor, publication.bytes(), current)?;
+        *self = publication.into_saved();
         Ok(())
+    }
+
+    pub fn prepare(
+        &self,
+        document: &PackageDocument,
+        registry: &Registry,
+    ) -> Result<WritablePublication, StorageError> {
+        check_publication_history(&self.document, document)?;
+        let bytes = format::encode_document_with_imports(document, registry, &self.imports)?;
+        let imports = mrec::inspect(&bytes)?.imports;
+        let saved = Self {
+            path: self.path.clone(),
+            document: document.clone(),
+            predecessor: Some(ResourceFingerprint::from_bytes(&bytes)),
+            imports,
+        };
+        Ok(WritablePublication { bytes, saved })
     }
 }
 

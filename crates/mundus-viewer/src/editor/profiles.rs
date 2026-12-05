@@ -36,10 +36,34 @@ pub(crate) const SELECTOR_PROCESS: &str = "--internal-editor-profile-selector";
 const SELECTION_MESSAGE: &str = "MUNDUS_EDITOR_PROFILE ";
 const SIZE: UVec2 = UVec2::new(1080, 720);
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Selection {
     pub name: String,
     pub profile: Profile,
+    pub disk_len: u64,
+    pub disk_digest: [u8; 32],
+}
+
+impl Selection {
+    pub fn from_opened(opened: InstalledProfile, disk: &ProfileDraft) -> Self {
+        let receipt = disk.receipt();
+        Self {
+            name: opened.name,
+            profile: opened.profile,
+            disk_len: receipt.len,
+            disk_digest: receipt.digest,
+        }
+    }
+
+    pub fn check_disk(&self, disk: &ProfileDraft) -> io::Result<()> {
+        let receipt = disk.receipt();
+        if self.disk_len != receipt.len || self.disk_digest != receipt.digest {
+            return Err(io::Error::other(
+                "The selected profile changed on disk. Reopen it from the profile browser.",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn choose(
@@ -214,7 +238,7 @@ impl Draft {
 }
 
 enum Accepted {
-    Opened(InstalledProfile),
+    Opened(Selection),
     Saved(ProfileDraft),
 }
 
@@ -340,9 +364,11 @@ impl Selector {
                         if save {
                             source.save(packages, validate).map(Accepted::Saved)
                         } else {
+                            source.check_current()?;
                             let profile = source.select(packages)?;
                             validate(&profile)?;
-                            Ok(Accepted::Opened(profile))
+                            source.check_current()?;
+                            Ok(Accepted::Opened(Selection::from_opened(profile, &source)))
                         }
                     }));
                 }
@@ -376,12 +402,9 @@ fn poll_selection(
     };
     selector.task = None;
     match result {
-        Ok(Accepted::Opened(installed)) => {
+        Ok(Accepted::Opened(opened)) => {
             if let Ok(mut selection) = outcome.0.lock() {
-                *selection = Some(Selection {
-                    name: installed.name,
-                    profile: installed.profile,
-                });
+                *selection = Some(opened);
                 exit.write(AppExit::Success);
             } else {
                 exit.write(AppExit::error());

@@ -5,7 +5,7 @@ use bevy::{
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
 use bevy_egui::{EguiContexts, egui};
-use mundus_cook::resources::PreparedResources;
+use mundus_cook::{records::installation::ModTarget, resources::PreparedResources};
 use mundus_records::{
     COMPONENTS_FIELD, Lookup, Operation, PackageId, PlacementKey, RecordKey, Registry, SchemaKind,
     authoring,
@@ -18,7 +18,7 @@ use mundus_world::{
 };
 use serde_json::Value;
 
-use super::Editor;
+use super::{Editor, mod_target::PendingEdit};
 use crate::{
     Pilot, SceneIndex, geometry::MeshStream, records_host::SessionRecords, stream::Stream,
     texture::TextureStream,
@@ -35,11 +35,12 @@ pub(crate) struct Workspace {
     base: Arc<RecordStore>,
     visible: Arc<RecordStore>,
     registry: Arc<Registry>,
-    writable: Arc<WritablePackage>,
+    writable: Option<Arc<WritablePackage>>,
+    installed: Option<Arc<ModTarget>>,
     assets: Arc<Vfs>,
     resource_inputs: Option<ResourceInputs>,
     open_profile: Arc<dyn Fn() -> Result<Arc<RecordStore>, StorageError> + Send + Sync>,
-    document: Arc<PackageDocument>,
+    document: Option<Arc<PackageDocument>>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     generation: u64,
@@ -124,15 +125,41 @@ impl Workspace {
         assets: Arc<Vfs>,
         open_profile: impl Fn() -> Result<Arc<RecordStore>, StorageError> + Send + Sync + 'static,
     ) -> Self {
+        let mut workspace = Self::viewing(base, assets);
+        workspace.visible = visible;
+        workspace.registry = registry;
+        workspace.document = Some(Arc::new(writable.document().clone()));
+        workspace.writable = Some(Arc::new(writable));
+        workspace.open_profile = Arc::new(open_profile);
+        workspace
+    }
+
+    pub(crate) fn installed(
+        base: Arc<RecordStore>,
+        writable: WritablePackage,
+        target: Arc<ModTarget>,
+        assets: Arc<Vfs>,
+    ) -> Self {
+        let mut workspace = Self::viewing(base, assets);
+        workspace.document = Some(Arc::new(writable.document().clone()));
+        workspace.writable = Some(Arc::new(writable));
+        workspace.installed = Some(target);
+        workspace
+    }
+
+    pub(crate) fn viewing(base: Arc<RecordStore>, assets: Arc<Vfs>) -> Self {
         Self {
+            registry: base.shared_registry(),
+            visible: base.clone(),
             base,
-            visible,
-            registry,
-            document: Arc::new(writable.document().clone()),
-            writable: Arc::new(writable),
+            document: None,
+            writable: None,
+            installed: None,
             assets,
             resource_inputs: None,
-            open_profile: Arc::new(open_profile),
+            open_profile: Arc::new(|| {
+                unreachable!("loose profile opener is only used for loose saves")
+            }),
             undo: Vec::new(),
             redo: Vec::new(),
             generation: 0,
@@ -146,6 +173,53 @@ impl Workspace {
             status: String::new(),
             dirty: false,
         }
+    }
+
+    pub(crate) fn visible(&self) -> Arc<RecordStore> {
+        self.visible.clone()
+    }
+
+    pub(crate) fn target_id(&self) -> Option<PackageId> {
+        self.writable
+            .as_ref()
+            .map(|writable| writable.document().id.clone())
+    }
+
+    pub(super) fn selected_key(&self) -> Option<RecordKey> {
+        self.selection
+            .as_ref()
+            .map(|selection| selection.key.clone())
+    }
+
+    pub(super) fn dirty(&self) -> bool {
+        self.dirty || self.has_field_draft()
+    }
+
+    pub(super) fn has_field_draft(&self) -> bool {
+        self.selection
+            .as_ref()
+            .and_then(|selection| selection.detail.as_ref())
+            .is_some_and(|detail| {
+                detail
+                    .fields
+                    .as_ref()
+                    .is_some_and(|fields| fields.iter().any(draft::FieldDraft::changed))
+                    || detail.components.iter().any(draft::ComponentDraft::changed)
+            })
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.transaction.is_some()
+    }
+
+    pub(super) fn has_target(&self) -> bool {
+        self.writable.is_some()
+    }
+
+    fn document(&self) -> Result<&Arc<PackageDocument>, String> {
+        self.document
+            .as_ref()
+            .ok_or_else(|| "Choose an active mod first".into())
     }
 
     pub(super) fn select_placement(
@@ -166,7 +240,7 @@ impl Workspace {
         };
     }
 
-    fn select(&mut self, key: RecordKey) {
+    pub(crate) fn select(&mut self, key: RecordKey) {
         self.key_input = key.to_string();
         let store = self.visible.clone();
         let requested = key.clone();
@@ -179,7 +253,7 @@ impl Workspace {
         });
     }
 
-    fn preview_value(
+    pub(super) fn preview_value(
         &mut self,
         index: &SceneIndex,
         key: RecordKey,
@@ -199,13 +273,13 @@ impl Workspace {
         self.preview_operation(index, after)
     }
 
-    fn preview_operation(
+    pub(super) fn preview_operation(
         &mut self,
         index: &SceneIndex,
         after: OperationDocument,
     ) -> Result<(), String> {
-        let before = self
-            .document
+        let document = self.document()?;
+        let before = document
             .records
             .iter()
             .find(|row| row.key == after.key)
@@ -218,19 +292,19 @@ impl Workspace {
                 ));
             }
             Lookup::Missing
-                if after.key.origin() != &self.document.id
-                    || after.key.local() != self.document.ledger.next()
-                    || self.document.ledger.exhausted()
+                if after.key.origin() != &document.id
+                    || after.key.local() != document.ledger.next()
+                    || document.ledger.exhausted()
                     || after.op != Operation::Put =>
             {
                 return Err(format!(
                     "new definitions must use the next key of {}",
-                    self.document.id
+                    document.id
                 ));
             }
             _ => {}
         }
-        if after.op == Operation::Remove && after.key.origin() == &self.document.id {
+        if after.op == Operation::Remove && after.key.origin() == &document.id {
             return Err(
                 "Removing a definition owned by this package requires retiring its key".into(),
             );
@@ -238,17 +312,18 @@ impl Workspace {
         self.prepare(index, Action::Apply(Box::new(Edit { before, after })))
     }
 
-    fn new_template(&self) -> Result<String, String> {
+    pub(super) fn new_template(&self) -> Result<String, String> {
+        let document = self.document()?;
         let schema = self
             .registry
             .get(&self.type_input)
             .ok_or("Select a record type")?;
-        if self.document.ledger.exhausted() {
+        if document.ledger.exhausted() {
             return Err("The writable package has exhausted its local ID range".into());
         }
         let value = draft::template(&self.registry, schema)?;
         Ok(authoring::render_record(&OperationDocument {
-            key: RecordKey::new(self.document.id.clone(), self.document.ledger.next()),
+            key: RecordKey::new(document.id.clone(), document.ledger.next()),
             schema: schema.id.clone(),
             version: schema.version,
             editor_id: None,
@@ -294,8 +369,11 @@ impl Workspace {
         let resource_change = matches!(edit.after.schema.as_ref(), IMAGE_SCHEMA | MODEL_SCHEMA);
         let next = next.cloned();
         let operation = next.as_ref().map(|op| op.op);
-        let current = self.document.clone();
-        let writable = self.writable.clone();
+        let current = self.document()?.clone();
+        let writable = self
+            .writable
+            .clone()
+            .expect("document has a writable package");
         let base = self.base.clone();
         let registry = self.registry.clone();
         let assets = self.assets.clone();
@@ -445,12 +523,16 @@ impl Workspace {
         Ok(())
     }
 
-    fn save(&mut self) -> Result<(), String> {
+    pub(super) fn save(&mut self) -> Result<(), String> {
         if self.transaction.is_some() {
             return Err("A records transaction is in progress".into());
         }
-        let writable = self.writable.clone();
-        let document = self.document.clone();
+        let document = self.document()?.clone();
+        let writable = self
+            .writable
+            .clone()
+            .expect("document has a writable package");
+        let target = self.installed.clone();
         let registry = self.registry.clone();
         let open_profile = self.open_profile.clone();
         let predecessor = self
@@ -461,6 +543,12 @@ impl Workspace {
         self.status = "Saving record edits".into();
         self.transaction = Some(IoTaskPool::get().spawn(async move {
             let result = (|| {
+                if let Some(target) = target {
+                    let saved = target
+                        .save_records(&writable, &document, &registry)
+                        .map_err(|error| error.to_string())?;
+                    return Ok(Work::Save(Arc::new(saved)));
+                }
                 let mut writable = (*writable).clone();
                 writable
                     .save_checked(&document, &registry, || {
@@ -531,7 +619,7 @@ impl Workspace {
             }
         }
         self.generation += 1;
-        self.document = preview.document;
+        self.document = Some(preview.document);
         self.visible = preview.visible;
         if let Some((resources, bindings)) = preview.resources
             && let Some(inputs) = &mut self.resource_inputs
@@ -550,7 +638,7 @@ impl Workspace {
         }
     }
 
-    fn report(&mut self, result: Result<(), String>) {
+    pub(super) fn report(&mut self, result: Result<(), String>) {
         if let Err(error) = result {
             self.status = error;
         }
@@ -566,7 +654,8 @@ impl Workspace {
         if let Some(position) = self.redo.iter().rposition(introduces_key) {
             self.redo.drain(..=position);
         }
-        self.writable = writable;
+        self.document = Some(Arc::new(writable.document().clone()));
+        self.writable = Some(writable);
         self.dirty = false;
         self.status = "Saved record edits".into();
     }
@@ -633,7 +722,7 @@ fn packed_placement_material<'a>(
     Some(material_for_base(index, &placement.record.base))
 }
 
-enum UiAction {
+pub(super) enum UiAction {
     Select(RecordKey),
     Apply(RecordKey, Result<Value, String>),
     Export(Result<OperationDocument, String>),
@@ -647,6 +736,7 @@ enum UiAction {
 pub(crate) fn panel(
     mut contexts: EguiContexts,
     workspace: Option<ResMut<Workspace>>,
+    mut mod_mode: Option<ResMut<super::mod_target::Mode>>,
     editor: Option<Res<Editor>>,
     stream: Res<Stream>,
     pilot: Res<Pilot>,
@@ -660,7 +750,7 @@ pub(crate) fn panel(
         .and_then(|editor| selected_material(editor, &pilot.space, &index));
     let mut action = None;
     egui::Window::new("Records")
-        .default_pos([316., 20.])
+        .default_pos([316., 55.])
         .default_width(345.)
         .vscroll(true)
         .show(contexts.ctx_mut()?, |ui| {
@@ -741,7 +831,27 @@ pub(crate) fn panel(
                     },
                 );
             });
-            let busy = workspace.transaction.is_some();
+            let busy = workspace.transaction.is_some()
+                || mod_mode.as_ref().is_some_and(|mode| mode.editing());
+            if let Some(writable) = &workspace.writable {
+                ui.label(format!("Writing to {}", writable.document().id));
+                if let Some(document) = &workspace.document {
+                    for (id, release) in &document.requires {
+                        if !writable.document().requires.contains_key(id) {
+                            ui.label(format!("Adds dependency · {id} release {release}"));
+                        }
+                    }
+                }
+                if workspace
+                    .installed
+                    .as_ref()
+                    .and_then(|target| target.first_records())
+                    .is_some()
+                    && writable.predecessor().is_none()
+                {
+                    ui.label(format!("First Save mod adds {}", writable.path().display()));
+                }
+            }
             let prepared = workspace
                 .resource_inputs
                 .as_ref()
@@ -788,7 +898,14 @@ pub(crate) fn panel(
                     action = Some(UiAction::Redo);
                 }
                 if ui
-                    .add_enabled(!busy && workspace.dirty, egui::Button::new("Save records"))
+                    .add_enabled(
+                        !busy && workspace.dirty,
+                        egui::Button::new(if workspace.installed.is_some() {
+                            "Save mod"
+                        } else {
+                            "Save records"
+                        }),
+                    )
                     .clicked()
                 {
                     action = Some(UiAction::Save);
@@ -798,30 +915,178 @@ pub(crate) fn panel(
                 ui.label(&workspace.status);
             }
         });
-    let outcome = match action {
-        Some(UiAction::Select(key)) => {
-            workspace.select(key);
-            Ok(())
-        }
-        Some(UiAction::Apply(key, value)) => {
-            value.and_then(|value| workspace.preview_value(&index, key, value))
-        }
-        Some(UiAction::Export(operation)) => operation.map(|operation| {
-            workspace.kdl_input = authoring::render_record(&operation);
-        }),
-        Some(UiAction::Template) => workspace.new_template().map(|template| {
-            workspace.kdl_input = template;
-        }),
-        Some(UiAction::Import) => authoring::parse_record(&workspace.kdl_input)
-            .map_err(|error| error.to_string())
-            .and_then(|operation| workspace.preview_operation(&index, operation)),
-        Some(UiAction::Undo) => workspace.prepare(&index, Action::Undo),
-        Some(UiAction::Redo) => workspace.prepare(&index, Action::Redo),
-        Some(UiAction::Save) => workspace.save(),
-        None => Ok(()),
-    };
-    workspace.report(outcome);
+    if let Some(action) = action {
+        let result = workspace.dispatch(action, &index, mod_mode.as_deref_mut());
+        workspace.report(result);
+    }
     Ok(())
+}
+
+impl Workspace {
+    pub(super) fn dispatch(
+        &mut self,
+        action: UiAction,
+        index: &SceneIndex,
+        mod_mode: Option<&mut super::mod_target::Mode>,
+    ) -> Result<(), String> {
+        use super::mod_target::PendingEdit;
+        match action {
+            UiAction::Select(key) => {
+                self.select(key);
+                Ok(())
+            }
+            UiAction::Apply(key, value) => {
+                let value = value?;
+                if !self.has_target()
+                    && let Some(mode) = mod_mode
+                {
+                    let original = RecordDetail::open(&self.visible, &key)?.draft_value()?;
+                    return mode.request(PendingEdit::Record {
+                        key,
+                        original,
+                        value,
+                    });
+                }
+                self.preview_value(index, key, value)
+            }
+            UiAction::Export(operation) => operation.map(|operation| {
+                self.kdl_input = authoring::render_record(&operation);
+            }),
+            UiAction::Template if !self.has_target() && mod_mode.is_some() => mod_mode
+                .expect("mode present")
+                .request(PendingEdit::Template {
+                    schema: self.type_input.clone(),
+                }),
+            UiAction::Template => self
+                .new_template()
+                .map(|template| self.kdl_input = template),
+            UiAction::Import => {
+                if !self.has_target()
+                    && let Some(mode) = mod_mode
+                {
+                    // Parse before switching so an invalid draft stays in the input.
+                    authoring::parse_record(&self.kdl_input).map_err(|error| error.to_string())?;
+                    return mode.request(PendingEdit::Import {
+                        source: self.kdl_input.clone(),
+                    });
+                }
+                authoring::parse_record(&self.kdl_input)
+                    .map_err(|error| error.to_string())
+                    .and_then(|operation| self.preview_operation(index, operation))
+            }
+            UiAction::Undo => self.prepare(index, Action::Undo),
+            UiAction::Redo => self.prepare(index, Action::Redo),
+            UiAction::Save => self.save(),
+        }
+    }
+
+    pub(super) fn apply_pending(
+        &mut self,
+        edit: PendingEdit,
+        index: &SceneIndex,
+    ) -> Result<(), String> {
+        use super::mod_target::PendingEdit;
+        match edit {
+            PendingEdit::Record {
+                key,
+                original,
+                value,
+            } => {
+                let mut current = RecordDetail::open(&self.visible, &key)?.draft_value()?;
+                apply_field_changes(&mut current, &original, value);
+                self.preview_value(index, key, current)
+            }
+            PendingEdit::Template { schema } => {
+                self.type_input = schema;
+                self.dispatch(UiAction::Template, index, None)
+            }
+            PendingEdit::Import { source } => {
+                self.kdl_input = source;
+                self.dispatch(UiAction::Import, index, None)
+            }
+            PendingEdit::Brush { .. } => Err("A terrain brush needs the Terrain editor".into()),
+        }
+    }
+
+    pub(super) fn apply_field_draft(&mut self, index: &SceneIndex) -> Result<(), String> {
+        let Some(selection) = &self.selection else {
+            return Ok(());
+        };
+        let Some(detail) = &selection.detail else {
+            return Ok(());
+        };
+        if detail
+            .fields
+            .as_ref()
+            .is_some_and(|fields| fields.iter().any(draft::FieldDraft::changed))
+            || detail.components.iter().any(draft::ComponentDraft::changed)
+        {
+            self.preview_value(index, selection.key.clone(), detail.draft_value()?)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_applied_changes(&self) -> bool {
+        self.dirty
+    }
+
+    pub(super) fn observed_record(
+        &self,
+        key: &RecordKey,
+    ) -> Result<Option<(Value, &str, &str)>, String> {
+        let selection = self
+            .selection
+            .as_ref()
+            .filter(|selection| &selection.key == key)
+            .ok_or_else(|| format!("{key} is not selected"))?;
+        if selection.pending.is_some() {
+            return Ok(None);
+        }
+        let detail = selection
+            .detail
+            .as_ref()
+            .ok_or("The record could not be opened")?;
+        let source = detail
+            .contributors
+            .last()
+            .ok_or("The record has no provider")?;
+        Ok(Some((
+            detail.draft_value()?,
+            &source.package,
+            &source.source,
+        )))
+    }
+
+    pub(super) fn status(&self) -> &str {
+        &self.status
+    }
+}
+
+/// Apply changes made by the author to the winner in the newly opened session.
+fn apply_field_changes(current: &mut Value, original: &Value, edited: Value) {
+    if *original == edited {
+        return;
+    }
+    let Value::Object(edited) = edited else {
+        *current = edited;
+        return;
+    };
+    let (Some(current), Some(original)) = (current.as_object_mut(), original.as_object()) else {
+        *current = Value::Object(edited);
+        return;
+    };
+    for name in original.keys().filter(|name| !edited.contains_key(*name)) {
+        current.remove(name);
+    }
+    for (name, value) in edited {
+        match (current.get_mut(&name), original.get(&name)) {
+            (Some(current), Some(original)) => apply_field_changes(current, original, value),
+            (_, Some(original)) if *original == value => {}
+            _ => {
+                current.insert(name, value);
+            }
+        }
+    }
 }
 
 fn show_interchange(

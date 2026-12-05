@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
     sync::Arc,
 };
 
@@ -10,7 +9,7 @@ use bevy::{
 };
 use bevy_egui::{EguiContexts, egui};
 use mundus_cook::{
-    records::installation::InstalledProfile,
+    records::installation::ModTarget,
     terrain_input::{
         TerrainEditorInput, TerrainField, TerrainOperation, TerrainSection, TerrainSectionField,
         TerrainWeight,
@@ -28,16 +27,17 @@ use crate::{Pilot, stream::Stream, terrain::PackageTerrainRoom};
 pub(crate) struct PackageTerrainEditor {
     world: WorldEditor,
     rooms: BTreeMap<String, Arc<PackageTerrainRoom>>,
-    profile: Arc<InstalledProfile>,
-    directory: PathBuf,
+    target: Arc<ModTarget>,
     source: Arc<TerrainEditorInput>,
     changed: BTreeMap<String, BTreeSet<TerrainTile>>,
-    pending: Option<Task<Result<TerrainEditorInput, String>>>,
+    pending: Option<Task<(u64, Result<TerrainEditorInput, String>)>>,
+    revision: u64,
+    saved: u64,
     finished: Option<Result<(), String>>,
     controls: BrushControls,
 }
 
-struct BrushControls {
+pub(crate) struct BrushControls {
     room: String,
     center: [f32; 2],
     radius: f32,
@@ -52,29 +52,33 @@ impl PackageTerrainEditor {
         world: &Arc<NativeWorld>,
         fields: Vec<InstalledTerrain>,
         rooms: BTreeMap<String, Arc<PackageTerrainRoom>>,
-        profile: InstalledProfile,
-        directory: PathBuf,
+        target: Arc<ModTarget>,
         source: TerrainEditorInput,
     ) -> Result<Self, WorldError> {
         Ok(Self {
             world: WorldEditor::open_installed_terrain(Arc::clone(world), fields)?,
             rooms,
-            profile: Arc::new(profile),
-            directory,
+            target,
             source: Arc::new(source),
             changed: BTreeMap::new(),
             pending: None,
+            revision: 0,
+            saved: 0,
             finished: None,
-            controls: BrushControls {
-                room: String::new(),
-                center: [0.; 2],
-                radius: 2.,
-                delta: 0.5,
-                strength: 0.5,
-                slot: None,
-                error: None,
-            },
+            controls: BrushControls::new(),
         })
+    }
+
+    pub(super) fn dirty(&self) -> bool {
+        self.revision != self.saved
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(super) fn report(&mut self, result: Result<(), String>) {
+        self.controls.error = result.err();
     }
 
     pub(crate) fn terrain(&self, space: &str) -> Option<&Terrain> {
@@ -85,6 +89,43 @@ impl PackageTerrainEditor {
         self.changed
             .get(space)
             .is_some_and(|tiles| tiles.contains(&tile))
+    }
+
+    pub(super) fn apply_intent(
+        &mut self,
+        space: &str,
+        center: [f32; 2],
+        radius: f32,
+        edit: super::mod_target::BrushEdit,
+        stream: &mut Stream,
+    ) -> Result<(), String> {
+        use super::mod_target::BrushEdit;
+        let edit = match edit {
+            BrushEdit::Height(delta) => TerrainEdit::Height { delta },
+            BrushEdit::Smooth(strength) => TerrainEdit::Smooth { strength },
+            BrushEdit::Paint(layer) => {
+                let room = self
+                    .rooms
+                    .get(space)
+                    .ok_or("Terrain is unavailable in this Space")?;
+                let material = room
+                    .palette
+                    .iter()
+                    .find_map(|(&slot, key)| (key == &layer).then_some(slot))
+                    .ok_or_else(|| format!("TerrainLayer {layer} is unavailable"))?;
+                TerrainEdit::Paint { material }
+            }
+        };
+        self.apply_brush(
+            space,
+            TerrainBrush {
+                center,
+                radius,
+                edit,
+            },
+            stream,
+        )
+        .map(|_| ())
     }
 
     pub(crate) fn apply_brush(
@@ -135,6 +176,7 @@ impl PackageTerrainEditor {
                 });
             }
         }
+        self.revision += 1;
         stream.terrain_changed(space, pages, samples);
     }
 
@@ -155,23 +197,26 @@ impl PackageTerrainEditor {
             self.finished = Some(Ok(()));
             return Ok(());
         }
-        let profile = Arc::clone(&self.profile);
-        let directory = self.directory.clone();
+        let target = Arc::clone(&self.target);
         let source = Arc::clone(&self.source);
+        let revision = self.revision;
         self.pending = Some(IoTaskPool::get().spawn(async move {
-            let mut section = source.owned.clone();
-            for (room, values) in fields {
-                update_owned(
-                    &mut section,
-                    &room,
-                    values,
-                    source.blocked_heights.get(&room.key),
-                    source.blocked_paint.get(&room.key),
-                )?;
-            }
-            profile
-                .save_terrain(&directory, &source, &section)
-                .map_err(|error| error.to_string())
+            let result = (|| {
+                let mut section = source.owned.clone();
+                for (room, values) in fields {
+                    update_owned(
+                        &mut section,
+                        &room,
+                        values,
+                        source.blocked_heights.get(&room.key),
+                        source.blocked_paint.get(&room.key),
+                    )?;
+                }
+                target
+                    .save_terrain(&section)
+                    .map_err(|error| error.to_string())
+            })();
+            (revision, result)
         }));
         Ok(())
     }
@@ -182,7 +227,7 @@ impl PackageTerrainEditor {
 }
 
 pub(crate) fn poll_save(mut editor: ResMut<PackageTerrainEditor>) {
-    let Some(result) = editor
+    let Some((revision, result)) = editor
         .pending
         .as_mut()
         .and_then(|task| block_on(poll_once(task)))
@@ -192,6 +237,7 @@ pub(crate) fn poll_save(mut editor: ResMut<PackageTerrainEditor>) {
     editor.pending = None;
     editor.finished = Some(result.map(|source| {
         editor.source = Arc::new(source);
+        editor.saved = revision;
     }));
 }
 
@@ -344,8 +390,141 @@ fn update_owned(
     Ok(())
 }
 
+pub(super) fn dispatch_brush(
+    editor: Option<&mut PackageTerrainEditor>,
+    mode: &mut super::mod_target::Mode,
+    stream: &mut Stream,
+    space: &str,
+    center: [f32; 2],
+    radius: f32,
+    edit: super::mod_target::BrushEdit,
+) -> Result<(), String> {
+    if let Some(editor) = editor {
+        editor.apply_intent(space, center, radius, edit, stream)
+    } else {
+        mode.request(super::mod_target::PendingEdit::Brush {
+            space: space.to_owned(),
+            center,
+            radius,
+            edit,
+        })
+    }
+}
+
+impl BrushControls {
+    fn new() -> Self {
+        Self {
+            room: String::new(),
+            center: [0.; 2],
+            radius: 2.,
+            delta: 0.5,
+            strength: 0.5,
+            slot: None,
+            error: None,
+        }
+    }
+
+    fn tools(
+        &mut self,
+        ui: &mut egui::Ui,
+        pilot: &Pilot,
+        palette: &BTreeMap<u16, mundus_records::TerrainLayerKey>,
+        can_paint: impl Fn(&mundus_records::TerrainLayerKey) -> bool,
+    ) -> Option<super::mod_target::BrushEdit> {
+        use super::mod_target::BrushEdit;
+        if self.room != pilot.space {
+            self.room.clone_from(&pilot.space);
+            self.center = [pilot.pose.translation[0], pilot.pose.translation[2]];
+            self.slot = palette
+                .iter()
+                .find_map(|(&slot, layer)| can_paint(layer).then_some(slot));
+        }
+        let mut edit = None;
+        super::coordinates(ui, &mut self.center, &["X", "Z"]);
+        ui.add(
+            egui::DragValue::new(&mut self.radius)
+                .prefix("Radius ")
+                .range(0.01..=f32::MAX),
+        );
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut self.delta).prefix("Height change "));
+            if ui.button("Raise / lower").clicked() {
+                edit = Some(BrushEdit::Height(self.delta));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::DragValue::new(&mut self.strength)
+                    .prefix("Strength ")
+                    .range(0.0..=1.0),
+            );
+            if ui.button("Smooth").clicked() {
+                edit = Some(BrushEdit::Smooth(self.strength));
+            }
+        });
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_label("Terrain layer")
+                .selected_text(self.slot.map_or_else(
+                    || "No writable layers".to_owned(),
+                    |slot| palette[&slot].to_string(),
+                ))
+                .show_ui(ui, |ui| {
+                    for (&slot, layer) in palette {
+                        if can_paint(layer) {
+                            ui.selectable_value(&mut self.slot, Some(slot), layer.to_string());
+                        }
+                    }
+                });
+            if let Some(slot) = self.slot
+                && ui.button("Paint").clicked()
+            {
+                edit = Some(BrushEdit::Paint(palette[&slot].clone()));
+            }
+        });
+        edit
+    }
+}
+
+pub(crate) fn browse_tools(
+    editor: Option<Res<PackageTerrainEditor>>,
+    mut mode: ResMut<super::mod_target::Mode>,
+    mut stream: ResMut<Stream>,
+    pilot: Res<Pilot>,
+    mut controls: Local<Option<BrushControls>>,
+    mut contexts: EguiContexts,
+) -> Result {
+    if editor.is_some() {
+        return Ok(());
+    }
+    let Some(room) = stream.package_terrain(&pilot.space).cloned() else {
+        return Ok(());
+    };
+    let controls = controls.get_or_insert_with(BrushControls::new);
+    egui::Window::new("Terrain")
+        .default_pos([24., 65.])
+        .show(contexts.ctx_mut()?, |ui| {
+            if let Some(edit) = controls.tools(ui, &pilot, &room.palette, |_| true) {
+                controls.error = dispatch_brush(
+                    None,
+                    &mut mode,
+                    &mut stream,
+                    &pilot.space,
+                    controls.center,
+                    controls.radius,
+                    edit,
+                )
+                .err();
+            }
+            if let Some(error) = &controls.error {
+                ui.label(error);
+            }
+        });
+    Ok(())
+}
+
 pub(crate) fn panel(
     mut editor: ResMut<PackageTerrainEditor>,
+    mode: Option<Res<super::mod_target::Mode>>,
     mut stream: ResMut<Stream>,
     pilot: Res<Pilot>,
     mut contexts: EguiContexts,
@@ -353,100 +532,55 @@ pub(crate) fn panel(
     let Some(room) = editor.rooms.get(&pilot.space).cloned() else {
         return Ok(());
     };
-    egui::Window::new("Terrain").show(contexts.ctx_mut()?, |ui| {
-        if !room.editable {
-            ui.label("The writable package requires a dependency on this terrain's owner.");
-            return;
-        }
-        let source = Arc::clone(&editor.source);
-        if editor.controls.room != pilot.space {
-            editor.controls.room = pilot.space.clone();
-            editor.controls.center = [pilot.pose.translation[0], pilot.pose.translation[2]];
-            editor.controls.slot = room
-                .palette
-                .iter()
-                .find_map(|(&slot, layer)| source.can_reference_layer(layer).then_some(slot));
-        }
-        let mut command = None;
-        let controls = &mut editor.controls;
-        super::coordinates(ui, &mut controls.center, &["X", "Z"]);
-        ui.add(
-            egui::DragValue::new(&mut controls.radius)
-                .prefix("Radius ")
-                .range(0.01..=f32::MAX),
-        );
-        ui.horizontal(|ui| {
-            ui.add(egui::DragValue::new(&mut controls.delta).prefix("Δ height "));
-            if ui.button("Raise / lower").clicked() {
-                command = Some(TerrainEdit::Height {
-                    delta: controls.delta,
-                });
+    egui::Window::new("Terrain")
+        .default_pos([24., 65.])
+        .show(contexts.ctx_mut()?, |ui| {
+            ui.label(format!("Active mod · {}", editor.source.package));
+            if mode.as_ref().is_some_and(|mode| mode.editing()) {
+                ui.label("Changing active mod…");
+                return;
             }
-        });
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::DragValue::new(&mut controls.strength)
-                    .prefix("Strength ")
-                    .range(0.0..=1.0),
-            );
-            if ui.button("Smooth").clicked() {
-                command = Some(TerrainEdit::Smooth {
-                    strength: controls.strength,
-                });
+            if !room.editable {
+                ui.label("The active mod must load after this terrain's owner.");
+                return;
             }
-        });
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_label("Terrain layer")
-                .selected_text(controls.slot.map_or_else(
-                    || "No writable layers".to_owned(),
-                    |slot| room.palette[&slot].to_string(),
-                ))
-                .show_ui(ui, |ui| {
-                    for (&slot, layer) in &*room.palette {
-                        if source.can_reference_layer(layer) {
-                            ui.selectable_value(&mut controls.slot, Some(slot), layer.to_string());
-                        }
-                    }
-                });
-            if let Some(material) = controls.slot
-                && ui.button("Paint").clicked()
-            {
-                command = Some(TerrainEdit::Paint { material });
+            let source = editor.source.clone();
+            let controls = &mut editor.controls;
+            if let Some(edit) = controls.tools(ui, &pilot, &room.palette, |layer| {
+                source.can_reference_layer(layer)
+            }) {
+                let (center, radius) = (controls.center, controls.radius);
+                let result = editor.apply_intent(&pilot.space, center, radius, edit, &mut stream);
+                editor.report(result);
             }
-        });
-        if let Some(edit) = command {
-            let brush = TerrainBrush {
-                center: controls.center,
-                radius: controls.radius,
-                edit,
-            };
-            editor.controls.error = editor.apply_brush(&pilot.space, brush, &mut stream).err();
-        }
-        ui.horizontal(|ui| {
-            if ui.button("Undo").clicked() {
-                editor.undo(&mut stream);
-            }
-            if ui.button("Redo").clicked() {
-                editor.redo(&mut stream);
-            }
-            if ui
-                .add_enabled(editor.pending.is_none(), egui::Button::new("Save terrain"))
-                .clicked()
-            {
-                editor.controls.error = editor.save().err();
-            }
-        });
-        if let Some(error) = &editor.controls.error {
-            ui.label(error);
-        } else if editor.pending.is_some() {
-            ui.label("Saving terrain…");
-        } else if let Some(result) = editor.save_finished() {
-            ui.label(match result {
-                Ok(()) => "Terrain saved",
-                Err(error) => error,
+            ui.horizontal(|ui| {
+                if ui.button("Undo").clicked() {
+                    editor.undo(&mut stream);
+                }
+                if ui.button("Redo").clicked() {
+                    editor.redo(&mut stream);
+                }
+                if ui
+                    .add_enabled(
+                        !editor.busy() && editor.dirty(),
+                        egui::Button::new("Save terrain"),
+                    )
+                    .clicked()
+                {
+                    editor.controls.error = editor.save().err();
+                }
             });
-        }
-    });
+            if let Some(error) = &editor.controls.error {
+                ui.label(error);
+            } else if editor.pending.is_some() {
+                ui.label("Saving terrain…");
+            } else if let Some(result) = editor.save_finished() {
+                ui.label(match result {
+                    Ok(()) => "Terrain saved",
+                    Err(error) => error,
+                });
+            }
+        });
     Ok(())
 }
 

@@ -94,31 +94,25 @@ fn writer_checks_later_addresses_only_and_omitting_an_override_restores_the_lowe
     fixture.add("mod.a", None, false);
     fixture.add("mod.b", Some(section(vec![height(0.625)])), true);
     let profile = fixture.profile(&["mod.a", "mod.b"]);
+    use crate::records::installation::{ModTarget, ProfileDraft};
     let accepted = profile.open(Some(path)).unwrap();
-    let edit = accepted.terrain_editor.unwrap();
+    let edit = accepted.terrain_editor.as_ref().unwrap();
     let key = TERRAIN.parse().unwrap();
     assert!(edit.blocked_heights[&key].contains(&[15, 8]));
     assert!(edit.blocked_paint.is_empty());
-    assert!(
-        profile
-            .save_terrain(path, &edit, &section(vec![height(0.8)]))
-            .is_err()
-    );
-    let saved = profile
-        .save_terrain(path, &edit, &section(vec![paint("mundus.base:0xad")]))
+    let disk = ProfileDraft::open(&fixture.root, "Test").unwrap();
+    let (target, _) = ModTarget::open(disk.clone(), profile.clone(), path, &accepted).unwrap();
+    let (stale, _) = ModTarget::open(disk, profile.clone(), path, &accepted).unwrap();
+    assert!(target.save_terrain(&section(vec![height(0.8)])).is_err());
+    target
+        .save_terrain(&section(vec![paint("mundus.base:0xad")]))
         .unwrap();
     assert_eq!(
         sample(&profile.open(None).unwrap().terrain),
         (0.625, "mundus.base:0xad".parse().unwrap())
     );
-    assert!(
-        profile
-            .save_terrain(path, &edit, &TerrainSection::default())
-            .is_err()
-    );
-    profile
-        .save_terrain(path, &saved, &TerrainSection::default())
-        .unwrap();
+    assert!(stale.save_terrain(&TerrainSection::default()).is_err());
+    target.save_terrain(&TerrainSection::default()).unwrap();
     assert_eq!(
         sample(&profile.open(None).unwrap().terrain),
         sample(&fixture.open(&["mod.b"]))

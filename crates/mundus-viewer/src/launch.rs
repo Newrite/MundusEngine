@@ -244,6 +244,7 @@ pub(super) struct LaunchOptions {
     pub(super) user_dir: Option<PathBuf>,
     pub(super) editor_browse: bool,
     pub(super) editor_profile_proof: Option<PathBuf>,
+    pub(super) editor_mod_proof: Option<PathBuf>,
     pub(super) evidence: Option<PathBuf>,
     pub(super) capture_spawn: Option<PathBuf>,
     pub(super) capture_spawn_fixture: Option<PathBuf>,
@@ -335,6 +336,7 @@ impl LaunchOptions {
             &mut self.config_path,
             &mut self.records_cache,
             &mut self.records_editor_proof,
+            &mut self.editor_mod_proof,
             &mut self.evidence,
             &mut self.capture_spawn,
             &mut self.capture_spawn_fixture,
@@ -444,6 +446,7 @@ pub(super) fn parse_args(
             "--lookup-resource" => options.resource_lookups.push(text()?.parse()?),
             "--lookup-weapon" => options.weapon_lookups.push(text()?.parse()?),
             "--records-editor-proof" => options.records_editor_proof = Some(PathBuf::from(value)),
+            "--editor-mod-proof" => options.editor_mod_proof = Some(PathBuf::from(value)),
             "--route" => options.evidence = Some(PathBuf::from(value)),
             "--capture-spawn-fixture" => options.capture_spawn_fixture = Some(PathBuf::from(value)),
             "--capture-spawn" | "--capture-spawn-ao" => {
@@ -552,6 +555,9 @@ pub(super) fn parse_args(
             || !options.records_overlays.is_empty())
     {
         return Err("--editor-browse requires installed packages and no --editor directory".into());
+    }
+    if options.editor_mod_proof.is_some() && (!options.editor_browse || !options.headless) {
+        return Err("--editor-mod-proof requires --editor-browse and --headless".into());
     }
     if options.editor_profile_proof.is_some()
         && (!options.editor_browse || !options.headless || options.profile.is_some())

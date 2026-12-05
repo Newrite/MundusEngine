@@ -234,6 +234,7 @@ fn compile(root: &GameRoot, package: &Path, document: PackageDocument) -> Result
     // Both endpoints and the spawn must agree in the complete candidate
     // generation before publishing new spatial definitions.
     SpatialDefinitions::read(&accepted)?;
+    let _writer = PackageManifest::lock_writer(&package)?;
     publish_package_file(&path, predecessor, &bytes, || {
         let changed = |error: io::Error| StorageError::Invalid(error.to_string());
         let current_manifest = PackageManifest::read(&package).map_err(changed)?;

@@ -116,7 +116,7 @@ fn invalid_native_preview_keeps_the_accepted_workspace() {
     let workspace = app.world().resource::<Workspace>();
     assert!(Arc::ptr_eq(&accepted, &workspace.visible));
     assert!(workspace.dirty);
-    let document = workspace.document.clone();
+    let document = workspace.document().unwrap().clone();
     let generation = workspace.generation;
     let [undo] = workspace.undo.as_slice() else {
         panic!("one accepted material edit expected in Undo");
@@ -150,7 +150,7 @@ fn invalid_native_preview_keeps_the_accepted_workspace() {
         &catalog,
         app.world().resource::<SceneIndex>().0.catalog()
     ));
-    assert!(Arc::ptr_eq(&document, &workspace.document));
+    assert!(Arc::ptr_eq(&document, workspace.document().unwrap()));
     assert_eq!(workspace.generation, generation);
     assert!(workspace.dirty);
     assert_eq!(workspace.undo.len(), 1);
@@ -173,4 +173,16 @@ fn invalid_native_preview_keeps_the_accepted_workspace() {
     assert_eq!(workspace.undo.len(), 2);
     assert!(workspace.redo.is_empty());
     assert_eq!(sculpture_color(&app), [0.31, 0.42, 0.53]);
+}
+
+#[test]
+fn deferred_field_edit_keeps_other_fields_from_the_newly_opened_winner() {
+    let original = serde_json::json!({"damage": 10, "massGrams": 800});
+    let edited = serde_json::json!({"damage": 19, "massGrams": 800});
+    let mut new_winner = serde_json::json!({"damage": 12, "massGrams": 900, "label": "Custom"});
+    super::apply_field_changes(&mut new_winner, &original, edited);
+    assert_eq!(
+        new_winner,
+        serde_json::json!({"damage": 19, "massGrams": 900, "label": "Custom"})
+    );
 }

@@ -1,0 +1,387 @@
+//! Headless route through the same command handlers as the active mod UI.
+use std::{
+    error::Error,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use bevy::{app::AppExit, prelude::*, render::view::screenshot::ScreenshotCaptured};
+use mundus_records::{PackageId, RecordKey, TerrainLayerKey};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{
+    Action, BrushEdit, Destination, Mode, PackageTerrainEditor, Pilot, SceneIndex, Stream,
+    Workspace,
+};
+use crate::editor::{records::UiAction, terrain::dispatch_brush};
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Step {
+    OpenPicker,
+    Cancel,
+    Select {
+        key: RecordKey,
+    },
+    Apply {
+        key: RecordKey,
+        field: String,
+        value: Value,
+    },
+    Existing {
+        folder: PathBuf,
+    },
+    Create {
+        folder: String,
+        id: String,
+    },
+    Reload {
+        folder: PathBuf,
+    },
+    Discard,
+    SaveAndSwitch,
+    SaveMod,
+    SaveTerrain,
+    Status {
+        contains: String,
+    },
+    Observe {
+        key: RecordKey,
+        provider: PackageId,
+        fields: Value,
+    },
+    Target {
+        id: Option<PackageId>,
+        enabled: bool,
+        order: Option<Vec<PackageId>>,
+    },
+    Height {
+        space: String,
+        at: [i64; 2],
+        radius: f32,
+        delta: f32,
+    },
+    Paint {
+        space: String,
+        at: [i64; 2],
+        radius: f32,
+        layer: TerrainLayerKey,
+    },
+    Sample {
+        space: String,
+        at: [i64; 2],
+        height: f32,
+        paint: TerrainLayerKey,
+    },
+    Pause {
+        name: String,
+    },
+    Capture,
+}
+
+#[derive(Resource)]
+struct Proof {
+    dir: PathBuf,
+    steps: Vec<Step>,
+    started: Instant,
+    captured: Option<Result<(), String>>,
+    requested: bool,
+}
+
+pub(crate) fn install(app: &mut App, dir: PathBuf) -> Result<(), Box<dyn Error>> {
+    let steps: Vec<Step> = serde_json::from_slice(&fs::read(dir.join("steps.json"))?)?;
+    if steps.is_empty() || !app.world().contains_resource::<Mode>() {
+        return Err("The active mod proof needs an installed Editor and at least one step".into());
+    }
+    app.insert_resource(Proof {
+        dir,
+        steps,
+        started: Instant::now(),
+        captured: None,
+        requested: false,
+    })
+    .add_systems(
+        Update,
+        run.after(super::poll).after(crate::stream::stream_spaces),
+    );
+    Ok(())
+}
+
+fn append(dir: &Path, event: Value) -> Result<(), String> {
+    println!("MOD_RECEIPT {event}");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("observations.jsonl"))
+        .map_err(|error| error.to_string())?;
+    writeln!(file, "{event}").map_err(|error| error.to_string())
+}
+
+fn run(
+    mut commands: Commands,
+    mut proof: ResMut<Proof>,
+    mut workspace: ResMut<Workspace>,
+    mut mode: ResMut<Mode>,
+    mut terrain: Option<ResMut<PackageTerrainEditor>>,
+    mut stream: ResMut<Stream>,
+    index: Res<SceneIndex>,
+    pilot: Res<Pilot>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if proof.started.elapsed() > Duration::from_secs(120) {
+        let _ = append(
+            &proof.dir,
+            json!({"error":"Active mod proof timed out", "step":mode.proof_step, "status":workspace.status()}),
+        );
+        exit.write(AppExit::error());
+        return;
+    }
+    if workspace.busy()
+        || mode.editing()
+        || terrain.as_ref().is_some_and(|editor| editor.busy())
+        || !stream.motion_ready(&pilot.space)
+        || !stream.startup_color_pages_published(&pilot.space)
+    {
+        return;
+    }
+    let step = mode.proof_step;
+    if step == proof.steps.len() {
+        let _ = append(&proof.dir, json!({"complete":true, "steps":step}));
+        exit.write(AppExit::Success);
+        return;
+    }
+    mode.proof_step += 1;
+    let mut captured = proof.captured.take();
+    let mut requested = proof.requested;
+    let result = execute(
+        &proof.steps[step],
+        &proof.dir,
+        &mut workspace,
+        &mut mode,
+        terrain.as_deref_mut(),
+        &mut stream,
+        &pilot,
+        &index,
+        &mut commands,
+        &mut captured,
+        &mut requested,
+    );
+    proof.captured = captured;
+    proof.requested = requested;
+    match result {
+        Ok(true) => {}
+        Ok(false) => mode.proof_step -= 1,
+        Err(error) => {
+            let _ = append(&proof.dir, json!({"error":error, "step":step}));
+            exit.write(AppExit::error());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute(
+    step: &Step,
+    dir: &Path,
+    workspace: &mut Workspace,
+    mode: &mut Mode,
+    mut terrain: Option<&mut PackageTerrainEditor>,
+    stream: &mut Stream,
+    pilot: &Pilot,
+    index: &SceneIndex,
+    commands: &mut Commands,
+    captured: &mut Option<Result<(), String>>,
+    requested: &mut bool,
+) -> Result<bool, String> {
+    let operation = match step {
+        Step::OpenPicker => Some(Action::Open),
+        Step::Cancel => Some(Action::Cancel),
+        Step::Existing { folder } => Some(Action::Choose(Destination::Existing(folder.clone()))),
+        Step::Reload { folder } => Some(Action::Choose(Destination::Reload(folder.clone()))),
+        Step::Discard => Some(Action::Discard),
+        Step::SaveAndSwitch => Some(Action::Save),
+        Step::Create { folder, id } => {
+            let picker = mode.picker.as_mut().ok_or("The picker is closed")?;
+            picker.folder.clone_from(folder);
+            picker.id.clone_from(id);
+            Some(Action::Create)
+        }
+        _ => None,
+    };
+    if let Some(operation) = operation {
+        mode.dispatch(operation, workspace, terrain.as_deref(), pilot, index)?;
+        return Ok(true);
+    }
+    match step {
+        Step::Select { key } => {
+            workspace.dispatch(UiAction::Select(key.clone()), index, Some(mode))?
+        }
+        Step::Apply { key, field, value } => {
+            let Some((mut fields, _, _)) = workspace.observed_record(key)? else {
+                return Ok(false);
+            };
+            *fields
+                .get_mut(field)
+                .ok_or_else(|| format!("{key} has no field {field}"))? = value.clone();
+            workspace.dispatch(UiAction::Apply(key.clone(), Ok(fields)), index, Some(mode))?;
+        }
+        Step::SaveMod => workspace.dispatch(UiAction::Save, index, Some(mode))?,
+        Step::SaveTerrain => terrain.as_deref_mut().ok_or("No terrain editor")?.save()?,
+        Step::Status { contains } => {
+            let candidates = [
+                Some(workspace.status()),
+                mode.status.as_deref(),
+                mode.picker
+                    .as_ref()
+                    .and_then(|picker| picker.error.as_deref()),
+                terrain
+                    .as_deref()
+                    .and_then(|editor| editor.save_finished())
+                    .and_then(|result| result.as_ref().err())
+                    .map(String::as_str),
+            ];
+            let status = candidates
+                .into_iter()
+                .flatten()
+                .find(|status| status.contains(contains))
+                .ok_or_else(|| format!("Expected status {contains:?}; got {candidates:?}"))?;
+            append(dir, json!({"status":status}))?;
+        }
+        Step::Observe {
+            key,
+            provider,
+            fields,
+        } => {
+            let Some((found, source_provider, source)) = workspace.observed_record(key)? else {
+                return Ok(false);
+            };
+            if source_provider != provider.as_str()
+                || fields.as_object().is_none_or(|fields| {
+                    fields
+                        .iter()
+                        .any(|(name, value)| found.get(name) != Some(value))
+                })
+            {
+                return Err(format!(
+                    "{key} expected {provider} {fields}; got {source_provider} {found}"
+                ));
+            }
+            append(
+                dir,
+                json!({"record":key, "fields":found, "provider":source_provider, "source":source}),
+            )?;
+        }
+        Step::Target { id, enabled, order } => {
+            let game = mode.folder.as_ref().is_some_and(|path| mode.in_game(path));
+            if mode.id != *id
+                || game != *enabled
+                || order.as_ref().is_some_and(|order| &mode.order != order)
+            {
+                return Err(format!(
+                    "Unexpected target or order {:?} {game} {:?}",
+                    mode.id, mode.order
+                ));
+            }
+            append(
+                dir,
+                json!({"target":id,"enabled_in_game":game,"effective_order":mode.order,"profile":mode.draft.name,"selected":workspace.selected_key()}),
+            )?;
+        }
+        Step::Height {
+            space,
+            at,
+            radius,
+            delta: _,
+        }
+        | Step::Paint {
+            space,
+            at,
+            radius,
+            layer: _,
+        } => {
+            let edit = match step {
+                Step::Height { delta, .. } => BrushEdit::Height(*delta),
+                Step::Paint { layer, .. } => BrushEdit::Paint(layer.clone()),
+                _ => unreachable!(),
+            };
+            let room = stream
+                .package_terrain(space)
+                .ok_or("Space has no terrain")?;
+            let center = std::array::from_fn(|axis| {
+                room.grid.origin[axis] + at[axis] as f32 * room.grid.spacing
+            });
+            dispatch_brush(terrain, mode, stream, space, center, *radius, edit)?;
+        }
+        Step::Sample {
+            space,
+            at,
+            height,
+            paint,
+        } => {
+            let room = stream
+                .package_terrain(space)
+                .ok_or("Space has no terrain")?;
+            let grid = terrain
+                .as_deref()
+                .and_then(|editor| editor.terrain(space))
+                .ok_or("No active terrain")?;
+            let [x, z] = std::array::from_fn(|axis| (at[axis] - room.cell_origin[axis]) as u32);
+            let sample = grid.sample([x, z]).ok_or("Terrain sample outside grid")?;
+            let layer = room
+                .palette
+                .get(&sample.material)
+                .ok_or("Unknown sample layer")?;
+            if (sample.height - height).abs() > 0.0001 || layer != paint {
+                return Err(format!(
+                    "Terrain {at:?} expected {height} {paint}; got {} {layer}",
+                    sample.height
+                ));
+            }
+            append(
+                dir,
+                json!({"terrain":room.key,"at":at,"height":sample.height,"paint":layer}),
+            )?;
+        }
+        Step::Pause { name } => {
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|value| value.is_ascii_alphanumeric() || value == b'-')
+            {
+                return Err("Pause name must be alphanumeric.".into());
+            }
+            fs::write(dir.join(format!("{name}.ready")), b"ready")
+                .map_err(|error| error.to_string())?;
+            return Ok(dir.join(format!("{name}.resume")).exists());
+        }
+        Step::Capture => {
+            if let Some(result) = captured.take() {
+                result?;
+                *requested = false;
+            } else {
+                if !*requested {
+                    *requested = true;
+                    let path = dir.join("active-mod.png");
+                    crate::main_view::screenshot(commands).observe(
+                        move |event: On<ScreenshotCaptured>, mut proof: ResMut<Proof>| {
+                            let save = || -> Result<(), Box<dyn Error>> {
+                                let rgb = event.image.clone().try_into_dynamic()?.into_rgb8();
+                                if !crate::route::contains_pixel_variation(rgb.as_raw()) {
+                                    return Err("Active mod capture is uniform".into());
+                                }
+                                rgb.save(&path)?;
+                                Ok(())
+                            };
+                            proof.captured = Some(save().map_err(|error| error.to_string()));
+                        },
+                    );
+                }
+                return Ok(false);
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(true)
+}

@@ -155,6 +155,27 @@ impl ProfileDraft {
         )))
     }
 
+    pub fn receipt(&self) -> mundus_vfs::ResourceFingerprint {
+        mundus_vfs::ResourceFingerprint::from_bytes(&self.predecessor)
+    }
+
+    pub(super) fn lock_current(&self) -> io::Result<File> {
+        let path = self.installed.root.profile_path(&self.installed.name)?;
+        let lock_path = self
+            .installed
+            .root
+            .checked_path(&path.with_file_name(".Profile.lock"))?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)?;
+        lock.lock()?;
+        self.check_current()?;
+        Ok(lock)
+    }
+
     fn portable_package_paths(installed: &InstalledProfile) -> io::Result<Vec<String>> {
         installed
             .profile
@@ -195,15 +216,7 @@ impl ProfileDraft {
         let packages = Self::portable_package_paths(&installed)?;
         validate(&installed)?;
         let path = installed.root.profile_path(&installed.name)?;
-        let lock_path = path.with_file_name(".Profile.lock");
-        let lock_path = installed.root.checked_path(&lock_path)?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_path)?;
-        lock.lock()?;
+        let _lock = self.lock_current()?;
         let mut document: serde_json::Value = serde_json::from_slice(&self.predecessor)?;
         document["packages"] = serde_json::to_value(packages)?;
         let mut predecessor = serde_json::to_vec_pretty(&document)?;

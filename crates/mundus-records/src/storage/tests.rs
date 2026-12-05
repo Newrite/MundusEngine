@@ -94,6 +94,35 @@ impl RecordType for Unrelated {
 }
 
 #[test]
+fn writable_round_trip_keeps_an_explicit_unused_schema_import() {
+    let root = tempdir().unwrap();
+    let registry = registry();
+    let mut document = PackageDocument::empty("test.patch".parse().unwrap());
+    let (_, number, _) = base();
+    document.requires.insert(number.origin().clone(), 1);
+    document
+        .records
+        .push(put(number, TARGET, json!({ "number": 17 })));
+    let imports = [TARGET, OTHER].map(|schema| registry.get(schema).unwrap().import());
+    let bytes = mrec::encode(&document, &[], &imports, &registry).unwrap();
+    write(root.path(), WRITABLE_KEY, &bytes);
+
+    let mut writable =
+        WritablePackage::open_with_registry(root.path(), document.id.clone(), &registry).unwrap();
+    document.records[0].value = Some(json!({ "number": 25 }));
+    writable.save(&document, &registry).unwrap();
+    let bytes = std::fs::read(root.path().join(WRITABLE_KEY)).unwrap();
+    let saved = mrec::inspect(&bytes).unwrap();
+    assert_eq!(
+        saved.imports,
+        mrec::inspect(&mrec::encode(&document, &[], &imports, &registry).unwrap())
+            .unwrap()
+            .imports
+    );
+    assert_eq!(saved.decode(&registry).unwrap(), document);
+}
+
+#[test]
 fn repeated_reference_paths_share_their_allocation_in_the_resident_index() {
     let registry = registry();
     let (mut package, number, first) = base();

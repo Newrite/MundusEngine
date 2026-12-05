@@ -1,13 +1,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
     time::Duration,
 };
 
 use mundus_cook::{
-    records::installation::InstalledProfile,
+    records::installation::ModTarget,
     spatial_graph::PreparedSpatialGraph,
     terrain_input::{EffectiveTerrain, TerrainEditorInput},
     terrain_prepare::TerrainPreparationStats,
@@ -63,7 +63,7 @@ pub(crate) fn install_package_content(
     world: &Arc<NativeWorld>,
     terrain: EffectiveTerrain,
     mut layouts: BTreeMap<String, TerrainLayout>,
-    editor: Option<(InstalledProfile, PathBuf, TerrainEditorInput)>,
+    editor: Option<(Arc<ModTarget>, TerrainEditorInput)>,
     inspect_samples: bool,
 ) -> Result<(PackageTerrainRooms, Option<PackageTerrainEditor>), Box<dyn Error>> {
     let mut rooms = PackageTerrainRooms::new();
@@ -88,7 +88,7 @@ pub(crate) fn install_package_content(
         let appearance = TerrainAppearance::records(world.catalog(), &materials)?;
         let source = editor
             .as_ref()
-            .map(|(_, _, source)| source)
+            .map(|(_, source)| source)
             .filter(|source| source.can_edit_field(&key));
         if let Some(source) = source {
             let blocked = mundus_world::TerrainEditBlockers {
@@ -125,7 +125,7 @@ pub(crate) fn install_package_content(
         );
     }
     let editor = match editor {
-        Some((profile, directory, source)) if !fields.is_empty() => {
+        Some((target, source)) => {
             let editable_rooms = rooms
                 .iter()
                 .filter_map(|(name, binding)| match binding {
@@ -137,8 +137,7 @@ pub(crate) fn install_package_content(
                 world,
                 fields,
                 editable_rooms,
-                profile,
-                directory,
+                target,
                 source,
             )?)
         }
