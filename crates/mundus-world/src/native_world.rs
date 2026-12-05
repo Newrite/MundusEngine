@@ -89,7 +89,8 @@ impl NativeWorld {
         self.catalog.bases()
     }
 
-    /// Effective draw bindings. Derived vegetation tiers do not change authored definitions.
+    /// Effective base owners in placement order. Use `draw_parts` to read a
+    /// multipart owner's per-slot material and mesh bindings.
     pub fn render_bases(&self) -> &[BaseObject] {
         self.variants
             .as_ref()
@@ -98,6 +99,24 @@ impl NativeWorld {
 
     pub fn render_base(&self, slot: usize) -> Option<&BaseObject> {
         self.render_bases().get(slot)
+    }
+
+    /// One object remains one spatial base. Its independently prepared draw
+    /// parts all use the parent alias, and each selects its own surface.
+    pub fn draw_parts(&self, base: usize) -> &[BaseObject] {
+        self.catalog
+            .multipart_draws(base)
+            .unwrap_or_else(|| self.render_base(base).map_or(&[], std::slice::from_ref))
+    }
+
+    pub fn stock_draw_parts(&self, base: usize) -> &[BaseObject] {
+        self.catalog
+            .multipart_draws(base)
+            .unwrap_or_else(|| self.bases().get(base).map_or(&[], std::slice::from_ref))
+    }
+
+    pub fn draw_slot_name(&self, base: usize, part: usize) -> Option<&str> {
+        self.catalog.draw_slot_name(base, part)
     }
 
     pub fn meshes(&self) -> &[MeshAsset] {

@@ -134,7 +134,7 @@ def add_visual_records(cooker, source, index, package, *, materials, objects, te
             field("material", material_key, 3),
             "        }",
         ])
-        operations.extend(operation(OBJECT, 3, label, key, body))
+        operations.extend(operation(OBJECT, 4, label, key, body))
         binding = bindings.get(name)
         if binding is None:
             bindings[name] = {"id": name, "definition": key}

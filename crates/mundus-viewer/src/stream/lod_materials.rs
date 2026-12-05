@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bevy::{camera::primitives::Aabb, prelude::*};
-use mundus_world::{BaseAlpha, BaseMaterial, BaseObject};
+use mundus_world::{BaseAlpha, BaseMaterial, BaseObject, NativeWorld};
 
 use super::{
     DrawAsset, MaterialKey, MaterialTextures, PlacementAssets, PlacementIndex, TextureBinding,
@@ -12,22 +12,28 @@ use crate::{ModelSlots, geometry::Tier};
 /// Assign equivalent authored surfaces the same profile identity. Mesh,
 /// renderer method and spatial ownership are still checked by their owners.
 pub(crate) fn lod_material_profile_ids(
-    bases: &[BaseObject],
+    world: &NativeWorld,
     slots: &ModelSlots,
-) -> HashMap<usize, usize> {
+) -> HashMap<(usize, usize), usize> {
     let mut canonical = HashMap::new();
-    bases
-        .iter()
+    (0..world.render_bases().len())
+        .flat_map(|base| {
+            world
+                .draw_parts(base)
+                .iter()
+                .enumerate()
+                .map(move |(part, surface)| ((base, part), surface))
+        })
         .enumerate()
-        .filter_map(|(base_slot, base)| {
+        .filter_map(|(ordinal, (draw, base))| {
             if base.lod_materials.is_empty() {
                 return None;
             }
             let profile = MaterialProfileKey::new(base, slots, |color, alpha, textures| {
                 MaterialKey::new(color, alpha, textures, false, [0; 3])
             });
-            let id = *canonical.entry(profile).or_insert(base_slot);
-            Some((base_slot, id))
+            let id = *canonical.entry(profile).or_insert(ordinal);
+            Some((draw, id))
         })
         .collect()
 }

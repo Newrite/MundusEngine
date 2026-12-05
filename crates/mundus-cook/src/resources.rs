@@ -1,6 +1,7 @@
 //! Prepare independently registered model and image resources from accepted mounts.
 
 mod cache;
+mod model;
 mod source;
 
 use std::{collections::BTreeMap, io, ops::Range, path::Path, sync::Arc};
@@ -9,16 +10,12 @@ use mundus_records::{PackageId, RecordKey, storage::RecordStore};
 use mundus_vfs::{Mount, ResourceFingerprint, Vfs};
 use mundus_world::{
     MeshAsset, TextureAsset, TextureFormat, WorldIndex,
-    records_native::{
-        ImageSource, ModelSource, PreparedModel, ResourceBindings, resource_definitions,
-    },
+    records_native::{ResourceBindings, resource_definitions},
 };
+use serde::Serialize;
 
 use self::{cache::Cache, source::Sources};
-use crate::{
-    cache::ProductStats,
-    resource_import::{GlbSurface, import_glb, import_png, inspect_glb},
-};
+use crate::{cache::ProductStats, resource_import::import_png};
 
 pub const MESH_PREFIX: &str = "native-resources/mesh/";
 pub const IMAGE_PREFIX: &str = "native-resources/image/";
@@ -45,8 +42,15 @@ pub struct AcceptedSource {
 pub struct ResourceSelection {
     pub record_provider: PackageId,
     pub source: AcceptedSource,
-    pub private_image: Option<AcceptedSource>,
+    pub private_images: Vec<AcceptedSource>,
     pub prepared_payload: Option<String>,
+    pub prepared_slots: Vec<PreparedSlotSelection>,
+}
+
+#[derive(Serialize)]
+pub struct PreparedSlotSelection {
+    pub slot: Option<String>,
+    pub mesh: String,
 }
 
 pub struct PreparedResources {
@@ -150,8 +154,9 @@ pub fn prepare_with_budget(
             ResourceSelection {
                 record_provider: image.package.clone(),
                 source: sources.accepted(&source, &image.package),
-                private_image: None,
+                private_images: Vec::new(),
                 prepared_payload: Some(texture.clone()),
+                prepared_slots: Vec::new(),
             },
         );
         prepared
@@ -160,7 +165,7 @@ pub fn prepare_with_budget(
             .insert(key.clone(), texture);
     }
     for (key, model) in &definitions.models {
-        prepare_model(
+        model::prepare_model(
             &mut cache,
             &mut prepared,
             &sources,
@@ -179,163 +184,6 @@ pub fn prepare_with_budget(
     prepared.stats.packed_payloads_written = written.written_entries;
     prepared.stats.packed_bytes_written = written.written_bytes;
     Ok(prepared)
-}
-
-fn prepare_model(
-    cache: &mut Cache,
-    prepared: &mut PreparedResources,
-    sources: &Sources<'_>,
-    images: &BTreeMap<RecordKey, ImageSource>,
-    key: &RecordKey,
-    model: &ModelSource,
-) -> io::Result<()> {
-    let source = sources.public(key, &model.package, &model.payload)?;
-    let source_key = digest_key("mundus/glb-surface/v3", &source.fingerprint.digest, &[]);
-    let mut bytes = None;
-    let (surface, built) = cache
-        .metadata(&format!("scene/{source_key}"), || {
-            let source_bytes = source.read()?;
-            let parsed = inspect_glb(&source_bytes, source.decode_budget())?;
-            bytes = Some(source_bytes);
-            Ok(parsed)
-        })
-        .map_err(|error| source.diagnostic(key, error))?;
-    count(&mut prepared.stats.model_metadata, built);
-    let surface: GlbSurface = surface;
-    let mesh_key = digest_key(
-        "mundus/rigid-glb-geometry/v1",
-        &surface.geometry_fingerprint,
-        &[],
-    );
-    let geometry_body = format!("{MESH_PREFIX}{mesh_key}.mesh");
-    if !prepared.meshes.contains_key(&geometry_body) {
-        let (mesh, built) = cache
-            .product(
-                &format!("geometry/{mesh_key}"),
-                &geometry_body,
-                |mesh: &MeshAsset| {
-                    if mesh.key != geometry_body {
-                        return None;
-                    }
-                    mesh.validate().ok()?;
-                    mesh.byte_len()
-                },
-                || {
-                    let bytes = match bytes {
-                        Some(bytes) => bytes,
-                        None => source.read()?,
-                    };
-                    import_glb(
-                        &bytes,
-                        &format!("model-{mesh_key}"),
-                        &geometry_body,
-                        source.decode_budget(),
-                    )
-                },
-            )
-            .map_err(|error| source.diagnostic(key, error))?;
-        count(&mut prepared.stats.model_geometry, built);
-        prepared.meshes.insert(geometry_body.clone(), mesh);
-    }
-    let uri_bindings = source
-        .normalized_bindings(&model.images)
-        .map_err(|error| source.diagnostic(key, error))?;
-    let mut private_image = None;
-    let base_color_texture = surface
-        .base_color_uri
-        .as_deref()
-        .map(|uri| {
-            let resolved = source.relative(uri)?;
-            if let Some(image) = uri_bindings.get(&resolved) {
-                let definition = images.get(*image).ok_or_else(|| {
-                    invalid(format!("URI {uri:?} has no accepted public image {image}"))
-                })?;
-                if definition.interpretation != TextureFormat::BaseColorSrgb {
-                    return Err(invalid(format!(
-                        "URI {uri:?} expects an sRGB color image, found {image}"
-                    )));
-                }
-                return if definition.prepared {
-                    Ok(definition.payload.clone())
-                } else {
-                    prepared
-                        .bindings
-                        .image_textures
-                        .get(*image)
-                        .cloned()
-                        .ok_or_else(|| {
-                            invalid(format!("URI {uri:?} needs prepared public image {image}"))
-                        })
-                };
-            }
-            let private = sources.private(source.mount, resolved)?;
-            private_image = Some(sources.accepted(&private, &model.package));
-            prepare_image(cache, prepared, &private, TextureFormat::BaseColorSrgb)
-        })
-        .transpose()
-        .map_err(|error| source.diagnostic(key, error))?;
-
-    let metallic_roughness_texture =
-        prepare_constant_metallic_roughness(cache, prepared, surface.metallic_roughness)
-            .map_err(|error| source.diagnostic(key, error))?;
-    prepared.bindings.models.insert(
-        key.clone(),
-        PreparedModel {
-            mesh: geometry_body.clone(),
-            slot: surface.slot,
-            color: surface.color,
-            alpha: surface.alpha,
-            base_color_texture,
-            metallic_roughness_texture,
-        },
-    );
-    prepared.selections.insert(
-        key.clone(),
-        ResourceSelection {
-            record_provider: model.package.clone(),
-            source: sources.accepted(&source, &model.package),
-            private_image,
-            prepared_payload: Some(geometry_body),
-        },
-    );
-    Ok(())
-}
-
-fn prepare_constant_metallic_roughness(
-    cache: &mut Cache,
-    prepared: &mut PreparedResources,
-    [metallic, roughness]: [f32; 2],
-) -> io::Result<Option<String>> {
-    if metallic == 0.0 && roughness == 0.85 {
-        return Ok(None);
-    }
-    let [metallic, roughness] = [metallic, roughness].map(|value| (value * 255.0).round() as u8);
-    let texel = [255, roughness, metallic, 255];
-    let fingerprint = ResourceFingerprint::from_bytes(&texel);
-    let key = digest_key(
-        "mundus/constant-metallic-roughness/v1",
-        &fingerprint.digest,
-        &[],
-    );
-    let format = TextureFormat::MetallicRoughness;
-    let body = format!("{IMAGE_PREFIX}{key}{}", format.extension());
-    if !prepared.images.contains_key(&body) {
-        let descriptor = TextureAsset {
-            id: format!("image-{key}"),
-            key: body.clone(),
-            format,
-            width: 1,
-            height: 1,
-        };
-        let (descriptor, _) = cache.product(
-            &format!("material/{key}"),
-            &body,
-            |asset: &TextureAsset| (asset == &descriptor).then_some(4),
-            || Ok((descriptor.clone(), texel.to_vec())),
-        )?;
-        prepared.images.insert(body.clone(), descriptor);
-    }
-    Ok(Some(body))
 }
 
 fn prepare_image(
@@ -415,6 +263,128 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn named_slots_share_one_model_and_reuse_geometry_after_a_private_color_edit() {
+        let temporary = tempfile::tempdir().unwrap();
+        let overlay = temporary.path().join("overlay");
+        let package: PackageId = "test.slots".parse().unwrap();
+        let mut document = PackageDocument::empty(package.clone());
+        document.requires.insert("mundus.core".parse().unwrap(), 1);
+        let key = document.allocate_key().unwrap();
+        document.records.push(OperationDocument {
+            key: key.clone(),
+            schema: "mundus.native.model".parse().unwrap(),
+            version: 1,
+            editor_id: None,
+            op: Operation::Put,
+            value: Some(json!({"payload": "models/fixture.glb"})),
+        });
+        for directory in ["records", "models", "textures"] {
+            fs::create_dir_all(overlay.join(directory)).unwrap();
+        }
+        fs::write(
+            overlay.join(AUTHORING_KEY),
+            mundus_records::authoring::render(&document),
+        )
+        .unwrap();
+        fs::write(overlay.join("models/fixture.glb"), two_slot_fixture()).unwrap();
+        let stone = overlay.join("textures/stone.png");
+        let brass = overlay.join("models/brass.png");
+        save_pixel(&stone, [180, 90, 30, 255]);
+        save_pixel(&brass, [214, 175, 0, 255]);
+
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+        let authored = Vfs::new(vec![
+            Mount::loose(&base).unwrap(),
+            Mount::loose(&overlay).unwrap(),
+        ]);
+        let registry = crate::records::registry().unwrap();
+        let store = RecordStore::open_for_cooking(&authored, &registry)
+            .unwrap()
+            .unwrap();
+        let owners = BTreeMap::from([(package, 1..2)]);
+        let cache = temporary.path().join("cache");
+        let prepare = || prepare_with_budget(&authored, &owners, &store, &cache, 1 << 20).unwrap();
+        let cold = prepare();
+        assert_eq!(cold.stats().model_geometry.built, 2);
+        assert_eq!(cold.stats().image_mips.built, 2);
+        assert_eq!(cold.meshes.len(), 2);
+        let original = &cold.bindings.models[&key];
+        assert_eq!(
+            original
+                .slots
+                .iter()
+                .map(|slot| slot.slot.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("brass"), Some("stone")],
+        );
+        assert_eq!(original.bounds.min, [0.0, 0.0, 0.0]);
+        assert_eq!(original.bounds.max, [6.0, 6.0, 4.0]);
+        let selection = &cold.selections()[&key];
+        assert!(selection.prepared_payload.is_none());
+        assert_eq!(selection.prepared_slots.len(), 2);
+        assert_eq!(
+            selection
+                .private_images
+                .iter()
+                .map(|source| source.path.as_str())
+                .collect::<Vec<_>>(),
+            ["models/brass.png", "textures/stone.png"],
+        );
+
+        save_pixel(&stone, [181, 90, 30, 255]);
+        let changed = prepare();
+        assert_eq!(changed.stats().model_metadata.reused, 1);
+        assert_eq!(changed.stats().model_geometry.built, 0);
+        assert_eq!(changed.stats().model_geometry.reused, 2);
+        assert_eq!(changed.stats().image_mips.built, 1);
+        assert_eq!(changed.stats().image_mips.reused, 1);
+        let replacement = &changed.bindings.models[&key];
+        assert_eq!(original.bounds, replacement.bounds);
+        assert_eq!(original.slots[0].mesh, replacement.slots[0].mesh);
+        assert_eq!(original.slots[1].mesh, replacement.slots[1].mesh);
+        assert_eq!(
+            original.slots[0].base_color_texture,
+            replacement.slots[0].base_color_texture
+        );
+        assert_ne!(
+            original.slots[1].base_color_texture,
+            replacement.slots[1].base_color_texture
+        );
+    }
+
+    fn two_slot_fixture() -> Vec<u8> {
+        crate::resource_import::fixture_glb(|document| {
+            document["images"][0]["uri"] = json!("../textures/stone.png");
+            document["images"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"uri": "brass.png"}));
+            document["textures"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"source": 1, "sampler": 0}));
+            let mut material = document["materials"][0].clone();
+            material["extras"]["mundus"]["slot"] = json!("brass");
+            material["pbrMetallicRoughness"]["baseColorTexture"]["index"] = json!(1);
+            document["materials"].as_array_mut().unwrap().push(material);
+            let mut mesh = document["meshes"][0].clone();
+            mesh["primitives"][0]["material"] = json!(1);
+            document["meshes"].as_array_mut().unwrap().push(mesh);
+            document["nodes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"mesh": 1, "translation": [5,0,0]}));
+            document["scenes"][0]["nodes"] = json!([0, 1]);
+        })
+    }
+
+    fn save_pixel(path: &Path, pixel: [u8; 4]) {
+        PngEncoder::new(fs::File::create(path).unwrap())
+            .write_image(&pixel, 1, 1, ExtendedColorType::Rgba8)
+            .unwrap();
+    }
 
     #[test]
     fn a_small_host_grant_reuses_checked_mips_but_cannot_import_changed_source() {

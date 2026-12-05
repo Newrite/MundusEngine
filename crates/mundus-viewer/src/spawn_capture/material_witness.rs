@@ -9,12 +9,14 @@ use crate::{SceneIndex, geometry::handle_text, stream::Stream, texture::TextureS
 pub(crate) enum Target {
     Placement(String),
     PrimitiveBase(String),
+    PlacementSlot { placement: String, slot: String },
 }
 
 impl Target {
-    pub(super) fn id(&self) -> &str {
+    pub(super) fn is_valid(&self) -> bool {
         match self {
-            Self::Placement(id) | Self::PrimitiveBase(id) => id,
+            Self::Placement(id) | Self::PrimitiveBase(id) => !id.is_empty(),
+            Self::PlacementSlot { placement, slot } => !placement.is_empty() && !slot.is_empty(),
         }
     }
 }
@@ -93,8 +95,13 @@ fn capture<'a>(
     sources: &Sources,
 ) -> Option<Binding<'a>> {
     let (base, entity, mesh, material) = match target {
-        Target::Placement(id) => {
-            let draw = stream.mesh_placement(space, id)?;
+        Target::Placement(id) | Target::PlacementSlot { placement: id, .. } => {
+            let draw = match target {
+                Target::PlacementSlot { slot, .. } => {
+                    stream.mesh_placement_named_slot(space, id, slot, &sources.index.0)?
+                }
+                _ => stream.mesh_placement(space, id)?,
+            };
             (
                 draw.record.base.as_str(),
                 draw.entity,

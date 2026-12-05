@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Material, NativeCatalog, ObjectDefinition, ObjectGeometry, PreparedGeometry, PreparedMaterial,
-    ResourceBindings, Texture, TextureVersion, resources::Image,
+    PreparedModelSlot, ResourceBindings, SurfaceKey, Texture, TextureVersion, resources::Image,
 };
-use crate::{BaseAlpha, LodMaterial, RecordBase, TextureFormat, WorldIndex, valid_color};
+use crate::{BaseAlpha, Bounds, LodMaterial, RecordBase, TextureFormat, WorldIndex, valid_color};
 
 const ROLES: [TextureFormat; 3] = [
     TextureFormat::BaseColorSrgb,
@@ -17,9 +17,15 @@ const ROLES: [TextureFormat; 3] = [
 
 #[derive(Debug, Serialize)]
 pub(super) struct ObjectInput {
+    pub parts: Vec<ObjectPartInput>,
+    pub tiers: BTreeMap<usize, SurfaceKey>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct ObjectPartInput {
+    pub name: Option<String>,
     pub geometry: PreparedGeometry,
-    pub stock: RecordKey,
-    pub tiers: BTreeMap<usize, RecordKey>,
+    pub stock: SurfaceKey,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -99,8 +105,8 @@ impl MaterialInput {
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(super) enum ManagedTexture {
     Image(RecordKey),
-    ModelBaseColor(RecordKey),
-    ModelMetallicRoughness(RecordKey),
+    ModelBaseColor(RecordKey, Option<String>),
+    ModelMetallicRoughness(RecordKey, Option<String>),
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -181,7 +187,7 @@ pub struct CatalogInputs<'a> {
     pub(super) world: &'a WorldIndex,
     snapshot: &'a Snapshot,
     pub(super) objects: BTreeMap<RecordKey, ObjectInput>,
-    pub(super) materials: BTreeMap<RecordKey, MaterialInput<TextureInput>>,
+    pub(super) materials: BTreeMap<SurfaceKey, MaterialInput<TextureInput>>,
     pub(super) mesh_sources: BTreeMap<usize, &'a RecordBase>,
     pub(super) texture_sources: BTreeMap<usize, &'a RecordBase>,
     pub(super) fixed_textures: std::collections::BTreeSet<usize>,
@@ -283,106 +289,154 @@ impl<'a> CatalogInputs<'a> {
         assets: &AssetSlots<'_>,
     ) -> Result<(), String> {
         let definition = definition?;
-        let mut prepared_model = None;
-        let geometry = match definition.geometry {
-            ObjectGeometry::Primitive { primitive } => PreparedGeometry::Primitive(primitive),
-            ObjectGeometry::Mesh { key } => self.bind_mesh(assets, binding, key)?,
-            ObjectGeometry::Model { model } => {
-                let key = model.key();
-                let prepared = assets
-                    .resources
-                    .models
-                    .get(&key)
-                    .ok_or_else(|| format!("Model {key} has no prepared geometry"))?;
-                let geometry = self.bind_mesh(assets, binding, &prepared.mesh)?;
-                prepared_model = Some((key, prepared));
-                geometry
-            }
-        };
-        let mut material = |reference: ReferenceView<'_>| {
-            let key = reference.key();
-            if let Entry::Vacant(entry) = self.materials.entry(key.clone()) {
-                let recipe = material_input(self.world, store, reference, assets)?;
-                for texture in recipe.textures.iter().flatten() {
-                    self.texture_sources
-                        .entry(texture.slot as usize)
-                        .or_insert(binding);
-                }
-                entry.insert(recipe);
-            }
-            Ok::<_, String>(key)
-        };
         let tiers = definition
             .tiers
-            .into_iter()
-            .map(|(level, reference)| Ok((level, material(reference)?)))
+            .iter()
+            .map(|(&level, &reference)| {
+                Ok((
+                    level,
+                    self.bind_material(store, binding, assets, reference)?,
+                ))
+            })
             .collect::<Result<_, String>>()?;
-        let stock = match (definition.material, definition.base_color_override) {
-            (Some(full_material), None) => material(full_material)?,
-            (full_material, channel_override) => {
-                let (model, prepared) = prepared_model.ok_or("missing prepared Model")?;
-                let mut recipe = match full_material {
-                    Some(reference) => material_input(self.world, store, reference, assets)?,
-                    None => {
-                        let base_color = prepared
-                            .base_color_texture
-                            .as_deref()
-                            .map(|key| assets.texture_slot(self.world, key, ROLES[0]))
-                            .transpose()?;
-                        let metallic_roughness = prepared
-                            .metallic_roughness_texture
-                            .as_deref()
-                            .map(|key| assets.texture_slot(self.world, key, ROLES[2]))
-                            .transpose()?;
-                        MaterialInput {
-                            color: prepared.color,
-                            alpha: prepared.alpha,
-                            textures: [
-                                base_color.map(|slot| {
-                                    TextureInput::new(
-                                        slot,
-                                        Some(ManagedTexture::ModelBaseColor(model.clone())),
-                                    )
-                                }),
-                                None,
-                                metallic_roughness.map(|slot| {
-                                    TextureInput::new(
-                                        slot,
-                                        Some(ManagedTexture::ModelMetallicRoughness(model.clone())),
-                                    )
-                                }),
-                            ],
-                        }
-                    }
-                };
-                if let Some((slot, texture)) = channel_override {
-                    if prepared.slot.as_deref() != Some(slot) || recipe.textures[0].is_none() {
-                        return Err(format!("Model {model} lacks baseColor in slot {slot:?}"));
-                    }
-                    recipe.textures[0] =
-                        Some(texture_input(self.world, store, assets, texture, ROLES[0])?);
-                }
-                for texture in recipe.textures.iter().flatten() {
-                    self.texture_sources
-                        .entry(texture.slot as usize)
-                        .or_insert(binding);
-                }
-                let key = binding.definition.clone();
-                self.materials.insert(key.clone(), recipe);
-                key
+        let parts = match definition.geometry {
+            ObjectGeometry::Model { model } => {
+                self.bind_model(store, binding, assets, model.key(), definition)?
+            }
+            ObjectGeometry::Primitive { primitive } => vec![self.bind_single(
+                store,
+                binding,
+                assets,
+                PreparedGeometry::Primitive(primitive),
+                definition.material,
+            )?],
+            ObjectGeometry::Mesh { key } => {
+                let geometry = self.bind_mesh(assets, binding, key)?;
+                vec![self.bind_single(store, binding, assets, geometry, definition.material)?]
             }
         };
-        self.objects.insert(
-            binding.definition.clone(),
-            ObjectInput {
-                geometry,
-                stock,
-                tiers,
-            },
-        );
+        self.objects
+            .insert(binding.definition.clone(), ObjectInput { parts, tiers });
         Ok(())
     }
 
+    fn bind_material(
+        &mut self,
+        store: &RecordStore,
+        binding: &'a RecordBase,
+        assets: &AssetSlots<'_>,
+        reference: ReferenceView<'_>,
+    ) -> Result<SurfaceKey, String> {
+        let key = SurfaceKey::Material(reference.key());
+        if let Entry::Vacant(entry) = self.materials.entry(key.clone()) {
+            let recipe = material_input(self.world, store, reference, assets)?;
+            record_texture_sources(&mut self.texture_sources, binding, &recipe);
+            entry.insert(recipe);
+        }
+        Ok(key)
+    }
+
+    fn bind_single(
+        &mut self,
+        store: &RecordStore,
+        binding: &'a RecordBase,
+        assets: &AssetSlots<'_>,
+        geometry: PreparedGeometry,
+        material: Option<ReferenceView<'_>>,
+    ) -> Result<ObjectPartInput, String> {
+        let material = material.ok_or("stock geometry requires an explicit Material")?;
+        Ok(ObjectPartInput {
+            name: None,
+            geometry,
+            stock: self.bind_material(store, binding, assets, material)?,
+        })
+    }
+
+    fn bind_model(
+        &mut self,
+        store: &RecordStore,
+        binding: &'a RecordBase,
+        assets: &AssetSlots<'_>,
+        model: RecordKey,
+        definition: ObjectDefinition<'_>,
+    ) -> Result<Vec<ObjectPartInput>, String> {
+        let prepared = assets
+            .resources
+            .models
+            .get(&model)
+            .ok_or_else(|| format!("Model {model} has no prepared geometry"))?;
+        let slots = &prepared.slots;
+        if slots.is_empty()
+            || slots.iter().any(|slot| {
+                slot.slot
+                    .as_deref()
+                    .map_or(slots.len() > 1, |name| name.trim().is_empty())
+            })
+            || slots.windows(2).any(|pair| pair[0].slot >= pair[1].slot)
+        {
+            return Err(format!(
+                "Model {model} requires nonempty, unique, ordered material slots"
+            ));
+        }
+        let mut overrides = definition.base_color_overrides;
+        let mut parts = Vec::with_capacity(slots.len());
+        let mut bounds = None;
+        for slot in slots {
+            let geometry = self.bind_mesh(assets, binding, &slot.mesh)?;
+            let mesh = &self.world.meshes[geometry.mesh_slot().expect("checked mesh slot")];
+            bounds = Some(bounds.map_or(mesh.bounds, |bounds: Bounds| bounds.union(mesh.bounds)));
+            let channel_override = slot.slot.as_deref().and_then(|slot| overrides.remove(slot));
+            let stock = match (definition.material, channel_override) {
+                (Some(material), None) => self.bind_material(store, binding, assets, material)?,
+                (full_material, channel_override) => {
+                    let key = if channel_override.is_some() {
+                        SurfaceKey::Object(binding.definition.clone(), slot.slot.clone())
+                    } else {
+                        SurfaceKey::Model(model.clone(), slot.slot.clone())
+                    };
+                    if let Entry::Vacant(entry) = self.materials.entry(key.clone()) {
+                        let mut recipe = match full_material {
+                            Some(reference) => {
+                                material_input(self.world, store, reference, assets)?
+                            }
+                            None => model_material(self.world, assets, &model, slot)?,
+                        };
+                        if let Some(texture) = channel_override {
+                            let name = slot.slot.as_deref().expect("an override names the slot");
+                            if recipe.textures[0].is_none() {
+                                return Err(format!(
+                                    "Model {model} lacks baseColor in slot {name:?}"
+                                ));
+                            }
+                            recipe.textures[0] = Some(
+                                texture_input(self.world, store, assets, texture, ROLES[0])
+                                    .map_err(|error| {
+                                        format!("Model {model} slot {name:?}: {error}")
+                                    })?,
+                            );
+                        }
+                        record_texture_sources(&mut self.texture_sources, binding, &recipe);
+                        entry.insert(recipe);
+                    }
+                    key
+                }
+            };
+            parts.push(ObjectPartInput {
+                name: slot.slot.clone(),
+                geometry,
+                stock,
+            });
+        }
+        if let Some((name, _)) = overrides.first_key_value() {
+            return Err(format!("Model {model} has no material slot {name:?}"));
+        }
+        if bounds != Some(prepared.bounds) {
+            return Err(format!(
+                "Model {model} bounds do not match its prepared mesh parts"
+            ));
+        }
+        Ok(parts)
+    }
     fn bind_mesh(
         &mut self,
         assets: &AssetSlots<'_>,
@@ -417,7 +471,7 @@ impl<'a> CatalogInputs<'a> {
     }
 
     pub fn fingerprint(&self) -> Result<[u8; 32], String> {
-        let mut hash = blake3::Hasher::new_derive_key("mundus.records/native-catalog/v6");
+        let mut hash = blake3::Hasher::new_derive_key("mundus.records/native-catalog/v7");
         let invalid = |error: serde_json::Error| error.to_string();
         serde_json::to_writer(&mut hash, &(&self.objects, &self.layouts.meshes))
             .map_err(invalid)?;
@@ -459,6 +513,51 @@ struct AssetSlots<'a> {
     meshes: BTreeMap<&'a str, usize>,
     textures: BTreeMap<&'a str, usize>,
     resources: &'a ResourceBindings,
+}
+
+fn record_texture_sources<'a>(
+    sources: &mut BTreeMap<usize, &'a RecordBase>,
+    binding: &'a RecordBase,
+    recipe: &MaterialInput<TextureInput>,
+) {
+    for texture in recipe.textures.iter().flatten() {
+        sources.entry(texture.slot as usize).or_insert(binding);
+    }
+}
+
+fn model_material(
+    world: &WorldIndex,
+    assets: &AssetSlots<'_>,
+    model: &RecordKey,
+    slot: &PreparedModelSlot,
+) -> Result<MaterialInput<TextureInput>, String> {
+    let bind =
+        |key: Option<&str>, role, source: fn(RecordKey, Option<String>) -> ManagedTexture| {
+            key.map(|key| {
+                assets.texture_slot(world, key, role).map(|prepared| {
+                    TextureInput::new(prepared, Some(source(model.clone(), slot.slot.clone())))
+                })
+            })
+            .transpose()
+            .map_err(|error| format!("Model {model} slot {:?}: {error}", slot.slot))
+        };
+    Ok(MaterialInput {
+        color: slot.color,
+        alpha: slot.alpha,
+        textures: [
+            bind(
+                slot.base_color_texture.as_deref(),
+                ROLES[0],
+                ManagedTexture::ModelBaseColor,
+            )?,
+            None,
+            bind(
+                slot.metallic_roughness_texture.as_deref(),
+                ROLES[2],
+                ManagedTexture::ModelMetallicRoughness,
+            )?,
+        ],
+    })
 }
 
 impl AssetSlots<'_> {

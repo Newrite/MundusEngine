@@ -418,26 +418,35 @@ fn capture(
             .get(id)
             .ok_or_else(|| format!("unknown proof base {id}"))?;
         let base = &index.0.render_bases()[slot];
-        let surface = base.material_at(0);
-        let target = match base.geometry {
-            mundus_world::BaseGeometry::Primitive { .. } => {
-                material_witness::Target::PrimitiveBase(id.clone())
-            }
-            mundus_world::BaseGeometry::Mesh { .. } => {
-                let Some(draw) = stream.mesh_placement_for_base(&proof.recipe.space, id) else {
-                    return Ok(false);
-                };
-                material_witness::Target::Placement(draw.record.id.clone())
-            }
-        };
-        targets.push(target);
-        expected.push(surface);
-        native.push(SurfaceObservation {
-            base: id.clone(),
-            color: surface.color,
-            texture: surface.base_color_texture.map(str::to_owned),
-            record: index.0.catalog().material_key(slot, 0).cloned(),
-        });
+        for (part, draw_base) in index.0.draw_parts(slot).iter().enumerate() {
+            let surface = draw_base.material_at(0);
+            let target = match &base.geometry {
+                mundus_world::BaseGeometry::Primitive { .. } => {
+                    material_witness::Target::PrimitiveBase(id.clone())
+                }
+                _ => {
+                    let Some(draw) = stream.mesh_placement_for_base(&proof.recipe.space, id) else {
+                        return Ok(false);
+                    };
+                    let placement = draw.record.id.clone();
+                    match index.0.draw_slot_name(slot, part) {
+                        Some(name) => material_witness::Target::PlacementSlot {
+                            placement,
+                            slot: name.to_owned(),
+                        },
+                        None => material_witness::Target::Placement(placement),
+                    }
+                }
+            };
+            targets.push(target);
+            expected.push(surface);
+            native.push(SurfaceObservation {
+                base: id.clone(),
+                color: surface.color,
+                texture: surface.base_color_texture.map(str::to_owned),
+                record: index.0.catalog().material_key(slot, 0).cloned(),
+            });
+        }
     }
     let Some(bindings) =
         material_witness::bindings(&targets, &proof.recipe.space, stream, textures, witness)

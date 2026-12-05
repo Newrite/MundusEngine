@@ -321,22 +321,28 @@ impl PlacementPages {
         }
     }
 
-    /// Mesh supplying the envelope of this placement in the validated snapshot.
-    pub(crate) fn placement_mesh(
-        &self,
+    /// Mesh payloads contributing to the placement in the validated snapshot.
+    pub(crate) fn placement_meshes<'a>(
+        &'a self,
         placement: &Placement,
-    ) -> Result<Option<&crate::MeshAsset>, WorldError> {
+    ) -> Result<
+        impl ExactSizeIterator<Item = Result<&'a crate::MeshAsset, WorldError>> + use<'a>,
+        WorldError,
+    > {
         let base = self
             .geometry
             .base(&self.world, &placement.base)
             .ok_or_else(|| invalid("missing caster base"))?;
-        let crate::BaseGeometry::Mesh { mesh } = &base.geometry else {
-            return Ok(None);
+        let meshes = match &base.geometry {
+            BaseGeometry::Primitive { .. } => &[][..],
+            BaseGeometry::Mesh { mesh } => std::slice::from_ref(mesh),
+            BaseGeometry::MeshParts { meshes, .. } => meshes.as_slice(),
         };
-        self.geometry
-            .mesh(&self.world, mesh)
-            .map(Some)
-            .ok_or_else(|| invalid("missing caster mesh"))
+        Ok(meshes.iter().map(|mesh| {
+            self.geometry
+                .mesh(&self.world, mesh)
+                .ok_or_else(|| invalid(format!("missing caster mesh {mesh}")))
+        }))
     }
 
     /// Conservative world-space geometry bounds, using the same lookup as page validation.
@@ -557,6 +563,9 @@ pub(crate) fn placement_geometry(
     let mut hash = blake3::Hasher::new_derive_key("mundus.placement-base-geometry/v1");
     match &base.geometry {
         BaseGeometry::Primitive { primitive } => serde_json::to_writer(&mut hash, primitive),
+        BaseGeometry::MeshParts { bounds, .. } => {
+            serde_json::to_writer(&mut hash, &(bounds, Option::<(u32, f64)>::None))
+        }
         BaseGeometry::Mesh { mesh } => {
             let mesh = geometry
                 .mesh(world, mesh)

@@ -172,6 +172,9 @@ impl ShadowPageSource {
         for (slot, base) in world.render_bases().iter().enumerate() {
             let geometry = match &base.geometry {
                 BaseGeometry::Primitive { .. } => Some(CasterGeometry::Primitive(slot)),
+                // This atlas format has one writer slot per placement ordinal.
+                // Mark multipart rows unresolved so ordinary casters retain them.
+                BaseGeometry::MeshParts { .. } => None,
                 BaseGeometry::Mesh { mesh } => {
                     let slot = *meshes
                         .get(mesh.as_str())

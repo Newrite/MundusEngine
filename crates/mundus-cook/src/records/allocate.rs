@@ -134,7 +134,7 @@ package "test.fixture" version=1 release=1 next="0x2" {
             .unwrap()
             .to_owned()
             + r#"
-    put "test.fixture:0x2" "mundus.native.base-object" version=3 {
+    put "test.fixture:0x2" "mundus.native.base-object" version=4 {
         struct "visual" {
             struct "geometry" {
                 field "kind" "sphere"

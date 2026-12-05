@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    collections::{BTreeMap, btree_map::Entry},
     io::{self, Cursor},
 };
 
@@ -32,96 +33,207 @@ pub(crate) struct GlbSurface {
     pub geometry_fingerprint: [u8; 32],
 }
 
-/// Inspect the supported static GLB subset without decoding vertex or index arrays.
-pub(crate) fn inspect_glb(bytes: &[u8], available_bytes: u64) -> io::Result<GlbSurface> {
-    let (source, _) = StaticGlb::parse(bytes, available_bytes)?;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"mundus-static-glb-geometry-v2");
-    let surface = source.visit_primitives(|primitive, transform| {
-        for value in transform.to_cols_array() {
-            hasher.update(&value.to_le_bytes());
-        }
-        for (semantic, tag) in [
-            (Semantic::Positions, 1),
-            (Semantic::Normals, 2),
-            (Semantic::TexCoords(0), 3),
-            (Semantic::Tangents, 4),
-        ] {
-            source.hash_accessor(&mut hasher, tag, primitive.get(&semantic))?;
-        }
-        source.hash_accessor(&mut hasher, 5, primitive.indices())?;
-        Ok(())
-    })?;
-    Ok(GlbSurface {
-        geometry_fingerprint: *hasher.finalize().as_bytes(),
-        ..surface
-    })
+/// Index the scene once, then decode only the slots missing from the product cache.
+pub(crate) struct GlbGeometry<'a> {
+    source: StaticGlb<'a>,
+    slots: Vec<GlbSlot>,
+    available_bytes: u64,
 }
 
-/// Import one triangle-list LOD, baking the selected scene's node transforms.
-pub(crate) fn import_glb(
-    bytes: &[u8],
-    id: &str,
-    key: &str,
-    available_bytes: u64,
-) -> io::Result<(MeshAsset, Vec<u8>)> {
-    let (source, available_bytes) = StaticGlb::parse(bytes, available_bytes)?;
-    let mut counts = GeometryCounts::default();
-    source.visit_primitives(|primitive, _| counts.include(primitive))?;
-    // Both the decoded geometry and its packed output are live while writing.
-    require(
-        counts.byte_len().saturating_mul(2) <= available_bytes,
-        "decoded GLB geometry and packed output exceed available preparation memory",
-    )?;
-    let mut geometry = MeshGeometry {
-        vertices: Vec::new(),
-        tangents: Vec::new(),
-        indices: Vec::new(),
-        skin: None,
-    };
-    geometry
-        .vertices
-        .try_reserve_exact(counts.vertices as usize)
-        .map_err(io::Error::other)?;
-    geometry
-        .indices
-        .try_reserve_exact(counts.indices as usize)
-        .map_err(io::Error::other)?;
-    if counts.tangents == Some(true) {
+impl<'a> GlbGeometry<'a> {
+    pub(crate) fn open(bytes: &'a [u8], available_bytes: u64) -> io::Result<Self> {
+        let (source, mut available_bytes) = StaticGlb::parse(bytes, available_bytes)?;
+        let mut materials = BTreeMap::<Option<usize>, GlbSlot>::new();
+        source.visit_primitives(|mesh, primitive, transform| {
+            let material = primitive.material();
+            let slot = match materials.entry(material.index()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(GlbSlot {
+                    surface: inspect_material(&material)?,
+                    primitives: Vec::new(),
+                    counts: GeometryCounts::default(),
+                }),
+            };
+            source.validate_primitive(primitive, slot.surface.base_color_uri.is_some())?;
+            slot.counts.include(primitive)?;
+            slot.push(
+                PlacedPrimitive {
+                    mesh,
+                    primitive: primitive.index(),
+                    transform,
+                    fingerprint: source.primitive_fingerprint(primitive, transform)?,
+                },
+                &mut available_bytes,
+            )
+        })?;
+        let mut slots: Vec<_> = materials.into_values().collect();
+        require(!slots.is_empty(), "GLB scene contains no mesh primitives")?;
+        slots.sort_unstable_by(|lhs, rhs| lhs.surface.slot.cmp(&rhs.surface.slot));
+        if slots.len() > 1 {
+            require(
+                slots[0].surface.slot.is_some(),
+                "every GLB material used by a multi-material scene requires extras.mundus.slot",
+            )?;
+            for neighbors in slots.windows(2) {
+                if neighbors[0].surface.slot == neighbors[1].surface.slot {
+                    let name = neighbors[0]
+                        .surface
+                        .slot
+                        .as_deref()
+                        .expect("named material");
+                    return Err(invalid(format!("duplicate GLB material slot {name:?}")));
+                }
+            }
+        }
+        for slot in &mut slots {
+            slot.finish();
+        }
+        Ok(Self {
+            source,
+            slots,
+            available_bytes,
+        })
+    }
+
+    pub(crate) fn surfaces(&self) -> impl Iterator<Item = &GlbSurface> {
+        self.slots.iter().map(|slot| &slot.surface)
+    }
+
+    /// Import one triangle-list LOD for a physical material slot.
+    pub(crate) fn import_slot(
+        &self,
+        slot: Option<&str>,
+        id: &str,
+        key: &str,
+    ) -> io::Result<(MeshAsset, Vec<u8>)> {
+        let index = self
+            .slots
+            .binary_search_by(|candidate| candidate.surface.slot.as_deref().cmp(&slot))
+            .map_err(|_| invalid(format!("unknown GLB material slot {slot:?}")))?;
+        let slot = &self.slots[index];
+        let counts = &slot.counts;
+        // Both the decoded geometry and its packed output are live while writing.
+        require(
+            counts.byte_len().saturating_mul(2) <= self.available_bytes,
+            "decoded GLB geometry and packed output exceed available preparation memory",
+        )?;
+        let mut geometry = MeshGeometry {
+            vertices: Vec::new(),
+            tangents: Vec::new(),
+            indices: Vec::new(),
+            skin: None,
+        };
         geometry
-            .tangents
+            .vertices
             .try_reserve_exact(counts.vertices as usize)
             .map_err(io::Error::other)?;
+        geometry
+            .indices
+            .try_reserve_exact(counts.indices as usize)
+            .map_err(io::Error::other)?;
+        if counts.tangents == Some(true) {
+            geometry
+                .tangents
+                .try_reserve_exact(counts.vertices as usize)
+                .map_err(io::Error::other)?;
+        }
+        for placed in &slot.primitives {
+            let primitive = self
+                .source
+                .document
+                .meshes()
+                .nth(placed.mesh)
+                .and_then(|mesh| mesh.primitives().nth(placed.primitive))
+                .expect("primitive indexed from this document");
+            append_geometry(
+                &mut geometry,
+                &primitive,
+                placed.transform,
+                self.source.bin.as_ref(),
+            )?;
+        }
+        debug_assert_eq!(geometry.vertices.len(), counts.vertices as usize);
+        debug_assert_eq!(geometry.indices.len(), counts.indices as usize);
+        let (bounds, _) = crate::mesh::geometry_bounds(&geometry).map_err(invalid)?;
+        geometry.validate(&bounds).map_err(invalid)?;
+        let asset = MeshAsset {
+            id: id.into(),
+            key: key.into(),
+            bounds,
+            lods: vec![MeshLod {
+                vertices: counts.vertices,
+                indices: counts.indices,
+                error: 0.0,
+            }],
+            tangents: !geometry.tangents.is_empty(),
+            skin: None,
+        };
+        asset.validate().map_err(invalid)?;
+        let payload_len = asset
+            .byte_len()
+            .ok_or_else(|| invalid("GLB mesh byte extent overflows"))?;
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(usize::try_from(payload_len).map_err(invalid)?)
+            .map_err(io::Error::other)?;
+        crate::mesh::write_geometry(&mut payload, &geometry)?;
+        Ok((asset, payload))
     }
-    source.visit_primitives(|primitive, transform| {
-        append_geometry(&mut geometry, primitive, transform, source.bin.as_ref())
-    })?;
-    debug_assert_eq!(geometry.vertices.len(), counts.vertices as usize);
-    debug_assert_eq!(geometry.indices.len(), counts.indices as usize);
-    let (bounds, _) = crate::mesh::geometry_bounds(&geometry).map_err(invalid)?;
-    geometry.validate(&bounds).map_err(invalid)?;
-    let asset = MeshAsset {
-        id: id.into(),
-        key: key.into(),
-        bounds,
-        lods: vec![MeshLod {
-            vertices: counts.vertices,
-            indices: counts.indices,
-            error: 0.0,
-        }],
-        tangents: !geometry.tangents.is_empty(),
-        skin: None,
-    };
-    asset.validate().map_err(invalid)?;
-    let payload_len = asset
-        .byte_len()
-        .ok_or_else(|| invalid("GLB mesh byte extent overflows"))?;
-    let mut payload = Vec::new();
-    payload
-        .try_reserve_exact(usize::try_from(payload_len).map_err(invalid)?)
-        .map_err(io::Error::other)?;
-    crate::mesh::write_geometry(&mut payload, &geometry)?;
-    Ok((asset, payload))
+}
+
+struct GlbSlot {
+    surface: GlbSurface,
+    primitives: Vec<PlacedPrimitive>,
+    counts: GeometryCounts,
+}
+
+struct PlacedPrimitive {
+    mesh: usize,
+    primitive: usize,
+    transform: Mat4,
+    fingerprint: [u8; 32],
+}
+
+impl GlbSlot {
+    fn push(&mut self, primitive: PlacedPrimitive, available_bytes: &mut u64) -> io::Result<()> {
+        let capacity = self.primitives.capacity();
+        if self.primitives.len() == capacity {
+            let growth = capacity.max(4);
+            let entry_bytes = std::mem::size_of::<PlacedPrimitive>() as u64;
+            let new_allocation =
+                (capacity.saturating_add(growth) as u64).saturating_mul(entry_bytes);
+            require(
+                new_allocation <= *available_bytes,
+                "GLB primitive index exceeds available preparation memory",
+            )?;
+            self.primitives
+                .try_reserve_exact(growth)
+                .map_err(io::Error::other)?;
+            let added = (self.primitives.capacity() - capacity) as u64 * entry_bytes;
+            *available_bytes = available_bytes.checked_sub(added).ok_or_else(|| {
+                invalid("GLB primitive index exceeds available preparation memory")
+            })?;
+        }
+        self.primitives.push(primitive);
+        Ok(())
+    }
+
+    fn finish(&mut self) {
+        self.primitives
+            .sort_unstable_by_key(|primitive| primitive.fingerprint);
+        self.surface.geometry_fingerprint = match self.primitives.as_slice() {
+            // The one-primitive product uses the established geometry receipt.
+            [primitive] => primitive.fingerprint,
+            primitives => {
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(b"mundus-static-glb-slot-geometry-v1");
+                for primitive in primitives {
+                    hasher.update(&primitive.fingerprint);
+                }
+                *hasher.finalize().as_bytes()
+            }
+        };
+    }
 }
 
 /// Decode a PNG and prepare the native tight mip chain for the declared role.
@@ -203,7 +315,7 @@ impl GeometryCounts {
         let tangents = primitive.get(&Semantic::Tangents).is_some();
         require(
             self.tangents.is_none_or(|value| value == tangents),
-            "all GLB primitives must agree on tangent availability",
+            "GLB primitives in the same slot must agree on tangent availability",
         )?;
         self.tangents = Some(tangents);
         Ok(())
@@ -274,8 +386,8 @@ impl<'a> StaticGlb<'a> {
 
     fn visit_primitives(
         &self,
-        mut visit: impl FnMut(&Primitive<'_>, Mat4) -> io::Result<()>,
-    ) -> io::Result<GlbSurface> {
+        mut visit: impl FnMut(usize, &Primitive<'_>, Mat4) -> io::Result<()>,
+    ) -> io::Result<()> {
         let scene = self
             .document
             .default_scene()
@@ -287,7 +399,6 @@ impl<'a> StaticGlb<'a> {
         let mut nodes: Vec<_> = scene.nodes().map(|node| (node, Mat4::IDENTITY)).collect();
         nodes.reverse();
         let mut visited = vec![false; self.document.nodes().len()];
-        let mut surface = None;
         while let Some((node, parent)) = nodes.pop() {
             require(
                 !std::mem::replace(&mut visited[node.index()], true),
@@ -312,24 +423,33 @@ impl<'a> StaticGlb<'a> {
             nodes[children_start..].reverse();
             if let Some(mesh) = node.mesh() {
                 for primitive in mesh.primitives() {
-                    let material = primitive.material();
-                    if let Some((index, _)) = &surface {
-                        require(
-                            *index == material.index(),
-                            "static GLB requires one material across rendered primitives",
-                        )?;
-                    } else {
-                        surface = Some((material.index(), inspect_material(&material)?));
-                    }
-                    let surface = &surface.as_ref().unwrap().1;
-                    self.validate_primitive(&primitive, surface.base_color_uri.is_some())?;
-                    visit(&primitive, transform)?;
+                    visit(mesh.index(), &primitive, transform)?;
                 }
             }
         }
-        surface
-            .map(|(_, surface)| surface)
-            .ok_or_else(|| invalid("GLB scene contains no mesh primitives"))
+        Ok(())
+    }
+
+    fn primitive_fingerprint(
+        &self,
+        primitive: &Primitive<'_>,
+        transform: Mat4,
+    ) -> io::Result<[u8; 32]> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"mundus-static-glb-geometry-v2");
+        for value in transform.to_cols_array() {
+            hasher.update(&value.to_le_bytes());
+        }
+        for (semantic, tag) in [
+            (Semantic::Positions, 1),
+            (Semantic::Normals, 2),
+            (Semantic::TexCoords(0), 3),
+            (Semantic::Tangents, 4),
+        ] {
+            self.hash_accessor(&mut hasher, tag, primitive.get(&semantic))?;
+        }
+        self.hash_accessor(&mut hasher, 5, primitive.indices())?;
+        Ok(*hasher.finalize().as_bytes())
     }
 
     fn validate_primitive(&self, primitive: &Primitive<'_>, textured: bool) -> io::Result<()> {
@@ -674,3 +794,5 @@ fn invalid(error: impl std::fmt::Display) -> io::Error {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::fixture_glb;

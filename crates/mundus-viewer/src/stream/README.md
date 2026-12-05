@@ -6,6 +6,11 @@ asset owners. A room or placement revision invalidates readiness tied to its
 old root or prepared bindings.
 [Mesh bindings](../geometry/README.md) · [Texture bindings](../texture/README.md)
 
+Page and room workers expand named mesh slots into draw subjects. Each subject
+provides bounds and mesh and texture demand for its slot. Draws reuse compatible
+mesh and surface resources. All parts keep the same authored placement ordinal
+for picking and pose updates.
+
 Main-view startup keeps the terrain preview and room light visible while
 coverage streams. Once published, room visibility persists as the camera
 moves between near-terrain windows. Regular terrain publication still requires

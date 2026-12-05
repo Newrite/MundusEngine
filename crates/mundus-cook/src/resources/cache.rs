@@ -65,22 +65,6 @@ impl Cache {
         })
     }
 
-    pub fn metadata<T>(
-        &mut self,
-        name: &str,
-        build: impl FnOnce() -> io::Result<T>,
-    ) -> io::Result<(T, bool)>
-    where
-        T: DeserializeOwned + Serialize,
-    {
-        if let Some(data) = self.receipt(name)? {
-            return Ok((data, false));
-        }
-        let metadata = build()?;
-        self.write_receipt(name, &metadata)?;
-        Ok((metadata, true))
-    }
-
     pub fn product<T>(
         &mut self,
         name: &str,
@@ -91,15 +75,38 @@ impl Cache {
     where
         T: DeserializeOwned + Serialize,
     {
-        if let Some(product) = self.receipt::<Product<T>>(name)?
-            && check_layout(&product.descriptor) == Some(product.bytes)
-            && self.check_body(body, product.bytes, product.digest)?
-        {
-            return Ok((product.descriptor, false));
+        if let Some(descriptor) = self.prepared_product(name, body, &check_layout)? {
+            return Ok((descriptor, false));
         }
         let (descriptor, bytes) = build()?;
+        self.stage_product(name, body, &descriptor, bytes, check_layout)?;
+        Ok((descriptor, true))
+    }
+
+    pub fn prepared_product<T: DeserializeOwned>(
+        &self,
+        name: &str,
+        body: &str,
+        check_layout: impl Fn(&T) -> Option<u64>,
+    ) -> io::Result<Option<T>> {
+        let Some(product) = self.receipt::<Product<T>>(name)? else {
+            return Ok(None);
+        };
+        let accepted = check_layout(&product.descriptor) == Some(product.bytes)
+            && self.check_body(body, product.bytes, product.digest)?;
+        Ok(accepted.then_some(product.descriptor))
+    }
+
+    pub fn stage_product<T: Serialize>(
+        &mut self,
+        name: &str,
+        body: &str,
+        descriptor: &T,
+        bytes: Vec<u8>,
+        check_layout: impl Fn(&T) -> Option<u64>,
+    ) -> io::Result<()> {
         let fingerprint = ResourceFingerprint::from_bytes(&bytes);
-        if check_layout(&descriptor) != Some(fingerprint.len) {
+        if check_layout(descriptor) != Some(fingerprint.len) {
             return Err(invalid(format!(
                 "{body}: invalid prepared resource byte layout"
             )));
@@ -111,8 +118,7 @@ impl Cache {
             bytes: fingerprint.len,
             digest: fingerprint.digest,
         };
-        self.write_receipt(name, &product)?;
-        Ok((product.descriptor, true))
+        self.write_receipt(name, &product)
     }
 
     fn check_body(&self, body: &str, len: u64, digest: [u8; 32]) -> io::Result<bool> {
@@ -131,7 +137,7 @@ impl Cache {
         Ok(cache_read(previous.resource_len(body))? == Some(len))
     }
 
-    fn receipt<T: DeserializeOwned>(&self, name: &str) -> io::Result<Option<T>> {
+    pub fn receipt<T: DeserializeOwned>(&self, name: &str) -> io::Result<Option<T>> {
         let key = receipt_key(name);
         let bytes = if self.changed.contains(&key) {
             Some(fs::read(self.stage.path().join(&key))?)
@@ -146,7 +152,7 @@ impl Cache {
         }))
     }
 
-    fn write_receipt<T: Serialize>(&mut self, name: &str, data: &T) -> io::Result<()> {
+    pub fn write_receipt<T: Serialize>(&mut self, name: &str, data: &T) -> io::Result<()> {
         let bytes = serde_json::to_vec(&Receipt {
             name: name.to_owned(),
             data,

@@ -29,6 +29,7 @@ pub enum ShadowLayout {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SourceRaster {
     Primitive,
+    Multipart,
     Deformed,
     Blended,
     MissingMask,
@@ -67,8 +68,10 @@ impl ShadowLayout {
     }
 
     pub fn for_lod(base: &BaseObject, level: usize) -> Result<(&str, Self), SourceRaster> {
-        let BaseGeometry::Mesh { mesh } = &base.geometry else {
-            return Err(SourceRaster::Primitive);
+        let mesh = match &base.geometry {
+            BaseGeometry::Mesh { mesh } => mesh,
+            BaseGeometry::Primitive { .. } => return Err(SourceRaster::Primitive),
+            BaseGeometry::MeshParts { .. } => return Err(SourceRaster::Multipart),
         };
         let material = base.material_at(level);
         match material.alpha {

@@ -92,12 +92,12 @@ pub struct ObjectDefinition<'a> {
     pub geometry: ObjectGeometry<'a>,
     pub material: Option<ReferenceView<'a>>,
     pub tiers: BTreeMap<usize, ReferenceView<'a>>,
-    pub base_color_override: Option<(&'a str, ReferenceView<'a>)>,
+    pub base_color_overrides: BTreeMap<&'a str, ReferenceView<'a>>,
 }
 
 impl RecordType for ObjectDefinition<'_> {
     const SCHEMA: &'static str = BASE_OBJECT_SCHEMA;
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     const OWNER: Option<&'static str> = Some("mundus.core");
 }
 
@@ -109,25 +109,32 @@ impl<'a> ObjectDefinition<'a> {
         let fields = view.fields();
         let visual = required(fields, 6, "visual", ValueView::as_struct)?;
         check_fields(fields, &[6], "object definition")?;
-        check_fields(visual, &[1, 2, 3, 4], "visual")?;
+        check_fields(visual, &[1, 2, 3, 5], "visual")?;
         let geometry = project_geometry(required(visual, 1, "geometry", ValueView::as_struct)?)?;
         let material = optional(visual, 2, "material", ValueView::as_reference)?;
-        let base_color_override = optional(visual, 4, "baseColorOverride", ValueView::as_struct)?
-            .map(|fields| {
-                let slot = required(fields, 1, "slot", ValueView::as_str)?;
-                if slot.trim().is_empty() {
-                    return Err("baseColorOverride requires a nonempty slot name".into());
-                }
-                let texture = required(fields, 2, "texture", ValueView::as_reference)?;
-                Ok::<_, String>((slot, texture))
-            })
-            .transpose()?;
+        let mut base_color_overrides = BTreeMap::new();
+        for item in optional(visual, 5, "baseColorOverrides", ValueView::as_list)?
+            .into_iter()
+            .flat_map(|list| list.iter())
+        {
+            let fields = item
+                .as_struct()
+                .ok_or("baseColorOverrides must contain structs")?;
+            check_fields(fields, &[1, 2], "baseColorOverrides item")?;
+            let slot = required(fields, 1, "slot", ValueView::as_str)?;
+            let texture = required(fields, 2, "texture", ValueView::as_reference)?;
+            if slot.trim().is_empty() || base_color_overrides.insert(slot, texture).is_some() {
+                return Err(format!(
+                    "invalid or duplicate baseColor override for slot {slot:?}"
+                ));
+            }
+        }
         if !matches!(geometry, ObjectGeometry::Model { .. }) {
             if material.is_none() {
                 return Err("mesh and primitive geometry require an explicit Material".into());
             }
-            if base_color_override.is_some() {
-                return Err("baseColorOverride requires model geometry".into());
+            if !base_color_overrides.is_empty() {
+                return Err("baseColorOverrides require model geometry".into());
             }
         }
         let mut tiers = BTreeMap::new();
@@ -147,7 +154,7 @@ impl<'a> ObjectDefinition<'a> {
             geometry,
             material,
             tiers,
-            base_color_override,
+            base_color_overrides,
         })
     }
 }

@@ -273,7 +273,8 @@ pub(crate) fn pick(
     index: Res<SceneIndex>,
     stream: Res<Stream>,
     forest: Option<Res<ForestRuntime>>,
-    mut editor: ResMut<Editor>,
+    mut editor: Option<ResMut<Editor>>,
+    mut records: Option<ResMut<super::records::Workspace>>,
     mut clicks: Local<ViewportClicks<PlacementPickContext>>,
     mut depth: ResMut<ViewportDepth>,
 ) {
@@ -318,7 +319,7 @@ pub(crate) fn pick(
                 scale_factor,
                 crossings: pilot.crossings,
                 portal_open: pilot.open,
-                portal_revision: editor.portal_revision,
+                portal_revision: editor.as_ref().map_or(0, |editor| editor.portal_revision),
             },
             physical,
             target_size,
@@ -382,7 +383,7 @@ pub(crate) fn pick(
 
     if let Some(result) = depth.take_result() {
         if let Some(pending) = take_matching_pick(&mut clicks.pending, result.id) {
-            let ordinal = result.placement_tag.and_then(|tag| {
+            let placement = result.placement_tag.and_then(|tag| {
                 let point = result.world?;
                 if let Some(aperture) = portal::candidate(&index, &pilot, portal::aspect(window))
                     && aperture.visible
@@ -395,11 +396,18 @@ pub(crate) fn pick(
                 {
                     return None;
                 }
-                stream.editor_pick_ordinal(&pending.space, pending.view.view.scene, tag)
+                let scene = pending.view.view.scene;
+                if let Some(editor) = &mut editor {
+                    let ordinal = stream.editor_pick_ordinal(&pending.space, scene, tag)?;
+                    return editor
+                        .select_placement(&pending.space, ordinal)
+                        .map(str::to_owned);
+                }
+                let id = stream.editor_pick_id(&pending.space, scene, tag)?;
+                records.as_mut()?.select_placement(id);
+                Some(id.to_owned())
             });
-            let placement =
-                ordinal.and_then(|ordinal| editor.select_placement(&pending.space, ordinal));
-            let outcome = match (result.depth, placement) {
+            let outcome = match (result.depth, placement.as_deref()) {
                 (None, _) => "unavailable",
                 (_, Some(_)) => "accepted",
                 _ => "no_placement",

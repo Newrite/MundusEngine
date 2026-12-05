@@ -139,6 +139,11 @@ impl Workspace {
         }
     }
 
+    pub(super) fn select_placement(&mut self, id: &str) {
+        id.clone_into(&mut self.placement_input);
+        self.status = format!("Selected placement {id}");
+    }
+
     fn select(&mut self, key: RecordKey) {
         self.key_input = key.to_string();
         let store = self.visible.clone();

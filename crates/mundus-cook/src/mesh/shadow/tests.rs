@@ -877,6 +877,154 @@ fn registered_caster_budget_miss_keeps_stock_and_reuses_other_warm_layouts() {
 }
 
 #[test]
+fn named_stock_parts_share_layouts_across_bases_and_reuse_depth_after_a_leaf_rgb_edit() {
+    use mundus_records::storage::{AUTHORING_KEY, RecordStore};
+    use mundus_world::records_native::{
+        CatalogInputs, PreparedModel, PreparedModelSlot, ResourceBindings,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let records = tempfile::tempdir_in(temp.path()).unwrap();
+    crate::staged_file(records.path(), AUTHORING_KEY)
+        .unwrap()
+        .write_all(
+            br#"
+package "test.shadow" version=1 release=1 next="0x4" {
+    requires "mundus.core" 1
+    put "test.shadow:0x1" "mundus.native.model" version=1 {
+        field "payload" "tree.glb"
+    }
+    put "test.shadow:0x2" "mundus.native.base-object" version=4 {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "model"
+                field "model" "test.shadow:0x1"
+            }
+        }
+    }
+    put "test.shadow:0x3" "mundus.native.base-object" version=4 {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "model"
+                field "model" "test.shadow:0x1"
+            }
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+    let authoring = Vfs::new(vec![Mount::loose(records.path()).unwrap()]);
+    let store = RecordStore::open_for_cooking(&authoring, &crate::records::registry().unwrap())
+        .unwrap()
+        .unwrap();
+
+    let mut header = WorldIndex::from_bytes(&serde_json::to_vec(&world()).unwrap()).unwrap();
+    let mut leaves = header.meshes[0].clone();
+    leaves.id = "leaves".into();
+    leaves.key = "leaves.mesh".into();
+    let leaf_key = leaves.key.clone();
+    header.meshes.push(leaves);
+    header.record_bases = ["tree", "tree-variant"]
+        .into_iter()
+        .zip(["test.shadow:0x2", "test.shadow:0x3"])
+        .map(|(id, key)| RecordBase {
+            id: id.into(),
+            definition: key.parse().unwrap(),
+            origin: None,
+        })
+        .collect();
+    let header = Arc::new(header);
+    let resources = ResourceBindings {
+        models: BTreeMap::from([(
+            "test.shadow:0x1".parse().unwrap(),
+            PreparedModel {
+                bounds: header.meshes[0].bounds,
+                slots: vec![
+                    PreparedModelSlot {
+                        mesh: MESH_KEY.into(),
+                        slot: Some("bark".into()),
+                        color: [1.0; 3],
+                        alpha: BaseAlpha::Opaque {},
+                        base_color_texture: None,
+                        metallic_roughness_texture: None,
+                    },
+                    PreparedModelSlot {
+                        mesh: leaf_key.clone(),
+                        slot: Some("leaves".into()),
+                        color: [1.0; 3],
+                        alpha: BaseAlpha::Mask { cutoff: 0.5 },
+                        base_color_texture: Some("mask.rgba8".into()),
+                        metallic_roughness_texture: None,
+                    },
+                ],
+            },
+        )]),
+        ..ResourceBindings::default()
+    };
+    let mesh_body = mesh();
+    let base = pack(
+        temp.path(),
+        "base",
+        &[
+            (MESH_KEY, &mesh_body),
+            (&leaf_key, &mesh_body),
+            ("mask.rgba8", &[0, 0, 0, 255]),
+        ],
+    );
+    let rgb_patch = pack(temp.path(), "rgb", &[("mask.rgba8", &[255, 0, 0, 255])]);
+    let base_mount = Mount::packed(&base).unwrap();
+    let build = |assets: &Vfs| {
+        let catalog = CatalogInputs::resolve_with_resources(&header, &store, &resources)
+            .unwrap()
+            .build(assets, None)
+            .unwrap();
+        let world = NativeWorld::new(header.clone(), Arc::new(catalog)).unwrap();
+        let mut cache = ShadowCache::open(
+            &temp.path().join("cache"),
+            [base.as_path(), rgb_patch.as_path()],
+            || true,
+        )
+        .unwrap();
+        prewarm_registered(
+            assets,
+            &world,
+            &mut cache,
+            &[],
+            WORK.working_bytes,
+            || true,
+            |_| true,
+        )
+        .unwrap()
+    };
+    let cold = build(&Vfs::new(vec![base_mount.clone()]));
+    let rgb = build(&Vfs::new(vec![
+        base_mount,
+        Mount::packed(&rgb_patch).unwrap(),
+    ]));
+    assert_eq!((cold.stats().built, cold.stats().reused), (2, 0));
+    assert_eq!((rgb.stats().built, rgb.stats().reused), (0, 2));
+    assert_eq!((rgb.stats().source_bytes, rgb.stats().staged_bytes), (0, 0));
+    for (asset, layout, wrong_layout) in [
+        (
+            &header.meshes[0],
+            ShadowLayout::Position,
+            ShadowLayout::PositionUv,
+        ),
+        (
+            &header.meshes[1],
+            ShadowLayout::PositionUv,
+            ShadowLayout::Position,
+        ),
+    ] {
+        let before = cold.product(asset, layout).unwrap();
+        let after = rgb.product(asset, layout).unwrap();
+        assert_eq!(before.fingerprint(), after.fingerprint());
+        assert!(rgb.product(asset, wrong_layout).is_none());
+    }
+}
+
+#[test]
 fn capture_pins_exact_loose_winner_and_attests_stock_tiers_after_replacement() {
     let temp = tempfile::tempdir().unwrap();
     let original = mesh();

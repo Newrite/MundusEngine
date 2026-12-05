@@ -50,14 +50,10 @@ fn authored_pose_edit_rebuilds_only_the_affected_static_instance_group() {
             .collect(),
         ray: None,
     };
-    assert!(
-        snapshot
-            .refresh_batches(&prepared.records, &index.0)
-            .is_empty()
-    );
+    assert!(snapshot.refresh_batches(&prepared, &index.0).is_empty());
 
     prepared.records[1].pose.translation[0] = 260.0;
-    let mut updates = snapshot.refresh_batches(&prepared.records, &index.0);
+    let mut updates = snapshot.refresh_batches(&prepared, &index.0);
     assert_eq!(updates.len(), 1);
     let edited = updates.pop().unwrap();
     assert_eq!(edited.batch, plan.by_ordinal[1].unwrap());
@@ -70,6 +66,149 @@ fn authored_pose_edit_rebuilds_only_the_affected_static_instance_group() {
     assert!(original.replace_transforms(edited.instances));
     assert_eq!(original.instance_range(), 0..2);
     assert_eq!(original.page_instance_count(), 4);
+}
+
+#[test]
+fn named_parts_share_authored_ordinals_and_keep_independent_draw_groups() {
+    use super::{DrawLayout, DrawSnapshot};
+    use mundus_records::{Operation, storage::OperationDocument};
+    use mundus_world::{
+        Pose, WorldIndex,
+        records_native::{MODEL_SCHEMA, PreparedModel, PreparedModelSlot, ResourceBindings},
+    };
+    use serde_json::json;
+
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+    let assets = Vfs::new(vec![mundus_vfs::Mount::loose(&source).unwrap()]);
+    let world = Arc::new(
+        WorldIndex::from_bytes(&assets.read(mundus_world::WORLD_INDEX_KEY).unwrap()).unwrap(),
+    );
+    let mut document = crate::test_content::portal_document();
+    let model = document.allocate_key().unwrap();
+    document.records.push(OperationDocument {
+        key: model.clone(),
+        schema: MODEL_SCHEMA.parse().unwrap(),
+        version: 1,
+        op: Operation::Put,
+        editor_id: None,
+        value: Some(json!({"payload": "models/sculpture.glb"})),
+    });
+    let object = document
+        .records
+        .iter_mut()
+        .find(|row| row.key == "mundus.base:0x10".parse().unwrap())
+        .unwrap();
+    object.value.as_mut().unwrap()["visual"] =
+        json!({"geometry": {"kind": "model", "model": model}});
+    let bark = world
+        .meshes
+        .iter()
+        .find(|mesh| mesh.id == "obelisk")
+        .unwrap();
+    let stone = world
+        .meshes
+        .iter()
+        .find(|mesh| mesh.id == "sculpture")
+        .unwrap();
+    let texture = world
+        .textures
+        .iter()
+        .find(|asset| asset.id == "mosaic")
+        .unwrap();
+    let model_parts = PreparedModel {
+        bounds: bark.bounds.union(stone.bounds),
+        slots: vec![
+            PreparedModelSlot {
+                mesh: bark.key.clone(),
+                slot: Some("bark".into()),
+                color: [0.2, 0.3, 0.4],
+                alpha: BaseAlpha::Opaque {},
+                base_color_texture: None,
+                metallic_roughness_texture: None,
+            },
+            PreparedModelSlot {
+                mesh: stone.key.clone(),
+                slot: Some("stone".into()),
+                color: [0.4, 0.3, 0.2],
+                alpha: BaseAlpha::Mask { cutoff: 0.5 },
+                base_color_texture: Some(texture.key.clone()),
+                metallic_roughness_texture: None,
+            },
+        ],
+    };
+    let mut resources = ResourceBindings::default();
+    resources.models.insert(model, model_parts);
+    let index = SceneIndex::new(crate::test_content::from_document_with_resources(
+        &assets, world, &document, &resources,
+    ));
+    let records: Vec<_> = ["sculpture", "obelisk", "sculpture"]
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, base)| Placement {
+            id: format!("part-owner-{ordinal}"),
+            base: base.into(),
+            marker: None,
+            origin: None,
+            pose: Pose {
+                translation: [ordinal as f32 + 1.0, 0., 0.],
+                ..Pose::IDENTITY
+            },
+        })
+        .collect();
+    for editor in [false, true] {
+        let mut prepared =
+            PreparedPlacements::new(records.clone(), &index.0, &index.2, editor).unwrap();
+        assert_eq!(prepared.index.placement_count(), 3);
+        assert_eq!(prepared.index.draw_range(0), 0..2);
+        assert_eq!(prepared.index.draw_range(1), 2..3);
+        assert_eq!(prepared.index.draw_range(2), 3..5);
+        assert_eq!(prepared.index.draw_part(4), (2, 1));
+        assert_eq!(prepared.index.subject(0).mesh, index.0.mesh_slot("obelisk"));
+        assert_eq!(
+            prepared.index.subject(1).mesh,
+            index.0.mesh_slot("sculpture")
+        );
+        assert_eq!(prepared.index.subject(0).textures.base_color(), None);
+        assert_eq!(
+            prepared.index.subject(1).textures.base_color(),
+            Some(index.2.textures["mosaic"])
+        );
+
+        let plan = batches::BatchPlan::build(
+            &prepared,
+            &index.0,
+            &index.2,
+            batches::BatchSettings {
+                origin: [0.0; 3],
+                cell_meters: NonZeroU32::new(128).unwrap(),
+                capacity: 256,
+                forest_leaves: None,
+                model_page_budget: None,
+                model_page_pool: None,
+            },
+        );
+        assert_eq!(plan.groups.len(), 2);
+        assert_ne!(plan.by_ordinal[0], plan.by_ordinal[1]);
+        assert_eq!(plan.by_ordinal[0], plan.by_ordinal[3]);
+        assert_eq!(plan.by_ordinal[1], plan.by_ordinal[4]);
+        assert_eq!(plan.by_ordinal[2], None);
+        let snapshot = DrawSnapshot {
+            layout: Some(Arc::new(DrawLayout::new(&plan))),
+            poses: plan
+                .groups
+                .iter()
+                .map(|group| group.instances.pose_lifetime())
+                .collect(),
+            ray: None,
+        };
+        prepared.records[2].pose.translation[0] = 8.0;
+        let updates = snapshot.refresh_batches(&prepared, &index.0);
+        assert_eq!(updates.len(), 2);
+        for update in updates {
+            assert_eq!(update.instances.transforms()[0].translation.x, 1.0);
+            assert_eq!(update.instances.transforms()[1].translation.x, 8.0);
+        }
+    }
 }
 
 #[test]
@@ -1072,6 +1211,9 @@ fn shared_demand_matches_full_placement_scan_for_main_portal_and_prefetch() {
                         SubjectBounds::authored_mesh(pose, index.meshes[slot].bounds),
                         Some(slot),
                     )
+                }
+                BaseGeometry::MeshParts { .. } => {
+                    unreachable!("fixture uses one draw per placement")
                 }
             };
             let texture = base

@@ -39,9 +39,12 @@ impl PlacementShardContributions {
             if placement.marker.is_some() || !bases.contains(&placement.base) {
                 continue;
             }
-            if pages
-                .placement_mesh(&placement)?
-                .is_none_or(|mesh| mesh.skin.is_some())
+            let mut meshes = pages.placement_meshes(&placement)?;
+            if meshes.len() != 1
+                || meshes
+                    .next()
+                    .transpose()?
+                    .is_none_or(|mesh| mesh.skin.is_some())
             {
                 return Err(invalid(format!(
                     "HLOD placement {} must reference a rigid mesh",

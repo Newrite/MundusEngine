@@ -5,7 +5,7 @@ use mundus_records::{
     storage::{AUTHORING_KEY, PackageDocument, RecordStore},
 };
 use mundus_vfs::{Mount, Vfs};
-use mundus_world::records_native::NativeCatalog;
+use mundus_world::records_native::{CatalogInputs, NativeCatalog, ResourceBindings};
 use std::{fs, path::Path, sync::Arc};
 
 fn portal_assets() -> Vfs {
@@ -40,13 +40,28 @@ pub(super) fn from_document(
     header: Arc<WorldIndex>,
     document: &PackageDocument,
 ) -> Arc<NativeWorld> {
+    from_document_with_resources(assets, header, document, &ResourceBindings::default())
+}
+
+pub(super) fn from_document_with_resources(
+    assets: &Vfs,
+    header: Arc<WorldIndex>,
+    document: &PackageDocument,
+    resources: &ResourceBindings,
+) -> Arc<NativeWorld> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(AUTHORING_KEY);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, authoring::render(document)).unwrap();
     let records = Vfs::new(vec![Mount::loose(dir.path()).unwrap()]);
-    let store = RecordStore::open_for_cooking(&records, &mundus_game::registry().unwrap()).unwrap();
-    checked(assets, header, store)
+    let store = RecordStore::open_for_cooking(&records, &mundus_game::registry().unwrap())
+        .unwrap()
+        .unwrap();
+    let catalog = CatalogInputs::resolve_with_resources(&header, &store, resources)
+        .unwrap()
+        .build(assets, None)
+        .unwrap();
+    Arc::new(NativeWorld::new(header, Arc::new(catalog)).unwrap())
 }
 
 pub(super) fn open_editor(

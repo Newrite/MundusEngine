@@ -257,14 +257,14 @@ impl<'a> SunHorizonSource<'a> {
                 continue;
             }
             for placement in self.pages.read_page(p.id)? {
-                // Validate each contributing page's referenced mesh payloads. LOD
-                // decoding checks positions and the animated envelope against the
-                // same descriptor that supplies the placement's conservative roof.
-                if let Some(mesh) = self.pages.placement_mesh(&placement)?
-                    && !self.validated_meshes.contains(&mesh.id)
-                {
-                    validate_caster(self.vfs, mesh)?;
-                    self.validated_meshes.insert(mesh.id.clone());
+                // Check every distinct contributing payload before trusting the
+                // placement roof, including each part of a multipart model.
+                for mesh in self.pages.placement_meshes(&placement)? {
+                    let mesh = mesh?;
+                    if !self.validated_meshes.contains(&mesh.id) {
+                        validate_caster(self.vfs, mesh)?;
+                        self.validated_meshes.insert(mesh.id.clone());
+                    }
                 }
                 baker.caster(self.pages.placement_bounds(&placement)?);
             }

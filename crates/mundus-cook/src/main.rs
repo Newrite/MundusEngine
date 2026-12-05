@@ -531,9 +531,7 @@ fn stage_recoverable_resources(
         let receipts: BTreeMap<_, _> = resources
             .selections()
             .values()
-            .flat_map(|selected| {
-                std::iter::once(&selected.source).chain(selected.private_image.as_ref())
-            })
+            .flat_map(|selected| std::iter::once(&selected.source).chain(&selected.private_images))
             .filter(|input| input.mount == mount_index)
             .map(|input| (input.path.as_str(), input.fingerprint))
             .collect();
@@ -560,7 +558,7 @@ fn stage_recoverable_resources(
                 "cook a profile with registered file replacers through records-cook to keep its package mounts",
             ));
         }
-        for input in std::iter::once(&selected.source).chain(selected.private_image.as_ref()) {
+        for input in std::iter::once(&selected.source).chain(&selected.private_images) {
             if let Some(previous) = keys.insert(input.path.as_str(), input)
                 && previous.fingerprint != input.fingerprint
             {

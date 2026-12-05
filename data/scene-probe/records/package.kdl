@@ -28,7 +28,7 @@ package "mundus.scene-probe" version=1 release=1 next="0x9" {
             item 0.02
         }
     }
-    put "mundus.scene-probe:0x5" "mundus.native.base-object" version=3 editor-id="object:back-wall" {
+    put "mundus.scene-probe:0x5" "mundus.native.base-object" version=4 editor-id="object:back-wall" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -41,7 +41,7 @@ package "mundus.scene-probe" version=1 release=1 next="0x9" {
             field "material" "mundus.scene-probe:0x1"
         }
     }
-    put "mundus.scene-probe:0x6" "mundus.native.base-object" version=3 editor-id="object:far-wall" {
+    put "mundus.scene-probe:0x6" "mundus.native.base-object" version=4 editor-id="object:far-wall" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -54,7 +54,7 @@ package "mundus.scene-probe" version=1 release=1 next="0x9" {
             field "material" "mundus.scene-probe:0x2"
         }
     }
-    put "mundus.scene-probe:0x7" "mundus.native.base-object" version=3 editor-id="object:floor" {
+    put "mundus.scene-probe:0x7" "mundus.native.base-object" version=4 editor-id="object:floor" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -67,7 +67,7 @@ package "mundus.scene-probe" version=1 release=1 next="0x9" {
             field "material" "mundus.scene-probe:0x3"
         }
     }
-    put "mundus.scene-probe:0x8" "mundus.native.base-object" version=3 editor-id="object:occluder" {
+    put "mundus.scene-probe:0x8" "mundus.native.base-object" version=4 editor-id="object:occluder" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"

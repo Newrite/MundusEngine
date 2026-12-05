@@ -191,22 +191,23 @@ fn caster_layouts(
     includes: impl Fn(&str) -> bool,
 ) -> BTreeMap<String, BTreeSet<ShadowLayout>> {
     let mut layouts = BTreeMap::<String, BTreeSet<_>>::new();
-    for base in world
-        .render_bases()
-        .iter()
-        .filter(|base| includes(&base.id))
-    {
-        let BaseGeometry::Mesh { mesh } = &base.geometry else {
+    for (base_slot, base) in world.bases().iter().enumerate() {
+        if !includes(&base.id) {
             continue;
-        };
-        let Some(&slot) = meshes.get(mesh.as_str()) else {
-            continue;
-        };
-        let supported = (0..world.meshes()[slot].lods.len())
-            .filter_map(|level| ShadowLayout::for_lod(base, level).ok())
-            .map(|(_, layout)| layout);
-        for layout in supported {
-            layouts.entry(mesh.clone()).or_default().insert(layout);
+        }
+        for part in world.draw_parts(base_slot) {
+            let BaseGeometry::Mesh { mesh } = &part.geometry else {
+                continue;
+            };
+            let Some(&slot) = meshes.get(mesh.as_str()) else {
+                continue;
+            };
+            let supported = (0..world.meshes()[slot].lods.len())
+                .filter_map(|level| ShadowLayout::for_lod(part, level).ok())
+                .map(|(_, layout)| layout);
+            for layout in supported {
+                layouts.entry(mesh.clone()).or_default().insert(layout);
+            }
         }
     }
     layouts

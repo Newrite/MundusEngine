@@ -63,7 +63,7 @@ struct ModelSlots {
     textures: HashMap<String, usize>,
     bases: HashMap<String, usize>,
     meshes: HashMap<String, usize>,
-    lod_material_profiles: HashMap<usize, usize>,
+    lod_material_profiles: HashMap<(usize, usize), usize>,
 }
 
 struct IndexedSpace {
@@ -114,8 +114,7 @@ impl SceneIndex {
                 .collect(),
             lod_material_profiles: HashMap::new(),
         };
-        slots.lod_material_profiles =
-            stream::lod_material_profile_ids(index.render_bases(), &slots);
+        slots.lod_material_profiles = stream::lod_material_profile_ids(&index, &slots);
         Self(index.clone(), spaces, Arc::new(slots), index)
     }
 
@@ -1094,6 +1093,13 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         plugins.disable::<bevy::anti_alias::dlss::DlssInitPlugin>()
     };
     let mut stream = stream::Stream::new(vfs.clone(), settings.load_delay);
+    if author.is_none()
+        && prepared_records
+            .as_ref()
+            .is_some_and(|records| records.editor.is_some())
+    {
+        stream.enable_packed_editor_picking();
+    }
     stream.initialize_record_texture_versions(scene_index.0.catalog());
     if let Some(editor) = &author {
         editor.configure_forest_source(&mut stream);
@@ -1457,6 +1463,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             if author.is_none() {
                 app.add_plugins(EguiPlugin::default())
                     .add_systems(EguiPrimaryContextPass, editor::records::panel);
+                install_viewport_picking(&mut app);
             }
         }
         if let Some(panel) = records.game {
@@ -1491,14 +1498,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 && capture_spawn.is_none()
                 && local_shadow_motion_evidence.is_none()
             {
-                render::viewport_depth::install_placement(&mut app);
-                app.add_systems(
-                    PostUpdate,
-                    editor::viewport_pick::pick
-                        .after(CameraUpdateSystems)
-                        .after(TransformSystems::Propagate)
-                        .after(EguiPostUpdateSet::ProcessOutput),
-                );
+                install_viewport_picking(&mut app);
             }
         }
     }
@@ -1723,4 +1723,15 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         }
     }
     Ok(exit)
+}
+
+fn install_viewport_picking(app: &mut App) {
+    render::viewport_depth::install_placement(app);
+    app.add_systems(
+        PostUpdate,
+        editor::viewport_pick::pick
+            .after(CameraUpdateSystems)
+            .after(TransformSystems::Propagate)
+            .after(EguiPostUpdateSet::ProcessOutput),
+    );
 }

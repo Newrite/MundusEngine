@@ -28,7 +28,7 @@ CONTROLS = ((COURTYARD, "floor"), (OBSERVATORY, "floor"), (COURTYARD, "obelisk")
 
 
 def object_put(key, geometry, material=MATERIAL):
-    return f'''    put "{key}" "mundus.native.base-object" version=3 {{
+    return f'''    put "{key}" "mundus.native.base-object" version=4 {{
         struct "visual" {{
             struct "geometry" {{
                 {geometry}
@@ -327,7 +327,7 @@ def verify(check):
     add_mod(check, installation, "BadGeometry", object_put(
         SCULPTURE, f'field "kind" "box"\n                field "mesh" "{SCULPTURE_MESH}"'))
     add_mod(check, installation, "RemovedTarget",
-            f'    remove "{OBELISK}" "mundus.native.base-object" version=3\n')
+            f'    remove "{OBELISK}" "mundus.native.base-object" version=4\n')
     old_schema = add_mod(check, installation, "OldDefinition",
                          f'''    put "{SCULPTURE}" "mundus.native.base-object" version=1 {{
         field "world" "{WORLD_ID}"

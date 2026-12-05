@@ -1,6 +1,6 @@
 use super::{
     BTreeMap, BTreeSet, BoundMaterial, CatalogInputs, NativeCatalog, PreparedGeometry,
-    PreparedObject, ResourceFingerprint, TextureVersion, WorldIndex,
+    PreparedObject, PreparedPart, ResourceFingerprint, SurfaceKey, TextureVersion, WorldIndex,
     inputs::{LayoutProofs, MaterialInput, TextureSource},
     texture_version,
 };
@@ -9,7 +9,7 @@ use mundus_vfs::Vfs;
 use serde::{Deserialize, Serialize};
 use std::{collections::btree_map::Entry, sync::Arc};
 
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,7 +17,7 @@ struct Prepared {
     version: u32,
     packages: Vec<PackageId>,
     recipes: Vec<MaterialInput>,
-    materials: Vec<(Key, u32)>,
+    materials: Vec<(SurfaceEntryKey, u32)>,
     objects: Vec<ObjectRow>,
     textures: Vec<PreparedTexture>,
     meshes: Vec<(u32, u64, [u8; 32])>,
@@ -34,9 +34,43 @@ enum PreparedTexture {
 #[serde(deny_unknown_fields)]
 struct ObjectRow {
     key: Key,
+    parts: Vec<PartRow>,
+    tiers: Vec<(u32, u32)>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartRow {
+    name: Option<String>,
     geometry: PreparedGeometry,
     material: u32,
-    tiers: Vec<(u32, u32)>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum SurfaceEntryKey {
+    Material(Key),
+    Model(Key, Option<String>),
+    Object(Key, Option<String>),
+}
+
+impl SurfaceEntryKey {
+    fn encode(key: &SurfaceKey, packages: &[PackageId]) -> Result<Self, String> {
+        let record = prepared_key(key.record_key(), packages)?;
+        Ok(match key {
+            SurfaceKey::Material(_) => Self::Material(record),
+            SurfaceKey::Model(_, name) => Self::Model(record, name.clone()),
+            SurfaceKey::Object(_, name) => Self::Object(record, name.clone()),
+        })
+    }
+
+    fn decode(self, packages: &[PackageId]) -> Result<SurfaceKey, String> {
+        Ok(match self {
+            Self::Material(key) => SurfaceKey::Material(stable_key(key, packages)?),
+            Self::Model(key, name) => SurfaceKey::Model(stable_key(key, packages)?, name),
+            Self::Object(key, name) => SurfaceKey::Object(stable_key(key, packages)?, name),
+        })
+    }
 }
 
 // Package table position and LocalId. Mesh slots refer to the canonical index;
@@ -73,12 +107,18 @@ impl NativeCatalog {
         let materials: BTreeMap<_, _> = self
             .definitions
             .values()
-            .flat_map(|object| std::iter::once(&object.material).chain(object.tiers.values()))
+            .flat_map(|object| {
+                object
+                    .parts
+                    .iter()
+                    .map(|part| &part.material)
+                    .chain(object.tiers.values())
+            })
             .map(|material| (&material.key, &material.recipe))
             .collect();
         let packages: Vec<_> = materials
             .keys()
-            .copied()
+            .map(|key| key.record_key())
             .chain(self.definitions.keys())
             .map(|key| key.origin().clone())
             .collect::<BTreeSet<_>>()
@@ -96,8 +136,17 @@ impl NativeCatalog {
                     .collect::<Result<_, String>>()?;
                 Ok(ObjectRow {
                     key: prepared_key(key, &packages)?,
-                    geometry: object.geometry,
-                    material: narrow(indices[&object.material.key])?,
+                    parts: object
+                        .parts
+                        .iter()
+                        .map(|part| {
+                            Ok(PartRow {
+                                name: part.name.clone(),
+                                geometry: part.geometry,
+                                material: narrow(indices[&part.material.key])?,
+                            })
+                        })
+                        .collect::<Result<_, String>>()?,
                     tiers,
                 })
             })
@@ -150,7 +199,7 @@ impl NativeCatalog {
                         });
                         slot
                     });
-                Ok((prepared_key(key, &packages)?, narrow(slot)?))
+                Ok((SurfaceEntryKey::encode(key, &packages)?, narrow(slot)?))
             })
             .collect::<Result<_, String>>()?;
         let meshes = self
@@ -281,7 +330,7 @@ impl NativeCatalog {
             .map(|(key, slot)| {
                 used_recipes.insert(slot);
                 Ok(BoundMaterial {
-                    key: stable_key(key, &prepared.packages)?,
+                    key: key.decode(&prepared.packages)?,
                     recipe: recipes
                         .get(slot as usize)
                         .ok_or("invalid prepared recipe slot")?
@@ -309,25 +358,51 @@ impl NativeCatalog {
             let key = stable_key(row.key, &prepared.packages)?;
             let mut tiers = BTreeMap::new();
             for (tier, material) in row.tiers {
+                let material = material_at(material)?;
                 if tier == 0
-                    || tiers
-                        .insert(tier as usize, material_at(material)?)
-                        .is_some()
+                    || !matches!(material.key, SurfaceKey::Material(_))
+                    || tiers.insert(tier as usize, material).is_some()
                 {
                     return Err("invalid or duplicate prepared material tier".into());
                 }
             }
             let object = PreparedObject {
-                geometry: row.geometry,
-                material: material_at(row.material)?,
+                parts: row
+                    .parts
+                    .into_iter()
+                    .map(|part| {
+                        if let Some(slot) = part.geometry.mesh_slot() {
+                            if !table.mesh_versions.contains_key(&slot) {
+                                return Err("missing prepared mesh version".into());
+                            }
+                            used_meshes.insert(slot);
+                        }
+                        let material = material_at(part.material)?;
+                        match &material.key {
+                            SurfaceKey::Object(object, name)
+                                if object != &key || name != &part.name =>
+                            {
+                                return Err(
+                                    "slot override does not belong to its prepared object part"
+                                        .into(),
+                                );
+                            }
+                            SurfaceKey::Model(_, name) if name != &part.name => {
+                                return Err(
+                                    "model surface does not belong to its prepared slot".into()
+                                );
+                            }
+                            _ => {}
+                        }
+                        Ok(PreparedPart {
+                            name: part.name,
+                            geometry: part.geometry,
+                            material,
+                        })
+                    })
+                    .collect::<Result<_, String>>()?,
                 tiers,
             };
-            if let Some(slot) = object.geometry.mesh_slot() {
-                if !table.mesh_versions.contains_key(&slot) {
-                    return Err("missing prepared mesh version".into());
-                }
-                used_meshes.insert(slot);
-            }
             if table.definitions.insert(key, Arc::new(object)).is_some() {
                 return Err("duplicate prepared object definition".into());
             }

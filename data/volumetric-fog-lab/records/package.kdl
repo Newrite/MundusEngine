@@ -14,7 +14,7 @@ package "mundus.volumetric-fog-lab" version=1 release=1 next="0x5" {
             item 0.35
         }
     }
-    put "mundus.volumetric-fog-lab:0x3" "mundus.native.base-object" version=3 editor-id="object:backdrop" {
+    put "mundus.volumetric-fog-lab:0x3" "mundus.native.base-object" version=4 editor-id="object:backdrop" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -27,7 +27,7 @@ package "mundus.volumetric-fog-lab" version=1 release=1 next="0x5" {
             field "material" "mundus.volumetric-fog-lab:0x1"
         }
     }
-    put "mundus.volumetric-fog-lab:0x4" "mundus.native.base-object" version=3 editor-id="object:roof" {
+    put "mundus.volumetric-fog-lab:0x4" "mundus.native.base-object" version=4 editor-id="object:roof" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"

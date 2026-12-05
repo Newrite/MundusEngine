@@ -14,15 +14,19 @@ Changing this attachment for each click would invalidate the view's mesh
 pipeline specializations and requeue the visible meshes on each transition.
 Only a click dispatches a pixel readback.
 
-Direct meshes, packed static batches and per-tree forest packets write their
-authored scene ordinal plus one after the active mesh LOD and material mask
-take effect. Packet members resolve by source placement ID when their model
-rows are prepared. Zero is reserved for surfaces with no individual authoring
-identity, including reconstructed HLOD. The Game uses the ordinary prepass.
-The attachment requires single-sample rendering and room in the device's MRT
-attachment count and byte budget. An unavailable attachment or a scene ordinal
-that cannot fit the 32-bit tag leaves the selection unchanged. The placement
-list can still address those records.
+Direct meshes, static batches and per-tree authoring packets write a placement
+tag after the active mesh LOD and material mask take effect. Every material
+slot of a model uses the same placement tag. The authoring Editor uses the
+scene ordinal plus one. The installed Records Editor tags resident draws in
+each room and resolves the tag to the placement ID. Each resident packed page
+section gets an independent tag range. Eviction frees the range for reuse, and
+the page publication revision prevents stale readbacks from using it.
+Zero is reserved for surfaces without an individual placement identity,
+including reconstructed HLOD. The Game uses the ordinary prepass. The
+attachment requires single-sample rendering and room in the device's MRT
+attachment count and byte budget. The placement list remains available when
+the picker cannot allocate an attachment or represent the resident rows in
+32-bit tags.
 
 The [viewport picker](../viewport_pick.rs) requests one physical pixel on
 release. The [render readback](../../render/viewport_depth/README.md) returns
@@ -30,7 +34,8 @@ the tag only when the submitted main and source depths agree at a positive
 depth. A coplanar hit inside the portal rectangle belongs to the aperture.
 A superseding gesture or a changed camera, viewport, portal, room
 generation, page publication or main-view forest cut invalidates a pending
-result. The Editor resolves an accepted ordinal in that room's current scene
-and retains the placement ID for editing and Undo.
+result. The authoring Editor retains the accepted placement ID for editing
+and Undo. The installed Records Editor uses that placement to select its
+definition, shared by every placement of the base.
 
 [Gesture tests](tests.rs) cover input ownership and invalidation.

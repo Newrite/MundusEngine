@@ -13,8 +13,8 @@ use mundus_world::{
     },
 };
 
-const KEY: &str = "derived/records/native-catalog-v6.bin";
-const MAGIC: [u8; 4] = *b"MSF6";
+const KEY: &str = "derived/records/native-catalog-v7.bin";
+const MAGIC: [u8; 4] = *b"MSF7";
 const HEADER_BYTES: usize = MAGIC.len() + 3 * 32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -213,7 +213,7 @@ fn asset_proof(
 ) -> io::Result<[u8; 32]> {
     // Managed backing is checked from the current VFS on decode. Its selector
     // and layout enter the structural receipt, which survives RGB edits.
-    let mut hash = blake3::Hasher::new_derive_key("mundus.records/native-catalog-assets/v6");
+    let mut hash = blake3::Hasher::new_derive_key("mundus.records/native-catalog-assets/v7");
     for (slot, version) in fixed_textures(catalog, inputs) {
         serde_json::to_writer(
             &mut hash,

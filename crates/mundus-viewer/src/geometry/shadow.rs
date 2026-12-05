@@ -133,17 +133,15 @@ impl MeshStream {
         self.shadow.materials.clear();
         let slot_of = |base: &mundus_world::BaseObject| match &base.geometry {
             BaseGeometry::Mesh { mesh } => self.slots.get(mesh).copied(),
-            BaseGeometry::Primitive { .. } => None,
+            BaseGeometry::Primitive { .. } | BaseGeometry::MeshParts { .. } => None,
         };
-        let changed: BTreeSet<_> = self
-            .index
-            .render_bases()
-            .iter()
+        let parts = || (0..self.index.bases().len()).flat_map(|slot| self.index.draw_parts(slot));
+        let changed: BTreeSet<_> = parts()
             .filter(|base| !base.lod_materials.is_empty())
             .filter_map(slot_of)
             .collect();
         let mut masks = HashMap::new();
-        for base in self.index.render_bases() {
+        for base in parts() {
             let Some(slot) = slot_of(base).filter(|slot| changed.contains(slot)) else {
                 continue;
             };
@@ -227,10 +225,8 @@ pub(crate) fn install(app: &mut App, policy: &StaticShadowLod) {
                 .iter()
                 .map(String::as_str)
                 .collect::<BTreeSet<_>>();
-            meshes
-                .index
-                .render_bases()
-                .iter()
+            (0..meshes.index.bases().len())
+                .flat_map(|slot| meshes.index.draw_parts(slot))
                 .filter_map(|base| {
                     let (id, layout) = ShadowLayout::for_base(base).ok()?;
                     (layout == ShadowLayout::PositionUv && selected.contains(id))

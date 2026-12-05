@@ -8,7 +8,7 @@ use super::{
     IMAGE_SCHEMA, MODEL_SCHEMA,
     projections::{optional, required, texture_format},
 };
-use crate::{BaseAlpha, TextureFormat, validate_payload_key};
+use crate::{BaseAlpha, Bounds, TextureFormat, validate_payload_key};
 
 /// A Model export from the active Records profile.
 pub struct ModelSource {
@@ -42,6 +42,12 @@ pub struct ResourceBindings {
 
 #[derive(Clone)]
 pub struct PreparedModel {
+    pub slots: Vec<PreparedModelSlot>,
+    pub bounds: Bounds,
+}
+
+#[derive(Clone)]
+pub struct PreparedModelSlot {
     pub mesh: String,
     pub slot: Option<String>,
     pub color: [f32; 3],

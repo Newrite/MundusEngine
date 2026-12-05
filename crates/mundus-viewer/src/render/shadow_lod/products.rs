@@ -609,6 +609,8 @@ fn acquire(
     };
     debug!(
         recipe = product.key(),
+        mesh = %ticket.asset.id,
+        ?layout,
         ?tier,
         reused,
         sealed_forest,

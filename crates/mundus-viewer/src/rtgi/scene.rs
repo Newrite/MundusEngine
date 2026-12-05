@@ -721,6 +721,13 @@ fn assemble(
                     Product::Mesh(i)
                 }
             }
+            BaseGeometry::MeshParts { .. } => {
+                b.unknown_box(
+                    p.bounds
+                        .ok_or("multipart mesh lacks conservative ray bounds")?,
+                )?;
+                continue;
+            }
         };
         // Every opaque surface occludes sunlight. Textured diffuse requires
         // the confirmed raster material and its indexed hit attributes.

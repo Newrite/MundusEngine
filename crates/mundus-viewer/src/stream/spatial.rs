@@ -15,10 +15,45 @@ pub(crate) struct PlacementSubject {
 pub(crate) struct PlacementIndex {
     subjects: Vec<PlacementSubject>,
     subject_positions: Vec<usize>,
+    parts: SubjectParts,
     authoring: bool,
     nodes: Vec<Node>,
     pub(super) groups: Vec<PlacementGroup>,
     pub(super) bounds: Option<[Vec3; 2]>,
+}
+
+/// Draw subjects are dense. One authored placement may contribute several,
+/// while the ordinary one-draw case uses its placement ordinal directly.
+#[derive(Default)]
+pub(super) struct SubjectParts {
+    starts: Vec<usize>,
+    placements: Vec<usize>,
+}
+
+impl SubjectParts {
+    pub(super) fn push(&mut self, placement: usize, first: usize, count: usize) {
+        if self.starts.is_empty() {
+            if count == 1 {
+                return;
+            }
+            self.starts.extend(0..placement);
+            self.placements.extend(0..placement);
+        }
+        self.starts.push(first);
+        self.placements
+            .extend(std::iter::repeat_n(placement, count));
+    }
+
+    fn placement(&self, subject: usize) -> usize {
+        self.placements.get(subject).copied().unwrap_or(subject)
+    }
+
+    fn range(&self, placement: usize, subjects: usize) -> Range<usize> {
+        if self.starts.is_empty() {
+            return placement..placement + 1;
+        }
+        self.starts[placement]..self.starts.get(placement + 1).copied().unwrap_or(subjects)
+    }
 }
 
 pub(super) struct PlacementGroup {
@@ -79,6 +114,7 @@ impl PlacementIndex {
         };
         let mut index = Self {
             subject_positions: Vec::new(),
+            parts: SubjectParts::default(),
             authoring,
             subjects,
             nodes: source.map_or_else(Vec::new, |index| Vec::with_capacity(index.nodes.len())),
@@ -180,6 +216,55 @@ impl PlacementIndex {
         &self.subjects[self.subject_positions[ordinal]]
     }
 
+    pub(super) fn with_parts(mut self, parts: SubjectParts) -> Self {
+        self.parts = parts;
+        self
+    }
+
+    pub(super) fn draw_range(&self, placement: usize) -> Range<usize> {
+        self.parts.range(placement, self.len())
+    }
+
+    pub(super) fn placement_bounds(&self, placement: usize) -> SubjectBounds {
+        let draws = self.draw_range(placement);
+        if draws.len() == 1 {
+            return self.subject(draws.start).bounds;
+        }
+        let [lo, hi] = draws
+            .map(|part| self.subject(part).bounds.world_bounds())
+            .reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])])
+            .expect("checked placement has draw subjects");
+        SubjectBounds::authored_mesh(
+            bevy::prelude::Transform::IDENTITY,
+            mundus_world::Bounds {
+                min: lo.to_array(),
+                max: hi.to_array(),
+            },
+        )
+    }
+
+    pub(super) fn placement_ordinal(&self, subject: usize) -> usize {
+        self.parts.placement(subject)
+    }
+
+    pub(super) fn draw_part(&self, subject: usize) -> (usize, usize) {
+        let placement = self.placement_ordinal(subject);
+        let first = self.parts.starts.get(placement).copied().unwrap_or(subject);
+        (placement, subject - first)
+    }
+
+    pub(super) fn placement_count(&self) -> usize {
+        if self.parts.starts.is_empty() {
+            self.len()
+        } else {
+            self.parts.starts.len()
+        }
+    }
+
+    pub(super) fn has_multiple_parts(&self) -> bool {
+        !self.parts.starts.is_empty()
+    }
+
     pub(super) fn len(&self) -> usize {
         self.subjects.len()
     }
@@ -187,6 +272,7 @@ impl PlacementIndex {
     pub(super) fn retained_bytes(&self) -> usize {
         self.subjects.capacity() * size_of::<PlacementSubject>()
             + self.subject_positions.capacity() * size_of::<usize>()
+            + (self.parts.starts.capacity() + self.parts.placements.capacity()) * size_of::<usize>()
             + self.nodes.capacity() * size_of::<Node>()
             + self.groups.capacity() * size_of::<PlacementGroup>()
     }

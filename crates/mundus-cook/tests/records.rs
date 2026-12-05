@@ -16,11 +16,11 @@ use mundus_vfs::{Mount, Vfs, publish};
 use mundus_world::{
     BaseAlpha, TextureAsset, TextureFormat, WORLD_INDEX_FORMAT_VERSION, WORLD_INDEX_KEY,
     WorldIndex,
-    records_native::{PreparedModel, ResourceBindings},
+    records_native::{PreparedModel, PreparedModelSlot, ResourceBindings},
 };
 use serde_json::{Value, json};
 
-const PRODUCT_KEY: &str = "derived/records/native-catalog-v6.bin";
+const PRODUCT_KEY: &str = "derived/records/native-catalog-v7.bin";
 
 #[test]
 fn registered_rgb_edit_reuses_recipes_and_binds_accepted_texture_slots() {
@@ -49,13 +49,13 @@ fn registered_rgb_edit_reuses_recipes_and_binds_accepted_texture_slots() {
         document.records.push(OperationDocument {
             key: object.parse().unwrap(),
             schema: "mundus.native.base-object".parse().unwrap(),
-            version: 3,
+            version: 4,
             editor_id: None,
             op: Operation::Put,
             value: Some(json!({"visual":{"geometry":{"kind":"model","model":key}}})),
         });
         let mesh = world.meshes.iter().find(|mesh| mesh.id == name).unwrap();
-        models.push((name, key, mesh.key.clone()));
+        models.push((name, key, mesh.key.clone(), mesh.bounds));
     }
     fs::create_dir_all(overlay.join("records")).unwrap();
     fs::write(
@@ -95,16 +95,22 @@ fn registered_rgb_edit_reuses_recipes_and_binds_accepted_texture_slots() {
             });
         }
         let mut resources = ResourceBindings::default();
-        for ((_, key, mesh), index) in models.iter().zip(selections) {
+        for ((_, key, mesh, bounds), index) in models.iter().zip(selections) {
             resources.models.insert(
                 key.clone(),
                 PreparedModel {
-                    mesh: mesh.clone(),
-                    slot: Some("stone".into()),
-                    color: [1.0; 3],
-                    alpha: BaseAlpha::Opaque {},
-                    base_color_texture: Some(format!("textures/{}.rgba8", descriptors[index].0)),
-                    metallic_roughness_texture: None,
+                    bounds: *bounds,
+                    slots: vec![PreparedModelSlot {
+                        mesh: mesh.clone(),
+                        slot: Some("stone".into()),
+                        color: [1.0; 3],
+                        alpha: BaseAlpha::Opaque {},
+                        base_color_texture: Some(format!(
+                            "textures/{}.rgba8",
+                            descriptors[index].0
+                        )),
+                        metallic_roughness_texture: None,
+                    }],
                 },
             );
         }
@@ -121,7 +127,7 @@ fn registered_rgb_edit_reuses_recipes_and_binds_accepted_texture_slots() {
                 .matches_with_resources(&assets, &world, &store, &resources)
                 .unwrap()
         );
-        for ((name, _, _), index) in models.iter().zip(selections) {
+        for ((name, _, _, _), index) in models.iter().zip(selections) {
             let base = prepared
                 .catalog
                 .bases()

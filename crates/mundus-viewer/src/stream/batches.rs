@@ -71,6 +71,7 @@ struct Key {
     color: [u32; 3],
     textures: MaterialTextures,
     lod_material_profile: Option<usize>,
+    part: usize,
     cell: BatchCell,
 }
 
@@ -133,10 +134,13 @@ impl BatchPlan {
         let _zone = info_span!("streaming.worker.static_mesh_batches").entered();
         let cell_meters = f64::from(settings.cell_meters.get());
         let mut candidates = Vec::new();
-        for (ordinal, p) in placements.records.iter().enumerate() {
+        for ordinal in 0..placements.index.len() {
             let subject = placements.index.subject(ordinal);
+            let (placement, part) = placements.index.draw_part(ordinal);
+            let p = &placements.records[placement];
             let base_slot = slots.bases[&p.base];
-            let base = &world.render_bases()[base_slot];
+            let parts = world.draw_parts(base_slot);
+            let base = &parts[part];
             let alpha = match base.alpha {
                 BaseAlpha::Opaque {} => AlphaKey::Opaque,
                 BaseAlpha::Mask { cutoff } => AlphaKey::Mask(cutoff.to_bits()),
@@ -148,6 +152,7 @@ impl BatchPlan {
                 _ => continue,
             };
             let forest = matches!(geometry, BatchGeometry::Mesh(_))
+                && parts.len() == 1
                 && p.marker.is_none()
                 && settings
                     .forest_leaves
@@ -169,9 +174,10 @@ impl BatchPlan {
                         if forest {
                             base_slot
                         } else {
-                            slots.lod_material_profiles[&base_slot]
+                            slots.lod_material_profiles[&(base_slot, part)]
                         }
                     }),
+                    part,
                     cell,
                 },
                 ordinal,
@@ -197,7 +203,10 @@ impl BatchPlan {
             let count = chunk.len();
             let poses: Vec<_> = chunk
                 .iter()
-                .map(|(_, i)| transform(placements.records[*i].pose).compute_affine())
+                .map(|(_, i)| {
+                    let ordinal = placements.index.placement_ordinal(*i);
+                    transform(placements.records[ordinal].pose).compute_affine()
+                })
                 .collect();
             let geometry = chunk[0].0.geometry;
             let Some((bounds, max_member_widths)) =
@@ -209,7 +218,7 @@ impl BatchPlan {
                 continue;
             };
             if plan.by_ordinal.is_empty() {
-                plan.by_ordinal.resize(placements.records.len(), None);
+                plan.by_ordinal.resize(placements.index.len(), None);
             }
             for (_, ordinal) in chunk {
                 plan.by_ordinal[*ordinal] = Some(plan.groups.len());

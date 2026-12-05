@@ -238,6 +238,7 @@ impl BaseAlpha {
 pub enum BaseGeometry {
     Primitive { primitive: Primitive },
     Mesh { mesh: String },
+    MeshParts { meshes: Vec<String>, bounds: Bounds },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -496,6 +497,31 @@ fn unknown_mesh(base: &BaseObject, mesh: &str) -> WorldError {
 }
 
 impl Bounds {
+    pub(crate) fn corners_at(self, pose: Pose) -> impl Iterator<Item = Vec3> {
+        let [min_x, min_y, min_z] = self.min;
+        let [max_x, max_y, max_z] = self.max;
+        let rotation = pose.orientation();
+        let position = pose.position();
+        [min_x, max_x].into_iter().flat_map(move |x| {
+            [min_y, max_y].into_iter().flat_map(move |y| {
+                [min_z, max_z]
+                    .into_iter()
+                    .map(move |z| position + rotation * Vec3::new(x, y, z))
+            })
+        })
+    }
+
+    fn transformed(self, pose: Pose) -> Self {
+        let (min, max) = self.corners_at(pose).fold(
+            (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+            |(min, max), corner| (min.min(corner), max.max(corner)),
+        );
+        Self {
+            min: min.to_array(),
+            max: max.to_array(),
+        }
+    }
+
     fn is_valid(&self) -> bool {
         self.min
             .into_iter()
@@ -636,20 +662,8 @@ impl Placement {
         find_base: impl Fn(&str) -> Option<&'a BaseObject>,
         find_mesh: impl Fn(&str) -> Option<&'a MeshAsset>,
     ) -> Result<(), WorldError> {
-        let base = self.base_at(pose, space, find_base)?;
-        let fits = match &base.geometry {
-            BaseGeometry::Primitive { primitive } => {
-                let bounds = primitive.bounds_at(pose);
-                space.bounds.contains(bounds.min) && space.bounds.contains(bounds.max)
-            }
-            BaseGeometry::Mesh { mesh } => find_mesh(mesh)
-                .ok_or_else(|| unknown_mesh(base, mesh))?
-                .fits(space.bounds, pose)?,
-        };
-        if !fits {
-            return Err(self.outside_space(space));
-        }
-        Ok(())
+        self.checked_bounds(pose, space, find_base, find_mesh)
+            .map(|_| ())
     }
 
     /// Conservative world-space bounds, checked against the containing space.
@@ -659,35 +673,29 @@ impl Placement {
         find_base: impl Fn(&str) -> Option<&'a BaseObject>,
         find_mesh: impl Fn(&str) -> Option<&'a MeshAsset>,
     ) -> Result<Bounds, WorldError> {
-        let pose = self.pose;
+        self.checked_bounds(self.pose, space, find_base, find_mesh)
+    }
+
+    fn checked_bounds<'a>(
+        &self,
+        pose: Pose,
+        space: &Space,
+        find_base: impl Fn(&str) -> Option<&'a BaseObject>,
+        find_mesh: impl Fn(&str) -> Option<&'a MeshAsset>,
+    ) -> Result<Bounds, WorldError> {
         let base = self.base_at(pose, space, find_base)?;
-        match &base.geometry {
-            BaseGeometry::Primitive { primitive } => {
-                let bounds = primitive.bounds_at(pose);
-                if space.bounds.contains(bounds.min) && space.bounds.contains(bounds.max) {
-                    Ok(bounds)
-                } else {
-                    Err(self.outside_space(space))
-                }
-            }
-            BaseGeometry::Mesh { mesh } => {
-                let mut min = Vec3::splat(f32::INFINITY);
-                let mut max = Vec3::splat(f32::NEG_INFINITY);
-                for corner in find_mesh(mesh)
-                    .ok_or_else(|| unknown_mesh(base, mesh))?
-                    .placement_corners(pose)?
-                {
-                    if !space.bounds.contains(corner.to_array()) {
-                        return Err(self.outside_space(space));
-                    }
-                    min = min.min(corner);
-                    max = max.max(corner);
-                }
-                Ok(Bounds {
-                    min: min.to_array(),
-                    max: max.to_array(),
-                })
-            }
+        let bounds = match &base.geometry {
+            BaseGeometry::Primitive { primitive } => primitive.bounds_at(pose),
+            BaseGeometry::Mesh { mesh } => find_mesh(mesh)
+                .ok_or_else(|| unknown_mesh(base, mesh))?
+                .local_bounds_at(pose)?
+                .transformed(pose),
+            BaseGeometry::MeshParts { bounds, .. } => bounds.transformed(pose),
+        };
+        if space.bounds.contains(bounds.min) && space.bounds.contains(bounds.max) {
+            Ok(bounds)
+        } else {
+            Err(self.outside_space(space))
         }
     }
 

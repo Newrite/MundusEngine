@@ -21,7 +21,7 @@ package "mundus.rtgi-wall" version=1 release=1 next="0x7" {
             item 0.0
         }
     }
-    put "mundus.rtgi-wall:0x4" "mundus.native.base-object" version=3 editor-id="object:donor" {
+    put "mundus.rtgi-wall:0x4" "mundus.native.base-object" version=4 editor-id="object:donor" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -34,7 +34,7 @@ package "mundus.rtgi-wall" version=1 release=1 next="0x7" {
             field "material" "mundus.rtgi-wall:0x1"
         }
     }
-    put "mundus.rtgi-wall:0x5" "mundus.native.base-object" version=3 editor-id="object:receiver" {
+    put "mundus.rtgi-wall:0x5" "mundus.native.base-object" version=4 editor-id="object:receiver" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "mesh"
@@ -43,7 +43,7 @@ package "mundus.rtgi-wall" version=1 release=1 next="0x7" {
             field "material" "mundus.rtgi-wall:0x2"
         }
     }
-    put "mundus.rtgi-wall:0x6" "mundus.native.base-object" version=3 editor-id="object:shade" {
+    put "mundus.rtgi-wall:0x6" "mundus.native.base-object" version=4 editor-id="object:shade" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"

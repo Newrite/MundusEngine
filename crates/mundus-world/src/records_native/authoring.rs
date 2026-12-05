@@ -331,7 +331,8 @@ pub fn open_generated_catalog(
 
 fn schema_version(schema: &str) -> Result<u32, WorldError> {
     match schema {
-        TEXTURE_SCHEMA | BASE_OBJECT_SCHEMA => Ok(3),
+        BASE_OBJECT_SCHEMA => Ok(4),
+        TEXTURE_SCHEMA => Ok(3),
         IMAGE_SCHEMA | MATERIAL_SCHEMA => Ok(1),
         _ => Err(invalid(format!(
             "{schema} is not a native authoring contract"

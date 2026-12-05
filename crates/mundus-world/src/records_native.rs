@@ -10,7 +10,8 @@ use mundus_vfs::{ResourceFingerprint, Vfs};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BaseGeometry, BaseObject, Primitive, RecordBase, WorldIndex, records::validate_base_materials,
+    BaseGeometry, BaseObject, Bounds, Primitive, RecordBase, WorldIndex,
+    records::validate_base_materials,
 };
 
 pub mod authoring;
@@ -26,8 +27,8 @@ use interning::MaterialInterner;
 pub use interning::{PreparedMaterial, TextureVersion};
 pub use projections::{Material, ObjectDefinition, ObjectGeometry, Texture};
 pub use resources::{
-    ImageSource, ModelSource, PreparedModel, ResourceBindings, ResourceDefinitions,
-    resource_definitions,
+    ImageSource, ModelSource, PreparedModel, PreparedModelSlot, ResourceBindings,
+    ResourceDefinitions, resource_definitions,
 };
 
 pub const MATERIAL_SCHEMA: &str = "mundus.native.material";
@@ -35,6 +36,21 @@ pub const BASE_OBJECT_SCHEMA: &str = "mundus.native.base-object";
 pub const TEXTURE_SCHEMA: &str = "mundus.native.texture";
 pub const IMAGE_SCHEMA: &str = "mundus.native.image";
 pub const MODEL_SCHEMA: &str = "mundus.native.model";
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+enum SurfaceKey {
+    Material(RecordKey),
+    Model(RecordKey, Option<String>),
+    Object(RecordKey, Option<String>),
+}
+
+impl SurfaceKey {
+    fn record_key(&self) -> &RecordKey {
+        match self {
+            Self::Material(key) | Self::Model(key, _) | Self::Object(key, _) => key,
+        }
+    }
+}
 
 pub fn is_native_schema(id: &str) -> bool {
     matches!(
@@ -64,7 +80,7 @@ pub fn register(registry: &mut Registry) -> Result<(), String> {
 
 #[derive(Clone, Debug, PartialEq)]
 struct BoundMaterial {
-    key: RecordKey,
+    key: SurfaceKey,
     recipe: Arc<PreparedMaterial>,
 }
 
@@ -103,18 +119,29 @@ impl PreparedGeometry {
 }
 
 #[derive(Debug, PartialEq)]
-struct PreparedObject {
+struct PreparedPart {
+    name: Option<String>,
     geometry: PreparedGeometry,
     material: BoundMaterial,
+}
+
+#[derive(Debug, PartialEq)]
+struct PreparedObject {
+    parts: Vec<PreparedPart>,
     tiers: BTreeMap<usize, BoundMaterial>,
 }
 
 impl PreparedObject {
-    fn project(&self, world: &WorldIndex, binding: &RecordBase) -> Result<BaseObject, String> {
-        let surface = self.material.recipe.surface();
+    fn project_part(
+        &self,
+        part: &PreparedPart,
+        world: &WorldIndex,
+        binding: &RecordBase,
+    ) -> Result<BaseObject, String> {
+        let surface = part.material.recipe.surface();
         Ok(BaseObject {
             id: binding.id.clone(),
-            geometry: self.geometry.project(world)?,
+            geometry: part.geometry.project(world)?,
             color: surface.color,
             alpha: surface.alpha,
             base_color_texture: surface.base_color_texture.clone(),
@@ -129,12 +156,59 @@ impl PreparedObject {
         })
     }
 
-    fn binding(&self, tier: usize) -> Option<&BoundMaterial> {
+    fn binding(&self, part: usize, tier: usize) -> Option<&BoundMaterial> {
         if tier == 0 {
-            Some(&self.material)
+            Some(&self.parts.get(part)?.material)
         } else {
             self.tiers.get(&tier)
         }
+    }
+
+    fn project(
+        &self,
+        world: &WorldIndex,
+        binding: &RecordBase,
+    ) -> Result<(BaseObject, Option<Box<[BaseObject]>>), String> {
+        let first = self
+            .parts
+            .first()
+            .ok_or("prepared object has no draw parts")?;
+        if self.parts.iter().any(|part| {
+            part.name
+                .as_deref()
+                .map_or(self.parts.len() > 1, |name| name.trim().is_empty())
+        }) || self
+            .parts
+            .windows(2)
+            .any(|pair| pair[0].name >= pair[1].name)
+        {
+            return Err("prepared object requires nonempty, ordered, unique named slots".into());
+        }
+        let mut base = self.project_part(first, world, binding)?;
+        if self.parts.len() == 1 {
+            return Ok((base, None));
+        }
+        let mut meshes = Vec::with_capacity(self.parts.len());
+        let mut bounds = None;
+        let mut draws = Vec::with_capacity(self.parts.len());
+        draws.push(base.clone());
+        for (index, part) in self.parts.iter().enumerate() {
+            let mesh = part
+                .geometry
+                .mesh_slot()
+                .and_then(|slot| world.meshes.get(slot))
+                .ok_or("multipart object requires mesh geometry")?;
+            bounds = Some(bounds.map_or(mesh.bounds, |bounds: Bounds| bounds.union(mesh.bounds)));
+            meshes.push(mesh.id.clone());
+            if index != 0 {
+                draws.push(self.project_part(part, world, binding)?);
+            }
+        }
+        base.geometry = BaseGeometry::MeshParts {
+            meshes,
+            bounds: bounds.expect("nonempty mesh parts have bounds"),
+        };
+        Ok((base, Some(draws.into_boxed_slice())))
     }
 }
 
@@ -146,6 +220,7 @@ pub struct NativeCatalog {
     record_slots: BTreeMap<RecordKey, Vec<usize>>,
     base_definitions: Vec<Arc<PreparedObject>>,
     bases: Vec<BaseObject>,
+    multipart_draws: Vec<Option<Box<[BaseObject]>>>,
     texture_versions: BTreeMap<usize, TextureVersion>,
     mesh_versions: BTreeMap<usize, ResourceFingerprint>,
     layouts: LayoutProofs,
@@ -205,15 +280,22 @@ impl NativeCatalog {
             })
             .collect::<Result<BTreeMap<_, _>, String>>()?;
         for (key, input) in &inputs.objects {
-            let binding = |material: &RecordKey| BoundMaterial {
+            let binding = |material: &SurfaceKey| BoundMaterial {
                 key: material.clone(),
                 recipe: Arc::clone(&materials[material]),
             };
             catalog.definitions.insert(
                 key.clone(),
                 Arc::new(PreparedObject {
-                    geometry: input.geometry,
-                    material: binding(&input.stock),
+                    parts: input
+                        .parts
+                        .iter()
+                        .map(|part| PreparedPart {
+                            name: part.name.clone(),
+                            geometry: part.geometry,
+                            material: binding(&part.stock),
+                        })
+                        .collect(),
                     tiers: input
                         .tiers
                         .iter()
@@ -234,6 +316,7 @@ impl NativeCatalog {
     ) -> Result<(), String> {
         self.bases.reserve(world.record_bases.len());
         self.base_definitions.reserve(world.record_bases.len());
+        self.multipart_draws.reserve(world.record_bases.len());
         let textures: BTreeMap<_, _> = world
             .textures
             .iter()
@@ -244,7 +327,7 @@ impl NativeCatalog {
                 .definitions
                 .get(&binding.definition)
                 .ok_or_else(|| context(binding, "missing prepared definition".into()))?;
-            let base = object
+            let (base, multipart) = object
                 .project(world, binding)
                 .map_err(|error| context(binding, error))?;
             let aliases = self
@@ -252,13 +335,24 @@ impl NativeCatalog {
                 .entry(binding.definition.clone())
                 .or_default();
             if aliases.is_empty() {
-                let mesh = object.geometry.mesh_slot().map(|slot| &world.meshes[slot]);
-                validate_base_materials(&base, mesh, &textures)
-                    .map_err(|error| context(binding, error.to_string()))?;
+                let draws = multipart
+                    .as_deref()
+                    .unwrap_or_else(|| std::slice::from_ref(&base));
+                for (part, draw) in object.parts.iter().zip(draws) {
+                    let mesh = part.geometry.mesh_slot().map(|slot| &world.meshes[slot]);
+                    validate_base_materials(draw, mesh, &textures).map_err(|error| {
+                        let error = match &part.name {
+                            Some(name) => format!("slot {name:?}: {error}"),
+                            None => error.to_string(),
+                        };
+                        context(binding, error)
+                    })?;
+                }
             }
             aliases.push(slot);
             self.base_definitions.push(Arc::clone(object));
             self.bases.push(base);
+            self.multipart_draws.push(multipart);
         }
         if self.record_slots.len() != self.definitions.len() {
             return Err("unused prepared object definition".into());
@@ -313,13 +407,52 @@ impl NativeCatalog {
 
     /// The authored binding for the stock material or an explicit tier.
     pub fn material_key(&self, base: usize, tier: usize) -> Option<&RecordKey> {
-        let binding = self.definition(base)?.binding(tier)?;
-        // A per-object assembled surface has no separately authored Material.
-        (!self.definitions.contains_key(&binding.key)).then_some(&binding.key)
+        let definition = self.definition(base)?;
+        let binding = definition.binding(0, tier)?;
+        if tier == 0
+            && definition
+                .parts
+                .iter()
+                .any(|part| part.material.key != binding.key)
+        {
+            return None;
+        }
+        match &binding.key {
+            SurfaceKey::Material(key) => Some(key),
+            SurfaceKey::Model(..) | SurfaceKey::Object(..) => None,
+        }
     }
 
     pub fn prepared_material(&self, base: usize, tier: usize) -> Option<&Arc<PreparedMaterial>> {
-        Some(&self.definition(base)?.binding(tier)?.recipe)
+        let definition = self.definition(base)?;
+        if tier == 0 && definition.parts.len() > 1 {
+            return None;
+        }
+        Some(&definition.binding(0, tier)?.recipe)
+    }
+
+    pub fn prepared_part_material(
+        &self,
+        base: usize,
+        part: usize,
+        tier: usize,
+    ) -> Option<&Arc<PreparedMaterial>> {
+        let definition = self.definition(base)?;
+        definition.parts.get(part)?;
+        Some(&definition.binding(part, tier)?.recipe)
+    }
+
+    pub(super) fn multipart_draws(&self, base: usize) -> Option<&[BaseObject]> {
+        self.multipart_draws.get(base)?.as_deref()
+    }
+
+    pub fn stock_draw_parts(&self, base: usize) -> &[BaseObject] {
+        self.multipart_draws(base)
+            .unwrap_or_else(|| self.bases.get(base).map_or(&[], std::slice::from_ref))
+    }
+
+    pub fn draw_slot_name(&self, base: usize, part: usize) -> Option<&str> {
+        self.definition(base)?.parts.get(part)?.name.as_deref()
     }
 
     pub fn texture_versions(&self) -> impl Iterator<Item = (usize, TextureVersion)> + '_ {
@@ -353,17 +486,22 @@ impl NativeCatalog {
     pub fn changed_geometry_base_slots(&self, next: &Self) -> BTreeSet<usize> {
         (0..self.bases.len().max(next.bases.len()))
             .filter(|&slot| {
-                let before = self.definition(slot).map(|object| object.geometry);
-                let after = next.definition(slot).map(|object| object.geometry);
-                before != after
-                    || after
-                        .and_then(PreparedGeometry::mesh_slot)
-                        .is_some_and(|mesh| {
+                self.geometries(slot).ne(next.geometries(slot))
+                    || next
+                        .geometries(slot)
+                        .filter_map(PreparedGeometry::mesh_slot)
+                        .any(|mesh| {
                             self.mesh_versions.get(&mesh) != next.mesh_versions.get(&mesh)
                                 || self.layouts.meshes.get(&mesh) != next.layouts.meshes.get(&mesh)
                         })
             })
             .collect()
+    }
+
+    fn geometries(&self, slot: usize) -> impl Iterator<Item = PreparedGeometry> {
+        self.definition(slot)
+            .into_iter()
+            .flat_map(|object| object.parts.iter().map(|part| part.geometry))
     }
 }
 

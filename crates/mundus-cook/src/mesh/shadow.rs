@@ -165,12 +165,14 @@ impl ShadowCompiler {
     /// All supported registered stock bases, coalesced by mesh and depth layout.
     pub fn selections(&self) -> BTreeSet<(&str, ShadowLayout)> {
         self.world
-            .render_bases()
+            .bases()
             .iter()
-            .flat_map(|base| {
+            .enumerate()
+            .flat_map(|(slot, _)| self.world.draw_parts(slot))
+            .flat_map(|part| {
                 std::iter::once(0)
-                    .chain(base.lod_materials.keys().copied())
-                    .filter_map(|level| ShadowLayout::for_lod(base, level).ok())
+                    .chain(part.lod_materials.keys().copied())
+                    .filter_map(|level| ShadowLayout::for_lod(part, level).ok())
             })
             .filter(|(id, _)| self.world.meshes()[self.meshes[*id]].skin.is_none())
             .collect()

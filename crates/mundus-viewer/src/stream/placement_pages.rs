@@ -475,6 +475,7 @@ pub(super) struct PreparedPageSource {
     source: PageSource,
     sun: Option<Sun>,
     environment: Option<Arc<crate::rtgi::environment::Environment>>,
+    packed_editor_picking: bool,
 }
 
 impl PreparedPageSource {
@@ -545,6 +546,7 @@ pub(super) struct PageRoom {
     local_lights_changed: bool,
     pub(super) sun: Option<Sun>,
     source: PageSource,
+    packed_pick: Option<Box<super::packed_picking::PageSections>>,
     environment: Option<Arc<crate::rtgi::environment::Environment>>,
     pub resident: BTreeMap<PlacementPageId, PageDraws>,
     packed_surface_revisions: BTreeMap<PlacementPageId, u64>,
@@ -673,7 +675,10 @@ impl<'a> RegionalStock<'a> {
         let mut ownership = vec![(false, false); draws.assets.len()];
         for placement in &draws.mesh_placements {
             let flags = &mut ownership[placement.draw];
-            if placement.record.marker.is_none() && includes_base(&placement.record.base) {
+            if draws.index.draw_range(placement.ordinal).len() == 1
+                && placement.record.marker.is_none()
+                && includes_base(&placement.record.base)
+            {
                 flags.0 = true;
             } else {
                 flags.1 = true;
@@ -1014,7 +1019,56 @@ impl PageRoom {
     pub(super) fn publication_revision(&self) -> u64 {
         match &self.source {
             PageSource::Authoring(catalog) => catalog.publication_revision,
+            PageSource::Packed(_) if self.has_packed_picking() => {
+                self.shadow_revision.load(Ordering::Acquire)
+            }
             PageSource::Packed(_) => 0,
+        }
+    }
+
+    pub(super) fn has_packed_picking(&self) -> bool {
+        self.packed_pick.is_some()
+    }
+
+    fn packed_pick_base(
+        &mut self,
+        id: PlacementPageId,
+        count: usize,
+        supplemental: bool,
+    ) -> Option<u32> {
+        let picks = self.packed_pick.as_mut()?;
+        if !supplemental && let Some(previous) = self.resident.get(&id) {
+            for (draws, _) in previous.sections() {
+                if let Some(rows) = &draws.packed_pick_rows {
+                    picks.release(rows.first());
+                }
+            }
+        }
+        picks.allocate(
+            super::packed_picking::Section {
+                page: id,
+                donor: supplemental,
+            },
+            count,
+        )
+    }
+
+    pub(super) fn packed_pick_id(&self, ordinal: u32) -> Option<&str> {
+        let section = self.packed_pick.as_ref()?.locate(ordinal)?;
+        let page = self.current_forest_page(section.page)?;
+        let draws = if section.donor {
+            &page.donor.as_ref()?.draws
+        } else {
+            &page.draws
+        };
+        draws.packed_pick_rows.as_ref()?.id(ordinal)
+    }
+
+    fn release_packed_pick_rows(&mut self, draws: &PlacementDraws) {
+        if let Some(picks) = &mut self.packed_pick
+            && let Some(rows) = &draws.packed_pick_rows
+        {
+            picks.release(rows.first());
         }
     }
 
@@ -1143,6 +1197,7 @@ impl PageRoom {
             local_lights: LocalLightDemand::default(),
             local_lights_changed: false,
             source: prepared.source,
+            packed_pick: prepared.packed_editor_picking.then(Box::default),
             environment: prepared.environment,
             resident: BTreeMap::new(),
             packed_surface_revisions: BTreeMap::new(),
@@ -2240,6 +2295,7 @@ fn detach_model_target(
     let residual_root = page.draws.root;
     let donor = page.donor.take().expect("selected donor section");
     let donor_root = donor.draws.root;
+    pages.release_packed_pick_rows(&donor.draws);
     pages.spatial.changed(id);
     pages.advance_shadow_revision();
     stream.release_draw_set(space, &donor.draws, commands);
@@ -2270,6 +2326,9 @@ fn detach_model_page(
     let cut = pages.demand.as_ref().expect("evaluated placement cut");
     let (current_pages, attempted_pages) = (cut.required.len(), cut.approaching.len());
     let page = pages.resident.remove(&id).expect("selected resident page");
+    for (draws, _) in page.sections() {
+        pages.release_packed_pick_rows(draws);
+    }
     pages.retained_donors.remove(&id);
     pages.spatial.changed(id);
     if let PageSource::Authoring(catalog) = &mut pages.source {
@@ -2301,6 +2360,7 @@ pub(super) fn read_room(
     slots: &crate::ModelSlots,
     ray: Option<&crate::rtgi::environment::EnvironmentBudget>,
     selected: Option<Arc<PlacementPages>>,
+    packed_editor_picking: bool,
 ) -> Result<Option<PreparedRoom>, String> {
     if let Some(pages) = selected {
         if pages.space().id != space.id || !Arc::ptr_eq(pages.source().1, world) {
@@ -2309,7 +2369,8 @@ pub(super) fn read_room(
                 space.id
             ));
         }
-        return prepare_page_room(pages, space, effective, slots, ray).map(Some);
+        return prepare_page_room(pages, space, effective, slots, ray, packed_editor_picking)
+            .map(Some);
     }
     if world.representation != mundus_world::WorldRepresentation::Cooked {
         return Ok(None);
@@ -2323,7 +2384,7 @@ pub(super) fn read_room(
         }
         Err(error) => return Err(error.to_string()),
     };
-    prepare_page_room(pages, space, effective, slots, ray).map(Some)
+    prepare_page_room(pages, space, effective, slots, ray, packed_editor_picking).map(Some)
 }
 
 fn prepare_page_room(
@@ -2332,6 +2393,7 @@ fn prepare_page_room(
     world: &mundus_world::NativeWorld,
     slots: &crate::ModelSlots,
     ray: Option<&crate::rtgi::environment::EnvironmentBudget>,
+    packed_editor_picking: bool,
 ) -> Result<PreparedRoom, String> {
     let metadata = pages.read_metadata().map_err(|e| e.to_string())?;
     let environment = ray.and_then(|budget| budget.capture(&metadata, space.bounds));
@@ -2351,6 +2413,7 @@ fn prepare_page_room(
         source,
         sun,
         environment,
+        packed_editor_picking,
     });
     Ok(room)
 }
@@ -2374,6 +2437,7 @@ pub(super) fn prepare_authoring(
         source,
         sun: scene.sun,
         environment: None,
+        packed_editor_picking: false,
     })
 }
 
@@ -2900,6 +2964,9 @@ fn prepare_page(
                         && records.iter().zip(&members).all(|(placement, &donor)| {
                             !donor || !matches!(
                                 &world.render_bases()[slots.bases[&placement.base]].geometry,
+                                BaseGeometry::MeshParts { .. }
+                            ) && !matches!(
+                                &world.render_bases()[slots.bases[&placement.base]].geometry,
                                 BaseGeometry::Mesh { mesh } if world.meshes()[slots.meshes[mesh]].skin.is_some()
                             )
                         })
@@ -2941,7 +3008,7 @@ fn prepare_page(
     }
     Some(placements.map(|placements| {
         let batch_started = Instant::now();
-        let render_rows = placements.records.len();
+        let render_rows = placements.index.len();
         let prepared = if let Some((draw_root, previous)) = previous {
             PreparedPage::AuthoringRefresh {
                 draw_root,
@@ -3220,8 +3287,11 @@ fn publish_page(
     let layer_root = commands
         .spawn((Transform::IDENTITY, Visibility::default(), ChildOf(parent)))
         .id();
-    let proof_budget =
-        proof_budget.filter(|_| packed.is_some() && matches!(section, PackedPublication::Whole));
+    let proof_budget = proof_budget.filter(|_| {
+        packed.is_some()
+            && matches!(section, PackedPublication::Whole)
+            && !placements.index.has_multiple_parts()
+    });
     let proof = proof_budget.as_ref().and_then(|budget| {
         // The batch reservation is exactly the admitted poses times stride.
         let grouped = batches.reserved_bytes / StaticMeshInstances::instance_stride();
@@ -3237,12 +3307,22 @@ fn publish_page(
         None if stream.static_mesh_batch_deferred => stream.editor_forest_leaf_bases(&space),
         None => None,
     };
+    let packed_pick_base = if stream.packed_editor_picking {
+        stream
+            .resident
+            .get_mut(&space)
+            .and_then(|room| room.pages.as_mut())
+            .and_then(|pages| pages.packed_pick_base(id, placements.records.len(), supplemental))
+    } else {
+        None
+    };
     let draws = spawn_placements(
         &space,
         layer_root,
         &layers,
         proof,
         authored_ordinals.as_deref(),
+        packed_pick_base,
         placements,
         batches,
         &index,
@@ -3583,6 +3663,57 @@ fn prepare_test_page_with_plan(
 mod tests {
     use super::*;
     use bevy::tasks::TaskPool;
+
+    #[test]
+    fn packed_editor_rejects_an_old_readback_after_recycling_a_page_tag() {
+        use super::super::placement_page_tests::{cooked_viewer_placements, until};
+
+        let (_scratch, mut app, space) =
+            cooked_viewer_placements("sculpture-west", None, |_, placement| {
+                vec![placement.clone()]
+            });
+        app.world_mut()
+            .resource_mut::<Stream>()
+            .enable_packed_editor_picking();
+        until(&mut app, |world| {
+            world
+                .resource::<Stream>()
+                .placement_page_source(&space)
+                .is_some()
+        });
+        let page = app
+            .world()
+            .resource::<Stream>()
+            .placement_page_source(&space)
+            .unwrap()
+            .1
+            .pages()[0]
+            .id;
+        assert!(publish_test_page(app.world_mut(), &space, page, 0));
+        app.world_mut()
+            .resource_mut::<Stream>()
+            .mark_test_view_ready(&space);
+        let context = |app: &App| {
+            app.world()
+                .resource::<Stream>()
+                .placement_pick_context(&space, Entity::PLACEHOLDER)
+                .unwrap()
+        };
+        let first = context(&app);
+        assert_eq!(
+            app.world()
+                .resource::<Stream>()
+                .editor_pick_id(&space, first, 1),
+            Some("sculpture-west"),
+        );
+        assert!(publish_test_page(app.world_mut(), &space, page, 0));
+        let stream = app.world().resource::<Stream>();
+        assert_eq!(stream.editor_pick_id(&space, first, 1), None);
+        assert_eq!(
+            stream.editor_pick_id(&space, context(&app), 1),
+            Some("sculpture-west"),
+        );
+    }
 
     #[test]
     fn packed_surface_preview_replaces_only_the_affected_pages_and_discards_old_work() {

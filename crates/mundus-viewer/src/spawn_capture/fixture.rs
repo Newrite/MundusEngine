@@ -74,7 +74,7 @@ impl Fixture {
         if fixture
             .material_placements
             .iter()
-            .any(|target| target.id().is_empty())
+            .any(|target| !target.is_valid())
         {
             return Err("capture fixture contains an empty material witness target".into());
         }

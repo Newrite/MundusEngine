@@ -98,15 +98,26 @@ impl Prepared {
                             json!({"id": binding.id, "slot": slot, "origin": binding.origin})
                         })
                         .collect();
-                    let color = self
-                        .catalog
-                        .base_slots(key)
-                        .first()
+                    let base = self.catalog.base_slots(key).first();
+                    let color = base
                         .and_then(|&slot| self.catalog.prepared_material(slot, 0))
                         .map(|material| material.surface().color);
+                    let draw_parts = base.map(|&base| {
+                        self.catalog.stock_draw_parts(base).iter().enumerate().map(|(index, part)| {
+                            json!({
+                                "slot": self.catalog.draw_slot_name(base, index),
+                                "geometry": part.geometry,
+                                "color": part.color,
+                                "alpha": part.alpha,
+                                "base_color_texture": part.base_color_texture,
+                                "normal_texture": part.normal_texture,
+                                "metallic_roughness_texture": part.metallic_roughness_texture,
+                            })
+                        }).collect::<Vec<_>>()
+                    }).unwrap_or_default();
                     json!({"key": key, "provider": snapshot.package(winner.provider), "status": "found",
                         "geometry": geometry, "material": object.material.map(|material| material.key()), "bindings": bindings,
-                        "surface_color": color})
+                        "surface_color": color, "draw_parts": draw_parts})
                 }
             };
             println!("OBJECT_RECEIPT {receipt}");
@@ -153,6 +164,7 @@ pub(super) fn inspect_resources(
                     "source_bytes": selection.source.fingerprint.len,
                     "source_digest": blake3::Hash::from_bytes(selection.source.fingerprint.digest).to_hex().to_string(),
                     "prepared_payload": selection.prepared_payload,
+                    "prepared_slots": selection.prepared_slots,
                 }),
                 None if winner.schema.as_str() == IMAGE_SCHEMA => {
                     let view = store.view_winner(winner)?;

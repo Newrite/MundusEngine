@@ -145,18 +145,7 @@ impl MeshAsset {
         if !pose.is_valid() {
             return Err(invalid("invalid mesh placement pose"));
         }
-        let bounds = self.local_bounds_at(pose)?;
-        let [min_x, min_y, min_z] = bounds.min;
-        let [max_x, max_y, max_z] = bounds.max;
-        let rotation = pose.orientation();
-        let position = pose.position();
-        Ok([min_x, max_x].into_iter().flat_map(move |x| {
-            [min_y, max_y].into_iter().flat_map(move |y| {
-                [min_z, max_z]
-                    .into_iter()
-                    .map(move |z| position + rotation * Vec3::new(x, y, z))
-            })
-        }))
+        Ok(self.local_bounds_at(pose)?.corners_at(pose))
     }
 
     /// One interleaved vertex array, followed by u32 triangles and (for a

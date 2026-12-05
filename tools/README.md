@@ -26,6 +26,12 @@ cargo build --locked --release -j 2 -p mundus-viewer -p mundus-cook -p mundus-vf
 python -B tools/verify_resource_registration.py artifacts/resource-registration
 ```
 
+The [named material slot verifier](verify_named_material_slots.py) gives two Portal Lab bases one GLB with opaque bark and cutout leaves. A slot-specific override changes the leaves of just one base. The verifier checks the same named binding after the GLB reorders primitives and materials, separates a one-pixel repaint from a structural Texture link change, and verifies real Alt-click picks on the trunk, crown and cutout in installed Editor. Game and Editor run on the loose and packed variants with the same base world and capture settings.
+
+```powershell
+python -B tools/verify_named_material_slots.py artifacts/named-material-slots
+```
+
 | Work | Entry points |
 | --- | --- |
 | Records | [Portal Lab](verify_records_slice.py) captures focused Game frames with material, GPU, alpha-mode and schema-access receipts, plus the Editor save/reopen transaction. [Extension packages](verify_records_extensions.py) exercise new data types and components using fixed release binaries. [Independent reader](read_mrec.py) interprets MREC in Python. [Definition measurements](bench/measure_records.py) use identical MREC inputs and allocator boundaries on Portal Lab and a synthetic workload. |

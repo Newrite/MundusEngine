@@ -99,7 +99,11 @@ struct BatchRefresh {
 }
 
 impl DrawSnapshot {
-    fn refresh_batches(&self, records: &[Placement], world: &NativeWorld) -> Vec<BatchRefresh> {
+    fn refresh_batches(
+        &self,
+        placements: &PreparedPlacements,
+        world: &NativeWorld,
+    ) -> Vec<BatchRefresh> {
         let Some(layout) = &self.layout else {
             return Vec::new();
         };
@@ -109,7 +113,10 @@ impl DrawSnapshot {
             .zip(&self.poses)
             .enumerate()
             .filter_map(|(batch, ((geometry, members), previous))| {
-                let pose = |ordinal: usize| transform(records[ordinal].pose).compute_affine();
+                let pose = |subject: usize| {
+                    let ordinal = placements.index.placement_ordinal(subject);
+                    transform(placements.records[ordinal].pose).compute_affine()
+                };
                 if previous.upgrade().is_some_and(|previous| {
                     members
                         .iter()
@@ -225,7 +232,7 @@ impl PoseRefresh {
         slots: &ModelSlots,
     ) -> Self {
         let batches = previous.as_ref().map_or_else(Vec::new, |snapshot| {
-            snapshot.refresh_batches(&placements.records, world)
+            snapshot.refresh_batches(&placements, world)
         });
         placements.ray =
             previous.and_then(|snapshot| placements.ray_manifest(snapshot.ray?, slots));
@@ -329,39 +336,46 @@ pub(super) fn apply_poses(
     let mut meshes = room.mesh_placements.iter_mut().peekable();
     let mut skinned_bounds = updates.skinned_bounds.into_iter().peekable();
     let space: Arc<str> = space.into();
-    for (ordinal, record) in updates.records.into_iter().enumerate() {
-        let mesh = meshes.next_if(|placement| placement.ordinal == ordinal);
-        let is_direct = ordinals
-            .as_mut()
-            .is_none_or(|ordinals| ordinals.next_if_eq(&ordinal).is_some());
-        let entity = is_direct.then(|| direct.next().expect("authoring draw").0);
-        if mesh
-            .as_ref()
-            .is_some_and(|mesh| mesh.record.pose == record.pose)
-        {
-            // Consume the parallel skinned-bounds entry even for an unchanged pose.
-            skinned_bounds.next_if(|(i, _)| *i == ordinal);
-            continue;
+    for (placement_ordinal, record) in updates.records.into_iter().enumerate() {
+        let current_pose = record.pose;
+        let mut next_record = Some(record);
+        let mut identity = None;
+        for ordinal in updates.index.draw_range(placement_ordinal) {
+            let mesh = meshes.next_if(|placement| placement.subject == ordinal);
+            let is_direct = ordinals
+                .as_mut()
+                .is_none_or(|ordinals| ordinals.next_if_eq(&ordinal).is_some());
+            let entity = is_direct.then(|| direct.next().expect("authoring draw").0);
+            if mesh
+                .as_ref()
+                .is_some_and(|mesh| mesh.record.pose == current_pose)
+            {
+                // Consume the parallel skinned-bounds entry even for an unchanged pose.
+                skinned_bounds.next_if(|(i, _)| *i == ordinal);
+                continue;
+            }
+            let record = Arc::clone(identity.get_or_insert_with(|| {
+                Arc::new(next_record.take().expect("retain the authored record once"))
+            }));
+            if let Some(mesh) = mesh {
+                mesh.record = record.clone();
+            }
+            let Some(entity) = entity else { continue };
+            let mut draw = commands.entity(entity);
+            let pose = if let Some((_, bounds)) = skinned_bounds.next_if(|(i, _)| *i == ordinal) {
+                draw.insert(bounds);
+                crate::skin::placed_transform(record.pose)
+            } else {
+                transform(record.pose)
+            };
+            draw.insert((
+                pose,
+                PlacementIdentity {
+                    space: space.clone(),
+                    record,
+                },
+            ));
         }
-        let record = Arc::new(record);
-        if let Some(mesh) = mesh {
-            mesh.record = record.clone();
-        }
-        let Some(entity) = entity else { continue };
-        let mut draw = commands.entity(entity);
-        let pose = if let Some((_, bounds)) = skinned_bounds.next_if(|(i, _)| *i == ordinal) {
-            draw.insert(bounds);
-            crate::skin::placed_transform(record.pose)
-        } else {
-            transform(record.pose)
-        };
-        draw.insert((
-            pose,
-            PlacementIdentity {
-                space: space.clone(),
-                record,
-            },
-        ));
     }
     room.ray_watch.invalidate();
     room.authored_ray = updates.ray;

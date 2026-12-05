@@ -2,7 +2,7 @@
 
 [shadow.rs](../shadow.rs) compiles an exact welded source stream and manages incremental cache publication. It checks current packed source and supported material behavior before reusing a product. When alternates are unavailable, an applicable exact stream can still be reused.
 
-Packed prewarming collects depth layouts from each base's effective LOD materials. A mixed vegetation series can have both position and position-and-UV products. Rendering requests the layout of the caster tier it can actually draw.
+Packed prewarming collects depth layouts from each draw part's effective LOD materials. A named Model slot contributes its own rigid mesh. Opaque bark uses positions, and alpha-masked leaves use positions and UVs. Bases that share a slot mesh and depth layout share the compact stream. The draw samples its currently bound alpha texture and cutoff, so a change to texture RGB leaves the compact geometry valid.
 
 Packed game startup uses the same compiler for the effective forest base roster. Validation tries mounted products, the private cache, and distributed sidecars before compiling a missing layout. One product contains every exact tier for its mesh and any certified alternate.
 

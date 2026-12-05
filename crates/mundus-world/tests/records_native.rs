@@ -7,7 +7,9 @@ use mundus_records::{
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
     BaseAlpha, BaseGeometry, NativeWorld, Primitive, SpaceScene, TextureFormat, WorldIndex,
-    records_native::{self, CatalogInputs, NativeCatalog, PreparedModel, ResourceBindings},
+    records_native::{
+        self, CatalogInputs, NativeCatalog, PreparedModel, PreparedModelSlot, ResourceBindings,
+    },
 };
 use serde_json::{Value, json};
 
@@ -155,7 +157,7 @@ fn one_definition_projects_all_spatial_aliases_and_does_not_replace_the_canonica
 }
 
 #[test]
-fn model_default_surface_resolves_through_existing_spatial_alias() {
+fn named_model_parts_share_one_spatial_alias_and_only_the_selected_surface_changes() {
     let mut world = WorldIndex::from_bytes(INDEX).unwrap();
     let reflectance = "textures/model-reflectance.rgba8";
     world.textures.push(mundus_world::TextureAsset {
@@ -166,10 +168,16 @@ fn model_default_surface_resolves_through_existing_spatial_alias() {
         format: TextureFormat::MetallicRoughness,
     });
     let mut source = native_only(BASE);
-    let mesh = value_mut(&mut source, "mundus.base:0x10")["visual"]["geometry"]["mesh"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let bark = world
+        .meshes
+        .iter()
+        .find(|mesh| mesh.id == "obelisk")
+        .unwrap();
+    let stone = world
+        .meshes
+        .iter()
+        .find(|mesh| mesh.id == "sculpture")
+        .unwrap();
     let model = source.allocate_key().unwrap();
     source.records.push(OperationDocument {
         key: model.clone(),
@@ -182,7 +190,7 @@ fn model_default_surface_resolves_through_existing_spatial_alias() {
     let visual = &mut value_mut(&mut source, "mundus.base:0x10")["visual"];
     *visual = json!({
         "geometry": {"kind": "model", "model": model},
-        "baseColorOverride": {"slot": "stone", "texture": "mundus.base:0x21"},
+        "baseColorOverrides": [{"slot": "stone", "texture": "mundus.base:0x21"}],
     });
     let mosaic = world
         .textures
@@ -193,12 +201,25 @@ fn model_default_surface_resolves_through_existing_spatial_alias() {
     resources.models.insert(
         model,
         PreparedModel {
-            mesh,
-            slot: Some("stone".into()),
-            color: [0.2, 0.4, 0.8],
-            alpha: BaseAlpha::Opaque {},
-            base_color_texture: Some(mosaic.key.clone()),
-            metallic_roughness_texture: Some(reflectance.into()),
+            bounds: bark.bounds.union(stone.bounds),
+            slots: vec![
+                PreparedModelSlot {
+                    mesh: bark.key.clone(),
+                    slot: Some("bark".into()),
+                    color: [0.5, 0.3, 0.2],
+                    alpha: BaseAlpha::Opaque {},
+                    base_color_texture: Some(mosaic.key.clone()),
+                    metallic_roughness_texture: None,
+                },
+                PreparedModelSlot {
+                    mesh: stone.key.clone(),
+                    slot: Some("stone".into()),
+                    color: [0.2, 0.4, 0.8],
+                    alpha: BaseAlpha::Mask { cutoff: 0.5 },
+                    base_color_texture: Some(mosaic.key.clone()),
+                    metallic_roughness_texture: Some(reflectance.into()),
+                },
+            ],
         },
     );
     let root = tempfile::tempdir().unwrap();
@@ -214,30 +235,133 @@ fn model_default_surface_resolves_through_existing_spatial_alias() {
         Mount::loose(&source_root()).unwrap(),
         Mount::loose(root.path()).unwrap(),
     ]);
-    let catalog = CatalogInputs::resolve_with_resources(&world, &store, &resources)
-        .unwrap()
-        .build(&assets, None)
-        .unwrap();
+    let inputs = CatalogInputs::resolve_with_resources(&world, &store, &resources).unwrap();
+    let catalog = inputs.build(&assets, None).unwrap();
     let sculpture = slot(&world, "sculpture");
-    let surface = catalog.prepared_material(sculpture, 0).unwrap().surface();
+    let surface = catalog
+        .prepared_part_material(sculpture, 1, 0)
+        .unwrap()
+        .surface();
     assert_eq!(surface.color, [0.2, 0.4, 0.8]);
+    assert_eq!(surface.alpha, BaseAlpha::Mask { cutoff: 0.5 });
     assert_eq!(surface.base_color_texture.as_deref(), Some("solar"));
     assert_eq!(
         surface.metallic_roughness_texture.as_deref(),
         Some("model-reflectance"),
     );
     assert!(catalog.material_key(sculpture, 0).is_none());
+    assert!(matches!(
+        &catalog.base(sculpture).unwrap().geometry,
+        BaseGeometry::MeshParts { meshes, bounds }
+            if meshes == &["obelisk", "sculpture"] && *bounds == bark.bounds.union(stone.bounds)
+    ));
     assert_eq!(
         NativeCatalog::decode(&catalog.encode().unwrap(), &world).unwrap(),
         catalog,
     );
+    let archived = inputs.encode_product(&catalog).unwrap();
+    assert_eq!(inputs.decode_product(&assets, &archived).unwrap(), catalog);
+    let mut broken: Value = serde_json::from_slice(&archived).unwrap();
+    let parts = broken["objects"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find_map(|object| {
+            object["parts"]
+                .as_array_mut()
+                .filter(|parts| parts.len() == 2)
+        })
+        .unwrap();
+    parts[1]["name"] = parts[0]["name"].clone();
+    let error = inputs
+        .decode_product(&assets, &serde_json::to_vec(&broken).unwrap())
+        .unwrap_err();
+    assert!(
+        error.contains("does not belong") || error.contains("unique named slots"),
+        "{error}"
+    );
+    broken["version"] = json!(6);
+    let error = inputs
+        .decode_product(&assets, &serde_json::to_vec(&broken).unwrap())
+        .unwrap_err();
+    assert!(
+        error.contains("unsupported prepared native definition version 6"),
+        "{error}"
+    );
+    let alias = NativeWorld::new(Arc::new(world.clone()), Arc::new(catalog)).unwrap();
+    assert_eq!(alias.draw_slot_name(sculpture, 0), Some("bark"));
+    assert_eq!(alias.draw_slot_name(sculpture, 1), Some("stone"));
+    let draws = alias.draw_parts(sculpture);
+    assert_eq!(draws.len(), 2);
+    assert_eq!(draws[0].base_color_texture.as_deref(), Some("mosaic"));
+    assert_eq!(draws[1].base_color_texture.as_deref(), Some("solar"));
+    assert!(draws.iter().all(|draw| draw.id == "sculpture"));
 
-    resources.models.values_mut().next().unwrap().slot = Some("different".into());
+    value_mut(&mut source, "mundus.base:0x10")["visual"]["baseColorOverrides"][0]["texture"] =
+        json!("mundus.base:0x20");
+    let changed_records = Vfs::new(vec![mount(root.path(), &source)]);
+    let changed_store = RecordStore::open_for_cooking(&changed_records, &registry)
+        .unwrap()
+        .unwrap();
+    let changed = CatalogInputs::resolve_with_resources(&world, &changed_store, &resources)
+        .unwrap()
+        .build(&assets, Some(alias.catalog()))
+        .unwrap();
+    let same_part = |index| {
+        Arc::ptr_eq(
+            alias
+                .catalog()
+                .prepared_part_material(sculpture, index, 0)
+                .unwrap(),
+            changed.prepared_part_material(sculpture, index, 0).unwrap(),
+        )
+    };
+    assert!(same_part(0));
+    assert!(!same_part(1));
+    assert_eq!(
+        changed.changed_base_slots(alias.catalog()),
+        [sculpture].into()
+    );
+    assert!(
+        changed
+            .changed_geometry_base_slots(alias.catalog())
+            .is_empty()
+    );
+
+    resources.models.values_mut().next().unwrap().slots[1].slot = Some("different".into());
+    let error = CatalogInputs::resolve_with_resources(&world, &store, &resources)
+        .err()
+        .unwrap();
+    assert!(error.contains("has no material slot \"stone\""), "{error}");
+
+    let stone = &mut resources.models.values_mut().next().unwrap().slots[1];
+    stone.slot = Some("stone".into());
+    stone.base_color_texture = None;
     let error = CatalogInputs::resolve_with_resources(&world, &store, &resources)
         .err()
         .unwrap();
     assert!(
         error.contains("lacks baseColor in slot \"stone\""),
+        "{error}"
+    );
+
+    resources.models.values_mut().next().unwrap().slots[1].slot = Some("bark".into());
+    let error = CatalogInputs::resolve_with_resources(&world, &store, &resources)
+        .err()
+        .unwrap();
+    assert!(error.contains("unique, ordered material slots"), "{error}");
+}
+
+#[test]
+fn v3_object_definition_is_rejected_by_the_current_core_schema() {
+    let world = WorldIndex::from_bytes(INDEX).unwrap();
+    let mut source = native_only(BASE);
+    record_mut(&mut source, "mundus.base:0x10").version = 3;
+    let error = project(&world, &source, None).unwrap_err();
+    assert!(
+        error.contains(
+            "unsupported schema mundus.native.base-object version 3; available version is 4"
+        ),
         "{error}"
     );
 }
@@ -324,7 +448,7 @@ fn shared_surface_overrides_preserve_canonical_world_and_reuse_one_prepared_reci
     ));
     let bytes = incoming.encode().unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["version"], 6);
+    assert_eq!(body["version"], 7);
     assert_eq!(NativeCatalog::decode(&bytes, &canonical).unwrap(), incoming);
     assert_eq!(incoming.texture_versions().count(), 2);
 }
@@ -703,7 +827,7 @@ fn rejects_object_tombstones_and_damaged_prepared_geometry() {
     overlay.records.push(OperationDocument {
         key: "mundus.base:0x10".parse().unwrap(),
         schema: records_native::BASE_OBJECT_SCHEMA.parse().unwrap(),
-        version: 3,
+        version: 4,
         op: Operation::Remove,
         editor_id: None,
         value: None,

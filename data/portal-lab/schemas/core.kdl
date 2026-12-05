@@ -50,7 +50,7 @@ record "mundus.native.material" 1 {
 }
 
 // Field IDs 1–5 belonged to the former world/legacyId export.
-record "mundus.native.base-object" 3 extensions=#true {
+record "mundus.native.base-object" 4 extensions=#true {
     field 6 "visual" "struct" {
         field 1 "geometry" "struct" {
             field 1 "kind" "enum" {
@@ -75,9 +75,12 @@ record "mundus.native.base-object" 3 extensions=#true {
                 field 2 "material" "ref" target="mundus.native.material"
             }
         }
-        field 4 "baseColorOverride" "struct" optional=#true {
-            field 1 "slot" "text"
-            field 2 "texture" "ref" target="mundus.native.texture"
+        // Field 4 was the former single channel override.
+        field 5 "baseColorOverrides" "list" optional=#true {
+            item "struct" {
+                field 1 "slot" "text"
+                field 2 "texture" "ref" target="mundus.native.texture"
+            }
         }
     }
 }

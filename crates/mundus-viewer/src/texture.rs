@@ -805,7 +805,8 @@ impl TextureStream {
     pub(crate) fn set_lod_materials(&mut self, index: &crate::SceneIndex) {
         use mundus_world::BaseGeometry;
         let mut all_slots = BTreeMap::<_, BTreeSet<_>>::new();
-        for base in index.0.render_bases() {
+        let parts = (0..index.0.render_bases().len()).flat_map(|base| index.0.draw_parts(base));
+        for base in parts {
             let BaseGeometry::Mesh { mesh } = &base.geometry else {
                 continue;
             };

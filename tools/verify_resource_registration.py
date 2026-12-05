@@ -45,7 +45,7 @@ CHANGED_RGB = (18, 220, 225)
 
 
 def object_put(key, model):
-    return f'''    put "{key}" "mundus.native.base-object" version=3 {{
+    return f'''    put "{key}" "mundus.native.base-object" version=4 {{
         struct "visual" {{
             struct "geometry" {{
                 field "kind" "model"

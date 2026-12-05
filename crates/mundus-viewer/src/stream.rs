@@ -73,7 +73,7 @@ use mundus_world::{
     BaseAlpha, BaseGeometry, LoadedAuthoringScene, Placement, PlacementPageId, PlacementPages,
     Primitive, SpaceScene, Sun, TextureFormat,
 };
-use spatial::{PlacementIndex, PlacementSubject};
+use spatial::{PlacementIndex, PlacementSubject, SubjectParts};
 pub(crate) use sun::apply_sun_edits;
 
 mod authoring;
@@ -95,6 +95,7 @@ mod records_materials;
 pub(crate) use records_materials::apply_record_surfaces;
 pub(crate) mod forest_projection;
 pub(crate) mod forest_source;
+mod packed_picking;
 #[cfg(test)]
 pub(crate) mod placement_page_tests;
 mod placement_pages;
@@ -142,7 +143,7 @@ impl PreparedPlacements {
             .iter()
             .enumerate()
             .map(|(ordinal, p)| {
-                let [lo, hi] = self.index.subject(ordinal).bounds.world_bounds();
+                let [lo, hi] = self.index.placement_bounds(ordinal).world_bounds();
                 Placed {
                     base: slots.bases[&p.base],
                     pose: p.pose,
@@ -165,12 +166,13 @@ impl PreparedPlacements {
         let _zone = info_span!("streaming.worker.placement_index").entered();
         let mut pose_bytes = 0u128;
         let mut skinned_bounds = Vec::new();
-        let subjects = records
-            .iter()
-            .enumerate()
-            .map(|(ordinal, p)| {
-                let base = &world.render_bases()[slots.bases[&p.base]];
-                let pose = transform(p.pose);
+        let mut subjects = Vec::with_capacity(records.len());
+        let mut parts = SubjectParts::default();
+        for (ordinal, p) in records.iter().enumerate() {
+            let draw_parts = world.draw_parts(slots.bases[&p.base]);
+            let pose = transform(p.pose);
+            parts.push(ordinal, subjects.len(), draw_parts.len());
+            for base in draw_parts {
                 let (bounds, mesh) = match &base.geometry {
                     BaseGeometry::Primitive { primitive } => {
                         (SubjectBounds::new(pose, *primitive), None)
@@ -183,7 +185,7 @@ impl PreparedPlacements {
                             let local = asset
                                 .local_bounds_at(p.pose)
                                 .map_err(|e| format!("placement {}: {e}", p.id))?;
-                            skinned_bounds.push((ordinal, crate::skin::aabb(local)));
+                            skinned_bounds.push((subjects.len(), crate::skin::aabb(local)));
                             SubjectBounds::authored_mesh(
                                 crate::skin::placed_transform(p.pose),
                                 local,
@@ -195,24 +197,28 @@ impl PreparedPlacements {
                         };
                         (bounds, Some(slot))
                     }
+                    BaseGeometry::MeshParts { .. } => {
+                        unreachable!("checked drawn parts are leaves")
+                    }
                 };
-                Ok(PlacementSubject {
+                subjects.push(PlacementSubject {
                     bounds,
                     textures: MaterialTextures::for_base(base, slots),
                     mesh,
                 })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+            }
+        }
         Ok(Self {
             ray: None,
             records,
             pose_bytes,
             skinned_bounds,
-            index: if editor {
+            index: (if editor {
                 PlacementIndex::authoring(subjects)
             } else {
                 PlacementIndex::new(subjects)
-            },
+            })
+            .with_parts(parts),
         })
     }
 }
@@ -364,6 +370,7 @@ impl TerrainDisplay {
 struct PlacementDraws {
     authored_ray: Option<Arc<crate::rtgi::authored::Manifest>>,
     authoring_layout: Option<Arc<authoring::DrawLayout>>,
+    packed_pick_rows: Option<packed_picking::Rows>,
     ray_watch: placement_pages::RayDrawWatch,
     pose_bytes: u64,
     static_draws: StaticDraws,
@@ -435,6 +442,7 @@ impl PlacementDraws {
     fn independent_rigid_draws(&self) -> bool {
         self.static_draws.counts.is_empty()
             && self.skinned_root.is_none()
+            && !self.index.has_multiple_parts()
             && self.mesh_placements.len() == self.assets.len()
     }
 
@@ -451,6 +459,7 @@ impl PlacementDraws {
         Self {
             authored_ray: None,
             authoring_layout: None,
+            packed_pick_rows: None,
             ray_watch: default(),
             pose_bytes: 0,
             static_draws: default(),
@@ -663,6 +672,7 @@ pub(crate) struct BoundPlacement<'a> {
 struct MeshPlacement {
     record: Arc<Placement>,
     ordinal: usize,
+    subject: usize,
     draw: usize,
 }
 
@@ -702,6 +712,7 @@ enum LoadedRoom {
 
 #[derive(Resource)]
 pub struct Stream {
+    packed_editor_picking: bool,
     pub(crate) ray_draw_allowance: Duration,
     pub(crate) ray_spot_id: Option<String>,
     pub(crate) ray_environment: Option<crate::rtgi::environment::EnvironmentBudget>,
@@ -1000,6 +1011,7 @@ impl Stream {
 
     pub fn new(vfs: Arc<Vfs>, delay: Duration) -> Self {
         Self {
+            packed_editor_picking: false,
             ray_environment: None,
             ray_spot_id: None,
             ray_draw_allowance: Duration::ZERO,
@@ -1056,6 +1068,11 @@ impl Stream {
             requested: 0,
         }
     }
+
+    pub(crate) fn enable_packed_editor_picking(&mut self) {
+        self.packed_editor_picking = true;
+    }
+
     pub fn trace_authoring(&mut self, dir: &std::path::Path, editor: &Editor) -> io::Result<()> {
         let mut trace = authoring::Trace::open(dir)?;
         trace.event("open", None, "", (0, 0), editor)?;
@@ -1311,7 +1328,11 @@ impl Stream {
     ) -> Option<PlacementPickContext> {
         let room = self.resident.get(space)?;
         let pickable = room.placements.index.is_authoring()
-            || room.pages.as_ref().is_some_and(PageRoom::is_authoring);
+            || room.placements.packed_pick_rows.is_some()
+            || room
+                .pages
+                .as_ref()
+                .is_some_and(|pages| pages.is_authoring() || pages.has_packed_picking());
         if !self.aperture_ready
             || !pickable
             || room.pages.as_ref().is_some_and(PageRoom::has_pending_edits)
@@ -1343,10 +1364,31 @@ impl Stream {
         let ordinal = usize::try_from(tag.checked_sub(1)?).ok()?;
         let room = self.resident.get(space)?;
         let contains = room.pages.as_ref().map_or_else(
-            || ordinal < room.placements.index.len(),
+            || {
+                room.placements.index.is_authoring()
+                    && ordinal < room.placements.index.placement_count()
+            },
             |pages| pages.contains_authored_ordinal(ordinal),
         );
         contains.then_some(ordinal)
+    }
+
+    pub(crate) fn editor_pick_id(
+        &self,
+        space: &str,
+        context: PlacementPickContext,
+        tag: u32,
+    ) -> Option<&str> {
+        if self.placement_pick_context(space, context.camera)? != context {
+            return None;
+        }
+        let ordinal = tag.checked_sub(1)?;
+        let room = self.resident.get(space)?;
+        if let Some(pages) = &room.pages {
+            pages.packed_pick_id(ordinal)
+        } else {
+            room.placements.packed_pick_rows.as_ref()?.id(ordinal)
+        }
     }
 
     pub(crate) fn editor_pick_enabled(&self, root: Entity) -> bool {
@@ -1861,12 +1903,38 @@ impl Stream {
         let room = self.resident.get(space)?;
         room.draw_sets().find_map(|draws| {
             let p = draws.mesh_placements.iter().find(|p| p.record.id == id)?;
-            Some(draws.index.subject(p.ordinal).bounds)
+            Some(draws.index.placement_bounds(p.ordinal))
         })
     }
 
     pub(crate) fn mesh_placement(&self, space: &str, id: &str) -> Option<BoundPlacement<'_>> {
-        self.find_mesh_placement(space, |placement| placement.id == id)
+        self.mesh_placement_part(space, id, 0)
+    }
+
+    pub(crate) fn mesh_placement_part(
+        &self,
+        space: &str,
+        id: &str,
+        part: usize,
+    ) -> Option<BoundPlacement<'_>> {
+        self.find_mesh_placement(space, |placement, index| {
+            placement.record.id == id && index.draw_part(placement.subject).1 == part
+        })
+    }
+
+    pub(crate) fn mesh_placement_named_slot(
+        &self,
+        space: &str,
+        id: &str,
+        name: &str,
+        world: &mundus_world::NativeWorld,
+    ) -> Option<BoundPlacement<'_>> {
+        self.find_mesh_placement(space, |placement, index| {
+            placement.record.id == id
+                && world.base_slot(&placement.record.base).and_then(|base| {
+                    world.draw_slot_name(base, index.draw_part(placement.subject).1)
+                }) == Some(name)
+        })
     }
 
     pub(crate) fn mesh_placement_for_base(
@@ -1874,20 +1942,20 @@ impl Stream {
         space: &str,
         base: &str,
     ) -> Option<BoundPlacement<'_>> {
-        self.find_mesh_placement(space, |placement| placement.base == base)
+        self.find_mesh_placement(space, |placement, _| placement.record.base == base)
     }
 
     fn find_mesh_placement(
         &self,
         space: &str,
-        matches: impl Fn(&Placement) -> bool,
+        matches: impl Fn(&MeshPlacement, &PlacementIndex) -> bool,
     ) -> Option<BoundPlacement<'_>> {
         let room = self.resident.get(space)?;
         let (draws, index) = room.draw_sets().find_map(|draws| {
             let index = draws
                 .mesh_placements
                 .iter()
-                .position(|p| matches(&p.record))?;
+                .position(|p| matches(p, &draws.index))?;
             Some((draws, index))
         })?;
         Self::bound_mesh_placement(draws, index)
@@ -3298,13 +3366,16 @@ fn bind_draw_geometry(
                             .draw
                             .checked_sub(room.static_draws.start)
                             .is_some_and(|index| index < room.static_draws.counts.len());
-                        if is_batch || !geometry.allows_forest_singleton(&member.record) {
+                        if is_batch
+                            || room.index.draw_range(member.ordinal).len() != 1
+                            || !geometry.allows_forest_singleton(&member.record)
+                        {
                             return None;
                         }
                         commands
                             .entity(room.assets[member.draw].0)
                             .insert(bevy::pbr::MainViewSingletonLod);
-                        Some((member.draw, member.ordinal))
+                        Some((member.draw, member.subject))
                     }));
             }
             if let Some(singletons) = &mut group.forest_singletons {
@@ -4950,6 +5021,7 @@ pub fn stream_spaces(
                             &layers,
                             None,
                             None,
+                            stream.packed_editor_picking.then_some(0),
                             room.placements,
                             room.static_batches,
                             &index,
@@ -5151,6 +5223,7 @@ pub fn stream_spaces(
         return;
     }
     let delay = stream.delay;
+    let packed_editor_picking = stream.packed_editor_picking;
     let model_page_budget = stream.model_page_budget.clone();
     let model_page_pool = stream.model_page_pool.clone();
     info!("request {name}");
@@ -5186,6 +5259,7 @@ pub fn stream_spaces(
                     &slots,
                     ray_environment.as_ref(),
                     selected_pages,
+                    packed_editor_picking,
                 )
                 .and_then(|paged| match paged {
                     Some(room) => Ok(room),
@@ -5249,6 +5323,7 @@ fn spawn_placements(
     layers: &RenderLayers,
     mut packed_shadow_proofs: Option<placement_pages::PackedShadowProofs>,
     authored_ordinals: Option<&[usize]>,
+    packed_pick_base: Option<u32>,
     prepared: PreparedPlacements,
     batches: batches::BatchPlan,
     index: &SceneIndex,
@@ -5278,14 +5353,14 @@ fn spawn_placements(
     let mut material_lod_draws = HashMap::new();
     let mut material_profiles = BTreeMap::new();
     let mut material_profile =
-        |base_slot: usize,
+        |base: &mundus_world::BaseObject,
+         base_part: (usize, usize),
          ordinal,
          deferred,
          shared: &mut PlacementAssets,
          materials: &mut Assets<StandardMaterial>| {
-            let base = &index.0.render_bases()[base_slot];
             (!base.lod_materials.is_empty()).then(|| {
-                let id = index.2.lod_material_profiles[&base_slot];
+                let id = index.2.lod_material_profiles[&base_part];
                 let (profile, _) = material_profiles.entry((id, deferred)).or_insert_with(|| {
                     (
                         shared.lod_material_profile(base, deferred, &index.2, materials),
@@ -5297,12 +5372,18 @@ fn spawn_placements(
         };
     let mut placements = Vec::new();
     let authoring = prepared.index.is_authoring();
-    let pick_tag = |ordinal| {
+    let packed_pick_rows =
+        packed_pick_base.and_then(|base| packed_picking::Rows::new(base, &prepared.records));
+    let pick_tag = |subject| {
+        let ordinal = prepared.index.placement_ordinal(subject);
+        if let Some(rows) = &packed_pick_rows {
+            return rows.tag(ordinal);
+        }
         authoring
             .then(|| authored_ordinals.map_or(ordinal, |ordinals| ordinals[ordinal]))
             .and_then(editor_pick_tag)
     };
-    let authoring_layout = (authoring && !batches.groups.is_empty())
+    let pick_layout = ((authoring || packed_pick_rows.is_some()) && !batches.groups.is_empty())
         .then(|| Arc::new(authoring::DrawLayout::new(&batches)));
     let mut deferred_singletons = 0;
     let mut static_draws = StaticDraws {
@@ -5318,9 +5399,10 @@ fn spawn_placements(
     });
     static_draws.start = assets.len();
     for (batch_index, batch) in batches.groups.into_iter().enumerate() {
-        let p = &prepared.records[batch.first];
+        let (ordinal, part) = prepared.index.draw_part(batch.first);
+        let p = &prepared.records[ordinal];
         let base_slot = index.2.bases[&p.base];
-        let base = &index.0.render_bases()[base_slot];
+        let base = &index.0.draw_parts(base_slot)[part];
         let subject = prepared.index.subject(batch.first);
         let mat = shared.material(
             base.color,
@@ -5363,7 +5445,7 @@ fn spawn_placements(
                 packed_shadow_proofs = None;
             }
         }
-        let row_tags = authoring_layout.as_ref().map(|layout| {
+        let row_tags = pick_layout.as_ref().map(|layout| {
             let tags = layout
                 .batch_members(batch_index)
                 .iter()
@@ -5391,9 +5473,14 @@ fn spawn_placements(
             batches::BatchGeometry::Mesh(slot) => {
                 let group = mesh_groups.entry(slot).or_default();
                 group.draws.push(assets.len());
-                if let Some(profile) =
-                    material_profile(base_slot, batch.first, deferred, shared, materials)
-                {
+                if let Some(profile) = material_profile(
+                    base,
+                    (base_slot, part),
+                    batch.first,
+                    deferred,
+                    shared,
+                    materials,
+                ) {
                     let draw = assets.len();
                     let mut representation = MaterialLodDraw {
                         profile,
@@ -5447,157 +5534,170 @@ fn spawn_placements(
         }
     }
     let mut skinned_bounds = prepared.skinned_bounds.into_iter().peekable();
-    for (ordinal, p) in prepared.records.into_iter().enumerate() {
-        let subject = prepared.index.subject(ordinal);
+    for (placement_ordinal, p) in prepared.records.into_iter().enumerate() {
         let p = Arc::new(p);
         if p.marker.is_some() {
             packed_shadow_proofs = None;
         }
-        let draw = if let Some(&Some(batch)) = batches.by_ordinal.get(ordinal) {
-            static_draws.start + batch
-        } else {
-            let base_slot = index.2.bases[&p.base];
-            let base = &index.0.render_bases()[base_slot];
-            let blended = matches!(base.alpha, BaseAlpha::Blend { .. });
-            has_blended_draws |= blended;
-            let forest_deferred = deferred
-                && forest_singletons.is_some_and(|bases| bases.contains(&p.base))
-                && p.marker.is_none()
-                && subject
-                    .mesh
-                    .is_some_and(|slot| index.0.meshes()[slot].skin.is_none())
-                && matches!(base.alpha, BaseAlpha::Opaque {} | BaseAlpha::Mask { .. });
-            deferred_singletons += usize::from(forest_deferred);
-            let mat = shared.material(
-                base.color,
-                base.alpha,
-                subject.textures,
-                forest_deferred,
-                materials,
-            );
-            let material = mat.id();
-            let skin_bounds = skinned_bounds
-                .next_if(|(i, _)| *i == ordinal)
-                .map(|(_, bounds)| bounds);
-            let (placement_transform, placement_root) = if skin_bounds.is_some() {
-                (
-                    crate::skin::placed_transform(p.pose),
-                    skinned_root.expect("admitted skinned placement"),
-                )
+        let base_slot = index.2.bases[&p.base];
+        let parts = index.0.draw_parts(base_slot);
+        for (part, ordinal) in prepared.index.draw_range(placement_ordinal).enumerate() {
+            let subject = prepared.index.subject(ordinal);
+            let base = &parts[part];
+            let draw = if let Some(&Some(batch)) = batches.by_ordinal.get(ordinal) {
+                static_draws.start + batch
             } else {
-                (transform(p.pose), root)
-            };
-            if let Some(proofs) = &mut packed_shadow_proofs {
-                let logical_mesh = subject.mesh.filter(|&slot| {
-                    index.0.meshes()[slot].skin.is_none()
-                        && p.marker.is_none()
-                        && !matches!(base.alpha, BaseAlpha::Blend { .. })
-                });
-                if let Some(slot) = logical_mesh {
-                    if !proofs.push(placement_pages::PackedShadowWriter {
-                        slot,
-                        alpha: base.alpha,
-                        texture: subject.textures.base_color(),
-                        pose: placement_transform.compute_affine(),
-                        instances: None,
-                        members: 1,
-                        group_bounds: None,
-                    }) {
+                let blended = matches!(base.alpha, BaseAlpha::Blend { .. });
+                has_blended_draws |= blended;
+                let forest_deferred = deferred
+                    && parts.len() == 1
+                    && forest_singletons.is_some_and(|bases| bases.contains(&p.base))
+                    && p.marker.is_none()
+                    && subject
+                        .mesh
+                        .is_some_and(|slot| index.0.meshes()[slot].skin.is_none())
+                    && matches!(base.alpha, BaseAlpha::Opaque {} | BaseAlpha::Mask { .. });
+                deferred_singletons += usize::from(forest_deferred);
+                let mat = shared.material(
+                    base.color,
+                    base.alpha,
+                    subject.textures,
+                    forest_deferred,
+                    materials,
+                );
+                let material = mat.id();
+                let skin_bounds = skinned_bounds
+                    .next_if(|(i, _)| *i == ordinal)
+                    .map(|(_, bounds)| bounds);
+                let (placement_transform, placement_root) = if skin_bounds.is_some() {
+                    (
+                        crate::skin::placed_transform(p.pose),
+                        skinned_root.expect("admitted skinned placement"),
+                    )
+                } else {
+                    (transform(p.pose), root)
+                };
+                if let Some(proofs) = &mut packed_shadow_proofs {
+                    let logical_mesh = subject.mesh.filter(|&slot| {
+                        index.0.meshes()[slot].skin.is_none()
+                            && p.marker.is_none()
+                            && !matches!(base.alpha, BaseAlpha::Blend { .. })
+                    });
+                    if let Some(slot) = logical_mesh {
+                        if !proofs.push(placement_pages::PackedShadowWriter {
+                            slot,
+                            alpha: base.alpha,
+                            texture: subject.textures.base_color(),
+                            pose: placement_transform.compute_affine(),
+                            instances: None,
+                            members: 1,
+                            group_bounds: None,
+                        }) {
+                            packed_shadow_proofs = None;
+                        }
+                    } else {
                         packed_shadow_proofs = None;
                     }
-                } else {
-                    packed_shadow_proofs = None;
                 }
-            }
-            let mut entity = commands.spawn((
-                ChildOf(placement_root),
-                MeshMaterial3d(mat),
-                placement_transform,
-                layers.clone(),
-                PlacementIdentity {
-                    space: space_id.clone(),
-                    record: p.clone(),
-                },
-            ));
-            if let Some(tag) = pick_tag(ordinal) {
-                entity.insert(MeshTag::new(tag));
-            }
-            if blended {
-                entity.insert(NotShadowCaster);
-            }
-            let draw = assets.len();
-            let mesh = match &base.geometry {
-                BaseGeometry::Primitive { primitive } => {
-                    let mesh = shared.primitive(
-                        base_slot,
-                        *primitive,
-                        subject.textures.has_normal(),
-                        meshes,
-                    );
-                    let id = mesh.id();
-                    entity.insert(Mesh3d(mesh));
-                    Some(id)
+                let mut entity = commands.spawn((
+                    ChildOf(placement_root),
+                    MeshMaterial3d(mat),
+                    placement_transform,
+                    layers.clone(),
+                    PlacementIdentity {
+                        space: space_id.clone(),
+                        record: p.clone(),
+                    },
+                ));
+                if let Some(tag) = pick_tag(ordinal) {
+                    entity.insert(MeshTag::new(tag));
                 }
-                BaseGeometry::Mesh { .. } => {
-                    let slot = subject.mesh.expect("prepared mesh placement");
-                    let group = mesh_groups.entry(slot).or_default();
-                    if let Some(profile) =
-                        material_profile(base_slot, ordinal, forest_deferred, shared, materials)
-                    {
-                        material_lod_draws.insert(
-                            draw,
-                            MaterialLodDraw {
-                                profile,
-                                ordinal,
-                                batch: None,
-                                startup_wanted: 0,
-                                active_level: None,
-                            },
+                if blended {
+                    entity.insert(NotShadowCaster);
+                }
+                let draw = assets.len();
+                let mesh = match &base.geometry {
+                    BaseGeometry::Primitive { primitive } => {
+                        let mesh = shared.primitive(
+                            base_slot,
+                            *primitive,
+                            subject.textures.has_normal(),
+                            meshes,
                         );
-                        group.material_draws.push(draw);
+                        let id = mesh.id();
+                        entity.insert(Mesh3d(mesh));
+                        Some(id)
                     }
-                    if let Some(bounds) = skin_bounds {
-                        entity.insert((bounds, NoAutoAabb));
-                        group.installed_skins = Some(0);
-                    } else {
-                        let local = index.0.meshes()[slot].bounds;
-                        entity.insert(bevy::camera::primitives::Aabb::from_min_max(
-                            local.min.into(),
-                            local.max.into(),
-                        ));
+                    BaseGeometry::Mesh { .. } => {
+                        let slot = subject.mesh.expect("prepared mesh placement");
+                        let group = mesh_groups.entry(slot).or_default();
+                        if let Some(profile) = material_profile(
+                            base,
+                            (base_slot, part),
+                            ordinal,
+                            forest_deferred,
+                            shared,
+                            materials,
+                        ) {
+                            material_lod_draws.insert(
+                                draw,
+                                MaterialLodDraw {
+                                    profile,
+                                    ordinal,
+                                    batch: None,
+                                    startup_wanted: 0,
+                                    active_level: None,
+                                },
+                            );
+                            group.material_draws.push(draw);
+                        }
+                        if let Some(bounds) = skin_bounds {
+                            entity.insert((bounds, NoAutoAabb));
+                            group.installed_skins = Some(0);
+                        } else {
+                            let local = index.0.meshes()[slot].bounds;
+                            entity.insert(bevy::camera::primitives::Aabb::from_min_max(
+                                local.min.into(),
+                                local.max.into(),
+                            ));
+                        }
+                        group.draws.push(draw);
+                        None
                     }
-                    group.draws.push(draw);
-                    None
-                }
+                    BaseGeometry::MeshParts { .. } => {
+                        unreachable!("checked drawn parts are leaves")
+                    }
+                };
+                assets.push((entity.id(), mesh, material));
+                draw
             };
-            assets.push((entity.id(), mesh, material));
-            draw
-        };
-        let material = assets[draw].2;
-        if let Some(slot) = subject.mesh {
-            if let Some(lod) = static_draws.lod_mut(draw) {
-                lod.members.push(placements.len());
-            } else {
-                mesh_groups
-                    .get_mut(&slot)
-                    .expect("published mesh draw")
-                    .members
-                    .push(placements.len());
-            }
-            placements.push(MeshPlacement {
-                record: p,
-                ordinal,
-                draw,
-            });
-        }
-        for (role, slot) in subject.textures.iter() {
-            if material_pairs.insert((slot, material)) {
-                texture_bindings.push(TextureBinding {
-                    role,
-                    slot,
-                    ordinal,
-                    material,
+            let material = assets[draw].2;
+            if let Some(slot) = subject.mesh {
+                if let Some(lod) = static_draws.lod_mut(draw) {
+                    lod.members.push(placements.len());
+                } else {
+                    mesh_groups
+                        .get_mut(&slot)
+                        .expect("published mesh draw")
+                        .members
+                        .push(placements.len());
+                }
+                placements.push(MeshPlacement {
+                    record: Arc::clone(&p),
+                    ordinal: placement_ordinal,
+                    subject: ordinal,
+                    draw,
                 });
+            }
+            for (role, slot) in subject.textures.iter() {
+                if material_pairs.insert((slot, material)) {
+                    texture_bindings.push(TextureBinding {
+                        role,
+                        slot,
+                        ordinal,
+                        material,
+                    });
+                }
             }
         }
     }
@@ -5651,7 +5751,8 @@ fn spawn_placements(
         .collect();
     PlacementDraws {
         authored_ray: prepared.ray,
-        authoring_layout,
+        authoring_layout: pick_layout.filter(|_| authoring),
+        packed_pick_rows,
         ray_watch: default(),
         pose_bytes: prepared.pose_bytes as u64, // already admitted against a u64 budget
         static_draws,
