@@ -755,173 +755,192 @@ pub(crate) fn panel(
     let placement_material = editor
         .as_deref()
         .and_then(|editor| selected_material(editor, &pilot.space, &index));
+    let context = contexts.ctx_mut()?;
+    let installed = mod_mode.is_some() || workspace.installed.is_some();
+    let viewport = context.viewport_rect();
+    let width = if installed {
+        (viewport.width() * 0.45).clamp(242., 360.)
+    } else {
+        345.
+    };
+    let position = if installed {
+        [
+            (viewport.right() - width - 27.).max(viewport.left()),
+            viewport.top() + 55.,
+        ]
+    } else {
+        [316., 20.]
+    };
+    let mut window = egui::Window::new("Records")
+        .default_pos(position)
+        .default_width(width)
+        .vscroll(true);
+    if installed {
+        window = window.default_height((viewport.height() - 83.).clamp(150., 535.));
+    }
     let mut action = None;
-    egui::Window::new("Records")
-        .default_pos([316., 55.])
-        .default_width(345.)
-        .vscroll(true)
-        .show(contexts.ctx_mut()?, |ui| {
-            if let Some(key) = placement_material
-                && ui.button("Inspect selected placement material").clicked()
-            {
-                action = Some(UiAction::Select(key.clone()));
-            }
-            if editor.is_none() {
-                ui.horizontal(|ui| {
-                    let query = ui.add(
-                        egui::TextEdit::singleline(&mut workspace.placement_input)
-                            .hint_text("Visible placement ID"),
-                    );
-                    if query.changed() {
-                        workspace.placement_selection = None;
-                    }
-                    if ui.button("Inspect material").clicked()
-                        || (query.lost_focus()
-                            && ui.input(|input| input.key_pressed(egui::Key::Enter)))
-                    {
-                        let placement = workspace.placement_input.trim();
-                        let space = workspace
-                            .placement_selection
-                            .as_ref()
-                            .map_or(pilot.space.as_str(), |selection| selection.space.as_str());
-                        match packed_placement_material(&stream, space, placement, &index) {
-                            Some(Some(key)) => action = Some(UiAction::Select(key.clone())),
-                            Some(None) => {
-                                workspace.status = format!("{placement} has an inline surface")
-                            }
-                            None => {
-                                workspace.status =
-                                    format!("{placement} is not a resident mesh in {space}")
-                            }
-                        }
-                    }
-                });
-                if let Some(PlacementSelection { key, provider, .. }) =
-                    &workspace.placement_selection
-                {
-                    ui.label(format!("{key} · {provider}"));
-                }
-            }
+    window.show(context, |ui| {
+        if installed {
+            ui.spacing_mut().text_edit_width = (width - 105.).max(110.);
+        }
+        if let Some(key) = placement_material
+            && ui.button("Inspect selected placement material").clicked()
+        {
+            action = Some(UiAction::Select(key.clone()));
+        }
+        if editor.is_none() {
             ui.horizontal(|ui| {
                 let query = ui.add(
-                    egui::TextEdit::singleline(&mut workspace.key_input)
-                        .hint_text("package.name:0x800"),
+                    egui::TextEdit::singleline(&mut workspace.placement_input)
+                        .hint_text("Visible placement ID"),
                 );
-                if ui.button("Open").clicked()
+                if query.changed() {
+                    workspace.placement_selection = None;
+                }
+                if ui.button("Inspect material").clicked()
                     || (query.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
                 {
-                    match workspace.key_input.parse::<RecordKey>() {
-                        Ok(key) => action = Some(UiAction::Select(key)),
-                        Err(error) => workspace.status = error.to_string(),
-                    }
-                }
-            });
-            ui.collapsing("Browse records", |ui| {
-                let snapshot = workspace.visible.snapshot();
-                let count = snapshot.entries().len();
-                let row_height = ui.spacing().interact_size.y;
-                egui::ScrollArea::vertical().max_height(150.).show_rows(
-                    ui,
-                    row_height,
-                    count,
-                    |ui, rows| {
-                        for winner in snapshot.entries().skip(rows.start).take(rows.len()) {
-                            let Some(key) = snapshot.key(winner.key) else {
-                                continue;
-                            };
-                            let name = winner.editor_id.as_deref().unwrap_or("");
-                            let label = format!("{key} · {} {name}", winner.schema);
-                            if ui.small_button(label.trim_end()).clicked() {
-                                action = Some(UiAction::Select(key));
-                            }
+                    let placement = workspace.placement_input.trim();
+                    let space = workspace
+                        .placement_selection
+                        .as_ref()
+                        .map_or(pilot.space.as_str(), |selection| selection.space.as_str());
+                    match packed_placement_material(&stream, space, placement, &index) {
+                        Some(Some(key)) => action = Some(UiAction::Select(key.clone())),
+                        Some(None) => {
+                            workspace.status = format!("{placement} has an inline surface")
                         }
-                    },
-                );
-            });
-            let busy = workspace.transaction.is_some()
-                || mod_mode.as_ref().is_some_and(|mode| mode.editing());
-            if let Some(writable) = &workspace.writable {
-                ui.label(format!("Writing to {}", writable.document().id));
-                if let Some(document) = &workspace.document {
-                    for (id, release) in &document.requires {
-                        if !writable.document().requires.contains_key(id) {
-                            ui.label(format!("Adds dependency · {id} release {release}"));
+                        None => {
+                            workspace.status =
+                                format!("{placement} is not a resident mesh in {space}")
                         }
                     }
                 }
-                if workspace
-                    .installed
-                    .as_ref()
-                    .and_then(|target| target.first_records())
-                    .is_some()
-                    && writable.predecessor().is_none()
-                {
-                    ui.label(format!("First Save mod adds {}", writable.path().display()));
-                }
-            }
-            let prepared = workspace
-                .resource_inputs
-                .as_ref()
-                .map(|inputs| inputs.resources.clone());
-            if let Some(selection) = workspace.selection.as_mut() {
-                ui.separator();
-                ui.heading(selection.key.to_string());
-                if let Some(source) = prepared
-                    .as_ref()
-                    .and_then(|resources| resources.selections().get(&selection.key))
-                    .map(|selection| &selection.source)
-                {
-                    if let Some(provider) = &source.provider {
-                        ui.label(format!("Asset · {provider} · {}", source.path));
-                    } else {
-                        ui.label(format!("Asset · {}", source.path));
-                    }
-                }
-                if let Some(detail) = &mut selection.detail {
-                    show_detail(ui, selection.key.clone(), detail, busy, &mut action);
-                } else if selection.pending.is_some() {
-                    ui.spinner();
-                }
-            }
-            show_interchange(ui, &mut workspace, busy, &mut action);
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        !busy && !workspace.undo.is_empty(),
-                        egui::Button::new("Undo"),
-                    )
-                    .clicked()
-                {
-                    action = Some(UiAction::Undo);
-                }
-                if ui
-                    .add_enabled(
-                        !busy && !workspace.redo.is_empty(),
-                        egui::Button::new("Redo"),
-                    )
-                    .clicked()
-                {
-                    action = Some(UiAction::Redo);
-                }
-                if ui
-                    .add_enabled(
-                        !busy && workspace.dirty,
-                        egui::Button::new(if workspace.installed.is_some() {
-                            "Save mod"
-                        } else {
-                            "Save records"
-                        }),
-                    )
-                    .clicked()
-                {
-                    action = Some(UiAction::Save);
-                }
             });
-            if !workspace.status.is_empty() {
-                ui.label(&workspace.status);
+            if let Some(PlacementSelection { key, provider, .. }) = &workspace.placement_selection {
+                ui.label(format!("{key} · {provider}"));
+            }
+        }
+        ui.horizontal(|ui| {
+            let query = ui.add(
+                egui::TextEdit::singleline(&mut workspace.key_input)
+                    .hint_text("package.name:0x800"),
+            );
+            if ui.button("Open").clicked()
+                || (query.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+            {
+                match workspace.key_input.parse::<RecordKey>() {
+                    Ok(key) => action = Some(UiAction::Select(key)),
+                    Err(error) => workspace.status = error.to_string(),
+                }
             }
         });
+        ui.collapsing("Browse records", |ui| {
+            let snapshot = workspace.visible.snapshot();
+            let count = snapshot.entries().len();
+            let row_height = ui.spacing().interact_size.y;
+            egui::ScrollArea::vertical().max_height(150.).show_rows(
+                ui,
+                row_height,
+                count,
+                |ui, rows| {
+                    for winner in snapshot.entries().skip(rows.start).take(rows.len()) {
+                        let Some(key) = snapshot.key(winner.key) else {
+                            continue;
+                        };
+                        let name = winner.editor_id.as_deref().unwrap_or("");
+                        let label = format!("{key} · {} {name}", winner.schema);
+                        if ui.small_button(label.trim_end()).clicked() {
+                            action = Some(UiAction::Select(key));
+                        }
+                    }
+                },
+            );
+        });
+        let busy =
+            workspace.transaction.is_some() || mod_mode.as_ref().is_some_and(|mode| mode.editing());
+        if let Some(writable) = &workspace.writable {
+            ui.label(format!("Writing to {}", writable.document().id));
+            if let Some(document) = &workspace.document {
+                for (id, release) in &document.requires {
+                    if !writable.document().requires.contains_key(id) {
+                        ui.label(format!("Adds dependency · {id} release {release}"));
+                    }
+                }
+            }
+            if workspace
+                .installed
+                .as_ref()
+                .and_then(|target| target.first_records())
+                .is_some()
+                && writable.predecessor().is_none()
+            {
+                ui.label(format!("First Save mod adds {}", writable.path().display()));
+            }
+        }
+        let prepared = workspace
+            .resource_inputs
+            .as_ref()
+            .map(|inputs| inputs.resources.clone());
+        if let Some(selection) = workspace.selection.as_mut() {
+            ui.separator();
+            ui.heading(selection.key.to_string());
+            if let Some(source) = prepared
+                .as_ref()
+                .and_then(|resources| resources.selections().get(&selection.key))
+                .map(|selection| &selection.source)
+            {
+                if let Some(provider) = &source.provider {
+                    ui.label(format!("Asset · {provider} · {}", source.path));
+                } else {
+                    ui.label(format!("Asset · {}", source.path));
+                }
+            }
+            if let Some(detail) = &mut selection.detail {
+                show_detail(ui, selection.key.clone(), detail, busy, &mut action);
+            } else if selection.pending.is_some() {
+                ui.spinner();
+            }
+        }
+        show_interchange(ui, &mut workspace, busy, &mut action);
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !busy && !workspace.undo.is_empty(),
+                    egui::Button::new("Undo"),
+                )
+                .clicked()
+            {
+                action = Some(UiAction::Undo);
+            }
+            if ui
+                .add_enabled(
+                    !busy && !workspace.redo.is_empty(),
+                    egui::Button::new("Redo"),
+                )
+                .clicked()
+            {
+                action = Some(UiAction::Redo);
+            }
+            if ui
+                .add_enabled(
+                    !busy && workspace.dirty,
+                    egui::Button::new(if workspace.installed.is_some() {
+                        "Save mod"
+                    } else {
+                        "Save records"
+                    }),
+                )
+                .clicked()
+            {
+                action = Some(UiAction::Save);
+            }
+        });
+        if !workspace.status.is_empty() {
+            ui.label(&workspace.status);
+        }
+    });
     if let Some(action) = action {
         let result = workspace.dispatch(action, &index, mod_mode.as_deref_mut());
         workspace.report(result);

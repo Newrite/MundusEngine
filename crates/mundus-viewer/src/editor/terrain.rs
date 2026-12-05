@@ -485,6 +485,14 @@ impl BrushControls {
     }
 }
 
+fn terrain_window(context: &egui::Context) -> egui::Window<'static> {
+    let viewport = context.viewport_rect();
+    egui::Window::new("Terrain")
+        .default_pos([viewport.left() + 24., viewport.top() + 65.])
+        .default_width(295.)
+        .default_open(viewport.width() >= 760.)
+}
+
 pub(crate) fn browse_tools(
     editor: Option<Res<PackageTerrainEditor>>,
     mut mode: ResMut<super::mod_target::Mode>,
@@ -500,25 +508,24 @@ pub(crate) fn browse_tools(
         return Ok(());
     };
     let controls = controls.get_or_insert_with(BrushControls::new);
-    egui::Window::new("Terrain")
-        .default_pos([24., 65.])
-        .show(contexts.ctx_mut()?, |ui| {
-            if let Some(edit) = controls.tools(ui, &pilot, &room.palette, |_| true) {
-                controls.error = dispatch_brush(
-                    None,
-                    &mut mode,
-                    &mut stream,
-                    &pilot.space,
-                    controls.center,
-                    controls.radius,
-                    edit,
-                )
-                .err();
-            }
-            if let Some(error) = &controls.error {
-                ui.label(error);
-            }
-        });
+    let context = contexts.ctx_mut()?;
+    terrain_window(context).show(context, |ui| {
+        if let Some(edit) = controls.tools(ui, &pilot, &room.palette, |_| true) {
+            controls.error = dispatch_brush(
+                None,
+                &mut mode,
+                &mut stream,
+                &pilot.space,
+                controls.center,
+                controls.radius,
+                edit,
+            )
+            .err();
+        }
+        if let Some(error) = &controls.error {
+            ui.label(error);
+        }
+    });
     Ok(())
 }
 
@@ -532,55 +539,54 @@ pub(crate) fn panel(
     let Some(room) = editor.rooms.get(&pilot.space).cloned() else {
         return Ok(());
     };
-    egui::Window::new("Terrain")
-        .default_pos([24., 65.])
-        .show(contexts.ctx_mut()?, |ui| {
-            ui.label(format!("Active mod · {}", editor.source.package));
-            if mode.as_ref().is_some_and(|mode| mode.editing()) {
-                ui.label("Changing active mod…");
-                return;
+    let context = contexts.ctx_mut()?;
+    terrain_window(context).show(context, |ui| {
+        ui.label(format!("Active mod · {}", editor.source.package));
+        if mode.as_ref().is_some_and(|mode| mode.editing()) {
+            ui.label("Changing active mod…");
+            return;
+        }
+        if !room.editable {
+            ui.label("The active mod must load after this terrain's owner.");
+            return;
+        }
+        let source = editor.source.clone();
+        let controls = &mut editor.controls;
+        if let Some(edit) = controls.tools(ui, &pilot, &room.palette, |layer| {
+            source.can_reference_layer(layer)
+        }) {
+            let (center, radius) = (controls.center, controls.radius);
+            let result = editor.apply_intent(&pilot.space, center, radius, edit, &mut stream);
+            editor.report(result);
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Undo").clicked() {
+                editor.undo(&mut stream);
             }
-            if !room.editable {
-                ui.label("The active mod must load after this terrain's owner.");
-                return;
+            if ui.button("Redo").clicked() {
+                editor.redo(&mut stream);
             }
-            let source = editor.source.clone();
-            let controls = &mut editor.controls;
-            if let Some(edit) = controls.tools(ui, &pilot, &room.palette, |layer| {
-                source.can_reference_layer(layer)
-            }) {
-                let (center, radius) = (controls.center, controls.radius);
-                let result = editor.apply_intent(&pilot.space, center, radius, edit, &mut stream);
-                editor.report(result);
-            }
-            ui.horizontal(|ui| {
-                if ui.button("Undo").clicked() {
-                    editor.undo(&mut stream);
-                }
-                if ui.button("Redo").clicked() {
-                    editor.redo(&mut stream);
-                }
-                if ui
-                    .add_enabled(
-                        !editor.busy() && editor.dirty(),
-                        egui::Button::new("Save terrain"),
-                    )
-                    .clicked()
-                {
-                    editor.controls.error = editor.save().err();
-                }
-            });
-            if let Some(error) = &editor.controls.error {
-                ui.label(error);
-            } else if editor.pending.is_some() {
-                ui.label("Saving terrain…");
-            } else if let Some(result) = editor.save_finished() {
-                ui.label(match result {
-                    Ok(()) => "Terrain saved",
-                    Err(error) => error,
-                });
+            if ui
+                .add_enabled(
+                    !editor.busy() && editor.dirty(),
+                    egui::Button::new("Save terrain"),
+                )
+                .clicked()
+            {
+                editor.controls.error = editor.save().err();
             }
         });
+        if let Some(error) = &editor.controls.error {
+            ui.label(error);
+        } else if editor.pending.is_some() {
+            ui.label("Saving terrain…");
+        } else if let Some(result) = editor.save_finished() {
+            ui.label(match result {
+                Ok(()) => "Terrain saved",
+                Err(error) => error,
+            });
+        }
+    });
     Ok(())
 }
 
