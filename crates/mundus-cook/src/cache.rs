@@ -2,12 +2,16 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
-use mundus_world::{CookProduct, WORLD_FORMAT_VERSION, WorldError};
+use mundus_world::{
+    CookProduct, WORLD_FORMAT_VERSION, WorldError, WorldProductBuild, WorldProductCache,
+};
 
 #[derive(Default)]
 pub struct ProductStats {
     pub built: usize,
     pub reused: usize,
+    pub payload_bytes_written: u64,
+    pub checksum_bytes_written: u64,
 }
 
 pub struct ProductCache {
@@ -16,6 +20,8 @@ pub struct ProductCache {
     pub scenes: ProductStats,
     pub terrain_pages: ProductStats,
     pub terrain_tiles: ProductStats,
+    pub terrain_geometry: ProductStats,
+    pub terrain_paint: ProductStats,
     pub vegetation_lods: ProductStats,
 }
 
@@ -28,6 +34,8 @@ impl ProductCache {
             scenes: ProductStats::default(),
             terrain_pages: ProductStats::default(),
             terrain_tiles: ProductStats::default(),
+            terrain_geometry: ProductStats::default(),
+            terrain_paint: ProductStats::default(),
             vegetation_lods: ProductStats::default(),
         })
     }
@@ -38,18 +46,14 @@ impl ProductCache {
         self
     }
 
-    pub fn product(
-        &mut self,
-        product: CookProduct,
-        key: [u8; 32],
-        build: &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
-    ) -> Result<Vec<u8>, WorldError> {
-        let (stats, expected_len) = match product {
-            CookProduct::Scene => (&mut self.scenes, None),
-            CookProduct::TerrainPage { byte_len } => (&mut self.terrain_pages, Some(byte_len)),
-            CookProduct::TerrainTile { byte_len } => (&mut self.terrain_tiles, Some(byte_len)),
-        };
-        Self::read_or_build(&self.directory, None, stats, key, expected_len, build)
+    fn stats(&mut self, product: CookProduct) -> &mut ProductStats {
+        match product {
+            CookProduct::Scene => &mut self.scenes,
+            CookProduct::TerrainPage { .. } => &mut self.terrain_pages,
+            CookProduct::TerrainTile { .. } => &mut self.terrain_tiles,
+            CookProduct::TerrainGeometry { .. } => &mut self.terrain_geometry,
+            CookProduct::TerrainPaint { .. } => &mut self.terrain_paint,
+        }
     }
 
     pub(crate) fn vegetation_lod(
@@ -57,66 +61,113 @@ impl ProductCache {
         key: [u8; 32],
         build: &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
     ) -> Result<Vec<u8>, WorldError> {
-        Self::read_or_build(
-            &self.directory,
-            self.seed.as_deref(),
-            &mut self.vegetation_lods,
-            key,
-            None,
-            build,
-        )
+        let entry = CacheEntry::new(&self.directory, key, None);
+        if let Some(bytes) = entry.read(self.seed.as_deref())? {
+            self.vegetation_lods.reused += 1;
+            return Ok(bytes);
+        }
+        let bytes = build()?;
+        entry.store(&bytes, &mut self.vegetation_lods)?;
+        Ok(bytes)
     }
+}
 
-    fn read_or_build(
-        directory: &std::path::Path,
-        seed: Option<&std::path::Path>,
-        stats: &mut ProductStats,
+impl WorldProductCache for ProductCache {
+    fn product(
+        &mut self,
+        product: CookProduct,
         key: [u8; 32],
-        expected_len: Option<u64>,
-        build: &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
+        build: &mut WorldProductBuild<'_>,
     ) -> Result<Vec<u8>, WorldError> {
+        let expected_len = match product {
+            CookProduct::Scene => None,
+            CookProduct::TerrainPage { byte_len }
+            | CookProduct::TerrainTile { byte_len }
+            | CookProduct::TerrainGeometry { byte_len }
+            | CookProduct::TerrainPaint { byte_len } => Some(byte_len),
+        };
+        let entry = CacheEntry::new(&self.directory, key, expected_len);
+        if let Some(bytes) = entry.read(None)? {
+            self.stats(product).reused += 1;
+            return Ok(bytes);
+        }
+        let bytes = build(self)?;
+        entry.store(&bytes, self.stats(product))?;
+        Ok(bytes)
+    }
+}
+
+struct CacheEntry {
+    path: PathBuf,
+    hash: blake3::Hash,
+    expected_len: Option<u64>,
+}
+
+impl CacheEntry {
+    fn new(directory: &std::path::Path, key: [u8; 32], expected_len: Option<u64>) -> Self {
         let hash = blake3::Hasher::new()
             .update(b"mundus-cook:world-product\0")
             .update(&WORLD_FORMAT_VERSION.to_le_bytes())
             .update(&key)
             .finalize();
-        let key = hash.as_bytes();
         let path = directory.join(hash.to_hex().as_str());
-        let with_path = |source| WorldError::Io {
-            key: path.display().to_string(),
+        Self {
+            path,
+            hash,
+            expected_len,
+        }
+    }
+
+    fn io(&self, source: io::Error) -> WorldError {
+        WorldError::Io {
+            key: self.path.display().to_string(),
             source,
-        };
-        if let Some(bytes) =
-            read_product(File::open(&path), key, expected_len).map_err(with_path)?
+        }
+    }
+
+    fn read(&self, seed: Option<&std::path::Path>) -> Result<Option<Vec<u8>>, WorldError> {
+        let key = self.hash.as_bytes();
+        if let Some(bytes) = read_product(File::open(&self.path), key, self.expected_len)
+            .map_err(|error| self.io(error))?
         {
-            stats.reused += 1;
-            return Ok(bytes);
+            return Ok(Some(bytes));
         }
         if let Some(seed) = seed {
-            let seed_path = seed.join(path.file_name().expect("product hash filename"));
-            if let Some(bytes) =
-                read_product(File::open(&seed_path), key, expected_len).map_err(|source| {
-                    WorldError::Io {
-                        key: seed_path.display().to_string(),
-                        source,
-                    }
-                })?
-            {
-                stats.reused += 1;
-                return Ok(bytes);
-            }
+            let path = seed.join(self.path.file_name().expect("product hash filename"));
+            return read_product(File::open(&path), key, self.expected_len).map_err(|source| {
+                WorldError::Io {
+                    key: path.display().to_string(),
+                    source,
+                }
+            });
         }
+        Ok(None)
+    }
 
-        let bytes = build()?;
-        let mut temp = tempfile::NamedTempFile::new_in(directory).map_err(with_path)?;
-        temp.write_all(checksum(key, &bytes).as_bytes())
-            .and_then(|()| temp.write_all(&bytes))
-            .map_err(with_path)?;
-        temp.as_file().sync_all().map_err(with_path)?;
-        temp.persist(&path)
-            .map_err(|error| with_path(error.error))?;
+    fn store(&self, bytes: &[u8], stats: &mut ProductStats) -> Result<(), WorldError> {
+        if self
+            .expected_len
+            .is_some_and(|expected| bytes.len() as u64 != expected)
+        {
+            return Err(self.io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "product has the wrong byte length",
+            )));
+        }
+        let checksum = checksum(self.hash.as_bytes(), bytes);
+        let directory = self.path.parent().expect("product cache directory");
+        let mut temp =
+            tempfile::NamedTempFile::new_in(directory).map_err(|error| self.io(error))?;
+        temp.write_all(checksum.as_bytes())
+            .and_then(|()| temp.write_all(bytes))
+            .map_err(|error| self.io(error))?;
+        temp.as_file().sync_all().map_err(|error| self.io(error))?;
+        temp.persist(&self.path)
+            .map_err(|error| self.io(error.error))?;
         stats.built += 1;
-        Ok(bytes)
+        stats.payload_bytes_written += bytes.len() as u64;
+        stats.checksum_bytes_written += checksum.as_bytes().len() as u64;
+        Ok(())
     }
 }
 

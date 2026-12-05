@@ -273,7 +273,11 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     if authoring_reopen && authoring_evidence.is_none() {
         return Err("--authoring-residency-reopen requires --authoring-residency-route".into());
     }
-    if edit_evidence.is_some() && user_dir.is_none() {
+    let package_terrain_route = installed.is_some()
+        && edit_evidence
+            .as_ref()
+            .is_some_and(|dir| dir.join("terrain-steps.json").is_file());
+    if edit_evidence.is_some() && user_dir.is_none() && !package_terrain_route {
         return Err("--terrain-edit-route requires --editor".into());
     }
     if expect_terrain_edit_hold && edit_evidence.is_none() {
@@ -315,7 +319,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     let streaming_evidence = alpha_evidence.as_deref();
     let mut settings = overrides.resolve(
         config_path.as_deref(),
-        edit_evidence.is_some(),
+        edit_evidence.is_some() && !package_terrain_route,
         flight_evidence.is_some(),
     )?;
     if capture_spawn_wait_ray.is_some() && settings.ray_irradiance.is_none() {
@@ -334,6 +338,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     let mut installed_owners = None;
     let mut writable_predecessor = None;
     let mut installed_placements = Default::default();
+    let mut installed_terrain = mundus_cook::terrain_input::EffectiveTerrain::default();
+    let mut installed_terrain_editor = None;
     let (mut vfs, mut authored_mounts) = if let Some(profile) = &installed {
         let start = Instant::now();
         let open_profile = |alive: &std::sync::atomic::AtomicBool| {
@@ -359,8 +365,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         installed_owners = Some(prepared.asset_owners);
         writable_predecessor = prepared.writable_predecessor;
         installed_placements = prepared.placements;
-        // A portable Records workspace previews the packed world through the normal stream.
-        // World/terrain editing is opened only through the separate authored-source workflow.
+        installed_terrain = prepared.terrain;
+        installed_terrain_editor = prepared.terrain_editor;
         let mounts = prepared.asset_mounts;
         (Arc::new(mundus_vfs::Vfs::new(mounts.clone())), mounts)
     } else if let Some((source, directory)) = editor_baseline {
@@ -456,6 +462,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     let spatial_header = spatial_graph
         .as_ref()
         .map_or(&source_header, |graph| &graph.header);
+    let terrain_roots = terrain::package_material_roots(&installed_terrain, spatial_graph.as_ref());
     let records_input_paths: Vec<_> = sources
         .iter()
         .map(Source::path)
@@ -471,6 +478,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 installed_owners: installed_owners.as_ref(),
                 writable_predecessor,
                 placements: installed_placements,
+                terrain_roots,
                 portable_cache: portable_cache.as_deref(),
                 assets: &vfs,
                 base_mounts: &authored_mounts,
@@ -481,7 +489,11 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                         .iter()
                         .any(|source| matches!(source, Source::Loose(_)))
                     && source_header.representation == mundus_world::WorldRepresentation::Authoring,
-                writable: user_dir.as_deref(),
+                writable: user_dir.as_deref().filter(|_| {
+                    installed_terrain_editor
+                        .as_ref()
+                        .is_none_or(|editor| editor.writable_records)
+                }),
                 weapon_queries: &weapon_lookups,
                 input_paths: &records_input_paths,
                 cache_override: records_cache.as_deref(),
@@ -533,6 +545,45 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         }
         None => NativeWorld::new_with_source(header, source_header, catalog.clone())?,
     });
+    timeline.enter(startup::Stage::TerrainPreparation);
+    let (package_terrain_rooms, package_editor) = if installed_terrain.claimed_spaces.is_empty() {
+        (Default::default(), None)
+    } else {
+        let terrain_started = Instant::now();
+        let prepare = |alive: &std::sync::atomic::AtomicBool| {
+            let current = || alive.load(std::sync::atomic::Ordering::Acquire);
+            startup::require_current(current)?;
+            let cache = portable_cache
+                .as_deref()
+                .ok_or("installed terrain cache missing")?;
+            let prepared = startup::retry_cache_publication(|| {
+                mundus_cook::terrain_prepare::prepare(&vfs, &stock_world, &installed_terrain, cache)
+            })?;
+            startup::require_current(current)?;
+            Ok(prepared)
+        };
+        let prepared = if lookup_only {
+            prepare(&std::sync::atomic::AtomicBool::new(true))?
+        } else {
+            startup::prepare(&timeline, headless, prepare)?
+        };
+        vfs = Arc::new(prepared.vfs);
+        terrain::report_package_preparation(
+            &prepared.stats,
+            prepared.pack_path.as_deref(),
+            terrain_started.elapsed(),
+        );
+        terrain::install_package_content(
+            &stock_world,
+            installed_terrain,
+            prepared.layouts,
+            installed_terrain_editor
+                .zip(installed.clone())
+                .zip(user_dir.clone())
+                .map(|((source, profile), directory)| (profile, directory, source)),
+            package_terrain_route,
+        )?
+    };
     let vegetation_cache = portable_cache.as_deref();
     let vegetation = launch::prepare_vegetation(
         &sources,
@@ -1082,7 +1133,13 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     }
     let edit_route = edit_evidence
         .as_deref()
+        .filter(|_| !package_terrain_route)
         .map(|dir| route::TerrainEditRoute::new(dir, &index, expect_terrain_edit_hold))
+        .transpose()?;
+    let package_terrain_route = edit_evidence
+        .as_deref()
+        .filter(|_| package_terrain_route)
+        .map(|dir| route::PackageTerrainRoute::new(dir, &index, user_dir.is_some()))
         .transpose()?;
     let authoring_route = authoring_evidence
         .as_deref()
@@ -1193,6 +1250,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         plugins.disable::<bevy::anti_alias::dlss::DlssInitPlugin>()
     };
     let mut stream = stream::Stream::new(vfs.clone(), settings.load_delay);
+    stream.install_package_terrain(package_terrain_rooms);
     if author.is_none()
         && prepared_records
             .as_ref()
@@ -1227,10 +1285,18 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         stream.trace_authoring(dir, editor)?;
     }
     app.insert_resource(Pilot {
-        space: index.spawn.space.clone(),
+        space: package_terrain_route.as_ref().map_or_else(
+            || index.spawn.space.clone(),
+            |route| route.space().to_owned(),
+        ),
         pose: edit_route
             .as_ref()
             .map(route::TerrainEditRoute::camera)
+            .or_else(|| {
+                package_terrain_route
+                    .as_ref()
+                    .map(route::PackageTerrainRoute::camera)
+            })
             .or_else(|| flight_route.as_ref().map(route::TerrainFlightRoute::camera))
             .or_else(|| {
                 large_edit_route
@@ -1244,6 +1310,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             })
             .unwrap_or(index.spawn.pose),
         open: edit_route.is_none()
+            && package_terrain_route.is_none()
             && flight_route.is_none()
             && large_edit_route.is_none()
             && authoring_route.is_none()
@@ -1346,6 +1413,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 .run_if(not(resource_exists::<rtgi::editor_route::Route>))
                 .run_if(not(resource_exists::<editor::lighting::proof::Route>))
                 .run_if(not(resource_exists::<route::TerrainEditRoute>))
+                .run_if(not(resource_exists::<route::PackageTerrainRoute>))
                 .run_if(not(resource_exists::<route::AuthoringResidencyRoute>))
                 .run_if(not(resource_exists::<route::TerrainFlightRoute>))
                 .run_if(not(resource_exists::<route::LargeTerrainEditRoute>))
@@ -1612,6 +1680,16 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             }
         }
     }
+    if let Some(editor) = package_editor {
+        app.insert_resource(editor)
+            .add_systems(Update, editor::terrain::poll_save);
+        if package_terrain_route.is_none() {
+            if !app.is_plugin_added::<EguiPlugin>() {
+                app.add_plugins(EguiPlugin::default());
+            }
+            app.add_systems(EguiPrimaryContextPass, editor::terrain::panel);
+        }
+    }
     if let Some(output) = records_editor_proof {
         editor::records::proof::install(&mut app, output)?;
     }
@@ -1641,6 +1719,10 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     if let Some(route) = edit_route {
         app.insert_resource(route)
             .add_systems(Update, route::record_terrain_edit.after(route::record));
+    }
+    if let Some(route) = package_terrain_route {
+        app.insert_resource(route)
+            .add_systems(Update, route::record_package_terrain.after(route::record));
     }
     if let Some(route) = authoring_route {
         app.insert_resource(route).add_systems(

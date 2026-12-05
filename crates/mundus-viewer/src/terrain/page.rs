@@ -21,6 +21,7 @@ pub(super) type OverviewRead = (Result<OverviewMesh, String>, Option<u64>);
 
 pub(crate) enum PageData {
     Cooked,
+    InstalledEditor,
     Authoring(Terrain),
     Editor,
 }
@@ -34,6 +35,8 @@ pub(crate) struct PageSource {
     coarse: [[Cost; 2]; 2],
     pub coarse_read: u64,
     pub(super) coarse_gpu: u64,
+    record_appearance: Option<Arc<TerrainAppearance>>,
+    inspect_samples: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -67,6 +70,8 @@ impl PageSource {
             coarse: default(),
             coarse_read: 0,
             coarse_gpu: 0,
+            record_appearance: None,
+            inspect_samples: false,
         };
         // The four possible shapes include thin partial pages, which can
         // cost more than a full page because of their different triangulation.
@@ -83,6 +88,20 @@ impl PageSource {
             }
         }
         source
+    }
+
+    pub(crate) fn with_record_appearance(mut self, appearance: Arc<TerrainAppearance>) -> Self {
+        self.record_appearance = Some(appearance);
+        self
+    }
+
+    pub(crate) fn record_appearance(&self) -> Option<&Arc<TerrainAppearance>> {
+        self.record_appearance.as_ref()
+    }
+
+    pub(crate) fn with_sample_inspection(mut self, enabled: bool) -> Self {
+        self.inspect_samples = enabled;
+        self
     }
 
     pub(super) fn coarse_cost(&self, coord: [u32; 2]) -> Cost {
@@ -125,8 +144,12 @@ impl PageSource {
     pub(super) fn is_cooked(&self) -> bool {
         matches!(self.data, PageData::Cooked)
     }
+
+    fn has_cached_pages(&self) -> bool {
+        matches!(self.data, PageData::Cooked | PageData::InstalledEditor)
+    }
     pub(super) fn is_editor(&self) -> bool {
-        matches!(self.data, PageData::Editor)
+        matches!(self.data, PageData::Editor | PageData::InstalledEditor)
     }
     pub fn page_count(&self) -> u64 {
         let [x, z] = self.layout.page_counts();
@@ -137,7 +160,7 @@ impl PageSource {
             .layout
             .byte_len(coord, lod)
             .expect("valid page address");
-        let read = if !matches!(self.data, PageData::Cooked) {
+        let read = if !self.has_cached_pages() {
             0
         } else {
             Vfs::range_read_bound(0..logical, logical).expect("whole page range")
@@ -165,20 +188,24 @@ impl PageSource {
         appearance: Option<&TerrainAppearance>,
         ray_sources: Option<&TerrainRaySources>,
     ) -> (Result<Built, String>, u64) {
-        let page = match &self.data {
-            PageData::Editor => (
+        let page = match (&self.data, snapshot) {
+            (PageData::InstalledEditor, Some(snapshot)) => (
+                snapshot.and_then(|p| p.build(0).map_err(|e| e.to_string())),
+                0,
+            ),
+            (PageData::Editor, snapshot) => (
                 snapshot
                     .expect("editor page admitted with live snapshot")
                     .and_then(|p| p.build(0).map_err(|e| e.to_string())),
                 0,
             ),
-            PageData::Authoring(terrain) => (
+            (PageData::Authoring(terrain), _) => (
                 self.layout
                     .build_page(terrain, r.coord, r.lod)
                     .map_err(|e| e.to_string()),
                 0,
             ),
-            PageData::Cooked => {
+            (PageData::Cooked | PageData::InstalledEditor, _) => {
                 let key = TerrainLayout::key(&r.space, r.coord, r.lod);
                 let len = r.cost.logical;
                 let read = {
@@ -245,26 +272,42 @@ impl PageSource {
         page: TerrainPage,
         appearance: Option<&TerrainAppearance>,
     ) -> Result<SurfacePage, String> {
-        let samples = page.vertices.into_iter().map(|v| {
-            let albedo = appearance
-                .and_then(|a| a.colors.get(&v.material))
-                .copied()
-                .unwrap_or_else(|| {
-                    let hue = (f32::from(v.material) * 137.508 + 107.) % 360.;
-                    Color::hsl(hue, 0.42, 0.43).to_linear().to_f32_array()
-                });
-            Sample {
-                position: v.position,
-                normal: v.normal,
-                albedo: [albedo[0], albedo[1], albedo[2]],
-                far_cover: grass::far_cover(
-                    &self.patches,
-                    [v.position[0], v.position[2]],
-                    v.material,
-                ),
-            }
-        });
-        SurfacePage::new(samples, page.indices).map_err(str::to_string)
+        let appearance = self.record_appearance.as_deref().or(appearance);
+        let samples = page
+            .vertices
+            .into_iter()
+            .map(|v| {
+                let color = appearance.and_then(|a| a.colors.get(&v.material)).copied();
+                let albedo = match color {
+                    Some(color) => color,
+                    None if self.record_appearance.is_some() => {
+                        return Err(format!(
+                            "prepared TerrainLayer palette is missing slot {}",
+                            v.material
+                        ));
+                    }
+                    None => {
+                        let hue = (f32::from(v.material) * 137.508 + 107.) % 360.;
+                        Color::hsl(hue, 0.42, 0.43).to_linear().to_f32_array()
+                    }
+                };
+                Ok(Sample {
+                    position: v.position,
+                    normal: v.normal,
+                    albedo: [albedo[0], albedo[1], albedo[2]],
+                    far_cover: grass::far_cover(
+                        &self.patches,
+                        [v.position[0], v.position[2]],
+                        v.material,
+                    ),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut surface = SurfacePage::new(samples, page.indices).map_err(str::to_string)?;
+        if self.inspect_samples {
+            surface.retain_sample_image();
+        }
+        Ok(surface)
     }
 
     pub(super) fn overview_cost(&self, tile: TerrainTile) -> Option<Cost> {
@@ -272,7 +315,7 @@ impl PageSource {
             return Some(self.coarse_cost(tile.coord));
         }
         let logical = self.layout.tile_byte_len(tile)?;
-        let read = if matches!(self.data, PageData::Cooked) {
+        let read = if self.has_cached_pages() {
             Vfs::range_read_bound(0..logical, logical)?
         } else {
             0
@@ -295,8 +338,11 @@ impl PageSource {
         let tile = key.tile;
         let mut read_bytes = Some(0);
         let result = (|| {
-            let page = match &self.data {
-                PageData::Cooked => {
+            let page = match (&self.data, snapshot) {
+                (PageData::InstalledEditor, Some(snapshot)) => snapshot?
+                    .build(key.stitch_mask)
+                    .map_err(|e| e.to_string())?,
+                (PageData::Cooked | PageData::InstalledEditor, _) => {
                     let path = TerrainLayout::tile_key(space, tile);
                     read_bytes = None;
                     let read =
@@ -311,13 +357,13 @@ impl PageSource {
                     }
                     .map_err(|e| format!("{path}: {e}"))?
                 }
-                PageData::Authoring(t) => if tile.level == 0 {
+                (PageData::Authoring(t), _) => if tile.level == 0 {
                     self.layout.build_page(t, tile.coord, TerrainLod::Coarse)
                 } else {
                     self.layout.build_tile(t, tile, key.stitch_mask)
                 }
                 .map_err(|e| e.to_string())?,
-                PageData::Editor => snapshot
+                (PageData::Editor, snapshot) => snapshot
                     .expect("editor overview admitted with snapshot")?
                     .build(key.stitch_mask)
                     .map_err(|e| e.to_string())?,
@@ -356,6 +402,54 @@ mod tests {
     use super::*;
     use crate::terrain::{PageAssets, cover::CoverTile};
     use mundus_world::TerrainSample;
+
+    #[test]
+    fn prepared_palette_reaches_the_attached_wilderness_sample_image() {
+        let terrain = Terrain {
+            origin: [0., 0.],
+            spacing: 1.,
+            dimensions: [2, 2],
+            samples: vec![
+                TerrainSample {
+                    height: 2.,
+                    material: 7
+                };
+                4
+            ],
+        };
+        let layout = TerrainLayout::from(&terrain);
+        let bounds = Bounds {
+            min: [-3.; 3],
+            max: [3.; 3],
+        };
+        let source = PageSource::new(layout, PageData::Cooked, vec![], bounds)
+            .with_record_appearance(Arc::new(TerrainAppearance {
+                colors: [(7, [0.2, 0.5, 0.75, 1.0])].into_iter().collect(),
+            }))
+            .with_sample_inspection(true);
+        let base = layout
+            .build_page(&terrain, [0, 0], TerrainLod::Fine)
+            .unwrap();
+        let page = source.surface_page(base.clone(), None).unwrap();
+        let mut meshes = Assets::default();
+        let mut images = Assets::default();
+        let mut materials = Assets::default();
+        let (_, image, material) = page.upload(
+            &mut bevy_wilderness::streamed::PatchMeshes::default(),
+            &mut meshes,
+            &mut images,
+            &mut materials,
+        );
+        let bound = &materials.get(material.id()).unwrap().extension;
+        assert_eq!(bound.samples, image);
+        for (index, vertex) in base.vertices.iter().enumerate() {
+            let sample = bound.vertex_sample(&images, index).unwrap();
+            assert_eq!(sample.position, vertex.position);
+            assert_eq!(sample.normal, vertex.normal);
+            assert_eq!(sample.albedo, [0.2, 0.5, 0.75]);
+        }
+        assert!(bound.vertex_sample(&images, base.vertices.len()).is_none());
+    }
 
     #[test]
     fn cooked_vfs_stitched_overview_uploads_exact_indices_and_displaced_bounds() {

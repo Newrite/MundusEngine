@@ -1,7 +1,7 @@
 //! Opens the records profile before the normal world and resource owners initialize.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     io,
     ops::Range,
@@ -213,6 +213,7 @@ pub(super) struct Inputs<'a> {
     pub installed_owners: Option<&'a Providers>,
     pub writable_predecessor: Option<mundus_vfs::ResourceFingerprint>,
     pub placements: EffectivePlacements,
+    pub terrain_roots: BTreeSet<RecordKey>,
     pub portable_cache: Option<&'a Path>,
     pub assets: &'a Arc<Vfs>,
     pub base_mounts: &'a [Mount],
@@ -236,6 +237,7 @@ pub(super) fn open(
         installed_owners,
         writable_predecessor,
         placements,
+        terrain_roots,
         portable_cache,
         assets,
         base_mounts,
@@ -366,7 +368,8 @@ pub(super) fn open(
             &resource_cache,
             memory,
         )?);
-        let (effective_header, bindings) = resources.project(header)?;
+        let (effective_header, mut bindings) = resources.project(header)?;
+        bindings.terrain_materials = terrain_roots;
         let effective_assets = Arc::new(resources.mount(assets)?);
         let catalog = prepare_catalog(
             &effective_assets,
@@ -413,7 +416,8 @@ pub(super) fn open(
         &resource_cache,
         memory,
     )?);
-    let (effective_header, bindings) = resources.project(header)?;
+    let (effective_header, mut bindings) = resources.project(header)?;
+    bindings.terrain_materials = terrain_roots;
     let effective_assets = Arc::new(resources.mount(assets)?);
     let catalog = prepare_catalog(
         &effective_assets,
@@ -568,6 +572,7 @@ record "test.session.definition" 1 {
                     installed_owners: None,
                     writable_predecessor: None,
                     placements: Default::default(),
+                    terrain_roots: Default::default(),
                     portable_cache: Some(directory.path()),
                     assets: &assets,
                     base_mounts: &[],
@@ -604,6 +609,7 @@ record "test.session.definition" 1 {
                 installed_owners: None,
                 writable_predecessor: None,
                 placements: Default::default(),
+                terrain_roots: Default::default(),
                 portable_cache: Some(directory.path()),
                 assets: &assets,
                 base_mounts: &[],
@@ -699,6 +705,7 @@ record "test.session.definition" 1 {
                 installed_owners: None,
                 writable_predecessor: None,
                 placements: Default::default(),
+                terrain_roots: Default::default(),
                 portable_cache: Some(writable.path()),
                 assets: &assets,
                 base_mounts: &[],

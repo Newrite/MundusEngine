@@ -188,6 +188,7 @@ pub struct CatalogInputs<'a> {
     snapshot: &'a Snapshot,
     pub(super) objects: BTreeMap<RecordKey, ObjectInput>,
     pub(super) materials: BTreeMap<SurfaceKey, MaterialInput<TextureInput>>,
+    pub(super) terrain_materials: std::collections::BTreeSet<RecordKey>,
     pub(super) mesh_sources: BTreeMap<usize, &'a RecordBase>,
     pub(super) texture_sources: BTreeMap<usize, &'a RecordBase>,
     pub(super) fixed_textures: std::collections::BTreeSet<usize>,
@@ -205,18 +206,33 @@ impl<'a> CatalogInputs<'a> {
         store: &'a RecordStore,
         resources: &ResourceBindings,
     ) -> Result<Self, String> {
+        Self::resolve_with_terrain_keys(
+            world,
+            store,
+            resources,
+            resources.terrain_materials.iter().cloned(),
+        )
+    }
+
+    pub fn resolve_with_terrain_keys(
+        world: &'a WorldIndex,
+        store: &'a RecordStore,
+        resources: &ResourceBindings,
+        terrain_keys: impl IntoIterator<Item = RecordKey>,
+    ) -> Result<Self, String> {
         let mut inputs = Self {
             world,
             snapshot: store.snapshot(),
             objects: BTreeMap::new(),
             materials: BTreeMap::new(),
+            terrain_materials: terrain_keys.into_iter().collect(),
             mesh_sources: BTreeMap::new(),
             texture_sources: BTreeMap::new(),
             fixed_textures: Default::default(),
             managed_textures: BTreeMap::new(),
             layouts: LayoutProofs::default(),
         };
-        if world.record_bases.is_empty() {
+        if world.record_bases.is_empty() && inputs.terrain_materials.is_empty() {
             return Ok(inputs);
         }
         let assets = AssetSlots {
@@ -253,6 +269,21 @@ impl<'a> CatalogInputs<'a> {
             let result =
                 inputs.add_object(store, binding, ObjectDefinition::project(view), &assets);
             result.map_err(|error| inputs.context(binding, error))?;
+        }
+        for key in &inputs.terrain_materials {
+            let view = store.view(key).ok_or_else(|| {
+                format!("TerrainLayer requires missing or removed Material {key}")
+            })?;
+            let color = Material::terrain_color(view)
+                .map_err(|error| format!("TerrainLayer Material {key}: {error}"))?;
+            inputs
+                .materials
+                .entry(SurfaceKey::Material(key.clone()))
+                .or_insert(MaterialInput {
+                    color,
+                    alpha: BaseAlpha::default(),
+                    textures: [None, None, None],
+                });
         }
         for texture in inputs
             .materials
@@ -471,10 +502,13 @@ impl<'a> CatalogInputs<'a> {
     }
 
     pub fn fingerprint(&self) -> Result<[u8; 32], String> {
-        let mut hash = blake3::Hasher::new_derive_key("mundus.records/native-catalog/v7");
+        let mut hash = blake3::Hasher::new_derive_key("mundus.records/native-catalog/v8");
         let invalid = |error: serde_json::Error| error.to_string();
-        serde_json::to_writer(&mut hash, &(&self.objects, &self.layouts.meshes))
-            .map_err(invalid)?;
+        serde_json::to_writer(
+            &mut hash,
+            &(&self.objects, &self.layouts.meshes, &self.terrain_materials),
+        )
+        .map_err(invalid)?;
         for (key, material) in &self.materials {
             let recipe = material.map_textures(|texture| &texture.source);
             serde_json::to_writer(&mut hash, &("material", key, recipe)).map_err(invalid)?;

@@ -3,6 +3,7 @@ mod cover;
 pub(crate) mod edit;
 mod live;
 mod overview;
+mod package;
 mod page;
 pub(crate) mod ray;
 mod recovery;
@@ -13,6 +14,9 @@ use edit::{EditPhase, Edits};
 #[cfg(test)]
 mod tests;
 use crate::memory::{Account, Lease};
+pub(crate) use package::{
+    install_package_content, package_material_roots, report_package_preparation,
+};
 use page::{Built, Cost};
 pub(crate) use page::{PageData, PageSource};
 use samples::SampleBudget;
@@ -57,7 +61,50 @@ use bevy::{
 };
 use bevy_wilderness::streamed::{self, PatchMesh, PatchMeshes, SurfaceMaterial};
 use mundus_vfs::Vfs;
-use mundus_world::TerrainLod;
+use mundus_world::{Terrain, TerrainLayout, TerrainLod, TerrainTile};
+
+/// Selected at startup from the accepted package generation and keyed by runtime room.
+#[derive(Clone)]
+pub(crate) struct PackageTerrainRoom {
+    pub(crate) key: mundus_records::TerrainKey,
+    pub(crate) cell_origin: [i64; 2],
+    pub(crate) grid: mundus_cook::terrain_input::TerrainGrid,
+    pub(crate) layout: TerrainLayout,
+    pub(crate) palette: Arc<BTreeMap<u16, mundus_records::TerrainLayerKey>>,
+    pub(crate) appearance: Arc<TerrainAppearance>,
+    pub(crate) editable: bool,
+    pub(crate) inspect_samples: bool,
+}
+
+#[derive(Clone)]
+pub(crate) enum PackageTerrainBinding {
+    Prepared(Arc<PackageTerrainRoom>),
+    Removed,
+}
+
+trait TerrainEditorInput {
+    fn terrain(&self, space: &str) -> Option<&Terrain>;
+
+    fn needs_snapshot(&self, _space: &str, _tile: TerrainTile) -> bool {
+        true
+    }
+}
+
+impl TerrainEditorInput for Editor {
+    fn terrain(&self, space: &str) -> Option<&Terrain> {
+        self.world.scene(space)?.terrain.as_ref()
+    }
+}
+
+impl TerrainEditorInput for crate::editor::terrain::PackageTerrainEditor {
+    fn terrain(&self, space: &str) -> Option<&Terrain> {
+        self.terrain(space)
+    }
+
+    fn needs_snapshot(&self, space: &str, tile: TerrainTile) -> bool {
+        self.needs_snapshot(space, tile)
+    }
+}
 
 #[derive(Clone)]
 struct Request {
@@ -319,6 +366,23 @@ pub(crate) struct TerrainAppearance {
 }
 
 impl TerrainAppearance {
+    pub(crate) fn records(
+        catalog: &mundus_world::records_native::NativeCatalog,
+        materials: &BTreeMap<u16, mundus_records::RecordKey>,
+    ) -> Result<Arc<Self>, String> {
+        let colors = materials
+            .iter()
+            .map(|(&slot, key)| {
+                let material = catalog.terrain_material(key).ok_or_else(|| {
+                    format!("terrain palette slot {slot} has no prepared Material {key}")
+                })?;
+                let [r, g, b] = material.surface().color;
+                Ok((slot, Color::srgb(r, g, b).to_linear().to_f32_array()))
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(Arc::new(Self { colors }))
+    }
+
     pub(crate) fn linear_palette(&self) -> &BTreeMap<u16, [f32; 4]> {
         &self.colors
     }
@@ -1157,7 +1221,10 @@ impl TerrainStream {
                         root,
                         revision,
                         source: source.clone(),
-                        appearance: self.appearance.clone(),
+                        appearance: source
+                            .record_appearance()
+                            .cloned()
+                            .or_else(|| self.appearance.clone()),
                         pages: BTreeMap::new(),
                         dormant: default(),
                         failed_coarse: default(),
@@ -1777,7 +1844,7 @@ impl TerrainStream {
         }
         Ok(Some(job))
     }
-    fn start(&mut self, r: Request, editor: Option<&Editor>) -> io::Result<()> {
+    fn start(&mut self, r: Request, editor: Option<&dyn TerrainEditorInput>) -> io::Result<()> {
         let room = &self.rooms[&r.space];
         let required =
             r.lod == TerrainLod::Coarse && (!room.source.local() || room.cores.contains(r.coord));
@@ -1789,15 +1856,19 @@ impl TerrainStream {
 
     fn start_reserved(
         &mut self,
-        r: Request,
-        editor: Option<&Editor>,
+        mut r: Request,
+        editor: Option<&dyn TerrainEditorInput>,
         lease: Option<Lease>,
     ) -> io::Result<()> {
         self.reserved += r.cost.gpu;
         let room = &self.rooms[&r.space];
-        let snapshot = editor.map(|editor| {
-            room.capture(editor, &r.space, live::Product::Near(r.coord, r.lod), true)
-        });
+        let product = live::Product::Near(r.coord, r.lod);
+        let snapshot = editor
+            .filter(|editor| editor.needs_snapshot(&r.space, product.tile()))
+            .map(|editor| room.capture(editor, &r.space, product, true));
+        if snapshot.is_some() {
+            r.cost.read = 0;
+        }
         self.start_snapshot(r, snapshot, lease)
     }
     fn start_snapshot(
@@ -1848,7 +1919,7 @@ impl TerrainStream {
             stage: Stage::Reading(task),
         })
     }
-    fn allows_parallel_coarse(&self, editor: Option<&Editor>) -> bool {
+    fn allows_parallel_coarse(&self, editor: Option<&dyn TerrainEditorInput>) -> bool {
         self.coarse_job_limit > 1
             && editor.is_none()
             && self
@@ -2109,7 +2180,7 @@ impl TerrainStream {
         budget: &mut FrameBudget<impl FnMut() -> Instant>,
         stream: &mut Stream,
         commands: &mut Commands,
-        editor: Option<&Editor>,
+        editor: Option<&dyn TerrainEditorInput>,
     ) -> io::Result<()> {
         if self.restore_parked(stream, commands)? {
             self.needs_work = true;
@@ -2378,6 +2449,7 @@ pub(crate) fn update(
     pilot: Res<Pilot>,
     surface: Res<Surface>,
     editor: Option<Res<Editor>>,
+    package_editor: Option<Res<crate::editor::terrain::PackageTerrainEditor>>,
     ray_sources: Option<Res<ray::TerrainRaySources>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut cache: ResMut<PatchMeshes>,
@@ -2398,6 +2470,14 @@ pub(crate) fn update(
         images: &mut images,
         materials: &mut materials,
     };
+    let editor = editor
+        .as_deref()
+        .map(|editor| editor as &dyn TerrainEditorInput)
+        .or_else(|| {
+            package_editor
+                .as_deref()
+                .map(|editor| editor as &dyn TerrainEditorInput)
+        });
     let result = (|| -> io::Result<()> {
         let radius = terrain.radius();
         terrain.needs_work |= terrain.evaluated_radius.replace(radius) != Some(radius);
@@ -2456,12 +2536,7 @@ pub(crate) fn update(
             for (space, room) in &terrain.rooms {
                 stream.set_coverage(space, room.covered());
             }
-            terrain.schedule(
-                &mut residency,
-                &mut stream,
-                &mut commands,
-                editor.as_deref(),
-            )?;
+            terrain.schedule(&mut residency, &mut stream, &mut commands, editor)?;
             if terrain.samples.denied_by_headroom()
                 && terrain.retired.is_empty()
                 && terrain.retire_one_parked()?
@@ -2485,7 +2560,7 @@ pub(crate) fn update(
             &mut stream,
             &mut pages,
             &mut commands,
-            editor.as_deref(),
+            editor,
         )?;
         for (space, room) in &mut terrain.rooms {
             if room.recovering_device
@@ -2495,7 +2570,7 @@ pub(crate) fn update(
                 room.recovering_device = false;
             }
         }
-        if let Some(editor) = &editor {
+        if let Some(editor) = editor {
             terrain.advance_live(editor, &mut stream, &mut commands)?;
         }
         if let Some(account) = &terrain.samples.account {

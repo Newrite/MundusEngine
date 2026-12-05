@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
-    CookOptions, CookProduct, EditorChange, NativeWorld, PlacementMarker, PortalEndpoint, Pose,
-    SpaceScene, TerrainBrush, TerrainEdit, TerrainLayout, TerrainLod, TerrainSampleChange,
-    TextureLayout, USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY, WORLD_FORMAT_VERSION,
-    WORLD_INDEX_FORMAT_VERSION, WORLD_INDEX_KEY, WorldEditor, WorldError, WorldIndex,
+    CookOptions, CookProduct, EditorChange, InstalledTerrain, NativeWorld, PlacementMarker,
+    PortalEndpoint, Pose, SpaceScene, TerrainBrush, TerrainEdit, TerrainEditBlockers,
+    TerrainLayout, TerrainLod, TerrainOverrides, TerrainSampleChange, TextureLayout,
+    USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY, WORLD_FORMAT_VERSION, WORLD_INDEX_FORMAT_VERSION,
+    WORLD_INDEX_KEY, WorldEditor, WorldError, WorldIndex, WorldProductBuild, WorldProductCache,
     WorldRepresentation,
 };
 use serde_json::{Value, json};
@@ -59,11 +60,7 @@ fn cook_cached_to(
     read: impl FnMut(&str) -> io::Result<Vec<u8>>,
     write: impl FnMut(&str, &[u8]) -> io::Result<()>,
     stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
-    cache: impl FnMut(
-        CookProduct,
-        [u8; 32],
-        &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
-    ) -> Result<Vec<u8>, WorldError>,
+    cache: &mut dyn WorldProductCache,
 ) -> Result<(), WorldError> {
     CookOptions::default().cook_cached_to_with_catalog(read, write, stage_payload, cache, catalog)
 }
@@ -218,23 +215,23 @@ fn rejects_outdated_scene_and_user_layer_versions() {
         ));
     }
     let layer =
-        br#"{"version":7,"world":"portal-lab","portals":[],"placements":[],"terrain_samples":[]}"#;
+        br#"{"version":8,"world":"portal-lab","portals":[],"placements":[],"terrain_samples":[],"suns":[]}"#;
     let error = open_editor(|key| match key {
         USER_LAYER_KEY => Ok(layer.to_vec()),
         WORLD_INDEX_KEY => source(key),
-        _ => panic!("V7 user layer must be rejected before loading scenes"),
+        _ => panic!("V8 user layer must be rejected before loading scenes"),
     })
     .err()
     .unwrap();
     assert!(matches!(
         error,
         WorldError::Resource { key, source }
-            if key == USER_LAYER_KEY && matches!(*source, WorldError::Version { found: 7, expected: USER_LAYER_FORMAT_VERSION, .. })
+            if key == USER_LAYER_KEY && matches!(*source, WorldError::Version { found: 8, expected: USER_LAYER_FORMAT_VERSION, .. })
     ));
 }
 
 #[test]
-fn v8_sun_overrides_reject_invalid_targets_and_only_replace_selected_fields() {
+fn sun_overrides_reject_invalid_targets_and_only_replace_selected_fields() {
     let space = "courtyard";
     let scene_key = authored_index().space(space).unwrap().scene.clone();
     let mut raw_scene: Value = serde_json::from_slice(&source(&scene_key).unwrap()).unwrap();
@@ -248,7 +245,7 @@ fn v8_sun_overrides_reject_invalid_targets_and_only_replace_selected_fields() {
     let read = |suns: Value, has_sun: bool| {
         let layer = serde_json::to_vec(&json!({
             "version": USER_LAYER_FORMAT_VERSION, "world": "portal-lab",
-            "portals": [], "placements": [], "terrain_samples": [], "suns": suns
+            "portals": [], "placements": [], "terrain_heights": [], "terrain_paint": [], "suns": suns
         }))
         .unwrap();
         open_editor(|key| {
@@ -378,11 +375,34 @@ fn cooks_a_minimal_index_with_separate_scene_payloads() {
 
 #[test]
 fn scene_cache_only_rebuilds_for_affected_scene_inputs() {
-    let mut cache = BTreeMap::new();
+    #[derive(Default)]
+    struct Cache {
+        entries: BTreeMap<[u8; 32], Vec<u8>>,
+        scene_misses: usize,
+    }
+
+    impl WorldProductCache for Cache {
+        fn product(
+            &mut self,
+            product: CookProduct,
+            key: [u8; 32],
+            compile: &mut WorldProductBuild<'_>,
+        ) -> Result<Vec<u8>, WorldError> {
+            if let Some(bytes) = self.entries.get(&key) {
+                return Ok(bytes.clone());
+            }
+            let bytes = compile(self)?;
+            self.scene_misses += usize::from(product == CookProduct::Scene);
+            self.entries.insert(key, bytes.clone());
+            Ok(bytes)
+        }
+    }
+
+    let mut cache = Cache::default();
     let mut cook = |overrides: &BTreeMap<String, Vec<u8>>| {
         let mut output = BTreeMap::new();
         let mut payloads = BTreeMap::new();
-        let mut misses = 0;
+        cache.scene_misses = 0;
         cook_cached_to(
             |key| overrides.get(key).cloned().map_or_else(|| source(key), Ok),
             |key, bytes| {
@@ -390,21 +410,11 @@ fn scene_cache_only_rebuilds_for_affected_scene_inputs() {
                 Ok(())
             },
             |key, len| stage_payload(&mut payloads, key, len),
-            |product, key, compile| {
-                if let Some(bytes) = cache.get(&key) {
-                    return Ok(Vec::clone(bytes));
-                }
-                if product == CookProduct::Scene {
-                    misses += 1;
-                }
-                let bytes = compile()?;
-                cache.insert(key, bytes.clone());
-                Ok(bytes)
-            },
+            &mut cache,
         )
         .unwrap();
         output.extend(payloads);
-        (misses, output)
+        (cache.scene_misses, output)
     };
 
     let index = authored_index();
@@ -421,7 +431,7 @@ fn scene_cache_only_rebuilds_for_affected_scene_inputs() {
     let mut layer = json!({
         "version": USER_LAYER_FORMAT_VERSION, "world": &index.id,
         "portals": [{ "id": &index.portals[0].id, "b": endpoint, "half_size": [1.1, 1.6] }],
-        "placements": [], "terrain_samples": [], "suns": []
+        "placements": [], "terrain_heights": [], "terrain_paint": [], "suns": []
     });
     inputs.insert(
         USER_LAYER_KEY.to_owned(),
@@ -439,8 +449,11 @@ fn scene_cache_only_rebuilds_for_affected_scene_inputs() {
         }
     }
 
-    layer["terrain_samples"] = json!([{
-        "space": "courtyard", "coordinate": [3, 2], "sample": { "height": 1.0, "material": 7 }
+    layer["terrain_heights"] = json!([{
+        "space": "courtyard", "coordinate": [3, 2], "height": 1.0
+    }]);
+    layer["terrain_paint"] = json!([{
+        "space": "courtyard", "coordinate": [3, 2], "material": 7
     }]);
     inputs.insert(
         USER_LAYER_KEY.to_owned(),
@@ -864,11 +877,12 @@ fn sparse_layer_round_trips_an_effective_signed_zero_height() {
     editor.write_user_layer(&mut saved).unwrap();
     let layer: Value = serde_json::from_slice(&saved).unwrap();
     assert_eq!(
-        layer["terrain_samples"],
+        layer["terrain_heights"],
         json!([{
-            "space":space, "coordinate":coordinate, "sample":{"height":0.0,"material":base.material}
+            "space":space, "coordinate":coordinate, "height":0.0
         }])
     );
+    assert_eq!(layer["terrain_paint"], json!([]));
     let reopened = open_editor(|key| {
         if key == USER_LAYER_KEY {
             Ok(saved.clone())
@@ -1099,8 +1113,8 @@ fn rejects_bad_user_layers_instead_of_cooking_the_base() {
         let invalid = json!({
             "version": USER_LAYER_FORMAT_VERSION, "world": &index.id,
             "portals": [], "placements": [], "suns": [],
-            "terrain_samples": [{ "space": space, "coordinate": coordinate,
-                "sample": { "height": 1.0, "material": 0 } }]
+            "terrain_heights": [{ "space": space, "coordinate": coordinate, "height": 1.0 }],
+            "terrain_paint": []
         });
         assert!(
             cook(|key| {
@@ -1212,8 +1226,189 @@ fn invalid_brush_is_atomic_and_an_undone_delta_saves_empty() {
     let mut layer = Vec::new();
     editor.write_user_layer(&mut layer).unwrap();
     let layer: Value = serde_json::from_slice(&layer).unwrap();
-    assert_eq!(layer["terrain_samples"], json!([]));
+    assert_eq!(layer["terrain_heights"], json!([]));
+    assert_eq!(layer["terrain_paint"], json!([]));
     assert_eq!(editor.scene("courtyard"), Some(&original));
+}
+
+#[test]
+fn paint_only_layer_inherits_a_changed_height_after_reopen() {
+    let space = "courtyard";
+    let scene_key = authored_index().space(space).unwrap().scene.clone();
+    let coordinate = [24, 16];
+    let mut scene = SpaceScene::from_bytes(&source(&scene_key).unwrap()).unwrap();
+    let terrain = scene.terrain.as_mut().unwrap();
+    let sample = (coordinate[1] * terrain.dimensions[0] + coordinate[0]) as usize;
+    let [x, _, z] = terrain.sample_position(coordinate).unwrap();
+    let brush = TerrainBrush {
+        center: [x, z],
+        radius: terrain.spacing * 0.25,
+        edit: TerrainEdit::Paint { material: 7 },
+    };
+    let mut editor = open_editor(source).unwrap();
+    assert!(editor.apply_terrain_brush(space, brush).unwrap());
+    let mut written = Vec::new();
+    editor.write_user_layer(&mut written).unwrap();
+    let layer: Value = serde_json::from_slice(&written).unwrap();
+    assert_eq!(layer["terrain_heights"], json!([]));
+    assert_eq!(
+        layer["terrain_paint"],
+        json!([{ "space": space, "coordinate": coordinate, "material": 7 }])
+    );
+
+    terrain.samples[sample].height += 0.25;
+    let expected = terrain.samples[sample];
+    let changed = serde_json::to_vec(&scene).unwrap();
+    let reopened = open_editor(|key| {
+        if key == USER_LAYER_KEY {
+            Ok(written.clone())
+        } else if key == scene_key {
+            Ok(changed.clone())
+        } else {
+            source(key)
+        }
+    })
+    .unwrap();
+    let actual = reopened.terrain(space).unwrap().sample(coordinate).unwrap();
+    assert_eq!(actual.height, expected.height);
+    assert_eq!(actual.material, 7);
+}
+
+#[test]
+fn installed_terrain_undo_restores_owned_channel_presence() {
+    let space = "courtyard";
+    let base = open_editor(source).unwrap();
+    let mut terrain = base.terrain(space).unwrap().clone();
+    let coord = [24, 16];
+    let index = (coord[1] * terrain.dimensions[0] + coord[0]) as usize;
+    terrain.samples[index].material = 6;
+    let accepted = terrain.samples[index];
+    let [x, _, z] = terrain.sample_position(coord).unwrap();
+    let brush = TerrainBrush {
+        center: [x, z],
+        radius: terrain.spacing * 0.25,
+        edit: TerrainEdit::Height { delta: 0.25 },
+    };
+    let key = "test.terrain:0x1".parse().unwrap();
+    let mut editor = WorldEditor::open_installed_terrain(
+        Arc::clone(base.index()),
+        [InstalledTerrain {
+            space: space.into(),
+            key,
+            terrain,
+            palette: [6, 7].into(),
+            local: TerrainOverrides {
+                paint: [(coord, 6)].into(),
+                ..Default::default()
+            },
+            blocked: Default::default(),
+        }],
+    )
+    .unwrap();
+    let owned = |editor: &WorldEditor| editor.terrain_override(space).unwrap().1;
+    assert!(owned(&editor).heights.is_empty());
+    assert_eq!(owned(&editor).paint[&coord], 6);
+    assert!(editor.apply_terrain_brush(space, brush).unwrap());
+    assert!(
+        editor
+            .apply_terrain_brush(
+                space,
+                TerrainBrush {
+                    edit: TerrainEdit::Paint { material: 7 },
+                    ..brush
+                }
+            )
+            .unwrap()
+    );
+    assert_eq!(owned(&editor).heights[&coord], accepted.height + 0.25);
+    assert_eq!(owned(&editor).paint[&coord], 7);
+    assert!(editor.undo());
+    assert_eq!(owned(&editor).paint[&coord], 6);
+    assert!(editor.undo());
+    assert!(owned(&editor).heights.is_empty());
+    assert_eq!(editor.terrain(space).unwrap().sample(coord), Some(accepted));
+    assert!(editor.redo());
+    assert_eq!(owned(&editor).heights[&coord], accepted.height + 0.25);
+    assert!(editor.redo());
+    assert_eq!(owned(&editor).paint[&coord], 7);
+    assert!(editor.write_user_layer(io::sink()).is_err());
+}
+
+#[test]
+fn installed_terrain_later_provider_blocks_only_the_written_channel_and_address() {
+    let space = "courtyard";
+    let base = open_editor(source).unwrap();
+    let terrain = base.terrain(space).unwrap().clone();
+    let coordinate = [24, 16];
+    let adjacent = [25, 16];
+    let accepted = terrain.sample(coordinate).unwrap();
+    let masked_height = accepted.height + 0.125;
+    let [x, _, z] = terrain.sample_position(coordinate).unwrap();
+    let radius = terrain.spacing * 0.25;
+    let wide_radius = terrain.spacing * 1.1;
+    let initial = TerrainOverrides {
+        heights: [(coordinate, masked_height)].into(),
+        ..Default::default()
+    };
+    let mut editor = WorldEditor::open_installed_terrain(
+        Arc::clone(base.index()),
+        [InstalledTerrain {
+            space: space.into(),
+            key: "test.terrain:0x1".parse().unwrap(),
+            terrain,
+            palette: [accepted.material, 7].into(),
+            local: initial.clone(),
+            blocked: TerrainEditBlockers {
+                heights: [coordinate].into(),
+                paint: [adjacent].into(),
+            },
+        }],
+    )
+    .unwrap();
+    let owned = |editor: &WorldEditor| editor.terrain_override(space).unwrap().1;
+    let brush = TerrainBrush {
+        center: [x, z],
+        radius,
+        edit: TerrainEdit::Height { delta: 0.25 },
+    };
+    assert!(editor.apply_terrain_brush(space, brush).is_err());
+    assert!(!editor.undo());
+    assert_eq!(owned(&editor), initial);
+    let paint = TerrainBrush {
+        edit: TerrainEdit::Paint { material: 7 },
+        ..brush
+    };
+    assert!(
+        editor
+            .apply_terrain_brush(
+                space,
+                TerrainBrush {
+                    radius: wide_radius,
+                    ..paint
+                }
+            )
+            .is_err()
+    );
+    assert!(!editor.undo());
+    assert_eq!(owned(&editor), initial);
+    assert!(editor.apply_terrain_brush(space, paint).unwrap());
+    assert_eq!(owned(&editor).heights, initial.heights);
+    assert_eq!(owned(&editor).paint[&coordinate], 7);
+    assert_eq!(
+        editor
+            .terrain(space)
+            .unwrap()
+            .sample(coordinate)
+            .unwrap()
+            .height,
+        accepted.height
+    );
+    assert!(editor.undo());
+    assert_eq!(owned(&editor), initial);
+    assert_eq!(
+        editor.terrain(space).unwrap().sample(coordinate),
+        Some(accepted)
+    );
 }
 
 #[test]
@@ -1303,7 +1498,7 @@ fn open_with_layer(layer: &Value) -> WorldEditor {
 
 fn inherited_placement(id: &str) -> Value {
     json!({
-        "version": USER_LAYER_FORMAT_VERSION, "world": "portal-lab", "portals": [], "terrain_samples": [], "suns": [],
+        "version": USER_LAYER_FORMAT_VERSION, "world": "portal-lab", "portals": [], "terrain_heights": [], "terrain_paint": [], "suns": [],
         "placements": [{ "space": "observatory", "id": id,
             "pose": { "translation": [-1.25, 0.9, -2.1], "rotation": [0.0,0.0,0.0,1.0] } }]
     })
@@ -1406,7 +1601,7 @@ fn lazy_save_preserves_unvisited_entries_and_offscreen_history() {
     assert_eq!(again, saved);
     let layer: Value = serde_json::from_slice(&saved).unwrap();
     assert_eq!(layer["placements"][1], inherited["placements"][0]);
-    assert_eq!(layer["terrain_samples"][0]["coordinate"], json!(coord));
+    assert_eq!(layer["terrain_heights"][0]["coordinate"], json!(coord));
     let reopened = open_editor(|key| {
         if key == USER_LAYER_KEY {
             Ok(saved.clone())

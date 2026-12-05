@@ -4,6 +4,11 @@
 pressure retirement. The current room and source revision govern both active
 and retained products. Coarse and fine coverage cooperate during startup,
 motion, and edits.
+
+Installed terrain resolves the room's TerrainLayer palette through the prepared
+native Material catalogue. Fine, coarse, overview and editor pages all use the
+same linear Wilderness sample colors. Diagnostic routes can retain the bound
+sample image to inspect its exact position, normal and albedo.
 [Room ownership](../stream/README.md) · [Shared memory](../memory/README.md)
 
 - [bootstrap.rs](bootstrap.rs) tracks initial coarse publication.

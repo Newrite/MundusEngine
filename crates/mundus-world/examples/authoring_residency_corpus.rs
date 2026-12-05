@@ -179,18 +179,17 @@ fn prepare(root: &Path, space_count: usize) -> Result<(), Box<dyn Error>> {
     }
 
     let final_space = &index.spaces[space_count - 1].id;
-    let mut inherited_sample = sample(annex_count - 1, SIGNED_ZERO_SAMPLE);
-    inherited_sample.height = -0.0;
     let user_layer = json!({
         "version": USER_LAYER_FORMAT_VERSION,
         "world": index.id,
         "portals": [],
         "placements": [{ "space": final_space, "id": MARKER, "pose": INHERITED_MARKER_POSE }],
         "suns": [],
-        "terrain_samples": [{
+        "terrain_paint": [],
+        "terrain_heights": [{
             "space": final_space,
             "coordinate": SIGNED_ZERO_SAMPLE,
-            "sample": inherited_sample,
+            "height": -0.0,
         }],
     });
     write_record(&root.join("user-layer"), USER_LAYER_KEY, &user_layer)?;

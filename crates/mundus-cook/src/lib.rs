@@ -14,6 +14,8 @@ mod resource_import;
 pub mod resources;
 pub mod source_provenance;
 pub mod spatial_graph;
+pub mod terrain_input;
+pub mod terrain_prepare;
 pub mod texture;
 
 /// Startup host-memory grant for standalone cooker commands.

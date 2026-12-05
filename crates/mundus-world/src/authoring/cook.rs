@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::placement_pages;
 use crate::{
-    NativeWorld, PackedPlacementStartup, Space, SpaceScene, TerrainLayout, TerrainLod,
+    NativeWorld, PackedPlacementStartup, Space, SpaceScene, TerrainLayout, TerrainProduct,
     USER_LAYER_KEY, WORLD_FORMAT_VERSION, WORLD_INDEX_KEY, WorldError, WorldIndex,
     WorldRepresentation, encode, resource_io, resource_validation,
 };
@@ -37,14 +37,23 @@ pub enum CookProduct {
     Scene,
     TerrainPage { byte_len: u64 },
     TerrainTile { byte_len: u64 },
+    TerrainGeometry { byte_len: u64 },
+    TerrainPaint { byte_len: u64 },
 }
 
-type ProductCache<'a> = dyn FnMut(
-        CookProduct,
-        [u8; 32],
-        &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
-    ) -> Result<Vec<u8>, WorldError>
-    + 'a;
+pub type WorldProductBuild<'a> =
+    dyn FnMut(&mut dyn WorldProductCache) -> Result<Vec<u8>, WorldError> + 'a;
+
+pub trait WorldProductCache {
+    /// Return a verified product, invoking the recipe only on a miss.
+    /// The recipe may request component products from this cache.
+    fn product(
+        &mut self,
+        product: CookProduct,
+        key: [u8; 32],
+        build: &mut WorldProductBuild<'_>,
+    ) -> Result<Vec<u8>, WorldError>;
+}
 
 /// Cook with caller-managed reuse of previously checked products.
 ///
@@ -54,11 +63,7 @@ pub fn cook_cached_to(
     read: impl FnMut(&str) -> io::Result<Vec<u8>>,
     write: impl FnMut(&str, &[u8]) -> io::Result<()>,
     stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
-    cache: impl FnMut(
-        CookProduct,
-        [u8; 32],
-        &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
-    ) -> Result<Vec<u8>, WorldError>,
+    cache: &mut dyn WorldProductCache,
 ) -> Result<(), WorldError> {
     CookOptions::default().cook_cached_to(read, write, stage_payload, cache)
 }
@@ -104,11 +109,7 @@ impl CookOptions {
         read: impl FnMut(&str) -> io::Result<Vec<u8>>,
         write: impl FnMut(&str, &[u8]) -> io::Result<()>,
         stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
-        cache: impl FnMut(
-            CookProduct,
-            [u8; 32],
-            &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
-        ) -> Result<Vec<u8>, WorldError>,
+        cache: &mut dyn WorldProductCache,
     ) -> Result<(), WorldError> {
         self.cook_cached_to_with_catalog(read, write, stage_payload, cache, empty_catalog)
     }
@@ -119,11 +120,7 @@ impl CookOptions {
         read: impl FnMut(&str) -> io::Result<Vec<u8>>,
         write: impl FnMut(&str, &[u8]) -> io::Result<()>,
         stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
-        cache: impl FnMut(
-            CookProduct,
-            [u8; 32],
-            &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
-        ) -> Result<Vec<u8>, WorldError>,
+        cache: &mut dyn WorldProductCache,
         catalog: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeCatalog>, WorldError>,
     ) -> Result<(), WorldError> {
         self.cook_cached_to_with_world(read, write, stage_payload, cache, |index| {
@@ -137,14 +134,10 @@ impl CookOptions {
         read: impl FnMut(&str) -> io::Result<Vec<u8>>,
         write: impl FnMut(&str, &[u8]) -> io::Result<()>,
         stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
-        mut cache: impl FnMut(
-            CookProduct,
-            [u8; 32],
-            &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
-        ) -> Result<Vec<u8>, WorldError>,
+        cache: &mut dyn WorldProductCache,
         project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeWorld>, WorldError>,
     ) -> Result<(), WorldError> {
-        cook(read, write, stage_payload, Some(&mut cache), self, project)
+        cook(read, write, stage_payload, Some(cache), self, project)
     }
 }
 
@@ -152,7 +145,7 @@ fn cook(
     mut read: impl FnMut(&str) -> io::Result<Vec<u8>>,
     mut write: impl FnMut(&str, &[u8]) -> io::Result<()>,
     mut stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
-    mut cache: Option<&mut ProductCache<'_>>,
+    mut cache: Option<&mut dyn WorldProductCache>,
     options: CookOptions,
     project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeWorld>, WorldError>,
 ) -> Result<(), WorldError> {
@@ -196,10 +189,10 @@ fn cook(
         let terrain = scene.terrain.take();
         scene.terrain_pages = terrain.as_ref().map(TerrainLayout::from);
 
-        let mut compile = || encode(&scene).map_err(|error| resource_validation(key, error));
+        let compile = || encode(&scene).map_err(|error| resource_validation(key, error));
         let product = if let Some(cache) = cache.as_deref_mut() {
             let hash = scene_product_key(&scene, space, &effective, &geometry, &mut base_hashes)?;
-            cache(CookProduct::Scene, hash, &mut compile)?
+            cache.product(CookProduct::Scene, hash, &mut |_| compile())?
         } else {
             compile()?
         };
@@ -207,44 +200,40 @@ fn cook(
         drop(product);
 
         if let (Some(terrain), Some(layout)) = (&terrain, &scene.terrain_pages) {
-            for coord in layout.pages() {
-                for lod in [TerrainLod::Coarse, TerrainLod::Fine] {
-                    let key = TerrainLayout::key(&space.id, coord, lod);
-                    let mut compile = || {
-                        layout
-                            .build_page(terrain, coord, lod)
-                            .map(|page| page.encode())
-                    };
-                    let bytes = if let Some(cache) = cache.as_deref_mut() {
-                        let byte_len = layout
-                            .byte_len(coord, lod)
-                            .expect("coordinate comes from layout");
-                        let hash = layout
-                            .source_hash(terrain, coord, lod)
-                            .map_err(|error| resource_validation(&key, error))?;
-                        cache(CookProduct::TerrainPage { byte_len }, hash, &mut compile)
-                    } else {
-                        compile()
-                    }
-                    .map_err(|error| resource_validation(&key, error))?;
-                    write(&key, &bytes).map_err(|error| resource_io(&key, error))?;
-                }
-            }
-            for tile in layout.overview_tiles() {
-                let key = TerrainLayout::tile_key(&space.id, tile);
-                let mut compile = || {
+            for product in layout.products() {
+                let key = product.key(&space.id);
+                let compile = || {
                     layout
-                        .build_tile(terrain, tile, 0)
-                        .map(|tile| tile.encode())
+                        .plan_product(terrain, product)?
+                        .build_wire()
+                        .map(|page| page.encode())
                 };
                 let bytes = if let Some(cache) = cache.as_deref_mut() {
-                    let hash = layout
-                        .tile_source_hash(terrain, tile)
-                        .map_err(|error| resource_validation(&key, error))?;
-                    let byte_len = layout
-                        .tile_byte_len(tile)
-                        .expect("tile layout was checked by the source hash");
-                    cache(CookProduct::TerrainTile { byte_len }, hash, &mut compile)
+                    let (kind, hash) = match product {
+                        TerrainProduct::Page { coord, lod } => {
+                            let byte_len = layout
+                                .byte_len(coord, lod)
+                                .expect("coordinate comes from layout");
+                            (
+                                CookProduct::TerrainPage { byte_len },
+                                layout.source_hash(terrain, coord, lod),
+                            )
+                        }
+                        TerrainProduct::Tile(tile) => {
+                            let byte_len =
+                                layout.tile_byte_len(tile).expect("tile comes from layout");
+                            (
+                                CookProduct::TerrainTile { byte_len },
+                                layout.tile_source_hash(terrain, tile),
+                            )
+                        }
+                    };
+                    let hash = hash.map_err(|error| resource_validation(&key, error))?;
+                    cache.product(kind, hash, &mut |cache| {
+                        let plan = layout.plan_product(terrain, product)?;
+                        let proof = plan.proof()?;
+                        plan.build_cached(proof, cache)
+                    })
                 } else {
                     compile()
                 }

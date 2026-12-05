@@ -120,8 +120,8 @@ function Invoke-AuthoredSunProof {
     $editsPath = Join-Path $user 'world/portal-lab/edits.json'
     $savedEdits = (Get-FileHash -LiteralPath $editsPath).Hash
     $edits = Read-Json $editsPath
-    if ($edits.version -ne 8 -or $edits.world -cne 'portal-lab' -or $edits.suns.Count -ne 1 -or
-        $edits.portals.Count -or $edits.placements.Count -or $edits.terrain_samples.Count) {
+    if ($edits.version -ne 9 -or $edits.world -cne 'portal-lab' -or $edits.suns.Count -ne 1 -or
+        $edits.portals.Count -or $edits.placements.Count -or $edits.terrain_heights.Count -or $edits.terrain_paint.Count) {
         throw 'The world writer did not produce one isolated current-version sun override.'
     }
     $sun = $edits.suns[0]

@@ -17,6 +17,10 @@ use crate::placement_input::{
     self, EffectivePlacements, PackagePlacementInput, PlacementSectionMount,
     PlacementSectionReceipt,
 };
+use crate::terrain_input::{
+    self, EffectiveTerrain, PackageTerrainInput, TerrainEditorInput, TerrainSection,
+    TerrainSectionMount, TerrainSectionReceipt,
+};
 
 pub const PROFILE_VERSION: u32 = 2;
 pub const DEFAULT_PROFILE: &str = "Default";
@@ -27,7 +31,7 @@ pub const WRITABLE_RECORDS: &str = "Records.mrec";
 #[derive(Clone, Debug)]
 pub struct GameRoot(PathBuf);
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub version: u32,
@@ -55,6 +59,8 @@ pub struct PackageManifest {
     pub assets: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub placements: Vec<PlacementSectionMount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terrain: Vec<TerrainSectionMount>,
 }
 
 pub struct PreparedProfile {
@@ -68,9 +74,12 @@ pub struct PreparedProfile {
     pub asset_owners: BTreeMap<PackageId, Range<usize>>,
     pub placements: EffectivePlacements,
     pub placement_receipts: Vec<PlacementSectionReceipt>,
+    pub terrain: EffectiveTerrain,
+    pub terrain_receipts: Vec<TerrainSectionReceipt>,
+    pub terrain_editor: Option<TerrainEditorInput>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct InstalledProfile {
     pub root: GameRoot,
     pub name: String,
@@ -240,12 +249,24 @@ impl GameRoot {
                     schemas: Vec::new(),
                     assets: Vec::new(),
                     placements: Vec::new(),
+                    terrain: Vec::new(),
                 };
                 write_json(&manifest, &fresh)?;
             }
             Err(error) => return Err(error),
         }
         Ok(dir)
+    }
+
+    pub fn writable_terrain_mod(&self, path: &Path, id: PackageId) -> io::Result<PathBuf> {
+        let dir = self.package_dir(path)?;
+        if dir.starts_with(self.0.join("Data/Mods"))
+            && confined(&dir, Path::new(MANIFEST))?.try_exists()?
+        {
+            PackageManifest::read(&dir)?;
+            return Ok(dir);
+        }
+        self.writable_mod(path, id)
     }
 }
 
@@ -289,6 +310,16 @@ impl PackageManifest {
             if section.mount >= manifest.assets.len() || !sections.insert(section) {
                 return Err(invalid(format!(
                     "{}: invalid placement mount or repeated section {}",
+                    manifest.id, section.key
+                )));
+            }
+        }
+        let mut sections = BTreeSet::new();
+        for section in &manifest.terrain {
+            mundus_vfs::validate_key(&section.key)?;
+            if section.mount >= manifest.assets.len() || !sections.insert(section) {
+                return Err(invalid(format!(
+                    "{}: invalid terrain mount or repeated section {}",
                     manifest.id, section.key
                 )));
             }
@@ -343,10 +374,120 @@ struct ProfileFiles {
     manifests: BTreeMap<String, PackageManifest>,
     assets: BTreeMap<PackageId, Vec<PathBuf>>,
     placements: BTreeMap<PackageId, PackagePlacementInput>,
+    terrain: BTreeMap<PackageId, PackageTerrainInput>,
+    terrain_editor: Option<TerrainEditorInput>,
     writable_predecessor: Option<ResourceFingerprint>,
 }
 
 impl InstalledProfile {
+    /// Publish an immutable terrain section and atomically retarget its package manifest.
+    pub fn save_terrain(
+        &self,
+        writable: &Path,
+        source: &TerrainEditorInput,
+        section: &TerrainSection,
+    ) -> io::Result<TerrainEditorInput> {
+        let dir = self.root.package_dir(writable)?;
+        if !dir.starts_with(self.root.path().join("Data/Mods")) {
+            return Err(invalid(
+                "terrain edits require a writable mod under Data/Mods",
+            ));
+        }
+        source.validate_save(section)?;
+        let lock_path = confined(&dir, Path::new(".terrain.lock"))?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)?;
+        lock.lock()?;
+        let current = self.root.read_profile(&self.name)?.profile;
+        if current.world != self.profile.world || current.packages != self.profile.packages {
+            return Err(invalid(
+                "terrain profile World or package order changed since opening the editor",
+            ));
+        }
+        let mut manifest = PackageManifest::read(&dir)?;
+        if manifest.id != source.package || manifest_receipt(&manifest)? != source.manifest {
+            return Err(invalid(
+                "writable terrain manifest changed since opening the editor",
+            ));
+        }
+        if manifest.records.is_some() {
+            let path = manifest.records_path(&dir)?;
+            let predecessor = match read(&path) {
+                Ok(bytes) => Some(ResourceFingerprint::from_bytes(&bytes)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            if predecessor != source.records {
+                return Err(invalid(
+                    "writable Records changed since opening the terrain editor",
+                ));
+            }
+        }
+        let mut writer_mount = None;
+        for (descriptor, expected) in &source.receipts {
+            let path = confined(&dir, &manifest.assets[descriptor.mount])?;
+            let assets =
+                mundus_vfs::Vfs::new(vec![crate::installed_assets::open(&self.root, &path)?]);
+            if assets
+                .resource_fingerprint(&descriptor.key, u64::MAX)?
+                .fingerprint
+                != *expected
+            {
+                return Err(invalid(format!(
+                    "writable terrain section {} changed since opening the editor",
+                    descriptor.key
+                )));
+            }
+            let index = descriptor.mount;
+            if descriptor.key == terrain_input::SECTION_KEY
+                && manifest.assets[index] == writable_terrain_mount(*expected)
+                && !manifest.placements.iter().any(|entry| entry.mount == index)
+                && assets.keys()?.as_slice() == [descriptor.key.as_str()]
+            {
+                writer_mount = Some(index);
+            }
+        }
+        let bytes = serde_json::to_vec(section)?;
+        let fingerprint = ResourceFingerprint::from_bytes(&bytes);
+        let relative = writable_terrain_mount(fingerprint);
+        let body = confined(&dir, &relative.join(terrain_input::SECTION_KEY))?;
+        match fs::read(&body) {
+            Ok(existing) if existing != bytes => {
+                return Err(invalid(
+                    "writable terrain section does not match its content address",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => atomic_write(&body, &bytes)?,
+            Err(error) => return Err(error),
+        }
+        // Only a writer-owned mount may be retargeted. Other assets and
+        // named sections keep their original package-local mount indices.
+        let mount = if let Some(index) = writer_mount {
+            manifest.assets[index] = relative;
+            index
+        } else {
+            let index = manifest.assets.len();
+            manifest.assets.push(relative);
+            index
+        };
+        let descriptor = TerrainSectionMount {
+            mount,
+            key: terrain_input::SECTION_KEY.to_owned(),
+        };
+        manifest.terrain = vec![descriptor.clone()];
+        write_json(&confined(&dir, Path::new(MANIFEST))?, &manifest)?;
+        let mut next = source.clone();
+        next.manifest = manifest_receipt(&manifest)?;
+        next.owned = section.clone();
+        next.receipts = vec![(descriptor, fingerprint)];
+        Ok(next)
+    }
+
     fn read_profile_files(
         &self,
         exclude: Option<&Path>,
@@ -373,6 +514,17 @@ impl InstalledProfile {
             .filter(|dir| exclude != Some(dir.as_path()))
         {
             let manifest = PackageManifest::read(&dir)?;
+            if writable == Some(dir.as_path()) {
+                files.terrain_editor = Some(TerrainEditorInput::new(
+                    manifest.id.clone(),
+                    manifest.id.as_str() == "mundus.editor"
+                        && manifest.records.as_deref() == Some(Path::new(WRITABLE_RECORDS))
+                        && manifest.requires.is_none()
+                        && manifest.imports.is_none(),
+                    manifest_receipt(&manifest)?,
+                    manifest.requires.clone().unwrap_or_default(),
+                ));
+            }
             let dirs = manifest
                 .assets
                 .iter()
@@ -394,6 +546,15 @@ impl InstalledProfile {
                     },
                 );
             }
+            if !manifest.terrain.is_empty() {
+                files.terrain.insert(
+                    manifest.id.clone(),
+                    PackageTerrainInput {
+                        sections: manifest.terrain.clone(),
+                        requires: manifest.requires.clone().unwrap_or_default(),
+                    },
+                );
+            }
             if manifest.records.is_none() {
                 files.inputs.push(InstalledInput::Assets(AssetPackage {
                     id: manifest.id.clone(),
@@ -408,7 +569,11 @@ impl InstalledProfile {
             let bytes = match read(&records) {
                 Ok(bytes) => {
                     if writable == Some(dir.as_path()) {
-                        files.writable_predecessor = Some(ResourceFingerprint::from_bytes(&bytes));
+                        let fingerprint = ResourceFingerprint::from_bytes(&bytes);
+                        files.writable_predecessor = Some(fingerprint);
+                        if let Some(editor) = &mut files.terrain_editor {
+                            editor.records = Some(fingerprint);
+                        }
                     }
                     bytes
                 }
@@ -484,6 +649,8 @@ impl InstalledProfile {
             manifests,
             mut assets,
             mut placements,
+            mut terrain,
+            mut terrain_editor,
             writable_predecessor,
         } = self.read_profile_files(None, writable)?;
         let records = RecordStore::from_installed_checked(inputs, true, |name, metadata| {
@@ -493,6 +660,14 @@ impl InstalledProfile {
             if let Some(package) = placements.get_mut(&metadata.id) {
                 package.ledger = Some(metadata.ledger.clone());
                 package.requires = metadata.requires.clone();
+            }
+            if let Some(package) = terrain.get_mut(&metadata.id) {
+                package.requires = metadata.requires.clone();
+            }
+            if let Some(editor) = terrain_editor.as_mut()
+                && editor.package == metadata.id
+            {
+                editor.requires = metadata.requires.clone();
             }
             Ok(())
         })
@@ -540,6 +715,14 @@ impl InstalledProfile {
                 host_budget,
             )?
         };
+        let (terrain, terrain_receipts) = terrain_input::resolve(
+            &records,
+            &terrain,
+            &asset_mounts,
+            &asset_owners,
+            terrain_editor.as_mut(),
+            host_budget,
+        )?;
         Ok(PreparedProfile {
             records,
             writable_predecessor,
@@ -548,8 +731,25 @@ impl InstalledProfile {
             asset_owners,
             placements,
             placement_receipts,
+            terrain,
+            terrain_receipts,
+            terrain_editor,
         })
     }
+}
+
+fn manifest_receipt(manifest: &PackageManifest) -> io::Result<ResourceFingerprint> {
+    Ok(ResourceFingerprint::from_bytes(&serde_json::to_vec(
+        manifest,
+    )?))
+}
+
+fn writable_terrain_mount(fingerprint: ResourceFingerprint) -> PathBuf {
+    Path::new("TerrainLayers").join(
+        blake3::Hash::from_bytes(fingerprint.digest)
+            .to_hex()
+            .as_str(),
+    )
 }
 
 /// Read a selected file and retain path context in I/O errors.

@@ -52,6 +52,7 @@ fn invalid_native_preview_keeps_the_accepted_workspace() {
             installed_owners: None,
             writable_predecessor: None,
             placements: Default::default(),
+            terrain_roots: Default::default(),
             portable_cache: None,
             assets: &assets,
             base_mounts: &[mount],

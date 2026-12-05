@@ -273,6 +273,14 @@ impl Workspace {
             }
         };
         let key = edit.after.key.clone();
+        use mundus_world::records_native::{TERRAIN_LAYER_SCHEMA, TERRAIN_SCHEMA};
+        if matches!(
+            edit.after.schema.as_ref(),
+            TERRAIN_LAYER_SCHEMA | TERRAIN_SCHEMA
+        ) || index.0.catalog().terrain_material(&key).is_some()
+        {
+            return Err("Terrain material edits require reopening the installed profile to prepare its page colors.".into());
+        }
         use mundus_world::records_native::spatial::{
             ENVIRONMENT_SCHEMA, PORTAL_SCHEMA, SPACE_SCHEMA, WORLD_SCHEMA,
         };

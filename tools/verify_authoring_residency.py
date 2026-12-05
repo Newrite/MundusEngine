@@ -195,8 +195,8 @@ def check_saved(initial, saved, expected, inherited):
     original = records(initial / LAYER)
     saved_bytes = (saved / LAYER).read_bytes()
     layer = json.loads(saved_bytes)
-    require(set(layer) == {"version", "world", "portals", "placements", "terrain_samples", "suns"}
-            and layer["version"] == original["version"] == 8
+    require(set(layer) == {"version", "world", "portals", "placements", "terrain_heights", "terrain_paint", "suns"}
+            and layer["version"] == original["version"] == 9
             and layer["world"] == original["world"] == "portal-lab",
             "unexpected user layer metadata")
     placement = {"id": "marker", "space": inherited,
@@ -206,16 +206,16 @@ def check_saved(initial, saved, expected, inherited):
             "inherited placement changed or unexpected overrides were saved")
     inherited_sample = (0x80000000, (int(inherited.removeprefix("annex-")) + 2) % 3)
     expected = expected | {inherited: inherited_sample}
-    for overrides, wanted in ((original["terrain_samples"], {inherited: inherited_sample}),
-                              (layer["terrain_samples"], expected)):
+    require(layer["terrain_paint"] == original["terrain_paint"] == [], "a height brush wrote paint overrides")
+    for overrides, wanted in ((original["terrain_heights"], {inherited: inherited_sample}),
+                              (layer["terrain_heights"], expected)):
         observed = [
-            (row["space"], tuple(row["coordinate"]), bits(row["sample"]["height"]),
-             row["sample"]["material"])
+            (row["space"], tuple(row["coordinate"]), bits(row["height"]))
             for row in overrides
         ]
-        exact = [(space, SAMPLE, height, material) for space, (height, material) in wanted.items()]
+        exact = [(space, SAMPLE, height) for space, (height, _) in wanted.items()]
         require(observed == exact, "lost signed zero, incorrect sparse samples, or noncanonical order")
-    print(f"saved V8 layer sha256 {sha256(saved_bytes).hexdigest()}, "
+    print(f"saved V9 layer sha256 {sha256(saved_bytes).hexdigest()}, "
           f"{len(expected)} terrain samples and one inherited placement")
     return inherited_sample, placement
 
@@ -224,8 +224,8 @@ def check_cooked(cooked, edits, placement):
     inherited = placement["space"]
     index = records(cooked / INDEX)
     scene_paths = {record["id"]: record["scene"] for record in index["spaces"]}
-    require(index["version"] == 9 and index["representation"] == "cooked"
-            and isinstance(index["record_bases"], list), "expected a cooked WorldIndex v9")
+    require(index["version"] == 10 and index["representation"] == "cooked"
+            and isinstance(index["record_bases"], list), "expected a cooked WorldIndex v10")
     scene = records(cooked / scene_paths[inherited])
     marker = next(record for record in scene["placements"] if record["id"] == "marker")
     require(scene["version"] == 8 and marker["pose"] == placement["pose"] and "terrain_pages" in scene,
@@ -287,9 +287,9 @@ def main():
         index = records(args.source / INDEX)
         scene_paths = {space["id"]: space["scene"] for space in index["spaces"]}
         total = len(scene_paths)
-        require(total in (8, 128) and index["version"] == 9
+        require(total in (8, 128) and index["version"] == 10
                 and index["representation"] == "authoring"
-                and isinstance(index["record_bases"], list), "unexpected authoring WorldIndex v9 corpus")
+                and isinstance(index["record_bases"], list), "unexpected authoring WorldIndex v10 corpus")
         expected = expected_edits(min(total - 3, 24))
         edited = list(expected)
         inherited = annex(total - 3)

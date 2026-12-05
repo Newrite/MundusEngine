@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mundus_records::{
     Operation, PackageId, RecordKey, RecordType, RecordView, ValueView, storage::RecordStore,
@@ -38,6 +38,8 @@ pub struct ResourceDefinitions {
 pub struct ResourceBindings {
     pub models: BTreeMap<RecordKey, PreparedModel>,
     pub image_textures: BTreeMap<RecordKey, String>,
+    /// Material records reached by the selected world's terrain palettes.
+    pub terrain_materials: BTreeSet<RecordKey>,
 }
 
 #[derive(Clone)]

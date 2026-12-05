@@ -277,6 +277,8 @@ spatial_key!(WorldKey);
 spatial_key!(SpaceKey);
 spatial_key!(SpaceEnvironmentKey);
 spatial_key!(PortalKey);
+spatial_key!(TerrainKey);
+spatial_key!(TerrainLayerKey);
 
 /// Persistent part of a package manifest. IDs below the high-water mark are
 /// reserved, even if they have no live record.

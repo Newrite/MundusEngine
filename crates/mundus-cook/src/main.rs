@@ -114,7 +114,8 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 struct InstalledCatalog {
-    placement_sections: Vec<mundus_cook::placement_input::PlacementSectionReceipt>,
+    terrain_materials: std::collections::BTreeSet<mundus_records::RecordKey>,
+    authored_sections: Vec<(String, ResourceFingerprint)>,
     records: mundus_records::storage::RecordStore,
     asset_paths: Vec<PathBuf>,
     asset_mounts: Vec<Mount>,
@@ -226,19 +227,18 @@ fn run_world(
     // Keep the Game package's authored operations available when a higher mod is disabled.
     // The destination mount is rebuilt from its own source, even if a mod uses the same key.
     if let Some(catalog) = &installed_catalog
-        && !catalog.placement_sections.is_empty()
+        && !catalog.authored_sections.is_empty()
     {
         let source_assets = Vfs::new(vec![Mount::loose(source)?]);
-        for section in &catalog.placement_sections {
-            let key = &section.key;
+        for (key, fingerprint) in &catalog.authored_sections {
             let mut output = staged_file(stage.path(), key)?;
             let mut writer = SourcePayload {
                 output: &mut output,
                 hash: blake3::Hasher::new(),
             };
-            source_assets.copy_exact_to(key, section.fingerprint.len, &mut writer)?;
-            if writer.hash.finalize().as_bytes() != &section.fingerprint.digest {
-                return Err(format!("placement section {key} changed during cooking").into());
+            source_assets.copy_exact_to(key, fingerprint.len, &mut writer)?;
+            if writer.hash.finalize().as_bytes() != &fingerprint.digest {
+                return Err(format!("package section {key} changed during cooking").into());
             }
         }
     }
@@ -288,6 +288,10 @@ fn run_world(
     let installed_owners = installed_catalog
         .as_ref()
         .map(|catalog| catalog.asset_owners.clone());
+    let terrain_materials = installed_catalog
+        .as_ref()
+        .map(|catalog| catalog.terrain_materials.clone())
+        .unwrap_or_default();
     let catalog = if cache_root.is_some() {
         installed_catalog.map(|catalog| (catalog.records.registry().clone(), catalog.records))
     } else {
@@ -345,11 +349,12 @@ fn run_world(
             key: WORLD_INDEX_KEY.to_owned(),
             source,
         };
-        let (effective, bindings) = prepared_resources
+        let (effective, mut bindings) = prepared_resources
             .as_ref()
             .expect("prepared Records resources")
             .project(world)
             .map_err(world_io)?;
+        bindings.terrain_materials = terrain_materials.clone();
         let native = records::prepare_catalog_with_resources(
             &native_assets,
             &effective,
@@ -418,13 +423,7 @@ fn run_world(
         let forest = options.placement_pages
             && forest_world::stage_settings(&base, stage.path(), provenance.as_ref())?;
         let mut cache = ProductCache::open(product_cache.clone())?;
-        options.cook_cached_to_with_world(
-            read,
-            write,
-            copy,
-            |product, key, compile| cache.product(product, key, compile),
-            project,
-        )?;
+        options.cook_cached_to_with_world(read, write, copy, &mut cache, project)?;
         stage_recoverable_resources(
             stage.path(),
             destination,
@@ -477,6 +476,15 @@ fn run_world(
             cache.terrain_tiles.reused,
             cache.vegetation_lods.built,
             cache.vegetation_lods.reused,
+        );
+        println!(
+            "Terrain geometry components built={} reused={}, payload bytes written={}. Terrain paint components built={} reused={}, payload bytes written={}.",
+            cache.terrain_geometry.built,
+            cache.terrain_geometry.reused,
+            cache.terrain_geometry.payload_bytes_written,
+            cache.terrain_paint.built,
+            cache.terrain_paint.reused,
+            cache.terrain_paint.payload_bytes_written,
         );
         // The optional acceleration store has its own atomic publication. The base
         // remains usable if the process exits here, or the cache volume is full.

@@ -237,7 +237,7 @@ impl TerrainStream {
         budget: &mut FrameBudget<impl FnMut() -> Instant>,
         stream: &mut Stream,
         commands: &mut Commands,
-        editor: Option<&Editor>,
+        editor: Option<&dyn TerrainEditorInput>,
     ) -> io::Result<bool> {
         for name in order {
             let room = &self.rooms[name];

@@ -69,6 +69,7 @@ impl LoadingShell {
             if self.stage != stage {
                 self.stage = stage;
                 let caption = match stage {
+                    Stage::TerrainPreparation => "Mundus · Preparing terrain",
                     Stage::FarGeometryPreparation => "Mundus · Preparing forest geometry",
                     Stage::PlacementPreparation => "Mundus · Preparing placements",
                     Stage::CacheValidation => "Mundus · Checking prepared data",

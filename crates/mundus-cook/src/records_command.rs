@@ -11,6 +11,7 @@ use mundus_cook::records::installation::{
     PackageManifest, PackedInputs, Profile, at, atomic_write, descriptor_registry, read,
     write_json,
 };
+use mundus_cook::terrain_input::{SECTION_KEY as TERRAIN_SECTION_KEY, TerrainSectionMount};
 use mundus_records::{
     Registry, Schema, SchemaImport, authoring, mrec, parse_schema_file, render_schema_file,
     storage::{
@@ -386,6 +387,12 @@ fn install(root: &Path, source: &Path, example_mod: Option<&Path>) -> Result<()>
             key: spatial_source.to_owned(),
         });
     }
+    if source.join(TERRAIN_SECTION_KEY).try_exists()? {
+        game_manifest.terrain.push(TerrainSectionMount {
+            mount: 0,
+            key: TERRAIN_SECTION_KEY.to_owned(),
+        });
+    }
     for (folder, schema) in [(&core_dir, "core.kdl"), (&game_dir, "game.kdl")] {
         let sidecar = Path::new("Schemas").join(schema);
         atomic_write(
@@ -462,10 +469,8 @@ fn cook_installed_world(
     let assets = root.checked_path(Path::new("Data/Game/Assets"))?;
     let cache = root.checked_path(Path::new("Cache/Cook"))?;
     let prepared = profile.open_with_asset_override(None, &assets, Mount::loose(&source)?)?;
-    if !SpatialDefinitions::read(&prepared.records)?
-        .worlds
-        .contains_key(&profile.profile.world)
-    {
+    let spatial = SpatialDefinitions::read(&prepared.records)?;
+    if !spatial.worlds.contains_key(&profile.profile.world) {
         return Err(format!(
             "selected World {} is missing or removed",
             profile.profile.world
@@ -476,14 +481,28 @@ fn cook_installed_world(
     if let Some(layer) = layer {
         args.push(root.checked_path(layer)?);
     }
-    let placement_sections = prepared
+    let authored_sections = prepared
         .placement_receipts
         .into_iter()
-        .filter(|section| prepared.asset_paths[section.mount] == assets)
+        .map(|section| (section.mount, section.key, section.fingerprint))
+        .chain(
+            prepared
+                .terrain_receipts
+                .into_iter()
+                .map(|section| (section.mount, section.key, section.fingerprint)),
+        )
+        .filter(|(mount, _, _)| prepared.asset_paths[*mount] == assets)
+        .map(|(_, key, fingerprint)| (key, fingerprint))
         .collect();
     let catalog = super::InstalledCatalog {
+        terrain_materials: prepared.terrain.material_roots(|space| {
+            spatial
+                .spaces
+                .get(space)
+                .is_some_and(|s| s.world == profile.profile.world)
+        }),
         records: prepared.records,
-        placement_sections,
+        authored_sections,
         asset_paths: prepared.asset_paths,
         asset_mounts: prepared.asset_mounts,
         asset_owners: prepared.asset_owners,
@@ -506,6 +525,7 @@ fn install_manifest(
         imports: None,
         schemas: schema.into_iter().map(PathBuf::from).collect(),
         placements: Vec::new(),
+        terrain: Vec::new(),
         assets,
     }
 }

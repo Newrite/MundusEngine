@@ -311,6 +311,7 @@ impl Fixture {
             schemas: vec![],
             assets: vec![],
             placements: vec![],
+            terrain: vec![],
         };
         write_json(&dir.join(MANIFEST), &manifest).unwrap();
         fs::write(
@@ -332,6 +333,7 @@ impl Fixture {
             schemas: vec![],
             assets: vec![],
             placements: vec![],
+            terrain: vec![],
         };
         self.write_section(&dir, &mut manifest, operation, packed);
     }

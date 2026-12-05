@@ -1,0 +1,3 @@
+package "acceptance.terrain-height" version=1 release=1 next="0x1" {
+    requires "mundus.base" 1
+}

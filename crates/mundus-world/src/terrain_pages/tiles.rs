@@ -18,14 +18,14 @@ impl TerrainTile {
     const ALL_SIDES: u8 = Self::X_MIN | Self::X_MAX | Self::Z_MIN | Self::Z_MAX;
 }
 
-struct TileGrid {
-    start: [u32; 2],
-    end: [u32; 2],
-    stride: u32,
+pub(super) struct TileGrid {
+    pub(super) start: [u32; 2],
+    pub(super) end: [u32; 2],
+    pub(super) stride: u32,
 }
 
 impl TileGrid {
-    fn cells(&self) -> [u32; 2] {
+    pub(super) fn cells(&self) -> [u32; 2] {
         std::array::from_fn(|axis| (self.end[axis] - self.start[axis]).div_ceil(self.stride))
     }
 
@@ -34,7 +34,7 @@ impl TileGrid {
         sample.min(u64::from(self.end[axis])) as u32
     }
 
-    fn sample(&self, [x, z]: [u32; 2]) -> [u32; 2] {
+    pub(super) fn sample(&self, [x, z]: [u32; 2]) -> [u32; 2] {
         [self.axis_sample(0, x), self.axis_sample(1, z)]
     }
 }
@@ -153,7 +153,11 @@ impl TerrainLayout {
         hash
     }
 
-    fn checked_tile(&self, tile: TerrainTile, stitch_mask: u8) -> Result<TileGrid, WorldError> {
+    pub(super) fn checked_tile(
+        &self,
+        tile: TerrainTile,
+        stitch_mask: u8,
+    ) -> Result<TileGrid, WorldError> {
         self.validate()?;
         if tile.level == 0 || stitch_mask & !TerrainTile::ALL_SIDES != 0 {
             return Err(invalid(format!(

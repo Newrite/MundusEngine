@@ -10,7 +10,7 @@ pub mod storage;
 
 pub use identity::{
     IdLedger, LocalId, PackageId, PackedKey, PlacementKey, PortalKey, RecordKey, SchemaId,
-    SpaceEnvironmentKey, SpaceKey, SymbolId, WorldKey,
+    SpaceEnvironmentKey, SpaceKey, SymbolId, TerrainKey, TerrainLayerKey, WorldKey,
 };
 pub use resident::{
     FieldAccessError, FieldHandle, ListView, RecordView, ReferenceView, ResidentStats, StructView,

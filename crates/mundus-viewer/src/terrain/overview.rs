@@ -755,7 +755,7 @@ impl Overview {
         stream: &mut Stream,
         pages: &mut PageAssets,
         commands: &mut Commands,
-        editor: Option<&crate::editor::Editor>,
+        editor: Option<&dyn super::TerrainEditorInput>,
     ) -> io::Result<()> {
         if self.ledger.budget.gpu_bytes == 0 {
             return Ok(());
@@ -1102,7 +1102,7 @@ impl Overview {
         cut: &mut Cut,
         vfs: &Arc<Vfs>,
         delay: Duration,
-        editor: Option<&crate::editor::Editor>,
+        editor: Option<&dyn super::TerrainEditorInput>,
     ) -> io::Result<()> {
         let Some(p) = &mut cut.proposal else {
             return Ok(());
@@ -1176,8 +1176,10 @@ impl Overview {
             }
             p.waiting.pop_front();
             p.queued_bytes -= cost.gpu;
+            let product = super::live::Product::Far(key);
             let snapshot = editor
-                .map(|editor| room.capture(editor, space, super::live::Product::Far(key), true));
+                .filter(|editor| editor.needs_snapshot(space, product.tile()))
+                .map(|editor| room.capture(editor, space, product, true));
             let ticket = Ticket {
                 digest: snapshot
                     .as_ref()

@@ -52,6 +52,57 @@ fn source_root() -> std::path::PathBuf {
 }
 
 #[test]
+fn terrain_only_material_is_a_checked_prepared_catalogue_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut source = native_only(BASE);
+    let key = source.allocate_key().unwrap();
+    source.records.push(OperationDocument {
+        key: key.clone(),
+        schema: records_native::MATERIAL_SCHEMA.parse().unwrap(),
+        version: 1,
+        editor_id: None,
+        op: Operation::Put,
+        value: Some(json!({"color": [0.2, 0.4, 0.8]})),
+    });
+    let vfs = Vfs::new(vec![mount(temp.path(), &source)]);
+    let mut registry = Registry::new();
+    records_native::register(&mut registry).unwrap();
+    let store = RecordStore::open_for_cooking(&vfs, &registry)
+        .unwrap()
+        .unwrap();
+    let mut world = WorldIndex::from_bytes(INDEX).unwrap();
+    world.record_bases.clear();
+    let resources = ResourceBindings {
+        terrain_materials: [key.clone()].into_iter().collect(),
+        ..ResourceBindings::default()
+    };
+    let inputs = CatalogInputs::resolve_with_resources(&world, &store, &resources).unwrap();
+    let catalog = inputs.build(&vfs, None).unwrap();
+    let recipe = catalog.terrain_material(&key).unwrap();
+    assert_eq!(catalog.bases().len(), 0);
+    assert_eq!(recipe.surface().color, [0.2, 0.4, 0.8]);
+    let round_trip = NativeCatalog::decode(&catalog.encode().unwrap(), &world).unwrap();
+    assert_eq!(catalog, round_trip);
+    let packed = inputs.encode_product(&catalog).unwrap();
+    assert_eq!(catalog, inputs.decode_product(&vfs, &packed).unwrap());
+    let mut stale: Value = serde_json::from_slice(&packed).unwrap();
+    stale["recipes"][0]["color"] = json!([0.1, 0.4, 0.8]);
+    let error = inputs
+        .decode_product(&vfs, &serde_json::to_vec(&stale).unwrap())
+        .unwrap_err();
+    assert!(error.contains("terrain material colors differ"), "{error}");
+
+    let unsupported = ResourceBindings {
+        terrain_materials: ["mundus.base:0x1".parse().unwrap()].into_iter().collect(),
+        ..ResourceBindings::default()
+    };
+    let error = CatalogInputs::resolve_with_resources(&world, &store, &unsupported)
+        .err()
+        .unwrap();
+    assert!(error.contains("opaque untextured color"), "{error}");
+}
+
+#[test]
 fn portal_lab_spatial_definitions_preserve_authoring_geometry() {
     use mundus_records::{mrec, parse_schemas};
     use mundus_world::records_native::spatial::SpatialDefinitions;
@@ -524,7 +575,7 @@ fn shared_surface_overrides_preserve_canonical_world_and_reuse_one_prepared_reci
     ));
     let bytes = incoming.encode().unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["version"], 7);
+    assert_eq!(body["version"], 8);
     assert_eq!(NativeCatalog::decode(&bytes, &canonical).unwrap(), incoming);
     assert_eq!(incoming.texture_versions().count(), 2);
 }

@@ -16,6 +16,13 @@ pub(super) enum Product {
 }
 
 impl Product {
+    pub(super) fn tile(self) -> TerrainTile {
+        match self {
+            Self::Near(coord, _) => TerrainTile { coord, level: 0 },
+            Self::Far(key) => key.tile,
+        }
+    }
+
     fn capture(
         self,
         layout: &mundus_world::TerrainLayout,
@@ -42,15 +49,13 @@ impl Product {
 impl Room {
     pub(super) fn capture(
         &self,
-        editor: &Editor,
+        editor: &dyn TerrainEditorInput,
         space: &str,
         product: Product,
         committed: bool,
     ) -> Result<Arc<TerrainGeometrySnapshot>, String> {
         let terrain = editor
-            .world
-            .scene(space)
-            .and_then(|s| s.terrain.as_ref())
+            .terrain(space)
             .ok_or_else(|| format!("missing editor terrain for {space}"))?;
         product
             .capture(&self.source.layout, |c| {
@@ -67,7 +72,7 @@ impl Room {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Owner {
     pub material: AssetId<SurfaceMaterial>,
-    pub digest: [u8; 32],
+    pub digest: Option<[u8; 32]>,
     pub cost: Cost,
 }
 
@@ -412,7 +417,7 @@ impl TerrainStream {
                     Product::Near(coord, a.request.lod),
                     Owner {
                         material: a.buffers.surface.material.id(),
-                        digest: a.request.digest.expect("editor geometry source digest"),
+                        digest: a.request.digest,
                         cost: if a.request.lod == TerrainLod::Coarse {
                             room.source.coarse_cost(coord)
                         } else {
@@ -428,7 +433,7 @@ impl TerrainStream {
 
     pub(super) fn advance_live(
         &mut self,
-        editor: &Editor,
+        editor: &dyn TerrainEditorInput,
         stream: &mut Stream,
         commands: &mut Commands,
     ) -> io::Result<()> {
@@ -437,7 +442,7 @@ impl TerrainStream {
 
     pub(in crate::terrain) fn advance_live_with_clock(
         &mut self,
-        editor: &Editor,
+        editor: &dyn TerrainEditorInput,
         stream: &mut Stream,
         commands: &mut Commands,
         now: impl FnMut() -> Instant,
@@ -524,7 +529,22 @@ impl TerrainStream {
             self.live_event(name, "verify_pending", None, memo.len() - reads)?;
             return Ok(true);
         };
-        let event = if old.digest == hash {
+        // A cached installed product starts with an authenticated pack receipt.
+        // Compare its previous samples only when the first edit touches it.
+        let mut previous_reads = 0;
+        let current = if let Some(digest) = old.digest {
+            digest
+        } else {
+            let room = &self.rooms[name];
+            product
+                .capture(&room.source.layout, |c| {
+                    previous_reads += 1;
+                    room.live.committed(terrain, c)
+                })
+                .map_err(io::Error::other)?
+                .source_hash()
+        };
+        let event = if current == hash {
             "unchanged"
         } else {
             plan.changed.insert(product, hash);
@@ -537,7 +557,7 @@ impl TerrainStream {
             name,
             event,
             Some((product, old.material, None, hash)),
-            memo.len() - reads,
+            memo.len() - reads + previous_reads,
         )?;
         Ok(true)
     }
@@ -546,12 +566,12 @@ impl TerrainStream {
         &mut self,
         name: &Arc<str>,
         p: &mut Plan,
-        editor: &Editor,
+        editor: &dyn TerrainEditorInput,
         stream: &mut Stream,
         commands: &mut Commands,
         captures: &mut CaptureBudget<impl FnMut() -> Instant>,
     ) -> io::Result<()> {
-        let Some(terrain) = editor.world.scene(name).and_then(|s| s.terrain.as_ref()) else {
+        let Some(terrain) = editor.terrain(name) else {
             return Err(io::Error::other("missing live terrain"));
         };
         // Adjacent products in this room's batch share exact source coordinates.

@@ -315,7 +315,7 @@ impl LaunchOptions {
         }
         if let Some(path) = self.user_dir.as_mut() {
             *path = executable_root
-                .writable_mod(path, "mundus.editor".parse().map_err(io::Error::other)?)?;
+                .writable_terrain_mod(path, "mundus.editor".parse().map_err(io::Error::other)?)?;
         }
         if self.config_path.is_none() {
             self.config_path.clone_from(&installed.profile.config);

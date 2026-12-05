@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "terrains": [{
+    "terrain": "mundus.base:0xa6",
+    "grid": {"origin": [3.0, 3.0], "spacing": 0.125, "paint_steps_per_cell": 1},
+    "operations": [
+      {"channel": "paint", "coordinate": [15, 8], "weights": [{"layer": "mundus.base:0xad", "weight": 65535}]},
+      {"channel": "paint", "coordinate": [16, 16], "weights": [{"layer": "mundus.base:0xad", "weight": 65535}]}
+    ]
+  }]
+}

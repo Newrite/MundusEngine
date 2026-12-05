@@ -94,16 +94,17 @@ def verify_layer(live_path, held_path, updates):
     require(saved == (held_path / USER_LAYER).read_bytes(), "held and live saves differ")
     layer = json.loads(saved)
     require((layer["version"], layer["world"], layer["placements"], layer["portals"])
-            == (7, SPACE, [], []), "wrong authoring save")
+            == (9, SPACE, [], []), "wrong authoring save")
+    require(not layer["terrain_paint"], "a height brush wrote paint overrides")
     samples = {}
-    for entry in layer["terrain_samples"]:
+    for entry in layer["terrain_heights"]:
         coordinate = tuple(entry["coordinate"])
         require(entry["space"] == SPACE and coordinate not in samples, "invalid sparse sample")
-        samples[coordinate] = f32(entry["sample"]["height"]), entry["sample"]["material"]
+        samples[coordinate] = f32(entry["height"])
     require(samples.keys() == updates.keys(), "save did not contain the exact brush footprint")
-    for coordinate, (height, material) in samples.items():
-        expected_height, expected_material = updates[coordinate]
-        require(abs(height - expected_height) <= 2e-6 and material == expected_material,
+    for coordinate, height in samples.items():
+        expected_height, _ = updates[coordinate]
+        require(abs(height - expected_height) <= 2e-6,
                 f"wrong saved sample at {coordinate}")
     print(f"Identical live and held sparse layers contain {len(samples)} changed samples.")
 

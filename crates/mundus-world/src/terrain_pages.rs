@@ -8,10 +8,12 @@ use crate::{
 };
 
 mod overview;
+mod products;
 mod snapshot;
 mod tiles;
 mod topology;
 
+pub use products::{TerrainProduct, TerrainProductPlan, TerrainProductProof};
 pub use snapshot::TerrainGeometrySnapshot;
 pub use tiles::TerrainTile;
 

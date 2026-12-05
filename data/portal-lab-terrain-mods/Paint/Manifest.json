@@ -1,0 +1,8 @@
+{
+  "version": 2,
+  "id": "acceptance.terrain-paint",
+  "release": 1,
+  "requires": {"mundus.base": 1},
+  "assets": ["Assets"],
+  "terrain": [{"mount": 0, "key": "records/terrain.json"}]
+}

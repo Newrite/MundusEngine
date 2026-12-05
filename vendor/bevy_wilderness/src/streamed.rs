@@ -100,6 +100,41 @@ pub struct StreamedSurface {
     gusts: Handle<Image>,
 }
 
+impl StreamedSurface {
+    /// Inspect a vertex from the image actually bound to this surface.
+    /// CPU bytes are retained only when the page requests inspection.
+    pub fn vertex_sample(&self, images: &Assets<Image>, index: usize) -> Option<Sample> {
+        let image = images.get(&self.samples)?;
+        let size = image.texture_descriptor.size;
+        let width = size.width as usize;
+        if size.height != 3
+            || size.depth_or_array_layers != 1
+            || image.texture_descriptor.format != TextureFormat::Rgba32Uint
+            || index >= width
+        {
+            return None;
+        }
+        let bytes = image.data.as_deref()?;
+        let row = |r: usize| {
+            let texel = (r * width + index) * 16;
+            let pixels = bytes.get(texel..texel + 16)?;
+            Some(std::array::from_fn::<_, 4, _>(|channel| {
+                let offset = channel * 4;
+                u32::from_le_bytes(pixels[offset..offset + 4].try_into().unwrap())
+            }))
+        };
+        let [x, y, z, cover] = row(0)?;
+        let [nx, ny, nz, _] = row(1)?;
+        let [r, g, b, _] = row(2)?;
+        Some(Sample {
+            position: [x, y, z].map(f32::from_bits),
+            normal: [nx, ny, nz].map(f32::from_bits),
+            albedo: [r, g, b].map(f32::from_bits),
+            far_cover: cover.to_le_bytes().map(|value| f32::from(value) / 255.0),
+        })
+    }
+}
+
 #[cfg(feature = "grass")]
 #[derive(Resource, ExtractResource, Clone, Copy, PartialEq)]
 #[extract_app(RenderApp)]
@@ -419,6 +454,11 @@ pub struct Page {
 }
 
 impl Page {
+    /// Retain the same sample bytes in the app world for explicit diagnostics.
+    pub fn retain_sample_image(&mut self) {
+        self.samples.asset_usage |= RenderAssetUsages::MAIN_WORLD;
+    }
+
     /// Per-owner charge includes the full topology even when another admitted
     /// draw currently shares it. The image holds three RGBA32Uint texels per vertex.
     pub const VERTEX_BYTES: u64 = 12 + 48;

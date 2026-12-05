@@ -37,6 +37,8 @@ pub const BASE_OBJECT_SCHEMA: &str = "mundus.native.base-object";
 pub const TEXTURE_SCHEMA: &str = "mundus.native.texture";
 pub const IMAGE_SCHEMA: &str = "mundus.native.image";
 pub const MODEL_SCHEMA: &str = "mundus.native.model";
+pub const TERRAIN_SCHEMA: &str = "mundus.native.terrain";
+pub const TERRAIN_LAYER_SCHEMA: &str = "mundus.native.terrain-layer";
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 enum SurfaceKey {
@@ -61,6 +63,8 @@ pub fn is_native_schema(id: &str) -> bool {
             | TEXTURE_SCHEMA
             | IMAGE_SCHEMA
             | MODEL_SCHEMA
+            | TERRAIN_SCHEMA
+            | TERRAIN_LAYER_SCHEMA
             | spatial::WORLD_SCHEMA
             | spatial::SPACE_SCHEMA
             | spatial::ENVIRONMENT_SCHEMA
@@ -234,6 +238,7 @@ pub struct NativeCatalog {
     mesh_versions: BTreeMap<usize, ResourceFingerprint>,
     layouts: LayoutProofs,
     materials: Arc<MaterialInterner>,
+    terrain_materials: BTreeMap<RecordKey, BoundMaterial>,
 }
 
 impl PartialEq for NativeCatalog {
@@ -244,6 +249,7 @@ impl PartialEq for NativeCatalog {
             && self.texture_versions == other.texture_versions
             && self.mesh_versions == other.mesh_versions
             && self.layouts == other.layouts
+            && self.terrain_materials == other.terrain_materials
     }
 }
 
@@ -288,6 +294,16 @@ impl NativeCatalog {
                 Ok((key, catalog.materials.intern(recipe)))
             })
             .collect::<Result<BTreeMap<_, _>, String>>()?;
+        for key in &inputs.terrain_materials {
+            let surface = SurfaceKey::Material(key.clone());
+            catalog.terrain_materials.insert(
+                key.clone(),
+                BoundMaterial {
+                    recipe: Arc::clone(&materials[&surface]),
+                    key: surface,
+                },
+            );
+        }
         for (key, input) in &inputs.objects {
             let binding = |material: &SurfaceKey| BoundMaterial {
                 key: material.clone(),
@@ -316,6 +332,16 @@ impl NativeCatalog {
         catalog.bind_spatial_slots(world, |binding, error| inputs.context(binding, error))?;
         catalog.layouts = inputs.layouts.clone();
         Ok(catalog)
+    }
+
+    pub fn terrain_material(&self, key: &RecordKey) -> Option<&Arc<PreparedMaterial>> {
+        self.terrain_materials
+            .get(key)
+            .map(|material| &material.recipe)
+    }
+
+    pub fn terrain_material_keys(&self) -> impl Iterator<Item = &RecordKey> {
+        self.terrain_materials.keys()
     }
 
     fn bind_spatial_slots(

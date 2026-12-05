@@ -2,20 +2,26 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::Arc;
 
+use mundus_records::TerrainKey;
 use mundus_vfs::ResourceFingerprint;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     NativeWorld, Placement, Portal, PortalEndpoint, Pose, Record, Space, SpaceScene, Sun, Terrain,
-    TerrainBrush, TerrainLayout, TerrainSample, TerrainSampleChange, USER_LAYER_FORMAT_VERSION,
-    USER_LAYER_KEY, WORLD_INDEX_KEY, WorldError, WorldIndex, WorldRepresentation, decode, invalid,
-    resource_io, resource_validation,
+    TerrainBrush, TerrainEdit, TerrainLayout, TerrainSample, TerrainSampleChange,
+    USER_LAYER_FORMAT_VERSION, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldError, WorldIndex,
+    WorldRepresentation, decode, invalid, resource_io, resource_validation,
 };
 use crate::{native_world::GeometryLookup, records::present, records_native::NativeCatalog};
 
 mod cook;
+mod terrain;
 
-pub use cook::{CookOptions, CookProduct, cook_cached_to, cook_to};
+pub use cook::{
+    CookOptions, CookProduct, WorldProductBuild, WorldProductCache, cook_cached_to, cook_to,
+};
+pub use terrain::TerrainOverrides;
+use terrain::{Channels, Journal as TerrainJournal, Stroke as TerrainStroke};
 
 /// World state affected by an editor command, including undo and redo.
 #[derive(Debug, PartialEq)]
@@ -39,7 +45,7 @@ pub enum EditorChange {
 /// A checked index and sparse command journal. Only admitted scenes own full authoring arrays.
 pub struct WorldEditor {
     index: Arc<NativeWorld>,
-    world_source: ResourceFingerprint,
+    source: Source,
     geometry: Arc<GeometryLookup>,
     space_slots: HashMap<String, usize>,
     scenes: BTreeMap<String, ResidentScene>,
@@ -49,6 +55,45 @@ pub struct WorldEditor {
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     last_change: Option<EditorChange>,
+}
+
+enum Source {
+    Authoring(ResourceFingerprint),
+    Installed(BTreeMap<String, InstalledField>),
+}
+
+struct InstalledField {
+    key: TerrainKey,
+    terrain: Terrain,
+    palette: BTreeSet<u16>,
+    blocked: TerrainEditBlockers,
+}
+
+/// One accepted terrain field and the explicit values owned by the writable
+/// package. The effective grid already includes those values.
+pub struct InstalledTerrain {
+    pub space: String,
+    pub key: TerrainKey,
+    pub terrain: Terrain,
+    pub palette: BTreeSet<u16>,
+    pub local: TerrainOverrides,
+    pub blocked: TerrainEditBlockers,
+}
+
+/// Grid-local addresses owned by later packages in the accepted profile.
+#[derive(Default)]
+pub struct TerrainEditBlockers {
+    pub heights: BTreeSet<[u32; 2]>,
+    pub paint: BTreeSet<[u32; 2]>,
+}
+
+impl TerrainEditBlockers {
+    fn for_brush(&self, edit: TerrainEdit) -> &BTreeSet<[u32; 2]> {
+        match edit {
+            TerrainEdit::Height { .. } | TerrainEdit::Smooth { .. } => &self.heights,
+            TerrainEdit::Paint { .. } => &self.paint,
+        }
+    }
 }
 
 struct ResidentScene {
@@ -125,13 +170,10 @@ impl LoadedAuthoringScene {
                 );
             }
         }
-        for change in &self.changes.samples {
-            if !change.before.same_source(change.after) {
-                journal.samples.insert(
-                    change.coordinate,
-                    SparseValue::new(change.before, change.after),
-                );
-            }
+        for &(change, local) in &self.changes.samples {
+            journal
+                .terrain
+                .inherited(change.coordinate, change.before, local);
         }
         if let Some(change) = self.changes.sun
             && change.before != change.after
@@ -237,7 +279,9 @@ impl WorldEditor {
                 .collect(),
             geometry: index.geometry_lookup(),
             index,
-            world_source: world_source.ok_or_else(|| invalid("editor world source is missing"))?,
+            source: Source::Authoring(
+                world_source.ok_or_else(|| invalid("editor world source is missing"))?,
+            ),
             scenes: BTreeMap::new(),
             portal_originals,
             pending: edits
@@ -252,7 +296,96 @@ impl WorldEditor {
         })
     }
 
+    /// Open the accepted installed terrain cut for editing. A saved local
+    /// value must agree with the effective snapshot unless a later package
+    /// masks that channel at that address.
+    pub fn open_installed_terrain(
+        index: Arc<NativeWorld>,
+        fields: impl IntoIterator<Item = InstalledTerrain>,
+    ) -> Result<Self, WorldError> {
+        let mut installed = BTreeMap::new();
+        let mut journals = BTreeMap::new();
+        let mut keys = BTreeSet::new();
+        for InstalledTerrain {
+            space,
+            key,
+            terrain,
+            palette,
+            local,
+            blocked,
+        } in fields
+        {
+            let bounds = index.require_space(&space)?;
+            terrain.validate()?;
+            terrain.check_bounds(bounds)?;
+            let mut journal = SceneJournal::default();
+            for coordinate in local.coordinates() {
+                let expected = terrain.sample(coordinate).ok_or_else(|| {
+                    invalid(format!(
+                        "writable terrain coordinate {space}/{coordinate:?} is outside the grid"
+                    ))
+                })?;
+                let owned = local.at(coordinate);
+                let height_mismatch = owned.height.is_some_and(|height| {
+                    !height.is_finite()
+                        || (height.to_bits() != expected.height.to_bits()
+                            && !blocked.heights.contains(&coordinate))
+                });
+                let paint_mismatch = owned.paint.is_some_and(|material| {
+                    !palette.contains(&material)
+                        || (material != expected.material && !blocked.paint.contains(&coordinate))
+                });
+                if height_mismatch || paint_mismatch {
+                    return Err(invalid(format!(
+                        "writable terrain value does not match the accepted sample {space}/{coordinate:?}"
+                    )));
+                }
+                journal.terrain.inherited(coordinate, expected, owned);
+            }
+            if !keys.insert(key.clone())
+                || installed
+                    .insert(
+                        space.clone(),
+                        InstalledField {
+                            key,
+                            terrain,
+                            palette,
+                            blocked,
+                        },
+                    )
+                    .is_some()
+            {
+                return Err(invalid(format!("duplicate installed terrain in {space}")));
+            }
+            journals.insert(space, journal);
+        }
+        Ok(Self {
+            geometry: index.geometry_lookup(),
+            index,
+            source: Source::Installed(installed),
+            space_slots: HashMap::new(),
+            scenes: BTreeMap::new(),
+            portal_originals: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            journals,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            last_change: None,
+        })
+    }
+
+    /// Complete locally authored H/P values. Coordinates are relative to the
+    /// accepted field and paint uses its admitted one-hot palette.
+    pub fn terrain_override(&self, space: &str) -> Option<(&TerrainKey, TerrainOverrides)> {
+        let Source::Installed(fields) = &self.source else {
+            return None;
+        };
+        let field = fields.get(space)?;
+        Some((&field.key, self.journals[space].terrain.local_values()))
+    }
+
     pub fn begin_scene_load(&self, space: &str) -> Result<AuthoringSceneRequest, WorldError> {
+        self.require_authoring()?;
         let &slot = self
             .space_slots
             .get(space)
@@ -313,11 +446,19 @@ impl WorldEditor {
 
     /// Heap capacity of the retained authoring terrain sample vectors.
     pub fn resident_terrain_sample_bytes(&self) -> usize {
-        self.scenes
-            .values()
-            .filter_map(|entry| entry.scene.terrain.as_ref())
-            .map(|terrain| terrain.samples.capacity() * size_of::<TerrainSample>())
-            .sum()
+        let samples: usize = match &self.source {
+            Source::Authoring(_) => self
+                .scenes
+                .values()
+                .filter_map(|entry| entry.scene.terrain.as_ref())
+                .map(|terrain| terrain.samples.capacity())
+                .sum(),
+            Source::Installed(fields) => fields
+                .values()
+                .map(|field| field.terrain.samples.capacity())
+                .sum(),
+        };
+        samples * size_of::<TerrainSample>()
     }
 
     pub fn index(&self) -> &Arc<NativeWorld> {
@@ -326,6 +467,13 @@ impl WorldEditor {
 
     pub fn scene(&self, space: &str) -> Option<&SpaceScene> {
         self.scenes.get(space).map(|r| &r.scene)
+    }
+
+    pub fn terrain(&self, space: &str) -> Option<&Terrain> {
+        match &self.source {
+            Source::Authoring(_) => self.scene(space)?.terrain.as_ref(),
+            Source::Installed(fields) => Some(&fields.get(space)?.terrain),
+        }
     }
 
     /// Read the already accepted resident baseline and exact sparse current
@@ -341,11 +489,7 @@ impl WorldEditor {
         let mut moves = Vec::new();
         let mut move_origins = BTreeMap::new();
         if let Some(journal) = self.journals.get(space) {
-            if journal
-                .samples
-                .values()
-                .any(|sample| !sample.current.same_source(sample.original))
-            {
+            if journal.terrain.has_effective_changes() {
                 return Err(invalid(
                     "editor HLOD needs current cooked terrain after a terrain edit",
                 ));
@@ -370,7 +514,7 @@ impl WorldEditor {
             }
         }
         Ok(Some(EditorPlacementSource {
-            world: self.world_source,
+            world: self.require_authoring()?,
             scene: ResourceFingerprint {
                 len: resident.raw_bytes as u64,
                 digest: *resident.digest.as_bytes(),
@@ -387,6 +531,15 @@ impl WorldEditor {
                 "authoring scene for space {space:?} is not resident"
             ))
         })
+    }
+
+    fn require_authoring(&self) -> Result<ResourceFingerprint, WorldError> {
+        match self.source {
+            Source::Authoring(fingerprint) => Ok(fingerprint),
+            Source::Installed(_) => Err(invalid(
+                "installed terrain editing uses its writable package section",
+            )),
+        }
     }
 
     pub fn take_last_change(&mut self) -> Option<EditorChange> {
@@ -421,6 +574,7 @@ impl WorldEditor {
         id: &str,
         update: impl FnOnce(&mut Portal),
     ) -> Result<bool, WorldError> {
+        self.require_authoring()?;
         let (index, portal) = self
             .index
             .portals
@@ -527,29 +681,45 @@ impl WorldEditor {
         brush: TerrainBrush,
     ) -> Result<bool, WorldError> {
         let bounds = self.index.require_space(space)?;
+        let installed = match &self.source {
+            Source::Authoring(_) => None,
+            Source::Installed(fields) => fields.get(space),
+        };
+        if let Some(field) = installed
+            && let TerrainEdit::Paint { material } = brush.edit
+            && !field.palette.contains(&material)
+        {
+            return Err(invalid(format!(
+                "terrain palette in {space} has no material slot {material}"
+            )));
+        }
         let terrain = self
-            .require_resident(space)?
-            .terrain
-            .as_ref()
+            .terrain(space)
             .ok_or_else(|| invalid(format!("space {space} has no terrain")))?;
         let samples = terrain.brush_changes(bounds, brush)?;
         if samples.is_empty() {
             return Ok(false);
         }
+        if let Some(field) = installed {
+            let blocked = field.blocked.for_brush(brush.edit);
+            if let Some(change) = samples
+                .iter()
+                .find(|change| blocked.contains(&change.coordinate))
+            {
+                return Err(invalid(format!(
+                    "a later package overrides the edited terrain channel at {space}/{:?}",
+                    change.coordinate
+                )));
+            }
+        }
         let pages = TerrainLayout::affected_pages(terrain, &samples);
         let journal = self.journals.entry(space.to_owned()).or_default();
-        for change in &samples {
-            journal
-                .samples
-                .entry(change.coordinate)
-                .or_insert_with(|| SparseValue::new(change.before, change.before))
-                .history += 1;
-        }
-        journal.baseline = Some(self.scenes[space].digest);
+        let stroke = journal.terrain.stroke(brush.edit, samples);
+        journal.baseline = self.scenes.get(space).map(|scene| scene.digest);
         self.record(Edit::Terrain {
             space: space.to_owned(),
             pages,
-            samples,
+            stroke,
         });
         Ok(true)
     }
@@ -580,6 +750,7 @@ impl WorldEditor {
         mut read: impl FnMut(&str) -> io::Result<Vec<u8>>,
         publish: impl FnOnce(&UserLayer) -> Result<(), E>,
     ) -> Result<(), E> {
+        self.require_authoring()?;
         if self.pending.is_empty() {
             return publish(&self.user_layer(&self.journals));
         }
@@ -602,6 +773,7 @@ impl WorldEditor {
 
     /// Write an already validated journal, preserving canonical source ordering.
     pub fn write_user_layer(&self, writer: impl io::Write) -> Result<(), WorldError> {
+        self.require_authoring()?;
         if let Some((space, _)) = self.pending.first_key_value() {
             return Err(resource_validation(
                 USER_LAYER_KEY,
@@ -622,7 +794,8 @@ impl WorldEditor {
             world: self.index.id.clone(),
             portals: Vec::new(),
             placements: Vec::new(),
-            terrain_samples: Vec::new(),
+            terrain_heights: Vec::new(),
+            terrain_paint: Vec::new(),
             suns: Vec::new(),
         };
         layer.portals.extend(
@@ -649,19 +822,33 @@ impl WorldEditor {
                         pose: v.current,
                     }),
             );
-            let mut samples: Vec<_> = journal
-                .samples
-                .iter()
-                .filter(|(_, v)| !v.current.same_source(v.original))
-                .collect();
-            samples.sort_unstable_by_key(|&(&[x, z], _)| [z, x]);
+            let terrain = journal.terrain.local_values();
+            let mut heights: Vec<_> = terrain.heights.into_iter().collect();
+            heights.sort_unstable_by_key(|&([x, z], _)| [z, x]);
             layer
-                .terrain_samples
-                .extend(samples.into_iter().map(|(&coordinate, v)| TerrainOverride {
-                    space: space.clone(),
-                    coordinate,
-                    sample: v.current,
-                }));
+                .terrain_heights
+                .extend(
+                    heights
+                        .into_iter()
+                        .map(|(coordinate, height)| HeightOverride {
+                            space: space.clone(),
+                            coordinate,
+                            height,
+                        }),
+                );
+            let mut paint: Vec<_> = terrain.paint.into_iter().collect();
+            paint.sort_unstable_by_key(|&([x, z], _)| [z, x]);
+            layer
+                .terrain_paint
+                .extend(
+                    paint
+                        .into_iter()
+                        .map(|(coordinate, material)| PaintOverride {
+                            space: space.clone(),
+                            coordinate,
+                            material,
+                        }),
+                );
         }
         layer
     }
@@ -696,21 +883,12 @@ impl WorldEditor {
                     }
                     journal.release_unused_baseline();
                 }
-                Edit::Terrain { space, samples, .. } => {
+                Edit::Terrain { space, stroke, .. } => {
                     let journal = self
                         .journals
                         .get_mut(&space)
                         .expect("journal for discarded command");
-                    for change in samples {
-                        let value = journal
-                            .samples
-                            .get_mut(&change.coordinate)
-                            .expect("terrain history");
-                        value.history -= 1;
-                        if value.history == 0 && value.original.same_source(value.current) {
-                            journal.samples.remove(&change.coordinate);
-                        }
-                    }
+                    journal.terrain.discard(stroke);
                     journal.release_unused_baseline();
                 }
             }
@@ -764,32 +942,28 @@ impl WorldEditor {
             Edit::Terrain {
                 space,
                 pages,
-                samples,
+                stroke,
             } => {
                 let journal = self.journals.get_mut(space).expect("terrain history");
-                let mut terrain = self
-                    .scenes
-                    .get_mut(space)
-                    .and_then(|r| r.scene.terrain.as_mut());
-                let samples = samples
-                    .iter()
-                    .copied()
-                    .map(|mut change| {
-                        if !forward {
-                            std::mem::swap(&mut change.before, &mut change.after);
-                        }
-                        journal
-                            .samples
-                            .get_mut(&change.coordinate)
-                            .expect("terrain history")
-                            .current = change.after;
+                let mut terrain = match &mut self.source {
+                    Source::Authoring(_) => self
+                        .scenes
+                        .get_mut(space)
+                        .and_then(|r| r.scene.terrain.as_mut()),
+                    Source::Installed(fields) => {
+                        fields.get_mut(space).map(|field| &mut field.terrain)
+                    }
+                };
+                let samples = journal
+                    .terrain
+                    .apply(stroke, forward)
+                    .inspect(|change| {
                         if let Some(terrain) = terrain.as_deref_mut() {
                             let slot = terrain
                                 .sample_index(change.coordinate)
                                 .expect("checked sample");
                             terrain.samples[slot] = change.after;
                         }
-                        change
                     })
                     .collect();
                 journal.revision += 1;
@@ -818,7 +992,7 @@ enum Edit {
     Terrain {
         space: String,
         pages: BTreeSet<[u32; 2]>,
-        samples: Vec<TerrainSampleChange>,
+        stroke: TerrainStroke,
     },
 }
 
@@ -854,7 +1028,7 @@ struct SceneJournal {
     baseline: Option<blake3::Hash>,
     sun: Option<SparseValue<Sun>>,
     placements: BTreeMap<String, (usize, SparseValue<Pose>)>,
-    samples: BTreeMap<[u32; 2], SparseValue<TerrainSample>>,
+    terrain: TerrainJournal,
 }
 
 impl SceneJournal {
@@ -864,7 +1038,7 @@ impl SceneJournal {
     }
 
     fn release_unused_baseline(&mut self) {
-        if self.sun.is_none() && self.placements.is_empty() && self.samples.is_empty() {
+        if self.sun.is_none() && self.placements.is_empty() && self.terrain.is_empty() {
             self.baseline = None;
         }
     }
@@ -883,12 +1057,7 @@ impl SceneJournal {
                 .filter(|(_, (_, v))| !same_pose(v.current, v.original))
                 .map(|(id, (_, v))| (id.clone(), v.current))
                 .collect(),
-            samples: self
-                .samples
-                .iter()
-                .filter(|(_, v)| !v.current.same_source(v.original))
-                .map(|(&coord, v)| (coord, v.current))
-                .collect(),
+            terrain: self.terrain.local_values(),
         }
     }
 }
@@ -909,7 +1078,7 @@ struct SunChange {
 struct SceneChanges {
     sun: Option<SunChange>,
     placements: Vec<ValueChange<Pose>>,
-    samples: Vec<TerrainSampleChange>,
+    samples: Vec<(TerrainSampleChange, Channels)>,
 }
 
 impl SceneChanges {
@@ -919,10 +1088,7 @@ impl SceneChanges {
                 .placements
                 .iter()
                 .any(|change| !same_pose(change.before, change.after))
-            || self
-                .samples
-                .iter()
-                .any(|change| !change.before.same_source(change.after))
+            || !self.samples.is_empty()
     }
 
     fn apply(&self, scene: &mut SpaceScene) {
@@ -933,7 +1099,7 @@ impl SceneChanges {
             scene.placements[change.index].pose = change.after;
         }
         if let Some(terrain) = &mut scene.terrain {
-            for change in &self.samples {
+            for (change, _) in &self.samples {
                 let index = terrain
                     .sample_index(change.coordinate)
                     .expect("checked sample");
@@ -950,7 +1116,8 @@ pub struct UserLayer {
     world: String,
     portals: Vec<PortalOverride>,
     placements: Vec<PlacementOverride>,
-    terrain_samples: Vec<TerrainOverride>,
+    terrain_heights: Vec<HeightOverride>,
+    terrain_paint: Vec<PaintOverride>,
     suns: Vec<SunOverride>,
 }
 
@@ -1072,10 +1239,18 @@ struct PlacementOverride {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct TerrainOverride {
+struct HeightOverride {
     space: String,
     coordinate: [u32; 2],
-    sample: TerrainSample,
+    height: f32,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PaintOverride {
+    space: String,
+    coordinate: [u32; 2],
+    material: u16,
 }
 
 impl Record for UserLayer {
@@ -1116,16 +1291,29 @@ impl LayerEdits {
                 )));
             }
         }
-        for TerrainOverride {
+        for HeightOverride {
             space,
             coordinate,
-            sample,
-        } in layer.terrain_samples
+            height,
+        } in layer.terrain_heights
         {
             let scene = edits.scenes.entry(space.clone()).or_default();
-            if scene.samples.insert(coordinate, sample).is_some() {
+            if scene.terrain.heights.insert(coordinate, height).is_some() {
                 return Err(invalid(format!(
-                    "duplicate terrain override {space}/{coordinate:?}"
+                    "duplicate terrain height override {space}/{coordinate:?}"
+                )));
+            }
+        }
+        for PaintOverride {
+            space,
+            coordinate,
+            material,
+        } in layer.terrain_paint
+        {
+            let scene = edits.scenes.entry(space.clone()).or_default();
+            if scene.terrain.paint.insert(coordinate, material).is_some() {
+                return Err(invalid(format!(
+                    "duplicate terrain paint override {space}/{coordinate:?}"
                 )));
             }
         }
@@ -1182,7 +1370,7 @@ impl LayerEdits {
 struct SceneEdits {
     sun: Option<SunOverride>,
     placements: BTreeMap<String, Pose>,
-    samples: BTreeMap<[u32; 2], TerrainSample>,
+    terrain: TerrainOverrides,
 }
 
 impl SceneEdits {
@@ -1234,7 +1422,7 @@ impl SceneEdits {
                 space.id
             )));
         }
-        for (&coordinate, &after) in &self.samples {
+        for coordinate in self.terrain.coordinates() {
             let terrain = scene
                 .terrain
                 .as_ref()
@@ -1245,12 +1433,18 @@ impl SceneEdits {
                     space.id
                 ))
             })?;
+            let before = terrain.samples[index];
+            let channels = self.terrain.at(coordinate);
+            let after = channels.apply(before);
             Terrain::check_height(after.height, space)?;
-            changes.samples.push(TerrainSampleChange {
-                coordinate,
-                before: terrain.samples[index],
-                after,
-            });
+            changes.samples.push((
+                TerrainSampleChange {
+                    coordinate,
+                    before,
+                    after,
+                },
+                channels,
+            ));
         }
         Ok(changes)
     }

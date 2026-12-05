@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "terrains": [{
+    "terrain": "mundus.base:0xa6",
+    "grid": {"origin": [3.0, 3.0], "spacing": 0.125, "paint_steps_per_cell": 1},
+    "operations": [
+      {"channel": "height", "coordinate": [15, 8], "height": 0.5577125},
+      {"channel": "height", "coordinate": [16, 16], "height": 0.6259875}
+    ]
+  }]
+}

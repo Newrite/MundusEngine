@@ -269,13 +269,6 @@ fn overview_tiles_match_in_packed_and_loose_snapshots_and_rebuild_by_sample_depe
     let halo = [33, 0];
     edited.samples[(clipped_corner[1] * 83 + clipped_corner[0]) as usize].material = 7;
     edited.samples[(halo[1] * 83 + halo[0]) as usize].height += 1.5;
-    let changes = [clipped_corner, halo].map(|coordinate| {
-        serde_json::json!({
-            "space": "overview",
-            "coordinate": coordinate,
-            "sample": edited.sample(coordinate).unwrap(),
-        })
-    });
     write_json(
         &layer,
         USER_LAYER_KEY,
@@ -284,7 +277,9 @@ fn overview_tiles_match_in_packed_and_loose_snapshots_and_rebuild_by_sample_depe
             "world": "overview",
             "portals": [],
             "placements": [],
-            "terrain_samples": changes,
+            "terrain_heights": [{"space": "overview", "coordinate": halo,
+                                "height": edited.sample(halo).unwrap().height}],
+            "terrain_paint": [{"space": "overview", "coordinate": clipped_corner, "material": 7}],
             "suns": [],
         }),
     );

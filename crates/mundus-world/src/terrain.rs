@@ -91,7 +91,7 @@ impl Terrain {
         usize::try_from(u64::from(z) * u64::from(width) + u64::from(x)).ok()
     }
 
-    pub(crate) fn validate(&self) -> Result<(), WorldError> {
+    pub fn validate(&self) -> Result<(), WorldError> {
         let [width, depth] = self.dimensions;
         let count = usize::try_from(u64::from(width) * u64::from(depth));
         if width < 2
@@ -116,7 +116,7 @@ impl Terrain {
         Ok(())
     }
 
-    pub(crate) fn check_bounds(&self, space: &Space) -> Result<(), WorldError> {
+    pub fn check_bounds(&self, space: &Space) -> Result<(), WorldError> {
         TerrainLayout::from(self).check_bounds(space)?;
         for sample in &self.samples {
             Self::check_height(sample.height, space)?;

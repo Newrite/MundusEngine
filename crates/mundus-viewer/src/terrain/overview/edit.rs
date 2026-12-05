@@ -60,7 +60,7 @@ impl Overview {
                     Product::Far(*key),
                     Owner {
                         material: a.buffer.material.id(),
-                        digest: a.ticket.digest.expect("editor tile snapshot"),
+                        digest: a.ticket.digest,
                         cost: room
                             .source
                             .overview_cost(key.tile)

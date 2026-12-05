@@ -51,6 +51,12 @@ The [installed portal graph verifier](verify_installed_portal_graph.py) installs
 python -B tools/verify_installed_portal_graph.py artifacts/installed-portal-graph
 ```
 
+The [installed terrain mod verifier](verify_installed_terrain_mods.py) saves independent height and paint edits through the installed Editor's ordinary brush and history. It opens the saved packages in Game and Editor as loose and packed inputs, swaps the package order, disables each contribution, and resolves a separate same-channel conflict. It inspects actual fine page bodies on the shared terrain seams and preserves the Vulkan image captures and Windows desktop audits.
+
+```powershell
+python -B tools/verify_installed_terrain_mods.py artifacts/installed-terrain-mods
+```
+
 | Work | Entry points |
 | --- | --- |
 | Records | [Portal Lab](verify_records_slice.py) captures Game frames with material, GPU, alpha-mode and schema-access receipts, plus the Editor save/reopen transaction. [Extension packages](verify_records_extensions.py) exercise new data types and components using fixed release binaries. [Independent reader](read_mrec.py) interprets MREC in Python. [Definition measurements](bench/measure_records.py) use identical MREC inputs and allocator boundaries on Portal Lab and a synthetic workload. |

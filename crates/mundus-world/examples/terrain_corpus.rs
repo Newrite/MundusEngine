@@ -144,7 +144,8 @@ fn prepare(root: &Path, dimensions: [u32; 2]) -> Result<(), Box<dyn Error>> {
         "world": SPACE,
         "portals": [],
         "placements": [],
-        "terrain_samples": [{ "space": SPACE, "coordinate": EDIT, "sample": edited }],
+        "terrain_heights": [{ "space": SPACE, "coordinate": EDIT, "height": edited.height }],
+        "terrain_paint": [{ "space": SPACE, "coordinate": EDIT, "material": edited.material }],
         "suns": [],
     });
 

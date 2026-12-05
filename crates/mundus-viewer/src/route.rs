@@ -2,6 +2,7 @@ mod authoring_residency;
 mod batch;
 mod geometry;
 mod large_terrain_edit;
+mod package_terrain;
 mod terrain;
 mod terrain_edit;
 mod terrain_flight;
@@ -15,6 +16,7 @@ pub(crate) use large_terrain_edit::{
     LargeTerrainEditInput, LargeTerrainEditMode, LargeTerrainEditRoute,
     drive as drive_large_terrain_edit, record as record_large_terrain_edit,
 };
+pub(crate) use package_terrain::{PackageTerrainRoute, record as record_package_terrain};
 use terrain::{Terrain, TerrainProof, TerrainView};
 pub(crate) use terrain_edit::{TerrainEditRoute, record as record_terrain_edit};
 #[cfg(all(test, not(target_arch = "wasm32")))]

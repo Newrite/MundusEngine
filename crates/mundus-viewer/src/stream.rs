@@ -713,6 +713,7 @@ enum LoadedRoom {
 
 #[derive(Resource)]
 pub struct Stream {
+    package_terrain: BTreeMap<String, crate::terrain::PackageTerrainBinding>,
     packed_editor_picking: bool,
     pub(crate) ray_draw_allowance: Duration,
     pub(crate) ray_spot_id: Option<String>,
@@ -1158,6 +1159,7 @@ impl Stream {
 
     pub fn new(vfs: Arc<Vfs>, delay: Duration) -> Self {
         Self {
+            package_terrain: BTreeMap::new(),
             packed_editor_picking: false,
             ray_environment: None,
             ray_spot_id: None,
@@ -2617,6 +2619,27 @@ impl Stream {
                 room.terrain.as_ref()?,
             ))
         })
+    }
+
+    pub(crate) fn install_package_terrain(
+        &mut self,
+        rooms: BTreeMap<String, crate::terrain::PackageTerrainBinding>,
+    ) {
+        self.package_terrain = rooms;
+    }
+
+    pub(crate) fn package_terrain(
+        &self,
+        space: &str,
+    ) -> Option<&crate::terrain::PackageTerrainRoom> {
+        match self.package_terrain.get(space)? {
+            crate::terrain::PackageTerrainBinding::Prepared(room) => Some(room),
+            crate::terrain::PackageTerrainBinding::Removed => None,
+        }
+    }
+
+    pub(crate) fn mounted_assets(&self) -> &Vfs {
+        &self.vfs
     }
 
     pub(crate) fn owns_terrain(
@@ -5386,6 +5409,7 @@ pub fn stream_spaces(
     let selected_pages = stream
         .selected_placement_source(name)
         .map(|(pages, _)| pages.clone());
+    let package_terrain = stream.package_terrain.get(name).cloned();
     if selected_pages.is_some() && input.is_some() {
         error!("selected cooked placement room {name} also has an editor source");
         exit.write(AppExit::error());
@@ -5429,10 +5453,18 @@ pub fn stream_spaces(
                     ray_environment.as_ref(),
                     selected_pages,
                     packed_editor_picking,
+                    package_terrain.as_ref(),
                 )
                 .and_then(|paged| match paged {
                     Some(room) => Ok(room),
-                    None => read_runtime(&vfs, &space, &index, &slots, ray_environment.as_ref()),
+                    None => read_runtime_with_terrain(
+                        &vfs,
+                        &space,
+                        &index,
+                        &slots,
+                        ray_environment.as_ref(),
+                        package_terrain.as_ref(),
+                    ),
                 })
                 .map(|room| LoadedRoom::Admission(room, None))
             };
@@ -5945,12 +5977,24 @@ fn spawn_placements(
     }
 }
 
+#[cfg(test)]
 fn read_runtime(
     vfs: &Vfs,
     space: &mundus_world::Space,
     index: &mundus_world::NativeWorld,
     slots: &crate::ModelSlots,
     budget: Option<&crate::rtgi::environment::EnvironmentBudget>,
+) -> Result<PreparedRoom, String> {
+    read_runtime_with_terrain(vfs, space, index, slots, budget, None)
+}
+
+fn read_runtime_with_terrain(
+    vfs: &Vfs,
+    space: &mundus_world::Space,
+    index: &mundus_world::NativeWorld,
+    slots: &crate::ModelSlots,
+    budget: Option<&crate::rtgi::environment::EnvironmentBudget>,
+    package_terrain: Option<&crate::terrain::PackageTerrainBinding>,
 ) -> Result<PreparedRoom, String> {
     let key = &space.scene;
     if index.prepared_scene_fingerprint(&space.id).is_some() {
@@ -5976,7 +6020,7 @@ fn read_runtime(
     index
         .check_scene(space, &scene)
         .map_err(|e| format!("{key}: {e}"))?;
-    let mut room = prepare(scene, space.bounds, false, index, slots)?;
+    let mut room = prepare_room(scene, space.bounds, false, index, slots, package_terrain)?;
     if let Some(budget) = budget
         && room.placements.pose_bytes != 0
     {
@@ -6031,6 +6075,17 @@ fn prepare(
     index: &mundus_world::NativeWorld,
     slots: &crate::ModelSlots,
 ) -> Result<PreparedRoom, String> {
+    prepare_room(scene, bounds, editor, index, slots, None)
+}
+
+fn prepare_room(
+    scene: SpaceScene,
+    bounds: mundus_world::Bounds,
+    editor: bool,
+    index: &mundus_world::NativeWorld,
+    slots: &crate::ModelSlots,
+    package_terrain: Option<&crate::terrain::PackageTerrainBinding>,
+) -> Result<PreparedRoom, String> {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.worker.room.prepare").entered();
     let water = scene
@@ -6042,28 +6097,43 @@ fn prepare(
         })
         .collect::<Result<_, _>>()?;
     let grass_patch_count = scene.grass_patches.len();
-    use crate::terrain::{PageData, PageSource};
-    let terrain = match (scene.terrain_pages, scene.terrain) {
-        (Some(layout), None) => Some((
-            layout,
-            if editor {
-                PageData::Editor
+    use crate::terrain::{PackageTerrainBinding, PageData, PageSource};
+    let terrain = match package_terrain {
+        Some(PackageTerrainBinding::Prepared(package)) => Some((
+            package.layout,
+            if package.editable {
+                PageData::InstalledEditor
             } else {
                 PageData::Cooked
             },
         )),
-        (None, Some(terrain)) => Some(((&terrain).into(), PageData::Authoring(terrain))),
-        (None, None) => None,
-        (Some(_), Some(_)) => return Err("conflicting terrain representations".into()),
+        Some(PackageTerrainBinding::Removed) => None,
+        None => match (scene.terrain_pages, scene.terrain) {
+            (Some(layout), None) => Some((
+                layout,
+                if editor {
+                    PageData::Editor
+                } else {
+                    PageData::Cooked
+                },
+            )),
+            (None, Some(terrain)) => Some(((&terrain).into(), PageData::Authoring(terrain))),
+            (None, None) => None,
+            (Some(_), Some(_)) => return Err("conflicting terrain representations".into()),
+        },
     };
     let (terrain, flat_grass) = match terrain {
         Some((layout, data)) => (
-            Some(Arc::new(PageSource::new(
-                layout,
-                data,
-                scene.grass_patches,
-                bounds,
-            ))),
+            Some(Arc::new({
+                let source = PageSource::new(layout, data, scene.grass_patches, bounds);
+                if let Some(PackageTerrainBinding::Prepared(package)) = package_terrain {
+                    source
+                        .with_record_appearance(Arc::clone(&package.appearance))
+                        .with_sample_inspection(package.inspect_samples)
+                } else {
+                    source
+                }
+            })),
             None,
         ),
         None => (
@@ -6424,7 +6494,18 @@ mod tests {
                         "{error}"
                     );
                 } else {
-                    result.unwrap();
+                    assert!(result.unwrap().terrain.is_some());
+                    let removed = crate::terrain::PackageTerrainBinding::Removed;
+                    let effective = read_runtime_with_terrain(
+                        &vfs,
+                        courtyard,
+                        &index.0,
+                        &index.2,
+                        None,
+                        Some(&removed),
+                    )
+                    .unwrap();
+                    assert!(effective.terrain.is_none());
                 }
             }
         }

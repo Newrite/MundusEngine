@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use mundus_records::{RecordType, RecordView, ReferenceView, StructView, ValueView};
 
 use super::{BASE_OBJECT_SCHEMA, MATERIAL_SCHEMA, TEXTURE_SCHEMA};
-use crate::{BaseAlpha, Primitive, TextureFormat, validate_payload_key};
+use crate::{BaseAlpha, Primitive, TextureFormat, valid_color, validate_payload_key};
 
 /// Renderer-owned bindings for a complete native surface.
 pub struct Material<'a> {
@@ -20,6 +20,20 @@ impl RecordType for Material<'_> {
 }
 
 impl<'a> Material<'a> {
+    /// Resolve the sRGB tint supported by the native terrain surface.
+    pub fn terrain_color(view: RecordView<'a>) -> Result<[f32; 3], String> {
+        let material = Self::project(view)?;
+        if !valid_color(material.color)
+            || !material.alpha.is_opaque()
+            || material.base_color_texture.is_some()
+            || material.normal_texture.is_some()
+            || material.metallic_roughness_texture.is_some()
+        {
+            return Err("requires an opaque untextured color".into());
+        }
+        Ok(material.color)
+    }
+
     pub(super) fn project(view: RecordView<'a>) -> Result<Self, String> {
         view.require_binding::<Self>()
             .map_err(|error| error.to_string())?;

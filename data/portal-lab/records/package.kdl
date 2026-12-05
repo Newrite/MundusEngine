@@ -1,4 +1,4 @@
-package "mundus.base" version=1 release=1 next="0xa6" {
+package "mundus.base" version=1 release=1 next="0xaf" {
     requires "mundus.core" 1
     put "mundus.base:0x1" "mundus.native.material" version=1 {
         list "color" {
@@ -1341,6 +1341,75 @@ package "mundus.base" version=1 release=1 next="0xa6" {
             field "illuminance" 5950.0
             field "shadows" #false
             field "shadowDistance" 24.0
+        }
+    }
+    put "mundus.base:0xa6" "mundus.native.terrain" version=1 {
+        field "space" "mundus.base:0xa1"
+        list "originXZ" {
+            item 3.0
+            item 3.0
+        }
+        field "spacing" 0.125
+        field "paintStepsPerCell" 1
+        list "paintLayers" {
+            item "mundus.base:0xa7"
+            item "mundus.base:0xa8"
+            item "mundus.base:0xab"
+            item "mundus.base:0xad"
+        }
+    }
+    put "mundus.base:0xa7" "mundus.native.terrain-layer" version=1 {
+        field "material" "mundus.base:0xa9"
+        field "legacyIndex" 1
+    }
+    put "mundus.base:0xa8" "mundus.native.terrain-layer" version=1 {
+        field "material" "mundus.base:0xaa"
+        field "legacyIndex" 2
+    }
+    put "mundus.base:0xa9" "mundus.native.material" version=1 {
+        list "color" {
+            item 0.27653816
+            item 0.2494
+            item 0.6106
+        }
+        struct "alpha" {
+            field "mode" "opaque"
+        }
+    }
+    put "mundus.base:0xaa" "mundus.native.material" version=1 {
+        list "color" {
+            item 0.6106
+            item 0.38193632
+            item 0.2494
+        }
+        struct "alpha" {
+            field "mode" "opaque"
+        }
+    }
+    put "mundus.base:0xab" "mundus.native.terrain-layer" version=1 {
+        field "material" "mundus.base:0xac"
+    }
+    put "mundus.base:0xac" "mundus.native.material" version=1 {
+        list "color" {
+            item 0.95
+            item 0.03
+            item 0.07
+        }
+        struct "alpha" {
+            field "mode" "opaque"
+        }
+    }
+    put "mundus.base:0xad" "mundus.native.terrain-layer" version=1 {
+        field "material" "mundus.base:0xae"
+    }
+    put "mundus.base:0xae" "mundus.native.material" version=1 {
+        list "color" {
+            item 0.025
+            item 0.12
+            item 0.95
+        }
+        struct "alpha" {
+            field "mode" "opaque"
         }
     }
 }

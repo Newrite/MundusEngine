@@ -20,7 +20,7 @@ use mundus_world::{
 };
 use serde_json::{Value, json};
 
-const PRODUCT_KEY: &str = "derived/records/native-catalog-v7.bin";
+const PRODUCT_KEY: &str = "derived/records/native-catalog-v8.bin";
 
 #[test]
 fn registered_rgb_edit_reuses_recipes_and_binds_accepted_texture_slots() {
@@ -625,6 +625,7 @@ fn installed_compile_preserves_publication_history_and_uses_embedded_schemas() {
             schemas: vec![],
             assets: vec![],
             placements: vec![],
+            terrain: vec![],
         };
         write_json(&folder.join(MANIFEST), &manifest).unwrap();
         fs::write(
@@ -660,6 +661,7 @@ record "acceptance.other" 1 {
         schemas: vec!["Schemas/Example.kdl".into()],
         assets: vec![],
         placements: vec![],
+        terrain: vec![],
     };
     write_json(&paths.join(MANIFEST), &manifest).unwrap();
     let source = "Projects/Test.kdl";
@@ -781,6 +783,7 @@ record "test.game.entry" 1 {
                 .into_iter()
                 .collect(),
             placements: vec![],
+            terrain: vec![],
         };
         write_json(&dir.join(MANIFEST), &manifest).unwrap();
         fs::write(
@@ -900,6 +903,7 @@ record "test.game.entry" 1 {
             schemas: Vec::new(),
             assets: vec!["Assets".into()],
             placements: vec![],
+            terrain: vec![],
         },
     )
     .unwrap();

@@ -1,0 +1,16 @@
+package "acceptance.terrain-external" version=1 release=1 next="0x3" {
+    requires "mundus.base" 1
+    requires "mundus.core" 1
+
+    put "acceptance.terrain-external:0x1" "mundus.native.terrain-layer" version=1 {
+        field "material" "acceptance.terrain-external:0x2"
+    }
+
+    put "acceptance.terrain-external:0x2" "mundus.native.material" version=1 {
+        list "color" {
+            item 0.08
+            item 0.82
+            item 0.14
+        }
+    }
+}

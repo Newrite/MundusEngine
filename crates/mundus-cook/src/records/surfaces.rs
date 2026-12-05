@@ -13,8 +13,8 @@ use mundus_world::{
     },
 };
 
-const KEY: &str = "derived/records/native-catalog-v7.bin";
-const MAGIC: [u8; 4] = *b"MSF7";
+const KEY: &str = "derived/records/native-catalog-v8.bin";
+const MAGIC: [u8; 4] = *b"MSF8";
 const HEADER_BYTES: usize = MAGIC.len() + 3 * 32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -136,7 +136,13 @@ pub fn prepare_catalog_preview(
     store: &RecordStore,
     previous: &NativeCatalog,
 ) -> io::Result<NativeCatalog> {
-    NativeCatalog::build(world, store, assets, Some(previous)).map_err(invalid)
+    prepare_catalog_preview_with_resources(
+        assets,
+        world,
+        store,
+        previous,
+        &ResourceBindings::default(),
+    )
 }
 
 pub fn prepare_catalog_preview_with_resources(
@@ -146,7 +152,12 @@ pub fn prepare_catalog_preview_with_resources(
     previous: &NativeCatalog,
     resources: &ResourceBindings,
 ) -> io::Result<NativeCatalog> {
-    CatalogInputs::resolve_with_resources(world, store, resources)
+    let terrain_keys = resources
+        .terrain_materials
+        .iter()
+        .chain(previous.terrain_material_keys())
+        .cloned();
+    CatalogInputs::resolve_with_terrain_keys(world, store, resources, terrain_keys)
         .and_then(|inputs| inputs.build(assets, Some(previous)))
         .map_err(invalid)
 }

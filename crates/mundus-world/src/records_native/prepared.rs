@@ -9,7 +9,7 @@ use mundus_vfs::Vfs;
 use serde::{Deserialize, Serialize};
 use std::{collections::btree_map::Entry, sync::Arc};
 
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +19,7 @@ struct Prepared {
     recipes: Vec<MaterialInput>,
     materials: Vec<(SurfaceEntryKey, u32)>,
     objects: Vec<ObjectRow>,
+    terrain: Vec<u32>,
     textures: Vec<PreparedTexture>,
     meshes: Vec<(u32, u64, [u8; 32])>,
 }
@@ -114,6 +115,7 @@ impl NativeCatalog {
                     .map(|part| &part.material)
                     .chain(object.tiers.values())
             })
+            .chain(self.terrain_materials.values())
             .map(|material| (&material.key, &material.recipe))
             .collect();
         let packages: Vec<_> = materials
@@ -150,6 +152,11 @@ impl NativeCatalog {
                     tiers,
                 })
             })
+            .collect::<Result<_, String>>()?;
+        let terrain = self
+            .terrain_materials
+            .values()
+            .map(|material| narrow(indices[&material.key]))
             .collect::<Result<_, String>>()?;
         let mut recipes = Vec::new();
         let mut recipe_slots = BTreeMap::new();
@@ -212,6 +219,7 @@ impl NativeCatalog {
             recipes,
             materials,
             objects,
+            terrain,
             textures,
             meshes,
         })
@@ -354,6 +362,41 @@ impl NativeCatalog {
                 .cloned()
                 .ok_or("invalid prepared material slot")
         };
+        for slot in prepared.terrain {
+            let material = material_at(slot)?;
+            let SurfaceKey::Material(key) = &material.key else {
+                return Err("invalid prepared terrain material key".into());
+            };
+            let recipe = material.recipe.surface();
+            if !recipe.alpha.is_opaque()
+                || recipe.base_color_texture.is_some()
+                || recipe.normal_texture.is_some()
+                || recipe.metallic_roughness_texture.is_some()
+                || table
+                    .terrain_materials
+                    .insert(key.clone(), material)
+                    .is_some()
+            {
+                return Err("invalid or duplicate prepared terrain material".into());
+            }
+        }
+        if let Some((inputs, _)) = managed {
+            if !table
+                .terrain_materials
+                .keys()
+                .eq(inputs.terrain_materials.iter())
+            {
+                return Err("prepared terrain material roots differ from accepted inputs".into());
+            }
+            if table.terrain_materials.values().any(|material| {
+                inputs
+                    .materials
+                    .get(&material.key)
+                    .is_none_or(|input| input.color != material.recipe.surface().color)
+            }) {
+                return Err("prepared terrain material colors differ from accepted inputs".into());
+            }
+        }
         for row in prepared.objects {
             let key = stable_key(row.key, &prepared.packages)?;
             let mut tiers = BTreeMap::new();

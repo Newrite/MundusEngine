@@ -31,7 +31,8 @@ mod texture;
 
 pub use authoring::{
     AuthoringSceneRequest, CookOptions, CookProduct, EditorChange, EditorPlacementSource,
-    LoadedAuthoringScene, UserLayer, WorldEditor, cook_cached_to, cook_to,
+    InstalledTerrain, LoadedAuthoringScene, TerrainEditBlockers, TerrainOverrides, UserLayer,
+    WorldEditor, WorldProductBuild, WorldProductCache, cook_cached_to, cook_to,
 };
 pub use environment::{GrassPatch, Sun, WaterSurface};
 pub use grass_patch_index::{GrassPatchIndex, GrassPatchOverlap, GrassPatchQuery};
@@ -68,7 +69,7 @@ pub use terrain::{
 };
 pub use terrain_pages::{
     TerrainGeometrySnapshot, TerrainLayout, TerrainLod, TerrainPage, TerrainPageSnapshot,
-    TerrainTile, TerrainVertex,
+    TerrainProduct, TerrainProductPlan, TerrainProductProof, TerrainTile, TerrainVertex,
 };
 pub use texture::{MipTail, TextureAsset, TextureFormat, TextureLayout};
 
@@ -76,7 +77,7 @@ pub const WORLD_INDEX_KEY: &str = "world/portal-lab/index.json";
 pub const USER_LAYER_KEY: &str = "world/portal-lab/edits.json";
 pub const WORLD_INDEX_FORMAT_VERSION: u32 = 10;
 pub const WORLD_FORMAT_VERSION: u32 = 8;
-pub const USER_LAYER_FORMAT_VERSION: u32 = 8;
+pub const USER_LAYER_FORMAT_VERSION: u32 = 9;
 
 #[derive(Debug, Error)]
 pub enum WorldError {

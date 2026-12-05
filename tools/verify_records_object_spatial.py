@@ -325,7 +325,7 @@ def verify_pose_recook(check, out, root, source, rows, sculpture, mesh_bounds, c
     # This fixture is written directly in the sparse UserLayer format. The
     # separate WorldEditor round trip exercises producing it through an edit.
     dump(installation / layer / "world/portal-lab/edits.json", {
-        "version": 8, "world": WORLD_ID, "portals": [], "terrain_samples": [], "suns": [],
+        "version": 9, "world": WORLD_ID, "portals": [], "terrain_heights": [], "terrain_paint": [], "suns": [],
         "placements": [{"space": west[0], "id": west[1], "pose": pose}],
     })
     check.run("object-recook-pose", [check.cook, "records-cook", installation, source, layer])

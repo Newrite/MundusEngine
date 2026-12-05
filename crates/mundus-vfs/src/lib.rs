@@ -13,7 +13,7 @@ pub use publish::{
 
 use catalog::{Catalog, Entry};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fs::{self, File, Metadata},
     io::{self, Read, Seek, SeekFrom, Write},
     ops::{ControlFlow, Range},
@@ -92,6 +92,43 @@ pub struct Mount {
     catalog_digest: Option<catalog::Digest>,
 }
 
+/// Check retained packed catalogue entries against physical shard lengths.
+/// A batch checks each shard once. Normal resource reads still verify bytes.
+pub struct PackedExtents<'a> {
+    root: &'a Path,
+    catalogue: &'a Catalog,
+    lengths: HashMap<catalog::Digest, Option<u64>>,
+}
+
+impl PackedExtents<'_> {
+    pub fn fingerprint(&mut self, key: &str) -> io::Result<Option<ResourceFingerprint>> {
+        let Some(entry) = self.catalogue.get(key) else {
+            return Ok(None);
+        };
+        let length = match self.lengths.entry(entry.shard) {
+            std::collections::hash_map::Entry::Occupied(value) => *value.get(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let path = self.root.join(catalog::shard_name(entry.shard));
+                let length = match fs::symlink_metadata(path) {
+                    Ok(metadata) if metadata.is_file() && check_node(&metadata).is_ok() => {
+                        Some(metadata.len())
+                    }
+                    Ok(_) => None,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error),
+                };
+                *slot.insert(length)
+            }
+        };
+        Ok(length
+            .filter(|&len| entry.offset + entry.len <= len)
+            .map(|_| ResourceFingerprint {
+                len: entry.len,
+                digest: entry.digest,
+            }))
+    }
+}
+
 impl Mount {
     pub fn loose(root: &Path) -> io::Result<Self> {
         Ok(Self {
@@ -133,6 +170,17 @@ impl Mount {
     /// Identity of the checked packed catalogue, including shard locations.
     pub fn catalog_digest(&self) -> Option<[u8; 32]> {
         self.catalog_digest
+    }
+
+    pub fn packed_extents(&self) -> Option<PackedExtents<'_>> {
+        match self.backend.as_ref() {
+            Backend::Packed(catalogue) => Some(PackedExtents {
+                root: &self.root,
+                catalogue,
+                lengths: HashMap::new(),
+            }),
+            Backend::Loose => None,
+        }
     }
 
     /// Identity of the canonical directory, independent of its active catalogue.
@@ -426,6 +474,23 @@ impl Vfs {
         Ok(next)
     }
 
+    /// Append the checked terrain products of the accepted profile without
+    /// making their cache an authored source for other product owners.
+    pub fn with_private_terrain(&self, mount: Mount) -> io::Result<Self> {
+        if !is_terrain_pack(&mount) {
+            return Err(argument("expected a packed prepared terrain namespace"));
+        }
+        let mut next = self.clone();
+        if let Some(position) = next.mounts[next.authored_mounts..]
+            .iter()
+            .position(is_terrain_pack)
+        {
+            next.mounts.remove(next.authored_mounts + position);
+        }
+        next.mounts.push(mount);
+        Ok(next)
+    }
+
     /// Match the exact snapshots originally used to construct this VFS in the
     /// same precedence order, including when it holds private derived data.
     pub fn matches_authored_mounts(&self, mounts: &[Mount]) -> bool {
@@ -450,7 +515,7 @@ impl Vfs {
         if !self.is_packed_snapshot()
             || !self.mounts[self.authored_mounts..]
                 .iter()
-                .all(is_native_resource_pack)
+                .all(|mount| is_native_resource_pack(mount) || is_terrain_pack(mount))
             || world.contains('/')
             || profile.contains('/')
         {
@@ -733,6 +798,17 @@ fn is_native_resource_pack(mount: &Mount) -> bool {
     [catalog.first_key_value(), catalog.last_key_value()]
         .into_iter()
         .all(|entry| entry.is_some_and(|(key, _)| key.starts_with("native-resources/")))
+}
+
+fn is_terrain_pack(mount: &Mount) -> bool {
+    let Backend::Packed(catalog) = mount.backend.as_ref() else {
+        return false;
+    };
+    const MARKER: &str = "terrain-prepared/index.json";
+    catalog.contains_key(MARKER)
+        && catalog
+            .keys()
+            .all(|key| key == MARKER || (key.starts_with("terrain/") && key.ends_with(".terrain")))
 }
 
 fn range_len(range: &Range<u64>, resource_len: u64) -> Option<u64> {

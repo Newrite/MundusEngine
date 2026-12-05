@@ -2361,6 +2361,7 @@ pub(super) fn read_room(
     ray: Option<&crate::rtgi::environment::EnvironmentBudget>,
     selected: Option<Arc<PlacementPages>>,
     packed_editor_picking: bool,
+    package_terrain: Option<&crate::terrain::PackageTerrainBinding>,
 ) -> Result<Option<PreparedRoom>, String> {
     if let Some(pages) = selected {
         if pages.space().id != space.id || !Arc::ptr_eq(pages.source().1, world) {
@@ -2369,8 +2370,16 @@ pub(super) fn read_room(
                 space.id
             ));
         }
-        return prepare_page_room(pages, space, effective, slots, ray, packed_editor_picking)
-            .map(Some);
+        return prepare_page_room(
+            pages,
+            space,
+            effective,
+            slots,
+            ray,
+            packed_editor_picking,
+            package_terrain,
+        )
+        .map(Some);
     }
     if world.representation != mundus_world::WorldRepresentation::Cooked {
         return Ok(None);
@@ -2384,7 +2393,16 @@ pub(super) fn read_room(
         }
         Err(error) => return Err(error.to_string()),
     };
-    prepare_page_room(pages, space, effective, slots, ray, packed_editor_picking).map(Some)
+    prepare_page_room(
+        pages,
+        space,
+        effective,
+        slots,
+        ray,
+        packed_editor_picking,
+        package_terrain,
+    )
+    .map(Some)
 }
 
 fn prepare_page_room(
@@ -2394,8 +2412,16 @@ fn prepare_page_room(
     slots: &crate::ModelSlots,
     ray: Option<&crate::rtgi::environment::EnvironmentBudget>,
     packed_editor_picking: bool,
+    package_terrain: Option<&crate::terrain::PackageTerrainBinding>,
 ) -> Result<PreparedRoom, String> {
-    let metadata = pages.read_metadata().map_err(|e| e.to_string())?;
+    let mut metadata = pages.read_metadata().map_err(|e| e.to_string())?;
+    if let Some(binding) = package_terrain {
+        metadata.terrain = None;
+        metadata.terrain_pages = match binding {
+            crate::terrain::PackageTerrainBinding::Prepared(room) => Some(room.layout),
+            crate::terrain::PackageTerrainBinding::Removed => None,
+        };
+    }
     let environment = ray.and_then(|budget| budget.capture(&metadata, space.bounds));
     if ray.is_some() {
         info!(
@@ -2405,7 +2431,8 @@ fn prepare_page_room(
             environment.as_ref().map(|e| e.bytes())
         );
     }
-    let mut room = prepare(metadata, space.bounds, false, world, slots)?;
+    let mut room =
+        super::prepare_room(metadata, space.bounds, false, world, slots, package_terrain)?;
     let sun = pages.sun();
     let source = PageSource::Packed(pages);
     room.page_source = Some(PreparedPageSource {

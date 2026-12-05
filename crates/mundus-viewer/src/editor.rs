@@ -20,6 +20,7 @@ mod hlod;
 pub(crate) use hlod::RegionalCanopySource;
 pub(crate) mod lighting;
 pub(crate) mod records;
+pub(crate) mod terrain;
 pub(crate) mod texture_retention;
 pub(crate) mod viewport_pick;
 
