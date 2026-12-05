@@ -444,17 +444,17 @@ fn run(
         } else {
             startup::prepare(&timeline, headless, open_profile)?
         };
-        sources = prepared
-            .asset_paths
-            .into_iter()
-            .map(Source::Packed)
-            .collect();
         if let Some(directory) = target_directory.as_deref() {
             let disk = disk_profile.clone().expect("installed editor disk profile");
             let (target, writable) = ModTarget::open(disk, profile.clone(), directory, &prepared)?;
             editor_target = Some(Arc::new(target));
             installed_writable = Some(writable);
         }
+        sources = prepared
+            .asset_paths
+            .into_iter()
+            .map(Source::Packed)
+            .collect();
         installed_records = Some((prepared.records, start.elapsed().as_micros()));
         installed_owners = Some(prepared.asset_owners);
         installed_placements = prepared.placements;
