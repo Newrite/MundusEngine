@@ -1775,7 +1775,9 @@ fn run(
             }
             app.insert_resource(workspace)
                 .add_systems(Update, editor::records::poll.before(stream::stream_spaces));
-            if author.is_none() {
+            // The scripted terrain capture uses the editing controller without
+            // panels covering the terrain samples in the main image.
+            if author.is_none() && (package_terrain_route.is_none() || editor_browse) {
                 app.add_plugins(EguiPlugin::default())
                     .add_systems(EguiPrimaryContextPass, editor::records::panel);
                 install_viewport_picking(&mut app);
