@@ -5,10 +5,13 @@ use crate::placement_overrides::{self, PlacementOverride};
 use crate::records_native::NativeCatalog;
 
 mod lookup;
+mod projection;
 use lookup::LookupSource;
 pub use lookup::{
     PlacementLookup, PlacementLookupOutcome, PlacementLookupRequest, PlacementLookupResult,
 };
+pub use projection::PlacementProjection;
+use projection::{ProjectedOverride, ProjectedRoom};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -86,6 +89,7 @@ pub struct PackedPlacementSource {
     has_record_bases: bool,
     room_geometry: BTreeMap<String, Stamp>,
     retain_lookup_source: bool,
+    projection: Option<Arc<PlacementProjection>>,
 }
 
 #[derive(Debug, Default)]
@@ -136,19 +140,8 @@ impl From<WorldError> for AttemptError {
 // Only call at reads/validation of private derived resources. Authored source errors,
 // admission denials, filesystem permissions and CAS races always reach the owner.
 fn private(error: WorldError) -> AttemptError {
-    fn damaged(error: &WorldError) -> bool {
-        match error {
-            WorldError::Io { source, .. } => matches!(
-                source.kind(),
-                io::ErrorKind::InvalidData | io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof
-            ),
-            WorldError::Resource { source, .. } => damaged(source),
-            WorldError::Json { .. } | WorldError::Version { .. } | WorldError::Invalid(_) => true,
-            WorldError::ReadGrant { .. } => false,
-        }
-    }
     AttemptError {
-        repair: damaged(&error),
+        repair: error.is_damaged_cache_input(),
         error,
     }
 }
@@ -168,7 +161,77 @@ pub struct ResolvedPlacements {
     /// Stable content key for the checked placement ID buckets.
     pub locator_backing: [u8; 32],
     pub publication: Option<DeltaPublishStats>,
+    /// Actual changed effective page addresses, with past and new payloads.
+    pub page_changes: Vec<PlacementPageChange>,
+    /// Path of the private pack opened by `pages`.
+    pub directory: PathBuf,
     lookup_source: Option<Arc<LookupSource>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlacementPageChange {
+    pub id: PlacementPageId,
+    pub before: Option<PlacementPageBody>,
+    pub after: Option<PlacementPageBody>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlacementPageBody {
+    pub bytes: u64,
+    pub digest: String,
+    pub rows: usize,
+}
+
+impl From<&PlacementPage> for PlacementPageBody {
+    fn from(page: &PlacementPage) -> Self {
+        Self {
+            bytes: page.byte_len(),
+            digest: page.payload_digest().into(),
+            rows: page.placement_count,
+        }
+    }
+}
+
+fn page_changes<'a>(
+    before: impl Iterator<Item = &'a PlacementPage>,
+    after: impl Iterator<Item = &'a PlacementPage>,
+) -> Vec<PlacementPageChange> {
+    let mut pages = BTreeMap::<_, [Option<&PlacementPage>; 2]>::new();
+    for page in before {
+        pages.entry(page.id).or_default()[0] = Some(page);
+    }
+    for page in after {
+        pages.entry(page.id).or_default()[1] = Some(page);
+    }
+    pages
+        .into_iter()
+        .filter_map(|(id, [before, after])| {
+            if let (Some(before), Some(after)) = (before, after)
+                && before.payload_digest() == after.payload_digest()
+                && before.bounds == after.bounds
+                && before.bases == after.bases
+            {
+                return None;
+            }
+            Some(PlacementPageChange {
+                id,
+                before: before.map(Into::into),
+                after: after.map(Into::into),
+            })
+        })
+        .collect()
+}
+
+fn cell_pages<'a>(
+    pages: &'a [PlacementPage],
+    cells: &'a BTreeSet<[i128; 2]>,
+) -> impl Iterator<Item = &'a PlacementPage> {
+    cells.iter().flat_map(|cell| {
+        let start = pages.partition_point(|page| page.id.cell < *cell);
+        pages[start..]
+            .iter()
+            .take_while(|page| page.id.cell == *cell)
+    })
 }
 
 fn bucket(id: &str) -> u8 {
@@ -291,6 +354,7 @@ impl PackedPlacementSource {
             has_record_bases,
             room_geometry: BTreeMap::new(),
             retain_lookup_source: false,
+            projection: None,
         })
     }
 
@@ -411,6 +475,12 @@ impl PackedPlacementSource {
     /// Keep the resolved snapshot's locator and override metadata for later lookup preparation.
     pub fn with_lookup(mut self) -> Self {
         self.retain_lookup_source = true;
+        self
+    }
+
+    /// Resolve every selected room against the same immutable accepted profile.
+    pub fn with_projection(mut self, projection: Arc<PlacementProjection>) -> Self {
+        self.projection = Some(projection);
         self
     }
 
@@ -586,6 +656,23 @@ impl PackedPlacementSource {
             }
             inputs.insert(id.to_owned(), stamp(mounts, &key)?);
         }
+        let projected = match &self.projection {
+            Some(projection) => projection.room(&self.world.id, &space.id)?,
+            None => None,
+        };
+        if let Some(projected) = projected {
+            for (id, operation) in projected {
+                if inputs.insert(id.clone(), operation.stamp).is_some() {
+                    return Err(invalid(format!(
+                        "keyed placement and legacy override intersect at {}/{}/{}",
+                        self.world.id, space.id, id
+                    )));
+                }
+            }
+        }
+        if inputs.len() > budget.max_override_ids {
+            return Err(invalid("effective placement override IDs exceed grant"));
+        }
         let mut ctx = Resolution {
             owner: self,
             space,
@@ -596,11 +683,13 @@ impl PackedPlacementSource {
             directory,
             mounts,
             inputs,
+            projected,
             cooked,
             budget,
             metadata: budget.metadata_bytes,
             data: budget.source_bytes,
             reads: Default::default(),
+            page_changes: Vec::new(),
         };
         let result = match current.mount(&ctx.directory) {
             Ok(m) => ctx.restore(Vfs::new(vec![m]), current),
@@ -626,14 +715,20 @@ struct Resolution<'a> {
     directory: PathBuf,
     mounts: &'a Vfs,
     inputs: BTreeMap<String, Stamp>,
+    projected: Option<&'a ProjectedRoom>,
     cooked: &'a BTreeSet<String>,
     budget: PlacementResolveBudget,
     metadata: u64,
     data: u64,
     reads: PlacementResolveReads,
+    page_changes: Vec<PlacementPageChange>,
 }
 
 impl Resolution<'_> {
+    fn projected(&self, id: &str) -> Option<&ProjectedOverride> {
+        self.projected.and_then(|room| room.get(id))
+    }
+
     fn has_cooked_bodies(&self) -> bool {
         if self.cooked.is_empty() {
             return false;
@@ -823,6 +918,7 @@ impl Resolution<'_> {
                 let distinct_mounts = !self.owner.assets.shares_packed_snapshot(self.mounts);
                 Arc::new(LookupSource::new(
                     distinct_mounts.then(|| self.mounts.clone()),
+                    self.owner.projection.clone(),
                     state,
                     canonical,
                     self.budget.max_placements,
@@ -835,6 +931,8 @@ impl Resolution<'_> {
             geometry_key: *geometry.finalize().as_bytes(),
             locator_backing: *locator.finalize().as_bytes(),
             publication,
+            page_changes: std::mem::take(&mut self.page_changes),
+            directory: self.directory.clone(),
             lookup_source,
         }
     }
@@ -870,7 +968,12 @@ impl Resolution<'_> {
             (BTreeMap::new(), None)
         } else {
             let mut resolver = ResidentPlacementOverrides::new(world, &scene, 0)?;
-            let ids = self.inputs.keys().cloned().collect();
+            let ids = self
+                .inputs
+                .keys()
+                .filter(|id| self.projected(id).is_none())
+                .cloned()
+                .collect();
             let plan = resolver.prepare(
                 self.mounts,
                 &ids,
@@ -884,6 +987,16 @@ impl Resolution<'_> {
             )?;
             self.reads.override_bytes = plan.payload_bytes_read();
             resolver.apply(plan, PlacementSource { base: 0, mounts: 0 })?;
+            if let Some(projected) = self.projected {
+                for (id, operation) in projected {
+                    operation.check_canonical(
+                        &self.space.id,
+                        id,
+                        resolver.effective(id).is_some(),
+                    )?;
+                    operation.check_row(world, self.space, &geometry)?;
+                }
+            }
             let winners = self
                 .inputs
                 .iter()
@@ -892,13 +1005,26 @@ impl Resolution<'_> {
                         id.clone(),
                         ModWinner {
                             body,
-                            home: resolver.effective(id).map(placement_cell),
+                            home: self
+                                .projected(id)
+                                .map_or_else(
+                                    || resolver.effective(id),
+                                    |operation| operation.change.row(),
+                                )
+                                .map(placement_cell),
                         },
                     )
                 })
                 .collect();
             let mut effective = Vec::new();
-            for p in resolver.effective_rows() {
+            let retained = resolver
+                .effective_rows()
+                .filter(|row| self.projected(&row.id).is_none());
+            let projected = self
+                .projected
+                .into_iter()
+                .flat_map(|room| room.values().filter_map(|operation| operation.change.row()));
+            for p in retained.chain(projected) {
                 if effective.len() >= self.budget.max_placements {
                     return Err(invalid("effective placement count exceeds grant"));
                 }
@@ -965,8 +1091,6 @@ impl Resolution<'_> {
         )?;
         let canonical_geometry =
             (self.owner.has_record_bases && !self.room_proof).then(|| canonical.geometry.clone());
-        let canonical = (has_cooked_bodies || (self.owner.retain_lookup_source && !unmodified))
-            .then_some(canonical);
         let mut stamps = BTreeMap::new();
         for (bucket, rows) in buckets {
             let key = bucket_key(&self.prefix, bucket);
@@ -1007,7 +1131,7 @@ impl Resolution<'_> {
         self.check_cooked_candidates(
             state.base_index,
             environment,
-            canonical.as_ref().filter(|_| has_cooked_bodies),
+            has_cooked_bodies.then_some(&canonical),
         )?;
         let key = state_key(&self.prefix);
         let bytes = encode(&state)?;
@@ -1081,6 +1205,11 @@ impl Resolution<'_> {
             ));
         }
         let pages = self.pages(&packed, state.index).map_err(|e| e.error)?;
+        if !unmodified {
+            self.page_changes = page_changes(canonical.pages.iter(), pages.pages().iter());
+        }
+        let canonical = (has_cooked_bodies || (self.owner.retain_lookup_source && !unmodified))
+            .then_some(canonical);
         self.reads.repaired = repair.is_some();
         Ok(self.finish(pages, expected, state, canonical, Some(stats)))
     }
@@ -1189,7 +1318,11 @@ impl Resolution<'_> {
         // one active Put/Remove with another uses the old writer's verified effective cell.
         let need_base: BTreeSet<_> = ids
             .iter()
-            .filter(|id| !state.winners.contains_key(*id) || !self.inputs.contains_key(*id))
+            .filter(|id| {
+                self.projected(id).is_some()
+                    || !state.winners.contains_key(*id)
+                    || !self.inputs.contains_key(*id)
+            })
             .map(String::as_str)
             .collect();
         let mut base_rows = self.base_rows(pack, &state, &need_base, &pages, &mut canonical)?;
@@ -1235,20 +1368,25 @@ impl Resolution<'_> {
                 )));
             }
             let after = if let Some(body) = self.inputs.get(&id).copied() {
-                let key = placement_overrides::key(&state.world, &state.space, &id)?;
-                let bytes = read_checked(self.mounts, &key, body, &mut self.data)?;
-                self.reads.override_bytes += body.len;
-                let change = placement_overrides::decode_winner(
-                    &pages.world,
-                    self.space,
-                    &pages.geometry,
-                    &id,
-                    &bytes,
-                    body.into(),
-                )?;
-                let row = match change {
-                    PlacementOverride::Put { placement } => Some(placement),
-                    PlacementOverride::Remove {} => None,
+                let row = if let Some(projected) = self.projected(&id) {
+                    projected.check_canonical(&self.space.id, &id, base.is_some())?;
+                    projected.check_row(&pages.world, self.space, &pages.geometry)?;
+                    projected.change.row().cloned()
+                } else {
+                    let key = placement_overrides::key(&state.world, &state.space, &id)?;
+                    let bytes = read_checked(self.mounts, &key, body, &mut self.data)?;
+                    self.reads.override_bytes += body.len;
+                    match placement_overrides::decode_winner(
+                        &pages.world,
+                        self.space,
+                        &pages.geometry,
+                        &id,
+                        &bytes,
+                        body.into(),
+                    )? {
+                        PlacementOverride::Put { placement } => Some(placement),
+                        PlacementOverride::Remove {} => None,
+                    }
                 };
                 state.winners.insert(
                     id.clone(),
@@ -1283,6 +1421,12 @@ impl Resolution<'_> {
         if count < 0 || count > self.budget.max_placements as i128 {
             return Err(invalid("effective placement count exceeds grant").into());
         }
+        let before = Arc::clone(&pages);
+        let affected_cells: BTreeSet<_> = edits
+            .changes
+            .iter()
+            .flat_map(|edit| [edit.old_cell(), edit.new_cell()].into_iter().flatten())
+            .collect();
         let mut store = Store {
             directory: self.directory.clone(),
             pages,
@@ -1314,6 +1458,10 @@ impl Resolution<'_> {
                 Ok(bytes)
             },
         )?;
+        self.page_changes = page_changes(
+            cell_pages(before.pages(), &affected_cells),
+            cell_pages(store.pages.pages(), &affected_cells),
+        );
         let marker = store.marker.expect("current persistent state");
         Ok(self.finish(store.pages, marker.into(), state, canonical, Some(stats)))
     }

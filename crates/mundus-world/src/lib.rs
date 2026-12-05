@@ -9,6 +9,7 @@ mod authoring;
 mod environment;
 mod grass_patch_index;
 pub mod hlod;
+mod keyed_placement_locator;
 mod local_lights;
 mod lod_categories;
 mod mesh;
@@ -33,14 +34,20 @@ pub use authoring::{
 };
 pub use environment::{GrassPatch, Sun, WaterSurface};
 pub use grass_patch_index::{GrassPatchIndex, GrassPatchOverlap, GrassPatchQuery};
+pub use keyed_placement_locator::{
+    KeyedPlacementBinding, KeyedPlacementLocator, KeyedPlacementLocatorBudget,
+    KeyedPlacementLocatorStats, KeyedPlacementLookup, KeyedPlacementLookupBudget,
+    KeyedPlacementLookupOutcome,
+};
 pub use local_lights::{AuthoredPointLight, AuthoredSpotLight, LOCAL_LIGHTS_PREFIX, LocalLights};
 pub use lod_categories::{LodCategories, LodCategory};
 pub use mesh::{MeshAsset, MeshGeometry, MeshLod, MeshVertex};
 pub use placement_pages::{
     PackedPlacementSource, PackedPlacementStartup, PlacementGeometryDiscovery, PlacementLookup,
     PlacementLookupOutcome, PlacementLookupRequest, PlacementLookupResult, PlacementPage,
-    PlacementPageId, PlacementPagePublisher, PlacementPages, PlacementPublishBudget,
-    PlacementResolveBudget, PlacementResolveReads, PlacementStartupBudget, ResolvedPlacements,
+    PlacementPageChange, PlacementPageId, PlacementPagePublisher, PlacementPages,
+    PlacementProjection, PlacementPublishBudget, PlacementResolveBudget, PlacementResolveReads,
+    PlacementStartupBudget, ResolvedPlacements,
 };
 pub use portal::{Portal, PortalCrossing, PortalEndpoint, Pose};
 pub use records::{
@@ -104,6 +111,19 @@ pub enum WorldError {
 }
 
 impl WorldError {
+    /// Whether a failed read of a private derived product can be repaired from its source.
+    fn is_damaged_cache_input(&self) -> bool {
+        match self {
+            Self::Io { source, .. } => matches!(
+                source.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof
+            ),
+            Self::Resource { source, .. } => source.is_damaged_cache_input(),
+            Self::Json { .. } | Self::Version { .. } | Self::Invalid(_) => true,
+            Self::ReadGrant { .. } => false,
+        }
+    }
+
     /// The writer must reopen the store and derive from its current predecessor.
     pub fn is_publication_conflict(&self) -> bool {
         match self {
@@ -190,7 +210,7 @@ fn validate_id(id: &str) -> Result<(), WorldError> {
     Err(invalid(format!("invalid record ID {id:?}")))
 }
 
-fn is_valid_id(id: &str) -> bool {
+pub fn is_valid_id(id: &str) -> bool {
     let mut bytes = id.bytes();
     bytes.next().is_some_and(is_lower_alphanumeric)
         && bytes.all(|byte| is_lower_alphanumeric(byte) || matches!(byte, b'-' | b'_'))

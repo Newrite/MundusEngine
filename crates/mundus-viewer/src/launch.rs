@@ -34,6 +34,8 @@ Use --expect-terrain-edit-hold with --terrain-edit-route to require a GPU budget
 Use --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|capture with the original terrain corpus. Live and held require --editor USER_DIR. Capture accepts authoring, cooked loose, or packed inputs.
 Use --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.
 Use --lookup-placement SPACE/ID with packed inputs to print one JSON result per occurrence before loading any room.
+Use --lookup-placement-key PACKAGE:0xID to resolve an installed placement and its winning provider before room admission.
+Use --placement-lifecycle PACKAGE:0xID to observe lookup before streaming and after eviction in the running Game or Editor.
 Use --records-overlay DIR to add an ordered loose or packed records-only package. The editor keeps one --loose world baseline.
 Use --records-cache DIR to choose a private surface preparation cache outside the authored inputs.
 Use --lookup-object PACKAGE:0xID to inspect the accepted visual definition and its local bindings before room admission and exit.
@@ -224,6 +226,8 @@ pub(super) struct LaunchOptions {
     pub(super) profile: Option<String>,
     pub(super) sources: Vec<Source>,
     pub(super) placement_lookups: Vec<(String, String)>,
+    pub(super) placement_key_lookups: Vec<mundus_records::PlacementKey>,
+    pub(super) placement_lifecycle: Option<mundus_records::PlacementKey>,
     pub(super) records_overlays: Vec<PathBuf>,
     pub(super) object_lookups: Vec<mundus_records::RecordKey>,
     pub(super) resource_lookups: Vec<mundus_records::RecordKey>,
@@ -445,6 +449,8 @@ pub(super) fn parse_args(
             "--ray-editor-route" => options.ray_editor_evidence = Some(PathBuf::from(value)),
             "--terrain-edit-route" => options.edit_evidence = Some(PathBuf::from(value)),
             "--terrain-flight-route" => options.flight_evidence = Some(PathBuf::from(value)),
+            "--placement-lifecycle" => options.placement_lifecycle = Some(text()?.parse()?),
+            "--lookup-placement-key" => options.placement_key_lookups.push(text()?.parse()?),
             "--lookup-placement" => {
                 let (space, id) = text()?
                     .split_once('/')
@@ -619,6 +625,25 @@ pub(super) fn parse_args(
     .into_iter()
     .filter(|route| route.is_some())
     .count();
+    if options.placement_lifecycle.is_some()
+        && (routes != 0
+            || options.capture_spawn.is_some()
+            || !options.placement_key_lookups.is_empty()
+            || !options.placement_lookups.is_empty()
+            || !options.object_lookups.is_empty()
+            || !options.resource_lookups.is_empty()
+            || options.shadow_atlas_export.is_some())
+    {
+        return Err("--placement-lifecycle needs its own interactive session".into());
+    }
+    if !options.placement_key_lookups.is_empty()
+        && (routes != 0
+            || options.capture_spawn.is_some()
+            || !options.object_lookups.is_empty()
+            || options.shadow_atlas_export.is_some())
+    {
+        return Err("--lookup-placement-key resolves before room streaming".into());
+    }
     if !options.placement_lookups.is_empty()
         && (routes != 0
             || options.capture_spawn.is_some()
@@ -642,6 +667,7 @@ pub(super) fn parse_args(
             || options.shadow_atlas_export.is_some()
             || options.user_dir.is_some()
             || !options.placement_lookups.is_empty()
+            || !options.placement_key_lookups.is_empty()
             || !options.object_lookups.is_empty()
             || !options.weapon_lookups.is_empty())
     {

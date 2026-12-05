@@ -114,9 +114,10 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 struct InstalledCatalog {
+    placement_sections: Vec<mundus_cook::placement_input::PlacementSectionReceipt>,
     records: mundus_records::storage::RecordStore,
     asset_paths: Vec<PathBuf>,
-    asset_mounts: Vec<Option<Mount>>,
+    asset_mounts: Vec<Mount>,
     asset_owners: BTreeMap<PackageId, Range<usize>>,
 }
 fn run_world(
@@ -222,6 +223,26 @@ fn run_world(
         .prefix(".cook-")
         .tempdir_in(stage_parent)?;
 
+    // Keep the Game package's authored operations available when a higher mod is disabled.
+    // The destination mount is rebuilt from its own source, even if a mod uses the same key.
+    if let Some(catalog) = &installed_catalog
+        && !catalog.placement_sections.is_empty()
+    {
+        let source_assets = Vfs::new(vec![Mount::loose(source)?]);
+        for section in &catalog.placement_sections {
+            let key = &section.key;
+            let mut output = staged_file(stage.path(), key)?;
+            let mut writer = SourcePayload {
+                output: &mut output,
+                hash: blake3::Hasher::new(),
+            };
+            source_assets.copy_exact_to(key, section.fingerprint.len, &mut writer)?;
+            if writer.hash.finalize().as_bytes() != &section.fingerprint.digest {
+                return Err(format!("placement section {key} changed during cooking").into());
+            }
+        }
+    }
+
     let provenance = capture_source.then(|| RefCell::new(AuthoringProvenance::new()));
     let read = |key: &str| {
         let bytes = match (key, &user) {
@@ -262,13 +283,8 @@ fn run_world(
         .map(|catalog| catalog.asset_paths.clone());
     let installed_asset_mounts = installed_catalog
         .as_ref()
-        .map(|catalog| catalog.asset_mounts.as_slice());
-    let effective_assets = installed_asset_paths
-        .as_deref()
-        .zip(installed_asset_mounts)
-        .map(|(paths, mounts)| cook_asset_mounts(paths, mounts, destination, source))
-        .transpose()?;
-    let installed_asset_mounts = installed_asset_mounts.map(<[Option<Mount>]>::to_vec);
+        .map(|catalog| catalog.asset_mounts.clone());
+    let effective_assets = installed_asset_mounts.clone().map(Vfs::new);
     let installed_owners = installed_catalog
         .as_ref()
         .map(|catalog| catalog.asset_owners.clone());
@@ -486,7 +502,7 @@ fn run_world(
 
 fn cook_asset_mounts(
     paths: &[PathBuf],
-    mounts: &[Option<Mount>],
+    mounts: &[Mount],
     destination: &Path,
     loose: &Path,
 ) -> io::Result<Vfs> {
@@ -498,9 +514,7 @@ fn cook_asset_mounts(
             if path == destination {
                 Mount::loose(loose)
             } else {
-                mount.clone().ok_or_else(|| {
-                    io::Error::other(format!("missing installed mount {}", path.display()))
-                })
+                Ok(mount.clone())
             }
         })
         .collect::<io::Result<Vec<_>>>()

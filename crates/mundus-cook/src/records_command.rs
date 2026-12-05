@@ -5,9 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use mundus_cook::placement_input::PlacementSectionMount;
 use mundus_cook::records::installation::{
-    DEFAULT_PROFILE, GameRoot, MANIFEST, MANIFEST_VERSION, PackageManifest, PackedInputs, Profile,
-    at, atomic_write, descriptor_registry, read, write_json,
+    DEFAULT_PROFILE, GameRoot, InstalledProfile, MANIFEST, MANIFEST_VERSION, PackageManifest,
+    PackedInputs, Profile, at, atomic_write, descriptor_registry, read, write_json,
 };
 use mundus_records::{
     Registry, Schema, SchemaImport, authoring, mrec, parse_schema_file, render_schema_file,
@@ -17,7 +18,7 @@ use mundus_records::{
     },
 };
 
-use mundus_vfs::ResourceFingerprint;
+use mundus_vfs::{Mount, ResourceFingerprint};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -347,18 +348,22 @@ fn install(root: &Path, source: &Path, example_mod: Option<&Path>) -> Result<()>
     }
     let core_dir = root.package_dir(Path::new("Data/Core"))?;
     let game_dir = root.package_dir(Path::new("Data/Game"))?;
-    let assets = root.checked_path(Path::new("Data/Game/Assets"))?;
-    let cache = root.checked_path(Path::new("Cache/Cook"))?;
-
     let core = PackageDocument::empty("mundus.core".parse()?);
     let game = read_authoring(&source.join("records/package.kdl"))?;
     let core_manifest = install_manifest(&core, "Core.mrec", Some("Schemas/core.kdl"), Vec::new());
-    let game_manifest = install_manifest(
+    let mut game_manifest = install_manifest(
         &game,
         "Game.mrec",
         Some("Schemas/game.kdl"),
         vec!["Assets".into()],
     );
+    let spatial_source = "records/placements.json";
+    if source.join(spatial_source).try_exists()? {
+        game_manifest.placements.push(PlacementSectionMount {
+            mount: 0,
+            key: spatial_source.to_owned(),
+        });
+    }
     for (folder, schema) in [(&core_dir, "core.kdl"), (&game_dir, "game.kdl")] {
         let sidecar = Path::new("Schemas").join(schema);
         atomic_write(
@@ -379,7 +384,7 @@ fn install(root: &Path, source: &Path, example_mod: Option<&Path>) -> Result<()>
         let mod_dir = root.package_dir(mod_path)?;
         let document = read_authoring(&example_mod.join("records/package.kdl"))?;
         let manifest = install_manifest(&document, "ExampleWeapons.mrec", None, Vec::new());
-        mounted.push(install_package(&mod_dir, &manifest, &document, &mounted)?);
+        install_package(&mod_dir, &manifest, &document, &mounted)?;
         packages.push(mod_path.into());
     }
     let tools = root.checked_path(Path::new("Tools"))?;
@@ -391,17 +396,17 @@ fn install(root: &Path, source: &Path, example_mod: Option<&Path>) -> Result<()>
         )
         .into());
     }
-    let catalog = super::InstalledCatalog {
-        records: RecordStore::from_installed_checked(mounted, true, |_, _| Ok(()))?,
-        asset_owners: [(game.id.clone(), 0..1)].into_iter().collect(),
-        asset_paths: vec![assets.clone()],
-        asset_mounts: vec![None],
+    let config = PathBuf::from("Profiles/Default/Viewer.json");
+    let profile = InstalledProfile {
+        root: root.clone(),
+        name: DEFAULT_PROFILE.into(),
+        profile: Profile {
+            version: 1,
+            packages,
+            config: Some(config.clone()),
+        },
     };
-    super::run_world(
-        &["--placement-pages".into(), source, assets],
-        Some(&cache),
-        Some(catalog),
-    )?;
+    cook_installed_world(&profile, source, None)?;
     fs::create_dir_all(&tools)?;
     fs::copy(&viewer, root.checked_path(Path::new(&exe("Game")))?)
         .map_err(|error| at(&viewer, error))?;
@@ -410,19 +415,11 @@ fn install(root: &Path, source: &Path, example_mod: Option<&Path>) -> Result<()>
     if !tool.is_file() || tool.canonicalize()? != own_exe.canonicalize()? {
         fs::copy(own_exe, tool)?;
     }
-    let config = PathBuf::from("Profiles/Default/Viewer.json");
     atomic_write(
         &root.checked_path(&config)?,
         include_bytes!("../../../config/viewer.json"),
     )?;
-    write_json(
-        &profile_path,
-        &Profile {
-            version: 1,
-            packages,
-            config: Some(config),
-        },
-    )?;
+    write_json(&profile_path, &profile.profile)?;
     println!("Installed Portal Lab at {}.", root.path().display());
     Ok(())
 }
@@ -430,17 +427,32 @@ fn install(root: &Path, source: &Path, example_mod: Option<&Path>) -> Result<()>
 fn recook(root: &Path, source: &Path, layer: Option<&Path>) -> Result<()> {
     let source = source.canonicalize()?;
     let root = GameRoot::resolve(Some(root))?;
-    let prepared = root.read_profile(DEFAULT_PROFILE)?.open(None)?;
+    cook_installed_world(&root.read_profile(DEFAULT_PROFILE)?, source, layer)
+}
+
+fn cook_installed_world(
+    profile: &InstalledProfile,
+    source: PathBuf,
+    layer: Option<&Path>,
+) -> Result<()> {
+    let root = &profile.root;
     let assets = root.checked_path(Path::new("Data/Game/Assets"))?;
     let cache = root.checked_path(Path::new("Cache/Cook"))?;
-    let mut args = vec!["--placement-pages".into(), source, assets];
+    let prepared = profile.open_with_asset_override(None, &assets, Mount::loose(&source)?)?;
+    let mut args = vec!["--placement-pages".into(), source, assets.clone()];
     if let Some(layer) = layer {
         args.push(root.checked_path(layer)?);
     }
+    let placement_sections = prepared
+        .placement_receipts
+        .into_iter()
+        .filter(|section| prepared.asset_paths[section.mount] == assets)
+        .collect();
     let catalog = super::InstalledCatalog {
         records: prepared.records,
+        placement_sections,
         asset_paths: prepared.asset_paths,
-        asset_mounts: prepared.asset_mounts.into_iter().map(Some).collect(),
+        asset_mounts: prepared.asset_mounts,
         asset_owners: prepared.asset_owners,
     };
     super::run_world(&args, Some(&cache), Some(catalog))
@@ -460,6 +472,7 @@ fn install_manifest(
         requires: Some(document.requires.clone()),
         imports: None,
         schemas: schema.into_iter().map(PathBuf::from).collect(),
+        placements: Vec::new(),
         assets,
     }
 }

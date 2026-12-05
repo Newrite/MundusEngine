@@ -45,6 +45,12 @@ pub(crate) struct ForestStartupInputs<'a> {
     pub(crate) mounts: &'a [Mount],
 }
 
+pub(crate) struct KeyedStartupInputs<'a> {
+    pub(crate) projection: &'a mundus_cook::placement_projection::ProjectedPlacements,
+    pub(crate) memory: crate::memory::Settings,
+    pub(crate) editor: bool,
+}
+
 struct ForestGeometryReceipt {
     world: String,
     space: String,
@@ -114,6 +120,7 @@ impl Startup {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_game(
         vfs: Arc<Vfs>,
         projected: Arc<NativeWorld>,
@@ -125,6 +132,24 @@ impl Startup {
         timeline: Option<&Timeline>,
         current: impl Fn() -> bool,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::prepare_game_with_keys(
+            vfs, projected, base_pack, authored, cache_root, donor_room, forest, None, timeline,
+            current,
+        )
+    }
+
+    pub(crate) fn prepare_game_with_keys(
+        vfs: Arc<Vfs>,
+        projected: Arc<NativeWorld>,
+        base_pack: &Path,
+        authored: &[&Path],
+        cache_root: Option<&Path>,
+        donor_room: Option<(&str, &str)>,
+        forest: Option<ForestStartupInputs<'_>>,
+        keyed: Option<KeyedStartupInputs<'_>>,
+        timeline: Option<&Timeline>,
+        current: impl Fn() -> bool,
+    ) -> Result<Self, Box<dyn Error>> {
         crate::startup::require_current(&current)?;
         let required = [
             donor_room.map(|room| ("compact HLOD", room)),
@@ -133,7 +158,18 @@ impl Startup {
                 .map(|forest| ("forest node packets", forest.scope)),
         ];
         let policy = read_policy(&vfs)?;
-        let Some(policy) = policy else {
+        let keyed_read_per_room = policy.as_ref().map(|policy| {
+            let grants = policy.budget.per_room();
+            grants.source_bytes.saturating_add(grants.metadata_bytes)
+        });
+        let budget = match (policy, &keyed) {
+            (Some(policy), _) => Some(policy.budget),
+            (None, Some(keyed)) => Some(PlacementStartupBudget::from_host_grant(
+                crate::startup::host_budget(keyed.memory),
+            )?),
+            (None, None) => None,
+        };
+        let Some(budget) = budget else {
             if let Some(timeline) = timeline {
                 timeline.enter(Stage::FarGeometryPreparation);
                 timeline.enter(Stage::PlacementPreparation);
@@ -185,7 +221,6 @@ impl Startup {
             .as_ref()
             .map(|_| forest_products_in(&namespace, authored))
             .transpose()?;
-        let budget = policy.budget;
         if let Some(timeline) = timeline {
             timeline.enter(Stage::FarGeometryPreparation);
         }
@@ -219,13 +254,21 @@ impl Startup {
         if let Some(timeline) = timeline {
             timeline.enter(Stage::PlacementPreparation);
         }
-        let cut = StartupPlacementCut::resolve_scoped(
+        let projected_rooms = keyed
+            .as_ref()
+            .map(|keyed| Arc::clone(&keyed.projection.pages));
+        let cut = StartupPlacementCut::resolve_with_keys(
             vfs.clone(),
             projected,
             &placement_store,
             budget.world_bytes.get(),
             budget.per_room(),
-            |world, vfs, changed| {
+            keyed,
+            keyed_read_per_room,
+            |world, vfs, mut changed| {
+                if let Some(projected) = &projected_rooms {
+                    changed.extend(projected.spaces().map(str::to_owned));
+                }
                 selected_rooms(world, vfs, Some(budget), &required, changed)
                     .map_err(|e| e.to_string())
             },
@@ -254,6 +297,8 @@ impl Startup {
             .flat_map(|cut| cut.receipts.iter())
             .map(|(space, room)| {
                 let hex = |digest| blake3::Hash::from_bytes(digest).to_hex().to_string();
+                let published_payload_bytes = room.publication.as_ref().map_or(0, |p| p.entries.written_bytes);
+                let published_catalog_bytes = room.publication.as_ref().map_or(0, |p| p.catalog_bytes);
                 serde_json::json!({
                     "space": space,
                     "geometry_key": hex(room.geometry_key),
@@ -262,7 +307,19 @@ impl Startup {
                     "regenerated": room.reads.canonical_scene_bytes != 0,
                     "published": room.publication.is_some(),
                     "canonical_scene_bytes": room.reads.canonical_scene_bytes,
+                    "metadata_bytes": room.reads.metadata_bytes,
+                    "override_bytes": room.reads.override_bytes,
+                    "canonical_page_bytes": room.reads.canonical_page_bytes,
+                    "effective_page_bytes": room.reads.effective_page_bytes,
+                    "published_bytes": published_payload_bytes.saturating_add(published_catalog_bytes),
+                    "published_payload_bytes": published_payload_bytes,
+                    "published_catalog_bytes": published_catalog_bytes,
+                    "publisher_source_read_bytes": room.publication.as_ref().map_or(0, |p| p.entries.source_payload_bytes_read),
+                    "publisher_retained_read_bytes": room.publication.as_ref().map_or(0, |p| p.entries.retained_payload_bytes_read),
                     "placement_count": room.placements,
+                    "effective_pack": room.effective_pack,
+                    "effective_index": room.effective_index,
+                    "page_changes": room.page_changes,
                 })
             })
     }
@@ -272,6 +329,9 @@ impl Startup {
             return Ok(());
         };
         let receipts = std::mem::take(&mut cut.receipts);
+        if let Some(keyed) = cut.keyed_receipts() {
+            eprintln!("PLACEMENT_KEYED_STARTUP {keyed}");
+        }
         let placements = receipts.values().map(|room| room.placements).sum::<u64>();
         let authorities: Vec<_> = receipts
             .keys()

@@ -8,7 +8,9 @@ mod resolution;
 mod schema;
 pub mod storage;
 
-pub use identity::{IdLedger, LocalId, PackageId, PackedKey, RecordKey, SchemaId, SymbolId};
+pub use identity::{
+    IdLedger, LocalId, PackageId, PackedKey, PlacementKey, RecordKey, SchemaId, SymbolId,
+};
 pub use resident::{
     FieldAccessError, FieldHandle, ListView, RecordView, ReferenceView, ResidentStats, StructView,
     ValueView,

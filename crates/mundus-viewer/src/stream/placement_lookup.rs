@@ -1,7 +1,8 @@
 use super::Stream;
 use crate::memory;
 use bevy::tasks::{IoTaskPool, Task, block_on, poll_once};
-use mundus_world::{PlacementLookupResult, WorldError};
+use mundus_records::{Lookup, PlacementKey, SchemaId, Snapshot};
+use mundus_world::{KeyedPlacementLookup, PlacementLookupResult, WorldError};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering::Relaxed},
@@ -9,6 +10,7 @@ use std::sync::{
 
 mod probe;
 pub(crate) use probe::run as probe;
+pub(crate) mod lifecycle;
 
 #[derive(Default)]
 pub(super) struct Session {
@@ -30,8 +32,8 @@ struct Admission {
     slot: Slot,
 }
 
-struct Pending {
-    task: Task<Result<PlacementLookupResult, WorldError>>,
+struct Pending<T> {
+    task: Task<Result<T, WorldError>>,
     admission: Arc<Admission>,
 }
 
@@ -39,6 +41,7 @@ struct Pending {
 pub(crate) enum PlacementLookupError {
     IndexUnavailable,
     WrongWorld,
+    WrongType { schema: SchemaId },
     Preparation(Arc<WorldError>),
     JobsFull,
     HostBudget { required_bytes: u64 },
@@ -47,10 +50,20 @@ pub(crate) enum PlacementLookupError {
 }
 
 pub(crate) struct PlacementLookupTicket {
-    pending: Option<Pending>,
+    pending: Option<Pending<PlacementLookupResult>>,
     authority: [u8; 32],
     read_bound: u64,
     host_grant: u64,
+}
+
+pub(crate) struct KeyedPlacementLookupTicket {
+    state: Option<KeyedLookupState>,
+}
+
+enum KeyedLookupState {
+    Pending(Pending<KeyedPlacementLookup>),
+    Missing(Arc<Session>),
+    WrongType(Arc<Session>, SchemaId),
 }
 
 pub(crate) struct PlacementLookupReply {
@@ -88,6 +101,52 @@ impl Stream {
         let request = lookup.prepare(id).map_err(PlacementLookupError::Read)?;
         let read_bound = request.read_bound();
         let host_grant = request.working_memory_bound();
+        let request = request.into_owned();
+        let pending =
+            self.start_placement_read(memory, host_grant, move || request.read(max_read_bytes))?;
+        Ok(PlacementLookupTicket {
+            pending: Some(pending),
+            authority: selected.authority,
+            read_bound,
+            host_grant,
+        })
+    }
+
+    pub(crate) fn request_placement_key_lookup(
+        &self,
+        memory: &memory::Memory,
+        key: &PlacementKey,
+        max_read_bytes: u64,
+        records: Option<&Snapshot>,
+    ) -> Result<KeyedPlacementLookupTicket, PlacementLookupError> {
+        let record = records.and_then(|snapshot| match snapshot.outcome(key.as_record_key()) {
+            Lookup::Found(winner) | Lookup::Removed(winner) => Some(winner.schema.clone()),
+            Lookup::Missing => None,
+        });
+        let state = match (record, &self.keyed_placements) {
+            (Some(schema), _) => {
+                KeyedLookupState::WrongType(Arc::clone(&self.placement_lookup_session), schema)
+            }
+            (None, Some(source)) => {
+                let locator = Arc::clone(&source.locator);
+                let budget = locator.lookup_budget(key);
+                let key = key.clone();
+                let pending = self.start_placement_read(memory, budget.host_grant, move || {
+                    locator.lookup(&key, max_read_bytes)
+                })?;
+                KeyedLookupState::Pending(pending)
+            }
+            (None, None) => KeyedLookupState::Missing(Arc::clone(&self.placement_lookup_session)),
+        };
+        Ok(KeyedPlacementLookupTicket { state: Some(state) })
+    }
+
+    fn start_placement_read<T: Send + 'static>(
+        &self,
+        memory: &memory::Memory,
+        host_grant: u64,
+        read: impl FnOnce() -> Result<T, WorldError> + Send + 'static,
+    ) -> Result<Pending<T>, PlacementLookupError> {
         let session = &self.placement_lookup_session;
         session
             .outstanding
@@ -105,7 +164,6 @@ impl Stream {
             .ok_or(PlacementLookupError::HostBudget {
                 required_bytes: host_grant,
             })?;
-        let request = request.into_owned();
         let admission = Arc::new(Admission {
             _lease: lease,
             slot,
@@ -113,14 +171,9 @@ impl Stream {
         let worker_admission = Arc::clone(&admission);
         let task = IoTaskPool::get().spawn(async move {
             let _admission = worker_admission;
-            request.read(max_read_bytes)
+            read()
         });
-        Ok(PlacementLookupTicket {
-            pending: Some(Pending { task, admission }),
-            authority: selected.authority,
-            read_bound,
-            host_grant,
-        })
+        Ok(Pending { task, admission })
     }
 }
 
@@ -138,22 +191,112 @@ impl PlacementLookupTicket {
         &mut self,
         stream: &Stream,
     ) -> Option<Result<PlacementLookupReply, PlacementLookupError>> {
-        let pending = self.pending.as_mut()?;
-        if !Arc::ptr_eq(&pending.admission.slot.0, &stream.placement_lookup_session) {
-            self.pending = None;
+        let result = self.pending.as_mut()?.poll(stream)?;
+        self.pending = None;
+        Some(result.map(|result| PlacementLookupReply {
+            result,
+            authority: self.authority,
+            read_bound: self.read_bound,
+            host_grant: self.host_grant,
+        }))
+    }
+}
+
+impl<T: Send + 'static> Pending<T> {
+    fn poll(&mut self, stream: &Stream) -> Option<Result<T, PlacementLookupError>> {
+        if !Arc::ptr_eq(&self.admission.slot.0, &stream.placement_lookup_session) {
             return Some(Err(PlacementLookupError::StaleSnapshot));
         }
-        let result = block_on(poll_once(&mut pending.task))?;
-        self.pending = None;
-        Some(
-            result
-                .map(|result| PlacementLookupReply {
-                    result,
-                    authority: self.authority,
-                    read_bound: self.read_bound,
-                    host_grant: self.host_grant,
-                })
-                .map_err(PlacementLookupError::Read),
+        block_on(poll_once(&mut self.task)).map(|result| result.map_err(PlacementLookupError::Read))
+    }
+}
+
+impl KeyedPlacementLookupTicket {
+    pub(crate) fn poll(
+        &mut self,
+        stream: &Stream,
+    ) -> Option<Result<KeyedPlacementLookup, PlacementLookupError>> {
+        let result = match self.state.as_mut()? {
+            KeyedLookupState::Pending(pending) => pending.poll(stream)?,
+            KeyedLookupState::Missing(session) => {
+                if Arc::ptr_eq(session, &stream.placement_lookup_session) {
+                    Ok(KeyedPlacementLookup::missing())
+                } else {
+                    Err(PlacementLookupError::StaleSnapshot)
+                }
+            }
+            KeyedLookupState::WrongType(session, schema) => {
+                if Arc::ptr_eq(session, &stream.placement_lookup_session) {
+                    Err(PlacementLookupError::WrongType {
+                        schema: schema.clone(),
+                    })
+                } else {
+                    Err(PlacementLookupError::StaleSnapshot)
+                }
+            }
+        };
+        self.state = None;
+        Some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::app::App;
+    use mundus_vfs::Vfs;
+    use mundus_world::KeyedPlacementLookupOutcome;
+    use std::time::Duration;
+
+    #[test]
+    fn no_active_keyed_sections_returns_missing_but_fences_an_old_session() {
+        let assets = Arc::new(Vfs::new(Vec::new()));
+        let stream = Stream::new(Arc::clone(&assets), Duration::ZERO);
+        let next = Stream::new(assets, Duration::ZERO);
+        let key = "test.package:0x1".parse().unwrap();
+        let mut app = App::new();
+        memory::install(&mut app, Default::default());
+        let memory = app.world().resource::<memory::Memory>();
+        let mut current = stream
+            .request_placement_key_lookup(memory, &key, 0, None)
+            .unwrap();
+        assert_eq!(
+            current.poll(&stream).unwrap().unwrap().outcome,
+            KeyedPlacementLookupOutcome::Missing
+        );
+        assert!(current.poll(&stream).is_none());
+        let mut stale = stream
+            .request_placement_key_lookup(memory, &key, 0, None)
+            .unwrap();
+        assert!(matches!(
+            stale.poll(&next),
+            Some(Err(PlacementLookupError::StaleSnapshot))
+        ));
+        assert!(stale.poll(&next).is_none());
+    }
+
+    #[test]
+    fn a_records_definition_is_typed_without_opening_a_locator() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+        let assets = Arc::new(Vfs::new(vec![mundus_vfs::Mount::loose(&source).unwrap()]));
+        let records = mundus_records::storage::RecordStore::open_for_cooking(
+            &assets,
+            &mundus_cook::records::registry().unwrap(),
         )
+        .unwrap()
+        .unwrap();
+        let stream = Stream::new(assets, Duration::ZERO);
+        let key = "mundus.base:0x10".parse().unwrap();
+        let mut app = App::new();
+        memory::install(&mut app, Default::default());
+        let memory = app.world().resource::<memory::Memory>();
+        let mut ticket = stream
+            .request_placement_key_lookup(memory, &key, 0, Some(records.snapshot()))
+            .unwrap();
+        assert!(matches!(
+            ticket.poll(&stream),
+            Some(Err(PlacementLookupError::WrongType { schema }))
+                if schema.as_str() == mundus_world::records_native::BASE_OBJECT_SCHEMA
+        ));
     }
 }

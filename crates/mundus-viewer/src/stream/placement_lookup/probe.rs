@@ -4,7 +4,11 @@ use bevy::{
     app::{App, AppExit},
     tasks::{IoTaskPool, TaskPool},
 };
-use mundus_world::{NativeWorld, PlacementLookupOutcome, PlacementLookupResult, WorldError};
+use mundus_records::{PlacementKey, Snapshot};
+use mundus_world::{
+    KeyedPlacementLookup, KeyedPlacementLookupOutcome, NativeWorld, PlacementLookupOutcome,
+    PlacementLookupResult, WorldError,
+};
 use serde_json::{Value, json};
 use std::{
     sync::Arc,
@@ -16,6 +20,8 @@ pub(crate) fn run(
     memory: memory::Settings,
     max_read_bytes: u64,
     queries: &[(String, String)],
+    keyed: &[PlacementKey],
+    records: Option<&Snapshot>,
 ) -> Result<AppExit, Box<dyn std::error::Error>> {
     let world: Arc<NativeWorld> = startup.world.clone();
     for receipt in startup.lookup_receipts() {
@@ -57,11 +63,72 @@ pub(crate) fn run(
         });
         println!("{}", serde_json::to_string(&record)?);
     }
+    for key in keyed {
+        let started = Instant::now();
+        let result = match stream.request_placement_key_lookup(memory, key, max_read_bytes, records)
+        {
+            Ok(mut ticket) => loop {
+                if let Some(result) = ticket.poll(stream) {
+                    break result;
+                }
+                std::thread::sleep(Duration::from_micros(100));
+            },
+            Err(error) => Err(error),
+        };
+        let (result, room_resident) = match result {
+            Ok(reply) => {
+                let resident = match &reply.outcome {
+                    KeyedPlacementLookupOutcome::Found { room, .. } => {
+                        stream.resident.contains_key(room)
+                    }
+                    _ => false,
+                };
+                (keyed_reply_record(&reply), resident)
+            }
+            Err(error) => {
+                failed |= !matches!(error, PlacementLookupError::WrongType { .. });
+                (error_record(error), false)
+            }
+        };
+        let receipt = json!({
+            "key": key,
+            "origin": key.origin(),
+            "world": world.id,
+            "elapsed_us": started.elapsed().as_micros(),
+            "room_resident": room_resident,
+            "room_requests": stream.requested,
+            "result": result,
+        });
+        println!("PLACEMENT_KEY_RECEIPT {receipt}");
+    }
     Ok(if failed {
         AppExit::error()
     } else {
         AppExit::Success
     })
+}
+
+pub(super) fn keyed_reply_record(reply: &KeyedPlacementLookup) -> Value {
+    let mut result = match &reply.outcome {
+        KeyedPlacementLookupOutcome::Found {
+            world,
+            room,
+            provider,
+            placement,
+            bounds,
+        } => json!({
+            "status": "found", "world": world, "room": room, "provider": provider,
+            "placement": placement, "bounds": bounds,
+        }),
+        KeyedPlacementLookupOutcome::Removed { provider } => {
+            json!({ "status": "removed", "provider": provider })
+        }
+        KeyedPlacementLookupOutcome::Missing => json!({ "status": "missing" }),
+    };
+    result["bucket_bytes"] = json!(reply.bucket_bytes);
+    result["page_bytes"] = json!(reply.page_bytes);
+    result["read_bytes"] = json!(reply.read_bytes());
+    result
 }
 
 fn reply_record(reply: PlacementLookupReply) -> Value {
@@ -98,6 +165,9 @@ fn error_record(error: PlacementLookupError) -> Value {
     match error {
         PlacementLookupError::IndexUnavailable => json!({ "status": "index_unavailable" }),
         PlacementLookupError::WrongWorld => json!({ "status": "wrong_world" }),
+        PlacementLookupError::WrongType { schema } => json!({
+            "status": "wrong_type", "schema": schema, "read_bytes": 0, "bucket_bytes": 0, "page_bytes": 0,
+        }),
         PlacementLookupError::JobsFull => json!({ "status": "job_window_full" }),
         PlacementLookupError::Preparation(error) => world_error_record("preparation_error", &error),
         PlacementLookupError::HostBudget { required_bytes } => json!({

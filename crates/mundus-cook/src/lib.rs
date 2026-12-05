@@ -7,6 +7,8 @@ pub mod cache;
 pub mod hlod;
 pub(crate) mod installed_assets;
 pub mod mesh;
+pub mod placement_input;
+pub mod placement_projection;
 pub mod records;
 mod resource_import;
 pub mod resources;

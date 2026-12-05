@@ -13,6 +13,11 @@ use mundus_records::{
 use mundus_vfs::{Mount, ResourceFingerprint};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::placement_input::{
+    self, EffectivePlacements, PackagePlacementInput, PlacementSectionMount,
+    PlacementSectionReceipt,
+};
+
 pub const DEFAULT_PROFILE: &str = "Default";
 pub const MANIFEST: &str = "Manifest.json";
 pub const MANIFEST_VERSION: u32 = 2;
@@ -46,6 +51,8 @@ pub struct PackageManifest {
     pub schemas: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assets: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placements: Vec<PlacementSectionMount>,
 }
 
 pub struct PreparedProfile {
@@ -55,6 +62,8 @@ pub struct PreparedProfile {
     /// Ordered ranges in the effective VFS. The end of an empty range still
     /// marks its package position relative to later file providers.
     pub asset_owners: BTreeMap<PackageId, Range<usize>>,
+    pub placements: EffectivePlacements,
+    pub placement_receipts: Vec<PlacementSectionReceipt>,
 }
 
 #[derive(Debug)]
@@ -217,6 +226,7 @@ impl GameRoot {
                     imports: None,
                     schemas: Vec::new(),
                     assets: Vec::new(),
+                    placements: Vec::new(),
                 };
                 write_json(&manifest, &fresh)?;
             }
@@ -259,6 +269,16 @@ impl PackageManifest {
         }
         for path in &manifest.assets {
             confined(dir, path)?;
+        }
+        let mut sections = BTreeSet::new();
+        for section in &manifest.placements {
+            mundus_vfs::validate_key(&section.key)?;
+            if section.mount >= manifest.assets.len() || !sections.insert(section) {
+                return Err(invalid(format!(
+                    "{}: invalid placement mount or repeated section {}",
+                    manifest.id, section.key
+                )));
+            }
         }
         Ok(manifest)
     }
@@ -309,6 +329,7 @@ struct ProfileFiles {
     inputs: PackedInputs,
     manifests: BTreeMap<String, PackageManifest>,
     assets: BTreeMap<PackageId, Vec<PathBuf>>,
+    placements: BTreeMap<PackageId, PackagePlacementInput>,
 }
 
 impl InstalledProfile {
@@ -348,6 +369,16 @@ impl InstalledProfile {
                     "duplicate package identity {}",
                     manifest.id
                 )));
+            }
+            if !manifest.placements.is_empty() {
+                files.placements.insert(
+                    manifest.id.clone(),
+                    PackagePlacementInput {
+                        sections: manifest.placements.clone(),
+                        ledger: None,
+                        requires: manifest.requires.clone().unwrap_or_default(),
+                    },
+                );
             }
             if manifest.records.is_none() {
                 files.inputs.push(InstalledInput::Assets(AssetPackage {
@@ -399,15 +430,50 @@ impl InstalledProfile {
     }
 
     pub fn open(&self, writable: Option<&Path>) -> io::Result<PreparedProfile> {
+        self.open_with_budget(writable, crate::cli_host_budget())
+    }
+
+    pub fn open_with_budget(
+        &self,
+        writable: Option<&Path>,
+        host_budget: u64,
+    ) -> io::Result<PreparedProfile> {
+        self.open_selected(writable, None, host_budget)
+    }
+
+    /// Validate a proposed cooker source in place of exactly one declared
+    /// asset mount. All other packages retain their installed inputs and order.
+    pub fn open_with_asset_override(
+        &self,
+        writable: Option<&Path>,
+        asset_path: &Path,
+        mount: Mount,
+    ) -> io::Result<PreparedProfile> {
+        let path = self.root.checked_path(asset_path)?;
+        self.open_selected(writable, Some((&path, mount)), crate::cli_host_budget())
+    }
+
+    fn open_selected(
+        &self,
+        writable: Option<&Path>,
+        asset_override: Option<(&Path, Mount)>,
+        host_budget: u64,
+    ) -> io::Result<PreparedProfile> {
         let ProfileFiles {
             inputs,
             manifests,
             mut assets,
+            mut placements,
         } = self.read_profile_files(None, writable)?;
         let records = RecordStore::from_installed_checked(inputs, true, |name, metadata| {
             manifests[name].validate_packed(metadata).map_err(|error| {
                 mundus_records::storage::StorageError::Invalid(format!("{name}: {error}"))
-            })
+            })?;
+            if let Some(package) = placements.get_mut(&metadata.id) {
+                package.ledger = Some(metadata.ledger.clone());
+                package.requires = metadata.requires.clone();
+            }
+            Ok(())
         })
         .map_err(io::Error::other)?;
         let snapshot = records.snapshot();
@@ -423,15 +489,43 @@ impl InstalledProfile {
             );
             asset_owners.insert(id.clone(), first..asset_paths.len());
         }
+        if let Some((path, _)) = &asset_override
+            && asset_paths
+                .iter()
+                .filter(|candidate| candidate.as_path() == *path)
+                .count()
+                != 1
+        {
+            return Err(invalid(format!(
+                "{} does not select exactly one declared asset mount",
+                path.display()
+            )));
+        }
         let asset_mounts = asset_paths
             .iter()
-            .map(|path| crate::installed_assets::open(&self.root, path))
-            .collect::<io::Result<_>>()?;
+            .map(|path| match &asset_override {
+                Some((selected, mount)) if path.as_path() == *selected => Ok(mount.clone()),
+                _ => crate::installed_assets::open(&self.root, path),
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let (placements, placement_receipts) = if placements.is_empty() {
+            (EffectivePlacements::default(), Vec::new())
+        } else {
+            placement_input::resolve(
+                &records,
+                &placements,
+                &asset_mounts,
+                &asset_owners,
+                host_budget,
+            )?
+        };
         Ok(PreparedProfile {
             records,
             asset_mounts,
             asset_paths,
             asset_owners,
+            placements,
+            placement_receipts,
         })
     }
 }

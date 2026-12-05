@@ -8,6 +8,7 @@ use super::*;
 
 pub(super) struct LookupSource {
     mounts: Option<Vfs>,
+    projection: Option<Arc<PlacementProjection>>,
     base_index: Stamp,
     canonical: Option<Arc<Vec<PlacementPage>>>,
     buckets: BTreeMap<u8, Stamp>,
@@ -18,12 +19,14 @@ pub(super) struct LookupSource {
 impl LookupSource {
     pub(super) fn new(
         mounts: Option<Vfs>,
+        projection: Option<Arc<PlacementProjection>>,
         state: PersistentState,
         canonical: Option<PageIndex>,
         max_placements: usize,
     ) -> Self {
         Self {
             mounts,
+            projection,
             base_index: state.base_index,
             canonical: canonical
                 .filter(|_| state.base_index != state.index)
@@ -32,6 +35,14 @@ impl LookupSource {
             winners: state.winners,
             max_placements,
         }
+    }
+
+    fn projected(&self, pages: &PlacementPages, id: &str) -> Option<&ProjectedOverride> {
+        self.projection
+            .as_ref()?
+            .room(&pages.world.id, &pages.space().id)
+            .expect("validated placement projection world")?
+            .get(id)
     }
 }
 
@@ -129,6 +140,9 @@ impl PlacementLookup {
             return Err(invalid("invalid placement lookup ID"));
         }
         let target = match self.source.winners.get(id) {
+            Some(winner) if self.source.projected(&self.pages, id).is_some() => {
+                LookupTarget::Projected(*winner)
+            }
             Some(winner) => LookupTarget::Override(*winner),
             None => {
                 let bucket = bucket(id);
@@ -162,6 +176,7 @@ pub struct PlacementLookupRequest<'a> {
 #[derive(Clone, Copy)]
 enum LookupTarget {
     Override(ModWinner),
+    Projected(ModWinner),
     Canonical { bucket: u8, stamp: Stamp },
     Missing,
 }
@@ -224,7 +239,7 @@ impl PlacementLookupRequest<'_> {
             LookupTarget::Canonical { stamp, .. } => stamp
                 .len
                 .saturating_add(self.lookup.max_canonical_page_bytes),
-            LookupTarget::Missing => 0,
+            LookupTarget::Missing | LookupTarget::Projected(_) => 0,
         }
     }
 
@@ -233,6 +248,10 @@ impl PlacementLookupRequest<'_> {
     pub fn working_memory_bound(&self) -> u64 {
         let buffers = match self.target {
             LookupTarget::Override(winner) => decode_memory_bound(winner.body.len, 0),
+            LookupTarget::Projected(winner) => winner
+                .body
+                .len
+                .saturating_add(size_of::<Placement>() as u64),
             LookupTarget::Canonical { stamp, .. } => {
                 decode_memory_bound(stamp.len, 0).max(self.lookup.max_canonical_page_memory)
             }
@@ -255,6 +274,23 @@ impl PlacementLookupRequest<'_> {
         };
         let pages = &self.lookup.pages;
         match self.target {
+            LookupTarget::Projected(winner) => {
+                let accepted = self
+                    .lookup
+                    .source
+                    .projected(pages, &self.id)
+                    .ok_or_else(|| invalid("accepted placement projection row is absent"))?;
+                let row = accepted.change.row();
+                if accepted.stamp != winner.body || row.map(placement_cell) != winner.home {
+                    return Err(invalid(
+                        "placement projection disagrees with its accepted home cell",
+                    ));
+                }
+                result.outcome = row.cloned().map_or(
+                    PlacementLookupOutcome::Removed,
+                    PlacementLookupOutcome::Found,
+                );
+            }
             LookupTarget::Override(winner) => {
                 let key = placement_overrides::key(&pages.world.id, &pages.space().id, &self.id)?;
                 let mounts = self.lookup.source.mounts.as_ref().unwrap_or(&pages.assets);

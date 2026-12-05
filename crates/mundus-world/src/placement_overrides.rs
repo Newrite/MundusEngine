@@ -22,7 +22,7 @@ pub fn key(world: &str, space: &str, id: &str) -> Result<String, WorldError> {
     Ok(key)
 }
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlacementOverride {
     Put { placement: Placement },

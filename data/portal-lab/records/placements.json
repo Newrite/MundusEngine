@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "operations": [
+    {
+      "op": "put",
+      "key": "mundus.base:0x4",
+      "source": {"space": "courtyard", "id": "obelisk"},
+      "origin": "world/portal-lab/spaces/courtyard.json#obelisk",
+      "space": "courtyard",
+      "definition": "mundus.base:0x11",
+      "baseAlias": "obelisk",
+      "pose": {"translation": [-2.0, 0.65, 8.2], "rotation": [0, 0, 0, 1]}
+    }
+  ]
+}

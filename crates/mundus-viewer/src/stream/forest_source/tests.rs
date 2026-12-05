@@ -101,6 +101,7 @@ impl Fixture {
                             legacy_index_matches: true,
                         },
                     )]),
+                    keyed: None,
                     receipts: BTreeMap::new(),
                 },
             )
@@ -1361,14 +1362,23 @@ fn donor_recovery(pressure: bool) {
         retained_donor_input(fixture.stream(), &space, fixture.page, generation).unwrap();
     assert_eq!((donors, decoded), (3, 4));
 
-    let mut proof = fixture.stream().begin_packed_forest_stock(
-        ForestSourceInput {
-            source: &fixture.source, authority: AUTHORITY, request: REQUEST, bases: &fixture.bases,
-        },
-        packet,
-        4,
-    ).unwrap();
-    assert_eq!(proof.advance(fixture.stream(), REQUEST, 4).unwrap(), ForestSourceStep::Ready);
+    let mut proof = fixture
+        .stream()
+        .begin_packed_forest_stock(
+            ForestSourceInput {
+                source: &fixture.source,
+                authority: AUTHORITY,
+                request: REQUEST,
+                bases: &fixture.bases,
+            },
+            packet,
+            4,
+        )
+        .unwrap();
+    assert_eq!(
+        proof.advance(fixture.stream(), REQUEST, 4).unwrap(),
+        ForestSourceStep::Ready
+    );
     let report = proof.finish(fixture.stream(), REQUEST).unwrap();
     assert_eq!(report.census.whole_rows, 3);
     assert_eq!(report.census.uncovered_rows, 1);

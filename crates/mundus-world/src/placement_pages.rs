@@ -16,8 +16,8 @@ mod local_publish;
 mod startup;
 pub use local_publish::persistent::{
     PackedPlacementSource, PlacementGeometryDiscovery, PlacementLookup, PlacementLookupOutcome,
-    PlacementLookupRequest, PlacementLookupResult, PlacementResolveBudget, PlacementResolveReads,
-    ResolvedPlacements,
+    PlacementLookupRequest, PlacementLookupResult, PlacementPageChange, PlacementProjection,
+    PlacementResolveBudget, PlacementResolveReads, ResolvedPlacements,
 };
 pub use local_publish::{PlacementPagePublisher, PlacementPublishBudget};
 pub use startup::{PackedPlacementStartup, PlacementStartupBudget};

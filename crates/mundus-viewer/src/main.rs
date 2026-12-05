@@ -172,6 +172,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         profile: _,
         mut sources,
         placement_lookups,
+        placement_key_lookups,
+        placement_lifecycle,
         records_overlays,
         object_lookups,
         resource_lookups,
@@ -227,7 +229,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         _ => None,
     };
     let loose_editor = editor_baseline.is_some();
-    let lookup_only = !placement_lookups.is_empty();
+    let lookup_only = !placement_lookups.is_empty() || !placement_key_lookups.is_empty();
     if records_editor_proof.is_some() && user_dir.is_none() {
         return Err("--records-editor-proof requires --editor".into());
     }
@@ -309,12 +311,14 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     timeline.enter(startup::Stage::EffectiveContent);
     let mut installed_records = None;
     let mut installed_owners = None;
+    let mut installed_placements = Default::default();
     let (mut vfs, mut authored_mounts) = if let Some(profile) = &installed {
         let start = Instant::now();
         let open_profile = |alive: &std::sync::atomic::AtomicBool| {
             let current = || alive.load(std::sync::atomic::Ordering::Acquire);
             startup::require_current(current)?;
-            let prepared = profile.open(user_dir.as_deref())?;
+            let prepared = profile
+                .open_with_budget(user_dir.as_deref(), startup::host_budget(settings.memory))?;
             startup::require_current(current)?;
             Ok(prepared)
         };
@@ -334,6 +338,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         }
         installed_records = Some((prepared.records, start.elapsed().as_micros()));
         installed_owners = Some(prepared.asset_owners);
+        installed_placements = prepared.placements;
         // A portable Records workspace previews the packed world through the normal stream.
         // World/terrain editing is opened only through the separate authored-source workflow.
         let mounts = prepared.asset_mounts;
@@ -414,6 +419,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 installed: installed.as_ref(),
                 installed_records,
                 installed_owners: installed_owners.as_ref(),
+                placements: installed_placements,
                 portable_cache: portable_cache.as_deref(),
                 assets: &vfs,
                 base_mounts: &authored_mounts,
@@ -649,6 +655,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             timeline.enter(startup::Stage::Publication);
             (projected_world.clone(), None, None, None, None, None)
         } else {
+            let package_placements = prepared_records
+                .as_ref()
+                .map(|records| Arc::clone(&records.placements));
             let prepare = |alive: &std::sync::atomic::AtomicBool| -> Result<_, Box<dyn Error>> {
                 use mundus_cook::hlod::{
                     forest_packets,
@@ -714,7 +723,22 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                         mounts: &authored_mounts,
                     }
                 });
-                let placements = placement_startup::Startup::prepare_game(
+                let keyed = package_placements
+                    .as_ref()
+                    .filter(|effective| !effective.rows.is_empty())
+                    .map(|effective| {
+                        mundus_cook::placement_projection::project(effective, &projected_world)
+                    })
+                    .transpose()?;
+                let keyed =
+                    keyed
+                        .as_ref()
+                        .map(|projection| placement_startup::KeyedStartupInputs {
+                            projection,
+                            memory: settings.memory,
+                            editor: user_dir.is_some(),
+                        });
+                let placements = placement_startup::Startup::prepare_game_with_keys(
                     vfs.clone(),
                     projected_world.clone(),
                     base,
@@ -724,6 +748,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                         .as_ref()
                         .map(|t| (t.world.as_str(), t.space.as_str())),
                     forest_source,
+                    keyed,
                     Some(&timeline),
                     &current,
                 )?;
@@ -905,6 +930,10 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             settings.memory,
             settings.placement_page_read_bytes.get(),
             &placement_lookups,
+            &placement_key_lookups,
+            prepared_records
+                .as_ref()
+                .map(records_host::Prepared::snapshot),
         );
     }
     timeline.enter(startup::Stage::WorldInitialization);
@@ -1686,6 +1715,13 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     });
     if user_dir.is_none() && !settings.startup_coverage {
         startup::install(&mut app, timeline);
+    }
+    if let Some(key) = placement_lifecycle {
+        stream::placement_lookup::lifecycle::install(
+            &mut app,
+            key,
+            settings.placement_page_read_bytes.get(),
+        )?;
     }
     let exit = app.run();
     if exit == AppExit::Success

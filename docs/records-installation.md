@@ -66,3 +66,35 @@ Open the separate authored-world workflow to edit placement, pose or terrain dat
 ```
 
 Use current KDL schemas and package sources to rebuild the installed definitions. Cooked caches are regenerated from effective definitions and assets.
+
+## Move an installed placement between spaces
+
+A package can declare placement sections in its manifest. Each section selects a zero-based index in that package's `assets` and a VFS key within that mount. Several packages can use the same section filename. Game and Editor read each declaration from its owner and apply full Put or Remove operations in the profile's resolved order.
+
+```json
+"placements": [{ "mount": 0, "key": "records/placements.json" }]
+```
+
+In Portal Lab the base package reserves `mundus.base:0x4` for the courtyard obelisk. Its origin Put adopts the existing scene row through `source`. A mod depending on `mundus.base` can move that placement to the observatory with this section. The key stays with the placement. Its Space, physical page, row ID and winning provider can change.
+
+```json
+{
+  "version": 1,
+  "operations": [{
+    "op": "put", "key": "mundus.base:0x4", "space": "observatory",
+    "definition": "mundus.base:0x11", "baseAlias": "obelisk",
+    "pose": { "translation": [-3.95, 1.65, -2.1], "rotation": [0, 0, 0, 1] }
+  }]
+}
+```
+
+A later Put can move the same key back to the courtyard. A winning `{"op":"remove","key":"mundus.base:0x4"}` in the operations array resolves to `Removed` with that mod's package ID. Disabling the mod restores the previous winner. An undeclared key resolves to `Missing`. Spaces and base aliases currently come from the selected world's index. The definition must resolve to an ObjectDefinition. Supply `baseAlias` when the world has several aliases for that definition.
+
+An adopted row has one address in the source scene. If a legacy room-local operation and a package section both target that address, profile preparation reports the conflict. Port the legacy operation to a Put or Remove for the registered key to give both packages the same ordering rules.
+
+Use the installed host to look up a key before any room request, or Alt-click the admitted object in the installed Editor. The reproducible [G:4 verification](../tools/verify_stable_placement_move.py) exercises load order, removal, lookup after eviction, physical selection, and product reuse.
+
+```powershell
+& "$root/Game.exe" --lookup-placement-key mundus.base:0x4
+& "$root/Game.exe" --editor Data/Mods/Editor --lookup-placement-key mundus.base:0x4
+```

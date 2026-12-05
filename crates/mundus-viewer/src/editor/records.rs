@@ -7,7 +7,8 @@ use bevy::{
 use bevy_egui::{EguiContexts, egui};
 use mundus_cook::resources::PreparedResources;
 use mundus_records::{
-    COMPONENTS_FIELD, Lookup, Operation, RecordKey, Registry, SchemaKind, authoring,
+    COMPONENTS_FIELD, Lookup, Operation, PackageId, PlacementKey, RecordKey, Registry, SchemaKind,
+    authoring,
     storage::{OperationDocument, PackageDocument, RecordStore, StorageError, WritablePackage},
 };
 use mundus_vfs::Vfs;
@@ -46,6 +47,7 @@ pub(crate) struct Workspace {
     selection: Option<Selection>,
     key_input: String,
     placement_input: String,
+    placement_selection: Option<PlacementSelection>,
     type_input: String,
     kdl_input: String,
     status: String,
@@ -56,6 +58,12 @@ struct Selection {
     key: RecordKey,
     pending: Option<Task<Result<RecordDetail, String>>>,
     detail: Option<RecordDetail>,
+}
+
+struct PlacementSelection {
+    space: String,
+    key: PlacementKey,
+    provider: PackageId,
 }
 
 struct Edit {
@@ -132,6 +140,7 @@ impl Workspace {
             selection: None,
             key_input: String::new(),
             placement_input: String::new(),
+            placement_selection: None,
             type_input: String::new(),
             kdl_input: String::new(),
             status: String::new(),
@@ -139,9 +148,22 @@ impl Workspace {
         }
     }
 
-    pub(super) fn select_placement(&mut self, id: &str) {
+    pub(super) fn select_placement(
+        &mut self,
+        space: &str,
+        id: &str,
+        identity: Option<(&PlacementKey, &PackageId)>,
+    ) {
         id.clone_into(&mut self.placement_input);
-        self.status = format!("Selected placement {id}");
+        self.placement_selection = identity.map(|(key, provider)| PlacementSelection {
+            space: space.to_owned(),
+            key: key.clone(),
+            provider: provider.clone(),
+        });
+        self.status = match identity {
+            Some((key, provider)) => format!("Selected placement {key} from {provider}"),
+            None => format!("Selected placement {id}"),
+        };
     }
 
     fn select(&mut self, key: RecordKey) {
@@ -633,23 +655,35 @@ pub(crate) fn panel(
                         egui::TextEdit::singleline(&mut workspace.placement_input)
                             .hint_text("Visible placement ID"),
                     );
+                    if query.changed() {
+                        workspace.placement_selection = None;
+                    }
                     if ui.button("Inspect material").clicked()
                         || (query.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter)))
                     {
                         let placement = workspace.placement_input.trim();
-                        match packed_placement_material(&stream, &pilot.space, placement, &index) {
+                        let space = workspace
+                            .placement_selection
+                            .as_ref()
+                            .map_or(pilot.space.as_str(), |selection| selection.space.as_str());
+                        match packed_placement_material(&stream, space, placement, &index) {
                             Some(Some(key)) => action = Some(UiAction::Select(key.clone())),
                             Some(None) => {
                                 workspace.status = format!("{placement} has an inline surface")
                             }
                             None => {
                                 workspace.status =
-                                    format!("{placement} is not a resident mesh in {}", pilot.space)
+                                    format!("{placement} is not a resident mesh in {space}")
                             }
                         }
                     }
                 });
+                if let Some(PlacementSelection { key, provider, .. }) =
+                    &workspace.placement_selection
+                {
+                    ui.label(format!("{key} · {provider}"));
+                }
             }
             ui.horizontal(|ui| {
                 let query = ui.add(

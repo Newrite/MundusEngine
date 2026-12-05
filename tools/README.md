@@ -32,6 +32,12 @@ The [named material slot verifier](verify_named_material_slots.py) gives two Por
 python -B tools/verify_named_material_slots.py artifacts/named-material-slots
 ```
 
+The [stable placement move verifier](verify_stable_placement_move.py) applies independent placement sections to the Portal Lab obelisk. It checks both package orders, removal, disablement and missing keys in Game and Editor with loose and packed inputs. It matches the actual locator bucket rows to the effective page bodies, follows the object through room admission and eviction, and Alt-clicks the moved placement in installed Editor.
+
+```powershell
+python -B tools/verify_stable_placement_move.py artifacts/stable-placement-move
+```
+
 | Work | Entry points |
 | --- | --- |
 | Records | [Portal Lab](verify_records_slice.py) captures focused Game frames with material, GPU, alpha-mode and schema-access receipts, plus the Editor save/reopen transaction. [Extension packages](verify_records_extensions.py) exercise new data types and components using fixed release binaries. [Independent reader](read_mrec.py) interprets MREC in Python. [Definition measurements](bench/measure_records.py) use identical MREC inputs and allocator boundaries on Portal Lab and a synthetic workload. |

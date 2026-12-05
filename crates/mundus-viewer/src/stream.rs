@@ -721,6 +721,7 @@ pub struct Stream {
     delay: Duration,
     /// Installed once before streaming when startup opts particular rooms into resolved placements.
     effective_placements: Option<BTreeMap<String, EffectivePlacementSource>>,
+    keyed_placements: Option<KeyedPlacementSource>,
     placement_lookup_session: Arc<placement_lookup::Session>,
     editor_forest_source: Option<forest_source::EditorForestSource>,
     inflight: Option<Load>,
@@ -774,7 +775,17 @@ pub(crate) struct StartupPlacementCut {
     vfs: Arc<Vfs>,
     world: Arc<mundus_world::NativeWorld>,
     rooms: BTreeMap<String, EffectivePlacementSource>,
+    keyed: Option<KeyedPlacementSource>,
     pub(crate) receipts: BTreeMap<String, StartupPlacementReceipt>,
+}
+
+type PlacementIdentities =
+    BTreeMap<String, BTreeMap<String, (mundus_records::PlacementKey, mundus_records::PackageId)>>;
+
+struct KeyedPlacementSource {
+    locator: Arc<mundus_world::KeyedPlacementLocator>,
+    editor_identities: PlacementIdentities,
+    receipts: serde_json::Value,
 }
 
 pub(crate) type StartupPlacementRooms = BTreeMap<String, BTreeSet<String>>;
@@ -804,7 +815,6 @@ impl EffectivePlacementSource {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct StartupPlacementReceipt {
     pub(crate) placements: u64,
     pub(crate) reads: mundus_world::PlacementResolveReads,
@@ -813,10 +823,29 @@ pub(crate) struct StartupPlacementReceipt {
     pub(crate) geometry_key: [u8; 32],
     pub(crate) page_backing: [u8; 32],
     pub(crate) locator_backing: [u8; 32],
+    pub(crate) effective_pack: std::path::PathBuf,
+    pub(crate) effective_index: String,
+    pub(crate) page_changes: Vec<mundus_world::PlacementPageChange>,
+}
+
+impl std::fmt::Debug for StartupPlacementReceipt {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("StartupPlacementReceipt")
+            .field("placements", &self.placements)
+            .field("reads", &self.reads)
+            .field("publication", &self.publication)
+            .field("legacy_index_matches", &self.legacy_index_matches)
+            .field("geometry_key", &self.geometry_key)
+            .field("page_backing", &self.page_backing)
+            .field("locator_backing", &self.locator_backing)
+            .field("changed_pages", &self.page_changes.len())
+            .finish()
+    }
 }
 
 impl StartupPlacementCut {
     /// Select affected rooms using the exact authenticated world before resolving them.
+    #[cfg(test)]
     pub(crate) fn resolve_scoped(
         vfs: Arc<Vfs>,
         world: Arc<mundus_world::NativeWorld>,
@@ -830,10 +859,41 @@ impl StartupPlacementCut {
         ) -> Result<StartupPlacementRooms, String>,
         current: impl Fn() -> bool,
     ) -> Result<Self, String> {
+        Self::resolve_with_keys(
+            vfs,
+            world,
+            cache_root,
+            max_world_bytes,
+            budget,
+            None,
+            None,
+            select_rooms,
+            current,
+        )
+    }
+
+    pub(crate) fn resolve_with_keys(
+        vfs: Arc<Vfs>,
+        world: Arc<mundus_world::NativeWorld>,
+        cache_root: &std::path::Path,
+        max_world_bytes: u64,
+        budget: mundus_world::PlacementResolveBudget,
+        keyed: Option<crate::placement_startup::KeyedStartupInputs<'_>>,
+        keyed_read_per_room: Option<u64>,
+        select_rooms: impl FnOnce(
+            &mundus_world::NativeWorld,
+            &Vfs,
+            BTreeSet<String>,
+        ) -> Result<StartupPlacementRooms, String>,
+        current: impl Fn() -> bool,
+    ) -> Result<Self, String> {
         let mut source =
             mundus_world::PackedPlacementSource::load_prepared(&vfs, max_world_bytes, world)
                 .map_err(|e| e.to_string())?
                 .with_lookup();
+        if let Some(keyed) = &keyed {
+            source = source.with_projection(Arc::clone(&keyed.projection.pages));
+        }
         let discovery = source
             .discover_geometry_changes(budget.metadata_bytes, &current)
             .map_err(|error| error.to_string())?;
@@ -870,6 +930,9 @@ impl StartupPlacementCut {
                     geometry_key: resolved.geometry_key,
                     page_backing: resolved.pages.index_fingerprint().digest,
                     locator_backing: resolved.locator_backing,
+                    effective_pack: resolved.directory,
+                    effective_index: key,
+                    page_changes: resolved.page_changes,
                 },
             );
             rooms.insert(
@@ -882,10 +945,88 @@ impl StartupPlacementCut {
                 },
             );
         }
+        let keyed = keyed
+            .map(|keyed| {
+                use mundus_world::{
+                    KeyedPlacementBinding, KeyedPlacementLocator, KeyedPlacementLocatorBudget,
+                };
+                crate::startup::require_current(&current).map_err(|error| error.to_string())?;
+                let pages = keyed
+                    .projection
+                    .pages
+                    .spaces()
+                    .map(|room| {
+                        let effective = rooms.get(room).ok_or_else(|| {
+                            format!("projected placement space {room} has no sealed pages")
+                        })?;
+                        Ok((room.to_owned(), Arc::clone(&effective.pages)))
+                    })
+                    .collect::<Result<BTreeMap<_, _>, String>>()?;
+                let directory = cache_root.join("keyed-locator");
+                let host_bytes = crate::startup::host_budget(keyed.memory);
+                // An authored policy gives read allowances per selected room.
+                // Automatic preparation bounds hot allocations independently
+                // of the bytes streamed cumulatively across many pages.
+                let read_bytes = keyed_read_per_room.map_or(u64::MAX, |per_room| {
+                    per_room.saturating_mul(pages.len().max(1) as u64)
+                });
+                let (locator, stats) = crate::startup::retry_cache_publication(|| {
+                    KeyedPlacementLocator::prepare(
+                        &directory,
+                        &source.world().id,
+                        &pages,
+                        &keyed.projection.bindings,
+                        KeyedPlacementLocatorBudget {
+                            host_bytes,
+                            read_bytes,
+                            published_bytes: budget.published_bytes,
+                        },
+                    )
+                })
+                .map_err(|error| error.to_string())?;
+                let mut editor_identities = PlacementIdentities::new();
+                if keyed.editor {
+                    for (key, binding) in &keyed.projection.bindings {
+                        if let KeyedPlacementBinding::Found {
+                            room, id, provider, ..
+                        } = binding
+                        {
+                            editor_identities
+                                .entry(room.clone())
+                                .or_default()
+                                .insert(id.clone(), (key.clone(), provider.clone()));
+                        }
+                    }
+                }
+                let receipts = serde_json::json!({
+                    "authority": blake3::Hash::from_bytes(locator.authority()).to_hex().to_string(),
+                    "pack_path": directory,
+                    "index_key": KeyedPlacementLocator::INDEX_KEY,
+                    "reused": stats.reused,
+                    "index_read_bytes": stats.index_read_bytes,
+                    "buckets_read": stats.buckets_read,
+                    "bucket_read_bytes": stats.bucket_read_bytes,
+                    "pages_read": stats.pages_read,
+                    "page_read_bytes": stats.page_read_bytes,
+                    "changed_buckets": stats.changed_buckets,
+                    "changed_entries": stats.changed_entries,
+                    "added_entries": stats.added_entries,
+                    "removed_entries": stats.removed_entries,
+                    "shifted_rows": stats.shifted_rows,
+                    "published_bytes": stats.published_bytes,
+                });
+                Ok::<_, String>(KeyedPlacementSource {
+                    locator: Arc::new(locator),
+                    editor_identities,
+                    receipts,
+                })
+            })
+            .transpose()?;
         Ok(Self {
             vfs,
             world: source.world().clone(),
             rooms,
+            keyed,
             receipts,
         })
     }
@@ -896,6 +1037,10 @@ impl StartupPlacementCut {
 
     pub(crate) fn room(&self, space: &str) -> Option<(&Arc<PlacementPages>, [u8; 32])> {
         self.rooms.get(space).map(EffectivePlacementSource::source)
+    }
+
+    pub(crate) fn keyed_receipts(&self) -> Option<&serde_json::Value> {
+        self.keyed.as_ref().map(|keyed| &keyed.receipts)
     }
 }
 
@@ -1019,6 +1164,7 @@ impl Stream {
             vfs,
             delay,
             effective_placements: None,
+            keyed_placements: None,
             placement_lookup_session: Arc::default(),
             editor_forest_source: None,
             inflight: None,
@@ -1638,7 +1784,23 @@ impl Stream {
             return Err("effective placements belong to another startup mount cut or world".into());
         }
         self.effective_placements = Some(cut.rooms);
+        self.keyed_placements = cut.keyed;
+        self.placement_lookup_session = Arc::default();
         Ok(())
+    }
+
+    pub(crate) fn keyed_placement_identity(
+        &self,
+        room: &str,
+        id: &str,
+    ) -> Option<(&mundus_records::PlacementKey, &mundus_records::PackageId)> {
+        let (key, provider) = self
+            .keyed_placements
+            .as_ref()?
+            .editor_identities
+            .get(room)?
+            .get(id)?;
+        Some((key, provider))
     }
 
     pub(crate) fn selected_placement_source(

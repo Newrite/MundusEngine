@@ -191,6 +191,43 @@ impl FromStr for RecordKey {
 
 impl_string_wire!(RecordKey);
 
+/// Persistent identity exported by a package's bulk placement section.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct PlacementKey(RecordKey);
+
+impl PlacementKey {
+    pub fn new(origin: PackageId, local: LocalId) -> Self {
+        Self(RecordKey::new(origin, local))
+    }
+
+    pub fn origin(&self) -> &PackageId {
+        self.0.origin()
+    }
+
+    pub fn local(&self) -> LocalId {
+        self.0.local()
+    }
+
+    /// The common allocation identity, for cross-section collision checks.
+    pub fn as_record_key(&self) -> &RecordKey {
+        &self.0
+    }
+
+    fn write(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.write(out)
+    }
+}
+
+impl FromStr for PlacementKey {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Error> {
+        s.parse::<RecordKey>().map(Self)
+    }
+}
+
+impl_string_wire!(PlacementKey);
+
 /// Persistent part of a package manifest. IDs below the high-water mark are
 /// reserved, even if they have no live record.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

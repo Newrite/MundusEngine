@@ -78,6 +78,23 @@ pub struct PlacementStartupBudget {
 }
 
 impl PlacementStartupBudget {
+    /// Mandatory installed content uses the startup memory grant. Page
+    /// addressing and bounded sequential publication do not cap world size.
+    pub fn from_host_grant(host_bytes: u64) -> Result<Self, WorldError> {
+        let host = NonZeroU64::new(host_bytes)
+            .ok_or_else(|| invalid("no host memory granted for placement preparation"))?;
+        Ok(Self {
+            world_bytes: host,
+            source_bytes: host,
+            metadata_bytes: host,
+            staged_bytes: NonZeroU64::MAX,
+            published_bytes: NonZeroU64::MAX,
+            max_placements: NonZeroUsize::MAX,
+            max_override_ids: NonZeroUsize::MAX,
+            max_rooms: NonZeroUsize::MAX,
+        })
+    }
+
     pub fn per_room(self) -> PlacementResolveBudget {
         PlacementResolveBudget {
             source_bytes: self.source_bytes.get(),

@@ -1,6 +1,6 @@
 use mundus_vfs::publish_delta;
 
-use super::persistent::{PackedPlacementSource, PlacementResolveBudget};
+use super::persistent::{PackedPlacementSource, PlacementProjection, PlacementResolveBudget};
 use super::*;
 use crate::placement_overrides::{PlacementOverride, key};
 use crate::{
@@ -76,6 +76,167 @@ fn records() -> (Arc<NativeWorld>, SpaceScene) {
 
 fn seed(root: &Path, world: &NativeWorld, scene: &SpaceScene) -> (Vfs, PathBuf) {
     seed_with_header(root, world.header(), world, scene)
+}
+
+#[test]
+fn projected_transfer_changes_only_affected_cells_and_retains_previous_readers() {
+    let temp = tempfile::tempdir().unwrap();
+    let (fixture, courtyard) = records();
+    let mut header = fixture.header().as_ref().clone();
+    header.spaces.push(Space {
+        id: "interior".into(),
+        scene: "world/interior.json".into(),
+        ..header.spaces[0].clone()
+    });
+    let world = Arc::new(NativeWorld::test_with_bases(
+        header,
+        fixture.bases().to_vec(),
+    ));
+    let interior = SpaceScene {
+        space: "interior".into(),
+        placements: vec![row("interior-stone", 3.)],
+        ..courtyard.clone()
+    };
+    let loose = temp.path().join("loose");
+    for (key, bytes) in [
+        (
+            crate::WORLD_INDEX_KEY,
+            encode(world.header().as_ref()).unwrap(),
+        ),
+        (&world.spaces[0].scene, encode(&courtyard).unwrap()),
+        (&world.spaces[1].scene, encode(&interior).unwrap()),
+    ] {
+        let file = loose.join(key);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, bytes).unwrap();
+    }
+    let mut write_page = |key: &str, bytes: &[u8]| {
+        let file = loose.join(key);
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(file, bytes)
+    };
+    for (space, scene) in world.spaces.iter().zip([courtyard, interior]) {
+        write_pages(
+            scene,
+            &world,
+            space,
+            &world.geometry_lookup(),
+            &mut write_page,
+        )
+        .unwrap();
+    }
+    let pack_path = temp.path().join("pack");
+    mundus_vfs::publish(&Vfs::new(vec![Mount::loose(&loose).unwrap()]), &pack_path).unwrap();
+    let assets = packed(&pack_path).unwrap();
+    let cache = temp.path().join("cache");
+    let resolve = |profile: &Arc<PlacementProjection>, space| {
+        PackedPlacementSource::load_prepared(&assets, 1 << 20, world.clone())
+            .unwrap()
+            .with_projection(profile.clone())
+            .with_lookup()
+            .resolve(space, &assets, &cache, limits(1 << 21), || true)
+            .unwrap()
+    };
+    let put = |placement: Placement| PlacementOverride::Put { placement };
+    let mut courtyard_profile = PlacementProjection::new(&world);
+    courtyard_profile
+        .insert(&world, "coast", "id-0000", true, put(row("id-0000", 2.)))
+        .unwrap();
+    let courtyard_profile = Arc::new(courtyard_profile);
+    let before = resolve(&courtyard_profile, "coast");
+    resolve(&courtyard_profile, "interior");
+
+    let moved_id = "placement-key-example";
+    let mut moved_profile = PlacementProjection::new(&world);
+    moved_profile
+        .insert(
+            &world,
+            "coast",
+            "id-0000",
+            true,
+            PlacementOverride::Remove {},
+        )
+        .unwrap();
+    moved_profile
+        .insert(&world, "interior", moved_id, false, put(row(moved_id, 10.)))
+        .unwrap();
+    let moved_profile = Arc::new(moved_profile);
+    let moved_out = resolve(&moved_profile, "coast");
+    let moved_in = resolve(&moved_profile, "interior");
+    for result in [&moved_out, &moved_in] {
+        assert_eq!(result.reads.canonical_scene_bytes, 0);
+        assert!(result.reads.effective_page_bytes > 0);
+        assert!(
+            result
+                .page_changes
+                .iter()
+                .all(|change| change.id.cell == [0, 0])
+        );
+    }
+    assert_eq!(moved_out.page_changes.len(), 2);
+    assert_eq!(moved_out.page_changes[1].id.shard, 1);
+    assert!(moved_out.page_changes[1].after.is_none());
+    assert_eq!(moved_in.page_changes.len(), 1);
+    assert_eq!(moved_in.page_changes[0].after.as_ref().unwrap().rows, 2);
+    assert_eq!(
+        moved_out.pages.placement_count() + 1,
+        before.pages.placement_count()
+    );
+
+    let lookup = |result: &persistent::ResolvedPlacements, id| {
+        let result = result
+            .open_lookup(1 << 20)
+            .unwrap()
+            .unwrap()
+            .prepare(id)
+            .unwrap()
+            .read(0)
+            .unwrap();
+        assert_eq!(result.read_bytes, 0);
+        result.outcome
+    };
+    assert_eq!(
+        lookup(&before, "id-0000"),
+        crate::PlacementLookupOutcome::Found(row("id-0000", 2.))
+    );
+    assert_eq!(
+        lookup(&moved_out, "id-0000"),
+        crate::PlacementLookupOutcome::Removed
+    );
+    assert_eq!(
+        lookup(&moved_in, moved_id),
+        crate::PlacementLookupOutcome::Found(row(moved_id, 10.))
+    );
+    for space in ["coast", "interior"] {
+        let warm = resolve(&moved_profile, space);
+        assert!(warm.publication.is_none());
+        assert!(warm.page_changes.is_empty());
+        assert_eq!(warm.reads.effective_page_bytes, 0);
+    }
+
+    let restored = resolve(&courtyard_profile, "coast");
+    assert_eq!(
+        restored.pages.index_fingerprint(),
+        before.pages.index_fingerprint()
+    );
+    // Disabling the move leaves the destination unselected. The ordinary
+    // reader uses the authored pack, even while the old private reader lives.
+    assert_eq!(courtyard_profile.spaces().collect::<Vec<_>>(), ["coast"],);
+    let original_destination = PlacementPages::read(&assets, world.clone(), "interior").unwrap();
+    assert_eq!(original_destination.placement_count(), 1);
+    assert_eq!(
+        original_destination
+            .read_page(original_destination.pages()[0].id)
+            .unwrap(),
+        vec![row("interior-stone", 3.)],
+    );
+    assert_eq!(moved_in.pages.placement_count(), 2);
+    assert_eq!(
+        resolve(&courtyard_profile, "interior")
+            .pages
+            .placement_count(),
+        1
+    );
 }
 
 fn seed_with_header(

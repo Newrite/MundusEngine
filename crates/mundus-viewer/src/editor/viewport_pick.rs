@@ -401,21 +401,28 @@ pub(crate) fn pick(
                     let ordinal = stream.editor_pick_ordinal(&pending.space, scene, tag)?;
                     return editor
                         .select_placement(&pending.space, ordinal)
-                        .map(str::to_owned);
+                        .map(|id| (id.to_owned(), None));
                 }
                 let id = stream.editor_pick_id(&pending.space, scene, tag)?;
-                records.as_mut()?.select_placement(id);
-                Some(id.to_owned())
+                let identity = stream.keyed_placement_identity(&pending.space, id);
+                records
+                    .as_mut()?
+                    .select_placement(&pending.space, id, identity);
+                Some((id.to_owned(), identity))
             });
-            let outcome = match (result.depth, placement.as_deref()) {
+            let outcome = match (result.depth, placement.as_ref()) {
                 (None, _) => "unavailable",
                 (_, Some(_)) => "accepted",
                 _ => "no_placement",
             };
+            let identity = placement.as_ref().and_then(|(_, identity)| *identity);
             debug!(
                 request_id = result.id, space = %pending.space, sampled_depth = ?result.depth,
                 render_frame = ?result.submitted_render_frame, placement_tag = ?result.placement_tag,
-                placement = ?placement, elapsed_us = pending.started.elapsed().as_micros() as u64,
+                placement = ?placement.as_ref().map(|(id, _)| id),
+                placement_key = ?identity.map(|(key, _)| key.to_string()),
+                placement_provider = ?identity.map(|(_, provider)| provider.as_str()),
+                elapsed_us = pending.started.elapsed().as_micros() as u64,
                 outcome,
                 "viewport depth resolved"
             );

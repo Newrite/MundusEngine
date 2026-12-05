@@ -10,7 +10,9 @@ use std::{
     time::Instant,
 };
 
-use mundus_cook::{records::installation::InstalledProfile, resources};
+use mundus_cook::{
+    placement_input::EffectivePlacements, records::installation::InstalledProfile, resources,
+};
 use mundus_records::{
     PackageId, RecordKey, Registry,
     storage::{RecordStore, StorageError, WritablePackage},
@@ -42,12 +44,17 @@ pub(super) struct Prepared {
     pub header: Arc<WorldIndex>,
     pub assets: Arc<Vfs>,
     pub resources: Arc<resources::PreparedResources>,
+    pub placements: Arc<EffectivePlacements>,
     pub editor: Option<editor::records::Workspace>,
     pub game: Option<game_definitions::Panel>,
     store: Arc<RecordStore>,
 }
 
 impl Prepared {
+    pub(super) fn snapshot(&self) -> &mundus_records::Snapshot {
+        self.store.snapshot()
+    }
+
     pub(super) fn install_records(&self, app: &mut bevy::prelude::App) {
         app.insert_resource(SessionRecords(self.store.clone()));
     }
@@ -204,6 +211,7 @@ pub(super) struct Inputs<'a> {
     pub installed: Option<&'a InstalledProfile>,
     pub installed_records: Option<(RecordStore, u128)>,
     pub installed_owners: Option<&'a Providers>,
+    pub placements: EffectivePlacements,
     pub portable_cache: Option<&'a Path>,
     pub assets: &'a Arc<Vfs>,
     pub base_mounts: &'a [Mount],
@@ -225,6 +233,7 @@ pub(super) fn open(
         installed,
         installed_records,
         installed_owners,
+        placements,
         portable_cache,
         assets,
         base_mounts,
@@ -366,6 +375,7 @@ pub(super) fn open(
             header: effective_header,
             assets: effective_assets,
             resources,
+            placements: Arc::new(placements),
             editor: Some(editor),
             game: None,
             store: visible,
@@ -407,6 +417,7 @@ pub(super) fn open(
         header: effective_header,
         assets: effective_assets,
         resources,
+        placements: Arc::new(placements),
         editor: None,
         game,
         store: Arc::new(base),
@@ -532,6 +543,7 @@ record "test.session.definition" 1 {
                     installed: None,
                     installed_records,
                     installed_owners: None,
+                    placements: Default::default(),
                     portable_cache: Some(directory.path()),
                     assets: &assets,
                     base_mounts: &[],
@@ -566,6 +578,7 @@ record "test.session.definition" 1 {
                 installed: None,
                 installed_records: Some((store, 0)),
                 installed_owners: None,
+                placements: Default::default(),
                 portable_cache: Some(directory.path()),
                 assets: &assets,
                 base_mounts: &[],
@@ -659,6 +672,7 @@ record "test.session.definition" 1 {
                 installed: None,
                 installed_records: Some((store, 0)),
                 installed_owners: None,
+                placements: Default::default(),
                 portable_cache: Some(writable.path()),
                 assets: &assets,
                 base_mounts: &[],

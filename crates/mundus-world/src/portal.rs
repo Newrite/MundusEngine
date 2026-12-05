@@ -25,7 +25,7 @@ impl Pose {
         Quat::from_array(self.rotation).normalize()
     }
 
-    pub(crate) fn is_valid(self) -> bool {
+    pub fn is_valid(self) -> bool {
         let rotation = Quat::from_array(self.rotation);
         self.position().is_finite() && (rotation.length_squared() - 1.0).abs() <= 1e-4
     }

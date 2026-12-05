@@ -22,15 +22,14 @@ confirmed near coverage and the current render bindings.
   placement pages and publishes prepared draws. [Page coverage](placement_pages/README.md)
   [placement_page_tests.rs](placement_page_tests.rs) covers packed admission,
   accepted coverage, and stale ray acknowledgements.
-- [placement_lookup.rs](placement_lookup.rs) resolves a world, source space,
-  and local placement ID through the Game startup snapshot. It uses metadata
-  prepared for selected private-authority packed rooms. Callers hold a ticket
-  and poll it against the current stream session. Reads and decoding run on
-  the I/O pool. The shared host lease and bounded job slot cover queued,
-  running, and uncollected work. A different session rejects the old ticket
-  even when both were started with the same content. Lookup can return a
-  record without loading a room or any representation. Runtime and authoring
-  modifications outside this prepared packed snapshot have no lookup path.
+- [placement_lookup.rs](placement_lookup.rs) resolves package placement keys
+  through the installed Game and Editor startup snapshot. A key follows the
+  winning placement across spaces. Lookup reads the applicable locator bucket
+  and effective placement page without admitting a room or a representation.
+  The world, space and local placement ID API continues to use the locator for
+  its selected room. Both APIs share the I/O job window and host reservation,
+  including finished results awaiting collection. A ticket belongs to its
+  original session even when the next session accepts identical content.
 - [batches.rs](batches.rs) groups compatible static draws into spatial batches.
   [draw_lod.rs](draw_lod.rs) tracks bound mesh tiers and reports their receipts.
   [lod_materials.rs](lod_materials.rs) prepares complete material replacements

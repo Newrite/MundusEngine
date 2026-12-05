@@ -623,6 +623,7 @@ fn installed_compile_preserves_publication_history_and_uses_embedded_schemas() {
             imports: None,
             schemas: vec![],
             assets: vec![],
+            placements: vec![],
         };
         write_json(&folder.join(MANIFEST), &manifest).unwrap();
         fs::write(
@@ -657,6 +658,7 @@ record "acceptance.other" 1 {
         imports: None,
         schemas: vec!["Schemas/Example.kdl".into()],
         assets: vec![],
+        placements: vec![],
     };
     write_json(&paths.join(MANIFEST), &manifest).unwrap();
     let source = "Projects/Test.kdl";
@@ -777,6 +779,7 @@ record "test.game.entry" 1 {
                 .then(|| "Assets".into())
                 .into_iter()
                 .collect(),
+            placements: vec![],
         };
         write_json(&dir.join(MANIFEST), &manifest).unwrap();
         fs::write(
@@ -891,6 +894,7 @@ record "test.game.entry" 1 {
             imports: None,
             schemas: Vec::new(),
             assets: vec!["Assets".into()],
+            placements: vec![],
         },
     )
     .unwrap();

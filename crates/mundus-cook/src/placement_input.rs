@@ -1,0 +1,481 @@
+//! Resolve package-owned placement rows against one accepted Records profile.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    ops::Range,
+};
+
+use mundus_records::{IdLedger, Lookup, PackageId, PlacementKey, RecordKey, storage::RecordStore};
+use mundus_vfs::{Mount, ResourceFingerprint, Vfs};
+use mundus_world::{PlacementMarker, Pose, is_valid_id, records_native::ObjectDefinition};
+use serde::{
+    Deserialize, Serialize,
+    de::{self, DeserializeSeed, SeqAccess, Visitor},
+};
+use serde_json::value::RawValue;
+
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementSectionMount {
+    /// Index into this package's assets list.
+    pub mount: usize,
+    pub key: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlacementSectionReceipt {
+    /// Absolute index in the accepted profile's ordered asset mounts.
+    pub mount: usize,
+    pub key: String,
+    pub fingerprint: ResourceFingerprint,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EffectivePlacements {
+    pub rows: BTreeMap<PlacementKey, ResolvedPlacement>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedPlacement {
+    /// Source row adopted by the origin package. Later operations cannot change it.
+    pub original: Option<SourcePlacement>,
+    pub provider: PackageId,
+    /// None denotes a winning Remove. An absent key has no origin declaration.
+    pub put: Option<PlacementPut>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourcePlacement {
+    pub space: String,
+    pub id: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacementPut {
+    pub space: String,
+    pub definition: RecordKey,
+    pub pose: Pose,
+    pub marker: Option<PlacementMarker>,
+    pub base_alias: Option<String>,
+    /// Optional authored display provenance, independent of the provider.
+    pub origin: Option<String>,
+}
+
+pub(crate) struct PackagePlacementInput {
+    pub sections: Vec<PlacementSectionMount>,
+    pub ledger: Option<IdLedger>,
+    pub requires: BTreeMap<PackageId, u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Section<'a> {
+    version: u32,
+    #[serde(borrow)]
+    operations: &'a RawValue,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Operation {
+    Put,
+    Remove,
+}
+
+#[derive(Deserialize)]
+struct OperationHeader {
+    op: Operation,
+}
+
+// Deserialize each operation directly into its wire shape. An internally
+// tagged enum would buffer unknown fields before rejecting a malformed row.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PutRow {
+    #[serde(rename = "op")]
+    _op: Operation,
+    key: PlacementKey,
+    space: String,
+    definition: RecordKey,
+    pose: Pose,
+    marker: Option<PlacementMarker>,
+    #[serde(rename = "baseAlias")]
+    base_alias: Option<String>,
+    source: Option<SourcePlacement>,
+    origin: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveRow {
+    #[serde(rename = "op")]
+    _op: Operation,
+    key: PlacementKey,
+}
+
+impl Operation {
+    fn decode(
+        raw: &RawValue,
+        provider: &PackageId,
+    ) -> io::Result<(PlacementKey, ResolvedPlacement)> {
+        let text = raw.get();
+        let (key, original, put) = match serde_json::from_str::<OperationHeader>(text)
+            .map_err(invalid)?
+            .op
+        {
+            Operation::Put => {
+                let PutRow {
+                    key,
+                    space,
+                    definition,
+                    pose,
+                    marker,
+                    base_alias,
+                    source,
+                    origin,
+                    ..
+                } = serde_json::from_str(text).map_err(invalid)?;
+                (
+                    key,
+                    source,
+                    Some(PlacementPut {
+                        space,
+                        definition,
+                        pose,
+                        marker,
+                        base_alias,
+                        origin,
+                    }),
+                )
+            }
+            Operation::Remove => {
+                let RemoveRow { key, .. } = serde_json::from_str(text).map_err(invalid)?;
+                (key, None, None)
+            }
+        };
+        Ok((
+            key,
+            ResolvedPlacement {
+                original,
+                provider: provider.clone(),
+                put,
+            },
+        ))
+    }
+}
+
+pub(crate) fn resolve(
+    records: &RecordStore,
+    packages: &BTreeMap<PackageId, PackagePlacementInput>,
+    asset_mounts: &[Mount],
+    asset_owners: &BTreeMap<PackageId, Range<usize>>,
+    budget: u64,
+) -> io::Result<(EffectivePlacements, Vec<PlacementSectionReceipt>)> {
+    let mut resolved = EffectivePlacements::default();
+    let mut resident_bytes = 0_u64;
+    let mut receipts = Vec::new();
+    let snapshot = records.snapshot();
+    for symbol in snapshot.load_order() {
+        let provider = snapshot.package(*symbol).expect("resolved package");
+        let Some(package) = packages.get(provider) else {
+            continue;
+        };
+        let mount_range = asset_owners[provider].clone();
+        let mounts = asset_mounts
+            .get(mount_range.clone())
+            .expect("asset mount range from the accepted package");
+        let mut seen = BTreeSet::new();
+        let mut seen_bytes = 0_u64;
+        for descriptor in &package.sections {
+            let context = |error: io::Error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("{provider}: section {}: {error}", descriptor.key),
+                )
+            };
+            let mount = mounts.get(descriptor.mount).ok_or_else(|| {
+                context(invalid(
+                    "placement section selects an undeclared package mount",
+                ))
+            })?;
+            let reader = Vfs::new(vec![mount.clone()]);
+            let available = budget.saturating_sub(resident_bytes.saturating_add(seen_bytes));
+            let fingerprint =
+                visit_section(&reader, &descriptor.key, available, |raw, working_bytes| {
+                    if resident_bytes
+                        .saturating_add(seen_bytes)
+                        .saturating_add(working_bytes)
+                        > budget
+                    {
+                        return Err(invalid(
+                            "placement operation exceeds available decode memory",
+                        ));
+                    }
+                    let (key, candidate) = Operation::decode(raw, provider)?;
+                    if !seen.insert(key.clone()) {
+                        return Err(invalid(format!("duplicate placement operation for {key}")));
+                    }
+                    seen_bytes = seen_bytes.saturating_add(key_bytes(&key));
+                    resolved.apply(records, package, &key, candidate, &mut resident_bytes)?;
+                    if resident_bytes
+                        .saturating_add(seen_bytes)
+                        .saturating_add(working_bytes)
+                        > budget
+                    {
+                        return Err(invalid(
+                            "placement winners exceed available preparation memory",
+                        ));
+                    }
+                    Ok(())
+                })
+                .map_err(context)?;
+            receipts.push(PlacementSectionReceipt {
+                mount: mount_range.start + descriptor.mount,
+                key: descriptor.key.clone(),
+                fingerprint,
+            });
+            resident_bytes = resident_bytes.saturating_add(
+                (2 * std::mem::size_of::<PlacementSectionReceipt>() + descriptor.key.len()) as u64,
+            );
+            if resident_bytes.saturating_add(seen_bytes) > budget {
+                return Err(context(invalid(
+                    "placement section receipts exceed available preparation memory",
+                )));
+            }
+        }
+    }
+    resolved.validate_winners(records)?;
+    Ok((resolved, receipts))
+}
+
+fn visit_section(
+    vfs: &Vfs,
+    key: &str,
+    available: u64,
+    mut operation: impl FnMut(&RawValue, u64) -> io::Result<()>,
+) -> io::Result<ResourceFingerprint> {
+    let len = vfs.resource_len(key)?;
+    let range = 0..len;
+    let read_bound =
+        Vfs::range_read_memory_bound(range.clone(), len).expect("complete resource range");
+    if read_bound
+        .output_bytes
+        .saturating_add(read_bound.verification_scratch_bytes)
+        > available
+    {
+        return Err(invalid("placement section exceeds available read memory"));
+    }
+    let read = vfs.read_range_exact_measured(key, range, len)?;
+    let section: Section<'_> = serde_json::from_slice(&read.bytes).map_err(invalid)?;
+    if section.version != 1 {
+        return Err(invalid(format!(
+            "unsupported placement section version {}",
+            section.version
+        )));
+    }
+    let mut deserializer = serde_json::Deserializer::from_str(section.operations.get());
+    VisitRows(|raw: &RawValue| {
+        // The section remains borrowed. A single typed row owns strings,
+        // which cannot expand beyond its JSON text, and decoder scratch.
+        let working = len
+            .saturating_add((raw.get().len() as u64).saturating_mul(3))
+            .saturating_add(std::mem::size_of::<PutRow>() as u64);
+        if working > available {
+            return Err(invalid(
+                "placement operation exceeds available decode memory",
+            ));
+        }
+        operation(raw, working)
+    })
+    .deserialize(&mut deserializer)
+    .map_err(invalid)?;
+    deserializer.end().map_err(invalid)?;
+    if vfs.is_packed_snapshot() {
+        // The range read has checked the bytes against this mounted entry.
+        Ok(vfs.resource_fingerprint(key, 0)?.fingerprint)
+    } else {
+        Ok(ResourceFingerprint::from_bytes(&read.bytes))
+    }
+}
+
+struct VisitRows<F>(F);
+
+impl<'de, F> DeserializeSeed<'de> for VisitRows<F>
+where
+    F: FnMut(&RawValue) -> io::Result<()>,
+{
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de, F> Visitor<'de> for VisitRows<F>
+where
+    F: FnMut(&RawValue) -> io::Result<()>,
+{
+    type Value = ();
+
+    fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("a list of placement operations")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut rows: A) -> Result<(), A::Error> {
+        while let Some(row) = rows.next_element::<&RawValue>()? {
+            (self.0)(row).map_err(de::Error::custom)?;
+        }
+        Ok(())
+    }
+}
+
+impl EffectivePlacements {
+    fn apply(
+        &mut self,
+        records: &RecordStore,
+        package: &PackagePlacementInput,
+        key: &PlacementKey,
+        mut candidate: ResolvedPlacement,
+        resident_bytes: &mut u64,
+    ) -> io::Result<()> {
+        if !matches!(
+            records.snapshot().outcome(key.as_record_key()),
+            Lookup::Missing
+        ) {
+            return Err(invalid(format!(
+                "placement key {key} collides with an MREC record"
+            )));
+        }
+        let owned = key.origin() == &candidate.provider;
+        require_origin(package, &candidate.provider, key.origin(), key)?;
+        if owned {
+            if candidate.put.is_none() {
+                return Err(invalid(format!(
+                    "{key} has no Placement origin declaration for an owned Remove"
+                )));
+            }
+            package
+                .ledger
+                .as_ref()
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "owned placement {key} requires the package MREC allocation ledger"
+                    ))
+                })?
+                .validate_live(key.local())
+                .map_err(invalid)?;
+        } else {
+            if candidate.original.is_some() {
+                return Err(invalid(format!(
+                    "foreign placement operation {key} cannot change its origin source"
+                )));
+            }
+            candidate.original = self
+                .rows
+                .get(key)
+                .ok_or_else(|| invalid(format!("{key} has no Placement origin declaration")))?
+                .original
+                .clone();
+        }
+        if let Some(source) = &candidate.original {
+            if !is_valid_id(&source.space) || !is_valid_id(&source.id) {
+                return Err(invalid(format!(
+                    "{key} has an invalid imported source address"
+                )));
+            }
+        }
+        if let Some(put) = &candidate.put {
+            if !is_valid_id(&put.space)
+                || put
+                    .base_alias
+                    .as_deref()
+                    .is_some_and(|alias| !is_valid_id(alias))
+                || !put.pose.is_valid()
+            {
+                return Err(invalid(format!(
+                    "{key} has an invalid Space, base alias or pose"
+                )));
+            }
+            require_origin(package, &candidate.provider, put.definition.origin(), key)?;
+        }
+
+        *resident_bytes = resident_bytes.saturating_add(row_bytes(key, &candidate));
+        if let Some(prior) = self.rows.insert(key.clone(), candidate) {
+            *resident_bytes = resident_bytes.saturating_sub(row_bytes(key, &prior));
+        }
+        Ok(())
+    }
+
+    fn validate_winners(&self, records: &RecordStore) -> io::Result<()> {
+        let mut sources = BTreeMap::new();
+        for (key, row) in &self.rows {
+            if let Some(source) = &row.original
+                && let Some(previous) = sources.insert(source, key)
+            {
+                return Err(invalid(format!(
+                    "{key} and {previous} both adopt {} / {}",
+                    source.space, source.id
+                )));
+            }
+            if let Some(put) = &row.put {
+                match records.view_typed::<ObjectDefinition<'_>>(&put.definition) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        return Err(invalid(format!(
+                            "{key} from {} references missing or removed ObjectDefinition {}",
+                            row.provider, put.definition
+                        )));
+                    }
+                    Err(error) => {
+                        return Err(invalid(format!(
+                            "{key} from {} references invalid ObjectDefinition {}: {error}",
+                            row.provider, put.definition
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn require_origin(
+    package: &PackagePlacementInput,
+    provider: &PackageId,
+    origin: &PackageId,
+    key: &PlacementKey,
+) -> io::Result<()> {
+    if origin == provider || package.requires.contains_key(origin) {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "{key} from {provider} requires a direct dependency on {origin}"
+    )))
+}
+
+fn key_bytes(key: &PlacementKey) -> u64 {
+    (2 * std::mem::size_of::<PlacementKey>() + 2 * key.origin().as_str().len()) as u64
+}
+
+fn row_bytes(key: &PlacementKey, row: &ResolvedPlacement) -> u64 {
+    let source = row
+        .original
+        .as_ref()
+        .map_or(0, |source| source.space.len() + source.id.len());
+    let put = row.put.as_ref().map_or(0, |put| {
+        put.space.len()
+            + put.definition.origin().as_str().len()
+            + put.base_alias.as_ref().map_or(0, String::len)
+            + put.origin.as_ref().map_or(0, String::len)
+    });
+    key_bytes(key) + (2 * (std::mem::size_of::<ResolvedPlacement>() + source + put)) as u64
+}
+
+fn invalid(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+
+#[cfg(test)]
+mod tests;
