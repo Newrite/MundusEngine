@@ -412,6 +412,17 @@ pub(super) fn open(
             &bindings,
         )?;
         crate::startup::require_current(&current)?;
+        if !weapon_queries.is_empty() {
+            game_definitions::Panel::open(
+                &visible,
+                weapon_queries,
+                game_definitions::StartupReceipt {
+                    catalog_open_us,
+                    native_prepare_us: native_started.elapsed().as_micros(),
+                },
+                &current,
+            )?;
+        }
         editor.set_prepared_assets(effective_assets.clone());
         editor.set_resource_inputs(editor::records::ResourceInputs {
             header: Arc::clone(header),
