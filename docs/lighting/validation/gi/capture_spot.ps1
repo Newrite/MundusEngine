@@ -1,6 +1,7 @@
 # Each invocation edits the same real raster source on, off and restored.
 param([Parameter(Mandatory)][string]$Viewer,[Parameter(Mandatory)][string]$Cook,[Parameter(Mandatory)][string]$OutputDirectory)
 $ErrorActionPreference = 'Stop'
+$gpuCapture = Join-Path $PSScriptRoot '../../../../tools/gpu_capture.py'
 $exe=(Resolve-Path -LiteralPath $Viewer).Path
 $cooker=(Resolve-Path -LiteralPath $Cook).Path
 $env:MUNDUS_DIAGNOSTIC_VIEWER = $exe
@@ -27,7 +28,7 @@ foreach ($arm in @('a1','b1','b2','a2')) {
     $cfg=if ($arm.StartsWith('a')) { 'muted.json' } else { 'normal.json' }
     foreach ($variant in $order) {
         $directory=Join-Path $out $variant
-        & $exe --pack (Join-Path $directory 'pack') --config (Join-Path $out $cfg) *> (Join-Path $directory "$arm.log")
+        python -B $gpuCapture --inherit-render-environment (Join-Path $directory "$arm.log") -- $exe --pack (Join-Path $directory 'pack') --config (Join-Path $out $cfg)
         if ($LASTEXITCODE -ne 0) { throw "Spot proof failed in $directory/$arm.log." }
     }
 }

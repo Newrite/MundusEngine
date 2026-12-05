@@ -4,7 +4,7 @@ Set `MUNDUS_SHADOW_MASK_SAMPLES` to an eye, cascade, and comma-separated list of
 
 ```powershell
 $env:MUNDUS_SHADOW_MASK_SAMPLES = 'main:2:280,320,360'
-& $viewer --pack $pack --config $config --capture-spawn "$arm/capture.png"
+python -B tools/gpu_capture.py --inherit-render-environment "$arm/viewer.log" -- $viewer --pack $pack --config $config --capture-spawn "$arm/capture.png"
 ```
 
 Use `main` or `mirror` and cascade `2` or `3`. Select frames the capture or existing route actually reaches and allow several later frames for readback. The result is `shadow-mask-fragments.json` beside the capture or in the route evidence directory. Use separate directories for the original and expanded packs and each stock/forest/stock arm. Keep the pack index, binary, pose, sun, eye, cascade settings, raster, and route phase matched between arms. Disable GPU timing and other pass observers for this functional run. Remove the environment variable after collection.

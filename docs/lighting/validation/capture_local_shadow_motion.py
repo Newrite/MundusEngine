@@ -1,8 +1,12 @@
-"""Run the native viewer and preserve its combined stdout and stderr bytes."""
+"""Run a headless local shadow motion route and preserve its combined native log."""
 
 import argparse
+import os
 from pathlib import Path
-import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
+from gpu_capture import VULKAN_CAPTURE_ENV, run_cli, run_gpu
 
 
 def main():
@@ -11,14 +15,11 @@ def main():
     parser.add_argument("viewer", type=Path)
     parser.add_argument("viewer_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
-
-    with args.log.open("xb") as log:
-        return subprocess.run(
-            [str(args.viewer.resolve()), *args.viewer_args],
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        ).returncode
+    if args.log.exists():
+        parser.error(f"use a fresh log path: {args.log}")
+    settings = {key: os.environ[key] for key in VULKAN_CAPTURE_ENV if key in os.environ}
+    run_gpu([args.viewer.resolve(), *args.viewer_args], args.log, cwd=Path.cwd(), settings=settings)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    run_cli(main)

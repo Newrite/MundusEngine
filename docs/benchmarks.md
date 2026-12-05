@@ -1,6 +1,6 @@
 # Benchmark workloads
 
-Run from the repository root. Use a fresh output directory per run. Rebuild derived world data with the pinned toolchain when its format changes. These original corpora exercise selected production paths for development and regression checks. Milestone workloads and acceptance targets are specified in the [project requirements](requirements.md). Use the [measurement procedure](performance.md) when comparing runs. Keep the native viewer focused during timing captures. Bevy requests 60 Hz updates when the viewer loses focus, regardless of the display refresh rate.
+Run from the repository root. Use a fresh output directory per run. Rebuild derived world data with the pinned toolchain when its format changes. These original corpora exercise selected production paths for development and regression checks. Milestone workloads and acceptance targets are specified in the [project requirements](requirements.md). Use the [measurement procedure](performance.md) when comparing runs. GPU captures use headless. Use an explicit windowed session for display timing, PresentMon, focus checks, physical Alt-click and F10. Keep the viewer focused for display timing. Bevy requests 60 Hz updates when the viewer loses focus, regardless of the display refresh rate.
 
 ## Portal Lab
 
@@ -24,7 +24,7 @@ Use the generator to vary placement and texture counts. Compare `--placements 50
 $scene = 'local-data/exterior-200k'
 cargo run --locked --release -p mundus-world --example streaming_stress_corpus -- $scene --placements 200000 --alpha-mixed
 cargo run --locked --release -p mundus-cook -- --placement-pages "$scene/source" "$scene/pack"
-cargo run --locked --release -p mundus-viewer -- --pack "$scene/pack" --config config/viewer-exterior-stress.json --terrain-flight-route "$scene/flight" --flight-pitch 0 --flight-laps 3 --resolution 3440x1440
+cargo run --locked --release -p mundus-viewer -- --headless --pack "$scene/pack" --config config/viewer-exterior-stress.json --terrain-flight-route "$scene/flight" --flight-pitch 0 --flight-laps 3 --resolution 3440x1440
 ```
 
 For a packed versus cooked-loose comparison, cook the same source with the same placement paging mode. Pass `--loose` to the cooker for the loose output and mount it with the viewer's `--loose` option. Verify the mounted products independently and give each route a fresh output directory.
@@ -67,7 +67,7 @@ $config = 'config/viewer-coastal-continental.json'
 
 Use a separate launch for the `profiling.startup_coverage` control. It holds the initial pose, records prepared geometry coverage and first base-color binding coverage at any resident mip, then confirms requested mesh and texture detail and captures the result. `profiling.gpu_frame_timing` records submission-correlated GPU and CPU sidecars during any flight. Validate those sidecars with `python -B tools/verify_frame_timeline.py <route>`.
 
-For time to first loaded display and first camera movement, run packed Game
+For time to first loaded display and first camera movement, explicitly run windowed packed Game
 with `--flight-profile startup-turn`. It applies the first turn when the
 ordinary primary-window handoff is acknowledged. Capture from before process
 launch, and keep the startup render proof, the native display events, and the
@@ -79,7 +79,7 @@ applied pose timing. Use the same prepared products for each launch.
 
 [Startup turn and focus records](../crates/mundus-viewer/src/route/terrain_flight/README.md)
 
-Keep `window_focus.csv` with native flight timing captures. Its initial sample and subsequent changes record engine focus and effective Winit pacing alongside the Windows foreground PID. Use the flight clock to align the samples with the measured interval. [Terrain flight traces](../crates/mundus-viewer/src/route/terrain_flight/README.md)
+Keep `window_focus.csv` with windowed flight timing captures. Its initial sample and subsequent changes record engine focus and effective Winit pacing alongside the Windows foreground PID. Use the flight clock to align the samples with the measured interval. [Terrain flight traces](../crates/mundus-viewer/src/route/terrain_flight/README.md)
 
 For warm reversal isolation, use repeated snap-turn holds with a fixed sun and
 compare the first update after each turn with settled updates at the same
@@ -116,7 +116,7 @@ This control exercises travel under a deliberately small GPU budget. The validat
 ```powershell
 cargo run --locked --release -p mundus-world --example terrain_corpus -- local-data/terrain-corpus 1025 1025
 cargo run --locked --release -p mundus-cook -- local-data/terrain-corpus/source local-data/terrain-corpus/pack
-cargo run --locked --release -p mundus-viewer -- --pack local-data/terrain-corpus/pack --terrain-flight-route artifacts/terrain-flight --flight-coverage-control --resolution 3440x1440 --terrain-gpu-bytes 262144 --flight-laps 3
+cargo run --locked --release -p mundus-viewer -- --headless --pack local-data/terrain-corpus/pack --terrain-flight-route artifacts/terrain-flight --flight-coverage-control --resolution 3440x1440 --terrain-gpu-bytes 262144 --flight-laps 3
 python -B tools/verify_terrain_flight.py artifacts/terrain-flight --laps 3 --resolution 3440x1440 --gpu-budget 262144 --minimum-seconds 300
 ```
 

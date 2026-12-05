@@ -27,7 +27,7 @@ The active plane allowance covers logical spot demand, while directional and poi
 
 ## Native controls
 
-Generate authored single-room holds, a portal pair that reuses light IDs in both rooms, and a fog donor scene. Use matching configuration and a fresh output path for each run.
+Generate authored single-room holds, a portal pair that reuses light IDs in both rooms, and a fog donor scene. Use matching configuration and a fresh output path for each headless Vulkan run.
 
 ```powershell
 python docs/lighting/validation/local_spot_fixture.py local-data/local-spot-witness
@@ -39,20 +39,25 @@ $out = 'local-data/local-spot-witness'
 & $cook "$out/backwards" "$out/backwards-pack"
 & $cook "$out/portal" "$out/portal-pack"
 & $cook "$out/fog" "$out/fog-pack"
-& $viewer --pack "$out/left-pack" --config "$out/one-plane.json" --capture-spawn "$out/left-one.png"
-& $viewer --pack "$out/right-pack" --config "$out/one-plane.json" --capture-spawn "$out/right-one.png"
-& $viewer --pack "$out/backwards-pack" --config "$out/one-plane.json" --capture-spawn "$out/backwards-one.png"
-& $viewer --pack "$out/portal-pack" --config "$out/one-plane.json" --route "$out/portal-one"
-& $viewer --pack "$out/fog-pack" --config "$out/one-plane-fog.json" --capture-spawn "$out/one-fog.png"
+python -B tools/gpu_capture.py --inherit-render-environment "$out/left-one.log" -- $viewer --pack "$out/left-pack" --config "$out/one-plane.json" --capture-spawn "$out/left-one.png"
+if ($LASTEXITCODE -ne 0) { throw "Spot capture failed. Read $out/left-one.log." }
+python -B tools/gpu_capture.py --inherit-render-environment "$out/right-one.log" -- $viewer --pack "$out/right-pack" --config "$out/one-plane.json" --capture-spawn "$out/right-one.png"
+if ($LASTEXITCODE -ne 0) { throw "Spot capture failed. Read $out/right-one.log." }
+python -B tools/gpu_capture.py --inherit-render-environment "$out/backwards-one.log" -- $viewer --pack "$out/backwards-pack" --config "$out/one-plane.json" --capture-spawn "$out/backwards-one.png"
+if ($LASTEXITCODE -ne 0) { throw "Spot capture failed. Read $out/backwards-one.log." }
+python -B tools/gpu_capture.py --inherit-render-environment "$out/portal-one.log" -- $viewer --pack "$out/portal-pack" --config "$out/one-plane.json" --route "$out/portal-one"
+if ($LASTEXITCODE -ne 0) { throw "Spot capture failed. Read $out/portal-one.log." }
+python -B tools/gpu_capture.py --inherit-render-environment "$out/one-fog.log" -- $viewer --pack "$out/fog-pack" --config "$out/one-plane-fog.json" --capture-spawn "$out/one-fog.png"
+if ($LASTEXITCODE -ne 0) { throw "Spot capture failed. Read $out/one-fog.log." }
 ```
 
 Compare the left and right fixture with `stock.json`, `zero-plane.json` and `two-planes.json` using the same pack for each corresponding hold. On the backdrop front at Z = −11.9 and Y = 1.7, inspect the blocked center of each cone at X = −4 and +4. The matching X = −5.65 and +5.65 controls are independently lit and X = 0 is outside both cones. With one slot, the center in its admitted cone should retain its blocker; the other center should use unshadowed light. The backwards hold should retire the last shadow request.
 
-The portal route produces native screenshots and a `frames.csv` through the actual room crossing and return. Match receipt view and owner identities before crossing, in the destination, after eviction, and after origin readmission. The two rooms use the same light IDs and positions and distinct emission colors. Compare the room roots and extracted light generations as well as the label of each prepared pass. The fixed holds are separate launches. A continuous crossing between the two single-room positions and a near-tie reversal require one live viewer session to measure dwell and handoff.
+The portal route produces native screenshots and a `frames.csv` through the actual room crossing and return. Match receipt view and owner identities before crossing, in the destination, after eviction, and after origin readmission. The two rooms use the same light IDs and positions and distinct emission colors. Compare the room roots and extracted light generations as well as the label of each prepared pass. The fixed holds are separate launches. Use an explicitly interactive windowed viewer session for manual continuous crossings and near-tie reversals.
 
 ## Handoff controls
 
-`one-plane-fade.json` uses one charged slot and a 250 ms transition. Open the left fixture with this config and no spawn capture to stay in the scene. At the authored pose, wait for west to reach full weight. Strafe to X = +2.8 with yaw fixed and wait for east. Cross back through the near-tie region and reverse briefly before reaching the other hold. Rotate 180° at a fixed position for the negative case. Repeat with `one-plane.json` and compare the same positions and exposure.
+`one-plane-fade.json` uses one charged slot and a 250 ms transition. For this manual scenario, launch the left fixture in an interactive window with this config and leave the viewer running. At the authored pose, wait for west to reach full weight. Strafe to X = +2.8 with yaw fixed and wait for east. Cross back through the near-tie region and reverse briefly before reaching the other hold. Rotate 180° at a fixed position for the negative case. Repeat with `one-plane.json` and compare the same positions and exposure.
 
 The fade receipt lists light entity, desired state, visibility in [0, 255] and completed physical revision in the app frame. Match the render-world prepared pass for the same entity and frame. On an ordinary handoff, weight on the outgoing entity should decrease while it retains the slot. Its successor must start at zero and increase only after receipt of its own write. When there is no eligible view, the selector must retire the slot immediately. The existing portal route remains the automated room-cut and readmission control. Per-frame receiver readback during a continuous move is separate from these selection receipts.
 
@@ -71,13 +76,13 @@ $policies = [ordered]@{stock='stock'; zero='zero-plane'; one='one-plane'; two='t
 foreach ($side in 'left','right') {
     foreach ($arm in $policies.Keys) {
         $config = $policies[$arm]
-        & $viewer --pack "$out/$side-pack" --config "$out/optics-$config.json" --capture-spawn "$capture/$side-$arm.png" --capture-spawn-fixture "$out/optical-fixture.json" *> "$capture/$side-$arm.log"
+        python -B tools/gpu_capture.py --inherit-render-environment "$capture/$side-$arm.log" -- $viewer --pack "$out/$side-pack" --config "$out/optics-$config.json" --capture-spawn "$capture/$side-$arm.png" --capture-spawn-fixture "$out/optical-fixture.json"
         if ($LASTEXITCODE -ne 0) { throw "Capture failed in $side-$arm" }
     }
 }
-& $viewer --pack "$out/left-pack" --config "$out/optics-one-plane-fade.json" --capture-spawn "$capture/handoff.png" --capture-spawn-fixture "$out/handoff-fixture.json" *> "$capture/handoff.log"
+python -B tools/gpu_capture.py --inherit-render-environment "$capture/handoff.log" -- $viewer --pack "$out/left-pack" --config "$out/optics-one-plane-fade.json" --capture-spawn "$capture/handoff.png" --capture-spawn-fixture "$out/handoff-fixture.json"
 if ($LASTEXITCODE -ne 0) { throw 'Handoff capture failed' }
-& $viewer --pack "$out/fog-pack" --config "$out/optics-one-plane-fog.json" --capture-spawn "$capture/fog.png" --capture-spawn-fixture "$out/fog-fixture.json" --capture-spawn-wait-sun-fog *> "$capture/fog.log"
+python -B tools/gpu_capture.py --inherit-render-environment "$capture/fog.log" -- $viewer --pack "$out/fog-pack" --config "$out/optics-one-plane-fog.json" --capture-spawn "$capture/fog.png" --capture-spawn-fixture "$out/fog-fixture.json" --capture-spawn-wait-sun-fog
 if ($LASTEXITCODE -ne 0) { throw 'Fog capture failed' }
 
 $verify = 'docs/lighting/validation/validate_local_spot_fixture.py'

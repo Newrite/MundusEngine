@@ -6,6 +6,7 @@ param(
     [switch]$Cut
 )
 $ErrorActionPreference = 'Stop'
+$gpuCapture = Join-Path $PSScriptRoot '../../../../tools/gpu_capture.py'
 $exe = (Resolve-Path -LiteralPath $Viewer).Path
 if (!$Cook) { $Cook = Join-Path (Split-Path $exe) 'mundus-cook.exe' }
 $cooker = (Resolve-Path -LiteralPath $Cook).Path
@@ -48,7 +49,7 @@ foreach ($arm in @('a1','b1','b2','a2')) {
     $cfg = if ($arm.StartsWith('a')) { 'muted.json' } else { 'normal.json' }
     $dir = Join-Path $out $arm
     $user = Join-Path $dir 'user'
-    & $exe --loose $source --editor $user --config (Join-Path $out $cfg) --ray-editor-route $dir *> (Join-Path $out "$arm.log")
+    python -B $gpuCapture --inherit-render-environment (Join-Path $out "$arm.log") -- $exe --loose $source --editor $user --config (Join-Path $out $cfg) --ray-editor-route $dir
     if ($LASTEXITCODE -ne 0) { throw "Viewer failed in $arm. Read $out/$arm.log." }
     $inputs += @((Join-Path $user 'world/portal-lab/edits.json'), (Join-Path $dir 'saved-layer-pack/active.idx'))
 }

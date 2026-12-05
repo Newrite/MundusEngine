@@ -10,6 +10,7 @@ $ErrorActionPreference = 'Stop'
 $viewerPath = (Resolve-Path -LiteralPath $Viewer).Path
 $cookPath = (Resolve-Path -LiteralPath $Cook).Path
 $sourcePath = (Resolve-Path -LiteralPath $Source).Path
+$capture = Join-Path $PSScriptRoot '../../../../tools/gpu_capture.py'
 if (Test-Path -LiteralPath $OutputDirectory) {
     throw 'Use a new output directory for the lighting profile proof.'
 }
@@ -38,8 +39,8 @@ function Get-SourceHashes {
 function Invoke-Proof([string]$Name, [string[]]$Arguments) {
     $directory = Join-Path $output $Name
     $log = Join-Path $output "$Name.log"
-    & $viewerPath @Arguments --resolution $Resolution --lighting-profile-route $directory *> $log
-    if ($LASTEXITCODE -ne 0) { throw "Viewer failed in $Name. Read $log." }
+    python -B $capture --inherit-render-environment $log -- $viewerPath @Arguments --resolution $Resolution --lighting-profile-route $directory
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $proof = Read-Json (Join-Path $directory 'lighting-profile-proof.json')
     if ($proof.backend -ne 'Vulkan' -or !$proof.adapter -or !$proof.pid) {
         throw "Missing Vulkan adapter or process identity in $Name."

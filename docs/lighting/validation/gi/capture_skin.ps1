@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][string]$OutputDirectory
 )
 $ErrorActionPreference = 'Stop'
+$gpuCapture = Join-Path $PSScriptRoot '../../../../tools/gpu_capture.py'
 $exe = (Resolve-Path -LiteralPath $Viewer).Path
 $env:MUNDUS_DIAGNOSTIC_VIEWER = $exe
 $fixture = (Resolve-Path -LiteralPath $Inputs).Path
@@ -27,7 +28,7 @@ foreach ($mode in @('loose', 'pack', 'paged')) {
         foreach ($arm in @('a1', 'b1', 'b2', 'a2')) {
             $stage = if ($arm.StartsWith('a')) { 'muted' } else { 'normal' }
             $settings = "$fixture/$layout-$stage.json"
-            & $exe $mount "$fixture/$variant/$mode" --config $settings --capture-spawn "$run/$arm.png" --capture-spawn-wait-ray-volume *> "$run/$arm.log"
+            python -B $gpuCapture --inherit-render-environment "$run/$arm.log" -- $exe $mount "$fixture/$variant/$mode" --config $settings --capture-spawn "$run/$arm.png" --capture-spawn-wait-ray-volume
             if ($LASTEXITCODE -ne 0) { throw "Viewer failed. Read $run/$arm.log." }
         }
     }

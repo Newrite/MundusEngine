@@ -1,6 +1,7 @@
 """Run an image-target GPU capture with a passive Windows desktop audit."""
 
 import argparse
+from contextlib import ExitStack
 import ctypes
 from ctypes import wintypes
 import json
@@ -169,16 +170,19 @@ class WindowAudit:
         }
 
 
-def run_gpu(args, log, *, cwd, timeout=180, settings=None, clean_environment=False, success=True):
+def run_gpu(args, log, *, cwd, timeout=180, settings=None, clean_environment=False,
+            success=True, audit_path=None, stderr_log=None, environment=None):
     """Run the real viewer on Vulkan and write its exit and desktop evidence."""
     args = list(map(str, args))
+    audit_path = audit_path if audit_path is not None else log.with_suffix(".json")
     log.parent.mkdir(parents=True, exist_ok=True)
+    audit_path.parent.mkdir(parents=True, exist_ok=True)
     if not args or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("a viewer command and finite positive timeout are required")
     if args[1:2] != ["--headless"]:
         args.insert(1, "--headless")
     settings = {**VULKAN_CAPTURE_ENV, **(settings or {})}
-    env = dict(os.environ)
+    env = dict(os.environ if environment is None else environment)
     if clean_environment:
         env = {key: value for key, value in env.items() if not key.startswith(("MUNDUS_", "WGPU_"))}
     env.update(settings)
@@ -196,8 +200,13 @@ def run_gpu(args, log, *, cwd, timeout=180, settings=None, clean_environment=Fal
         if os.name == "nt":
             audit = WindowAudit()
             audit.__enter__()
-        with log.open("wb") as stream:
-            process = subprocess.Popen(args, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT,
+        with ExitStack() as streams:
+            stream = streams.enter_context(log.open("wb"))
+            stderr = subprocess.STDOUT
+            if stderr_log is not None:
+                stderr_log.parent.mkdir(parents=True, exist_ok=True)
+                stderr = streams.enter_context(stderr_log.open("wb"))
+            process = subprocess.Popen(args, cwd=cwd, env=env, stdout=stream, stderr=stderr,
                                        creationflags=creationflags)
             receipt["pid"] = process.pid
             while True:
@@ -237,9 +246,11 @@ def run_gpu(args, log, *, cwd, timeout=180, settings=None, clean_environment=Fal
         receipt["seconds"] = time.monotonic() - started
         if failure is not None:
             receipt["failure"] = str(failure)
-        log.with_suffix(".json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        audit_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     if failure is not None:
-        raise CaptureError(f"{failure}; see {log}", getattr(failure, "exit_code", 1), log) from failure
+        diagnostic_log = stderr_log if stderr_log is not None else log
+        raise CaptureError(f"{failure}; see {diagnostic_log}",
+                           getattr(failure, "exit_code", 1), diagnostic_log) from failure
     return receipt
 
 
@@ -247,15 +258,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--timeout", type=float, default=180)
     parser.add_argument("--logging", help="additional Rust log filters")
+    parser.add_argument("--inherit-render-environment", action="store_true",
+                        help="keep explicitly set Vulkan, logging and color environment overrides")
+    parser.add_argument("--audit", type=Path, help="override the path of the JSON process audit")
     parser.add_argument("log", type=Path)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     options = parser.parse_args()
     if not math.isfinite(options.timeout) or options.timeout <= 0 or not options.command:
         parser.error("a positive timeout and viewer command are required")
-    settings = None
+    settings = {}
+    if options.inherit_render_environment:
+        settings = {key: os.environ[key] for key in VULKAN_CAPTURE_ENV if key in os.environ}
     if options.logging:
-        settings = {"RUST_LOG": VULKAN_CAPTURE_ENV["RUST_LOG"] + "," + options.logging}
-    run_gpu(options.command, options.log.resolve(), cwd=Path.cwd(), timeout=options.timeout, settings=settings)
+        filters = settings.get("RUST_LOG", VULKAN_CAPTURE_ENV["RUST_LOG"])
+        settings["RUST_LOG"] = filters + "," + options.logging if filters else options.logging
+    run_gpu(options.command, options.log.resolve(), cwd=Path.cwd(), timeout=options.timeout,
+            settings=settings, audit_path=options.audit)
 
 
 def run_cli(entrypoint):

@@ -229,12 +229,15 @@ def shared_inputs(a, b):
     # Compare launch arguments and mode keys, ignoring the per-arm output destinations.
     def inputs(launch):
         args = launch["args"]
+        headless = args[:1] == ["--headless"]
+        if headless:
+            args = args[1:]
         require(len(args) % 2 == 0, "expected named launch arguments with values")
         commands = [(key, value) for key, value in zip(args[::2], args[1::2])
                     if key not in ("--config", "--terrain-flight-route")]
         writes = {"MUNDUS_C3_DEPTH_PROBE", "MUNDUS_C3_VALLEY_STILL_PNG", "MUNDUS_C3_MASK_D32",
                   "MUNDUS_C3_RECEIVER_FIXTURE"}
-        return commands, {name: value for name, value in launch["environment"].items() if name not in writes}
+        return headless, commands, {name: value for name, value in launch["environment"].items() if name not in writes}
     require(inputs(a["launch"]) == inputs(b["launch"]), "arms differ in launch inputs")
 
 

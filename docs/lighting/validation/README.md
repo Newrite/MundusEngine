@@ -1,6 +1,6 @@
 # Native lighting fixtures
 
-Run commands from the workspace root unless a runbook specifies a script-local directory. Build the candidate release viewer and cooker with the features expected by the selected fixture. Use fresh output paths. DLAA fixtures need the matching Vulkan SDK and runtime described in the viewer build instructions. Use quiet ordinary runs for timing and independent readback runs for receiver quality. [Measurement contract](../acceptance.md#measurement)
+Run commands from the workspace root unless a runbook specifies a script-local directory. Build the candidate release viewer and cooker with the features expected by the selected fixture. Use fresh output paths and GPU headless mode for automated captures. DLAA fixtures need the matching Vulkan SDK and runtime described in the viewer build instructions. Use quiet ordinary runs for timing and independent readback runs for receiver quality. [Measurement contract](../acceptance.md#measurement)
 
 | Area | Entry point |
 | --- | --- |

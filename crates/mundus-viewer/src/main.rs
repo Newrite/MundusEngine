@@ -1619,7 +1619,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         rtgi::install(&mut app, vfs.clone(), ray);
     }
     if let Some(dir) = ray_sun_evidence {
-        rtgi::sun_route::install(&mut app, dir, ray_sun_cost)?;
+        rtgi::sun_route::install(&mut app, dir, ray_sun_cost, headless)?;
     }
     if let Some((dir, fixture)) = local_shadow_motion_evidence.zip(local_shadow_motion_fixture) {
         local_shadow_motion::install(&mut app, dir, &fixture)?;

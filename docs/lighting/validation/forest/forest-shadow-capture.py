@@ -4,7 +4,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(ROOT / "tools"))
+from gpu_capture import CaptureError, VULKAN_CAPTURE_ENV, run_cli, run_gpu
 
 
 def read(path):
@@ -48,7 +52,13 @@ def main():
             raise ValueError(f"missing packed layer {argv[i+1]}")
     env = {k:v for k,v in launch["environment"].items() if v is not None}
     env["MUNDUS_C3_DEPTH_PROBE"] = str(output / "c3-depth.d32")
-    env["RUST_LOG"] += ",bevy_pbr::render::light=debug"
+    rust_log = env.get("RUST_LOG", os.environ.get("RUST_LOG", VULKAN_CAPTURE_ENV["RUST_LOG"]))
+    env["RUST_LOG"] = ",".join(filter(None, (rust_log, "bevy_pbr::render::light=debug")))
+    if argv[:1] != ["--headless"]:
+        argv.insert(0, "--headless")
+    settings = {key: env.get(key, os.environ.get(key, default))
+                for key, default in VULKAN_CAPTURE_ENV.items()}
+    env.update(settings)
     pin = read(args.run_pin) if args.run_pin else None
     if pin:
         for kind in ("viewer", "dll"):
@@ -61,11 +71,16 @@ def main():
     save(output / "launch.json", dict(args=argv, environment=env, arm=args.arm, tier=args.tier, binary=pin))
     if pin:
         inherited = {k:v for k,v in os.environ.items() if not k.startswith("MUNDUS_")}
-        with (output / "viewer.stdout.log").open("wb") as stdout, (output / "viewer.stderr.log").open("wb") as stderr:
-            run = subprocess.run([pin["viewer"]["path"], *argv], env=inherited | env, stdout=stdout, stderr=stderr)
-        save(output / "exit.json", {"exit_code": run.returncode})
-        run.check_returncode()
+        try:
+            result = run_gpu([pin["viewer"]["path"], *argv], output / "viewer.stdout.log",
+                             cwd=Path.cwd(), settings=settings, environment=inherited | env,
+                             stderr_log=output / "viewer.stderr.log",
+                             audit_path=output / "desktop-audit.json")
+        except CaptureError as error:
+            save(output / "exit.json", {"exit_code": error.exit_code})
+            raise
+        save(output / "exit.json", {"exit_code": result["exit"]})
 
 
 if __name__ == "__main__":
-    main()
+    run_cli(main)

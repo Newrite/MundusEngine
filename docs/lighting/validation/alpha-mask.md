@@ -18,7 +18,7 @@ $env:MUNDUS_ALPHA_MASK_SAMPLES = 'flight:120,160,200,240'
 # Add the normal viewer scene, route and evidence arguments to each run.
 ```
 
-With `--capture-spawn`, use the `app` clock. The viewer writes `main-alpha-mask-proof.json` beside the captured PNG. For terrain flight it writes the same report in the route evidence directory. Use a separate output directory for each arm. Leave enough frames after the last sample for its queue callback. A busy slot, missed phase, unsupported layout, or unsubmitted readback reports its status in place of a count. Use sparse sample lists so the previous observation can finish. The observer uses one bounded query/readback slot and never waits for results in the render pass.
+With `--headless --capture-spawn`, use the `app` clock. The viewer writes `main-alpha-mask-proof.json` beside the captured PNG. For terrain flight it writes the same report in the route evidence directory. Use a separate output directory for each arm. Leave enough frames after the last sample for its queue callback. A busy slot, missed phase, unsupported layout, or unsubmitted readback reports its status in place of a count. Use sparse sample lists so the previous observation can finish. The observer uses one bounded query/readback slot and never waits for results in the render pass.
 
 For timing runs, remove `MUNDUS_ALPHA_MASK_SAMPLES`. The proof mode rejects GPU frame timing and raw pass-row capture, and only proof mode specializes the diagnostic mask bit.
 

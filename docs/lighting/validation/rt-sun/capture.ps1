@@ -7,7 +7,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $viewerPath = (Resolve-Path -LiteralPath $Viewer).Path
 $cookPath = (Resolve-Path -LiteralPath $Cook).Path
-python -B (Join-Path $PSScriptRoot 'prepare.py') $OutputDirectory
+$capture = Join-Path $PSScriptRoot '../../../../tools/gpu_capture.py'
+python -B (Join-Path $PSScriptRoot 'prepare.py') $OutputDirectory --cooker $cookPath
 if ($LASTEXITCODE -ne 0) { throw 'RT sun fixture preparation failed.' }
 $out = (Resolve-Path -LiteralPath $OutputDirectory).Path
 $pack = Join-Path $out 'pack'
@@ -27,16 +28,17 @@ if ($Cost) {
     foreach ($arm in @('reference', 'direct')) {
         $armConfig = if ($arm -eq 'reference') { $referencePath } else { $config }
         $armDir = Join-Path $out $arm
-        & $viewerPath --pack $pack --config $armConfig --ray-sun-cost-route $armDir *> (Join-Path $out "$arm.log")
-        if ($LASTEXITCODE -ne 0) { throw "RT sun cost arm $arm failed." }
+        python -B $capture --audit (Join-Path $out "$arm.audit.json") (Join-Path $out "$arm.log") -- $viewerPath --pack $pack --config $armConfig --ray-sun-cost-route $armDir
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
     python -B (Join-Path $PSScriptRoot 'cost.py') $out
     if ($LASTEXITCODE -ne 0) { throw 'RT sun cost attribution failed.' }
     return
 }
-& $viewerPath --pack $pack --config $config --ray-sun-route $pixels *> (Join-Path $out 'viewer.log')
+python -B $capture (Join-Path $out 'viewer.log') -- $viewerPath --pack $pack --config $config --ray-sun-route $pixels
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $receipt = Join-Path $pixels 'receiver.json'
-if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $receipt)) {
+if (!(Test-Path -LiteralPath $receipt)) {
     throw 'Hardware sun pixel proof failed. See viewer.log.'
 }
 Get-Content -LiteralPath $receipt

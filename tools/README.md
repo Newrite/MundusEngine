@@ -96,4 +96,6 @@ The interactive [picking lifecycle fixture](capture_editor_pick_lifecycle.py) ch
 python -B tools/capture_editor_pick_lifecycle.py artifacts/picking-lifecycle --interactive --exe $viewer --cooker $cooker --revision $revision
 ```
 
-The Records proof accepts `native --interactive-f10` to send F10 in foreground Game for the edited capture. The pinned terrain contact and VBAO launchers accept `-Interactive` for their window target.
+### Windowed checks
+
+Use the Windows desktop for physical Alt-click, foreground and focus checks, physical F10, and actual frame presentation measurements with [PresentMon](presentmon_capture.py). The picking tools require `--interactive` for desktop input and foreground checks. The Records proof uses `native --interactive-f10` for the Game card. The pinned terrain contact and VBAO launchers accept `-Interactive` when an explicitly requested comparison needs a window target.

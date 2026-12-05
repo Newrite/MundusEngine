@@ -53,6 +53,47 @@ class GpuCaptureTests(unittest.TestCase):
 
     @patch("gpu_capture.WindowAudit")
     @patch("gpu_capture.subprocess.Popen")
+    def test_custom_audit_and_split_logs_keep_existing_inputs(self, popen, audit):
+        config = self.log.with_suffix(".json")
+        config.write_text('{"reference": true}', encoding="utf-8")
+        audit_path = self.cwd / "viewer.audit.json"
+        stderr_log = self.cwd / "viewer.stderr.log"
+        process = Mock(pid=14, returncode=0)
+        process.poll.return_value = 0
+
+        def launch(*args, stdout, stderr, **kwargs):
+            stdout.write(b"output")
+            stderr.write(b"diagnostic")
+            return process
+
+        popen.side_effect = launch
+        audit.return_value.receipt.return_value = {"windows": [], "foreground": []}
+        receipt = gpu_capture.run_gpu(
+            ["Game.exe"], self.log, cwd=self.cwd, audit_path=audit_path, stderr_log=stderr_log,
+            environment={"CUSTOM": "local"}, settings={"RUST_LOG": "trace"},
+        )
+        self.assertEqual(popen.call_args.kwargs["env"]["CUSTOM"], "local")
+        self.assertEqual(popen.call_args.kwargs["env"]["RUST_LOG"], "trace")
+        self.assertNotIn("CUSTOM", receipt["render_environment"])
+        self.assertEqual(config.read_text(encoding="utf-8"), '{"reference": true}')
+        self.assertEqual(json.loads(audit_path.read_bytes()), receipt)
+        self.assertEqual(self.log.read_bytes(), b"output")
+        self.assertEqual(stderr_log.read_bytes(), b"diagnostic")
+
+    @patch("gpu_capture.run_gpu")
+    def test_cli_keeps_requested_log_filters(self, run_gpu):
+        with patch.dict(os.environ, {"RUST_LOG": "error"}), patch.object(
+            gpu_capture.sys, "argv",
+            ["gpu_capture.py", "--inherit-render-environment", "--logging", "viewer=debug",
+             "--audit", "custom.json", str(self.log), "--", "Game.exe", "--lookup-world"],
+        ):
+            gpu_capture.main()
+        self.assertEqual(run_gpu.call_args.args[0], ["Game.exe", "--lookup-world"])
+        self.assertEqual(run_gpu.call_args.kwargs["settings"]["RUST_LOG"], "error,viewer=debug")
+        self.assertEqual(run_gpu.call_args.kwargs["audit_path"], Path("custom.json"))
+
+    @patch("gpu_capture.WindowAudit")
+    @patch("gpu_capture.subprocess.Popen")
     def test_timeout_kills_viewer_and_writes_receipt(self, popen, audit):
         process = Mock(pid=14, returncode=1)
         process.poll.return_value = None

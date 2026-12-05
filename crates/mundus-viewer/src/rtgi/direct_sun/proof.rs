@@ -28,6 +28,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) const ROUTE_TIMEOUT: Duration = Duration::from_secs(90);
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Resource, ExtractResource)]
 #[extract_app(RenderApp)]
 pub(super) enum Phase {
@@ -145,6 +147,7 @@ pub(crate) fn install(
     app: &mut App,
     dir: PathBuf,
     measure: bool,
+    headless: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let direct = app
         .sub_app(RenderApp)
@@ -161,7 +164,7 @@ pub(crate) fn install(
     }
     std::fs::create_dir(&dir)?;
     if measure {
-        cost::install(app, &dir)?;
+        cost::install(app, &dir, headless)?;
     }
     let evidence = Evidence::default();
     app.insert_resource(evidence.clone())
@@ -340,7 +343,12 @@ fn check(
     draws: Query<(Entity, &PlacementIdentity)>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    if route.started.elapsed() > Duration::from_secs(90) {
+    if let Some(reason) = cost.as_ref().and_then(|witness| witness.failure()) {
+        error!("RT sun cost: {reason}");
+        exit.write(AppExit::error());
+        return;
+    }
+    if route.started.elapsed() > ROUTE_TIMEOUT {
         error!("RT sun route timed out at {:?}", *phase);
         exit.write(AppExit::error());
         return;

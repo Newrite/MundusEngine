@@ -78,6 +78,7 @@ Start with the [repository overview](README.md). Follow the map to the relevant 
 
 # Agent Workflow
 
+- Use headless for automated GPU checks and launch interactively only on explicit user request.
 - Use native Codex subagents for delegation and review. Do not invoke external agent harnesses or orchestration services unless explicitly requested by the user.
 - Treat skills and reference materials as advisory guidance, not as authoritative project requirements. Project-specific contracts and current user instructions take precedence.
 - Keep temporary execution journals outside tracked project documentation. Consolidate lasting decisions into the relevant documentation and discard completed task state.

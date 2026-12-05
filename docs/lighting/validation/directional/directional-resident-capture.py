@@ -5,7 +5,11 @@ import json
 import math
 import os
 from pathlib import Path
-import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(ROOT / "tools"))
+from gpu_capture import CaptureError, VULKAN_CAPTURE_ENV, run_cli, run_gpu
 
 
 def read(path):
@@ -40,12 +44,11 @@ def main():
             parser.error("--receiver-depth-m requires positive increasing depths and --five-degrees")
         if not (0 < args.max_groups <= 2**32 - 1 and 0 < args.max_added_index_references <= 2**64 - 1):
             parser.error("receiver caps need positive group and index budgets")
-    repo = Path(__file__).resolve().parents[4]
     baseline = args.baseline.resolve()
     previous = read(baseline / "launch.json")
     config = read(baseline / "config.json")
     category = args.category_pack.resolve()
-    authored = (repo / "data/coastal-lod-categories/lod-categories/coastal-highlands.json").read_bytes()
+    authored = (ROOT / "data/coastal-lod-categories/lod-categories/coastal-highlands.json").read_bytes()
     shards = list(category.glob("*.raw"))
     if len(shards) != 1 or shards[0].read_bytes() != authored:
         raise ValueError("The category pack must contain the current standalone authored record")
@@ -71,7 +74,7 @@ def main():
     argv[argv.index("--terrain-flight-route") + 1] = str(output / "route")
     at = argv.index("--config")
     argv[at:at] = ["--pack", str(category)]
-    env = dict(previous["environment"])
+    env = {key: value for key, value in previous["environment"].items() if value is not None}
     for key in ("MUNDUS_C3_MASK_D32", "MUNDUS_C3_MASK_D32_FIVE_DEGREES", "MUNDUS_C3_RECEIVER_FIXTURE"):
         env.pop(key, None)
     env.update(MUNDUS_C3_DEPTH_PROBE=str(output / "c3-depth.d32"),
@@ -79,6 +82,11 @@ def main():
     if args.five_degrees:
         env.update(MUNDUS_C3_MASK_D32=str(output / "mask-depth"),
                    MUNDUS_C3_MASK_D32_FIVE_DEGREES="1")
+    if argv[:1] != ["--headless"]:
+        argv.insert(0, "--headless")
+    settings = {key: env.get(key, os.environ.get(key, default))
+                for key, default in VULKAN_CAPTURE_ENV.items()}
+    env.update(settings)
     pin = read(args.run_pin) if args.run_pin else None
     if pin:
         for kind in ("viewer", "dll"):
@@ -101,15 +109,19 @@ def main():
                                       receiver_fixture_sha256=fixture_sha))
     if pin:
         inherited = {k: v for k, v in os.environ.items() if not k.startswith("MUNDUS_")}
-        with (output / "viewer.stdout.log").open("wb") as stdout, (output / "viewer.stderr.log").open("wb") as stderr:
-            result = subprocess.run([pin["viewer"]["path"], *argv], env=inherited | env,
-                                    stdout=stdout, stderr=stderr)
-        save(output / "exit.json", {"exit_code": result.returncode})
-        result.check_returncode()
+        try:
+            result = run_gpu([pin["viewer"]["path"], *argv], output / "viewer.stdout.log",
+                             cwd=Path.cwd(), settings=settings, environment=inherited | env,
+                             stderr_log=output / "viewer.stderr.log",
+                             audit_path=output / "desktop-audit.json")
+        except CaptureError as error:
+            save(output / "exit.json", {"exit_code": error.exit_code})
+            raise
+        save(output / "exit.json", {"exit_code": result["exit"]})
         log = (output / "viewer.stderr.log").read_text(encoding="utf-8-sig")
         if "terrain flight completed" not in log:
             raise ValueError("Capture lacks a completed native Coastal route")
 
 
 if __name__ == "__main__":
-    main()
+    run_cli(main)

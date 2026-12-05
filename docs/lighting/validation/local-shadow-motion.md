@@ -4,7 +4,7 @@ The fixture mounts one red point light and one blue spot light from an ordinary 
 
 Each light starts stationary. The route rotates it, restores it, translates it through a midpoint, restores it again, and reduces its range at the original pose. Separate stages move the caster into each light's receiver ray with the lights held still. Point rotation is the negative control for its axis-aligned cubemap. Spot rotation changes the cone. The unaffected light's matrices, the held camera and exposure, and an unchanged lit wall patch during each caster move supply controls.
 
-Generate a fresh fixture and cook the packed game from that source. Use a current release viewer and Vulkan or DX12 for GPU timestamps. The example selects Vulkan. Run the game and editor separately.
+Generate a fresh fixture and cook the packed game from that source. Use a current release viewer and Vulkan or DX12 for GPU timestamps. The example selects Vulkan. Run the game and editor separately in GPU headless mode.
 
 ```powershell
 $fixture = 'local-data/local-shadow-motion'
@@ -93,7 +93,7 @@ foreach ($count in @(8, 56)) {
 }
 ```
 
-Run OFF and ON serially from the same pinned viewer. For each mode use fresh output, HLOD cache and editor-layer directories. The native runner writes its usual `receipt.json` and `native.log` beside `route/local-shadow-motion.json`. Launch each arm with `--config $fixture/viewer-off.json` or `--config $fixture/viewer-on.json`, `--local-shadow-motion-fixture $fixture/motion.json`, and its own `--local-shadow-motion-route $arm/route`. Use `--pack $fixture/pack` in game or `--loose $fixture/authoring` with a fresh `--editor $arm/user` in editor. Pass the two arm directories in OFF, ON order to the verifier.
+Run OFF and ON serially from the same pinned viewer. For each mode use fresh output, HLOD cache and editor-layer directories. The native runner writes its usual `receipt.json` and `native.log` beside `route/local-shadow-motion.json`. Launch each arm with `--headless` and `--config $fixture/viewer-off.json` or `--config $fixture/viewer-on.json`, `--local-shadow-motion-fixture $fixture/motion.json`, and its own `--local-shadow-motion-route $arm/route`. Use `--pack $fixture/pack` in game or `--loose $fixture/authoring` with a fresh `--editor $arm/user` in editor. Pass the two arm directories in OFF, ON order to the verifier.
 
 ```powershell
 python -B docs/lighting/validation/validate_mixed_local_shadow.py $fixture $off $on game

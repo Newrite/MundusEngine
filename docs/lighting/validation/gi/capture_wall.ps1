@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory)][string] $OutputDirectory
 )
 $ErrorActionPreference = 'Stop'
+$gpuCapture = Join-Path $PSScriptRoot '../../../../tools/gpu_capture.py'
 $exe = (Resolve-Path -LiteralPath $Viewer).Path
 $cooker = (Resolve-Path -LiteralPath $Cook).Path
 $source = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../../../data/rtgi-wall')).Path
@@ -51,7 +52,7 @@ foreach ($run in @('white/a1','black/a1','black/b1','white/b1','white/b2','black
     $variant,$arm = $run.Split('/')
     $directory = Join-Path $out $variant
     $settings = if ($arm.StartsWith('a')) { $cfgMuted } else { $cfgNormal }
-    & $exe --pack (Join-Path $directory 'pack') --config $settings --capture-spawn (Join-Path $directory "$arm.png") --capture-spawn-wait-ray-volume *> (Join-Path $directory "$arm.log")
+    python -B $gpuCapture --inherit-render-environment (Join-Path $directory "$arm.log") -- $exe --pack (Join-Path $directory 'pack') --config $settings --capture-spawn (Join-Path $directory "$arm.png") --capture-spawn-wait-ray-volume
     if ($LASTEXITCODE -ne 0) { throw "Viewer failed in $run. Read $directory/$arm.log." }
 }
 python (Join-Path $PSScriptRoot 'compare_wall.py') $out | Tee-Object -FilePath (Join-Path $out 'comparison.json')

@@ -1,5 +1,8 @@
 //! Opt-in packed scene witness. Each raw callback is attached after the actual queue submission.
-use super::{DirectSunSegments, Scenes, proof::Phase};
+use super::{
+    DirectSunSegments, Scenes,
+    proof::{Phase, ROUTE_TIMEOUT},
+};
 use crate::rtgi::{
     Runtime,
     timing::{Frame as GiFrame, Stage},
@@ -8,11 +11,11 @@ use crate::rtgi::{
 use bevy::{
     prelude::*,
     render::{
-        Extract, ExtractSchedule, RenderApp,
+        Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
         diagnostic::{DiagnosticsRecorder, RawGpuPassSpans, RenderDiagnosticsPlugin},
         renderer::{
-            PendingCommandBuffers, PendingSubmitBoundary, RenderGraph, RenderGraphSystems,
-            RenderQueue,
+            PendingCommandBuffers, PendingSubmitBoundary, RenderDevice, RenderGraph,
+            RenderGraphSystems, RenderQueue,
         },
     },
 };
@@ -48,6 +51,10 @@ struct Log {
 #[derive(Resource, Clone)]
 pub(super) struct Witness(Arc<Mutex<Log>>);
 impl Witness {
+    pub(super) fn failure(&self) -> Option<String> {
+        self.0.lock().unwrap().error.clone()
+    }
+
     pub(super) fn finish(&self) -> io::Result<bool> {
         let mut log = self.0.lock().unwrap();
         if let Some(error) = &log.error {
@@ -61,7 +68,7 @@ impl Witness {
     }
 }
 
-pub(super) fn install(app: &mut App, dir: &Path) -> io::Result<()> {
+pub(super) fn install(app: &mut App, dir: &Path, headless: bool) -> io::Result<()> {
     let witness = Witness(Arc::new(Mutex::new(Log {
         file: BufWriter::new(File::create(dir.join("submissions.jsonl"))?),
         requested: 0,
@@ -93,7 +100,32 @@ pub(super) fn install(app: &mut App, dir: &Path) -> io::Result<()> {
                     .before(RenderGraphSystems::Finish),
             ),
         );
+    if headless {
+        sub.add_systems(
+            Render,
+            wait_for_cost_submission
+                .after(RenderSystems::Render)
+                .before(RenderSystems::Cleanup),
+        );
+    }
     Ok(())
+}
+
+// The cost proof collects every held-frame timestamp and joins depth to the
+// live GI publication. Without a swapchain, drain this diagnostic's submission
+// before extracting another frame. The wait sits outside the measured graph.
+fn wait_for_cost_submission(device: Res<RenderDevice>, witness: Res<Witness>) {
+    if let Err(error) = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(ROUTE_TIMEOUT),
+    }) {
+        witness
+            .0
+            .lock()
+            .unwrap()
+            .error
+            .get_or_insert_with(|| format!("waiting for the GPU submission: {error}"));
+    }
 }
 
 fn latch(

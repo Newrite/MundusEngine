@@ -22,7 +22,7 @@ $env:RUST_LOG = 'info,wgpu_core=warn,wgpu_hal=error'
 foreach ($variant in @('pose-0', 'pose-05', 'box-05', 'motion')) {
     foreach ($arm in @('muted-1', 'normal-1', 'normal-2', 'muted-2')) {
         $stage = $arm.Split('-')[0]
-        & $Viewer --pack "$Out/pack" --config "$Out/$variant-$stage.json" --capture-spawn "$Out/$variant-$arm.png" --capture-spawn-wait-ray-volume *> "$Out/$variant-$arm.log"
+        python -B tools/gpu_capture.py --inherit-render-environment "$Out/$variant-$arm.log" -- $Viewer --pack "$Out/pack" --config "$Out/$variant-$stage.json" --capture-spawn "$Out/$variant-$arm.png" --capture-spawn-wait-ray-volume
         if ($LASTEXITCODE -ne 0) { throw "Capture failed in $variant/$arm" }
     }
 }
