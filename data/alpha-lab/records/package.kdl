@@ -1,7 +1,7 @@
-package "mundus.alpha-lab" version=1 release=1 next="0x12" {
+package "mundus.alpha-lab" version=1 release=1 next="0x13" {
     requires "mundus.core" 1
-    put "mundus.alpha-lab:0x1" "mundus.native.texture" version=2 editor-id="texture:jade-lattice" {
-        field "payload" "world/alpha-lab/textures/jade-lattice.rgba8"
+    put "mundus.alpha-lab:0x1" "mundus.native.texture" version=3 editor-id="texture:jade-lattice" {
+        field "image" "mundus.alpha-lab:0x12"
         field "interpretation" "base_color_srgb"
     }
     put "mundus.alpha-lab:0x2" "mundus.native.material" version=1 editor-id="material:cream-inlay" {
@@ -73,7 +73,7 @@ package "mundus.alpha-lab" version=1 release=1 next="0x12" {
             item 0.23
         }
     }
-    put "mundus.alpha-lab:0xa" "mundus.native.base-object" version=2 editor-id="object:cream-inlay" {
+    put "mundus.alpha-lab:0xa" "mundus.native.base-object" version=3 editor-id="object:cream-inlay" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -86,7 +86,7 @@ package "mundus.alpha-lab" version=1 release=1 next="0x12" {
             field "material" "mundus.alpha-lab:0x2"
         }
     }
-    put "mundus.alpha-lab:0xb" "mundus.native.base-object" version=2 editor-id="object:cyan-glass" {
+    put "mundus.alpha-lab:0xb" "mundus.native.base-object" version=3 editor-id="object:cyan-glass" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -99,7 +99,7 @@ package "mundus.alpha-lab" version=1 release=1 next="0x12" {
             field "material" "mundus.alpha-lab:0x3"
         }
     }
-    put "mundus.alpha-lab:0xc" "mundus.native.base-object" version=2 editor-id="object:display-plinth" {
+    put "mundus.alpha-lab:0xc" "mundus.native.base-object" version=3 editor-id="object:display-plinth" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -112,7 +112,7 @@ package "mundus.alpha-lab" version=1 release=1 next="0x12" {
             field "material" "mundus.alpha-lab:0x4"
         }
     }
-    put "mundus.alpha-lab:0xd" "mundus.native.base-object" version=2 editor-id="object:gallery-floor" {
+    put "mundus.alpha-lab:0xd" "mundus.native.base-object" version=3 editor-id="object:gallery-floor" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -125,7 +125,7 @@ package "mundus.alpha-lab" version=1 release=1 next="0x12" {
             field "material" "mundus.alpha-lab:0x5"
         }
     }
-    put "mundus.alpha-lab:0xe" "mundus.native.base-object" version=2 editor-id="object:glass-plinth" {
+    put "mundus.alpha-lab:0xe" "mundus.native.base-object" version=3 editor-id="object:glass-plinth" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -138,7 +138,7 @@ package "mundus.alpha-lab" version=1 release=1 next="0x12" {
             field "material" "mundus.alpha-lab:0x6"
         }
     }
-    put "mundus.alpha-lab:0xf" "mundus.native.base-object" version=2 editor-id="object:lattice-panel" {
+    put "mundus.alpha-lab:0xf" "mundus.native.base-object" version=3 editor-id="object:lattice-panel" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -151,7 +151,7 @@ package "mundus.alpha-lab" version=1 release=1 next="0x12" {
             field "material" "mundus.alpha-lab:0x7"
         }
     }
-    put "mundus.alpha-lab:0x10" "mundus.native.base-object" version=2 editor-id="object:rose-glass" {
+    put "mundus.alpha-lab:0x10" "mundus.native.base-object" version=3 editor-id="object:rose-glass" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -164,7 +164,7 @@ package "mundus.alpha-lab" version=1 release=1 next="0x12" {
             field "material" "mundus.alpha-lab:0x8"
         }
     }
-    put "mundus.alpha-lab:0x11" "mundus.native.base-object" version=2 editor-id="object:slate-backdrop" {
+    put "mundus.alpha-lab:0x11" "mundus.native.base-object" version=3 editor-id="object:slate-backdrop" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -176,5 +176,10 @@ package "mundus.alpha-lab" version=1 release=1 next="0x12" {
             }
             field "material" "mundus.alpha-lab:0x9"
         }
+    }
+    put "mundus.alpha-lab:0x12" "mundus.native.image" version=1 editor-id="image:jade-lattice" {
+        field "payload" "world/alpha-lab/textures/jade-lattice.rgba8"
+        field "interpretation" "base_color_srgb"
+        field "prepared" #true
     }
 }

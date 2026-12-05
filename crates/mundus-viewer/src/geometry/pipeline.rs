@@ -844,10 +844,33 @@ impl MeshStream {
                 decode_started: None,
                 decode_finished: None,
             });
+            let packed_model = if attest_compact_source
+                && asset.key.starts_with(mundus_cook::resources::MESH_PREFIX)
+            {
+                match vfs.packed_resource_snapshot(&asset.key) {
+                    Ok(Some(snapshot)) => Some(snapshot),
+                    Ok(None) => {
+                        return MeshDecode {
+                            result: Err(io::Error::other(
+                                "registered mesh requires an immutable packed product",
+                            )),
+                            payload: 0,
+                            timing,
+                        };
+                    }
+                    Err(error) => {
+                        return MeshDecode { result: Err(error), payload: 0, timing };
+                    }
+                }
+            } else {
+                None
+            };
+            let read_source = packed_model.as_ref().unwrap_or(&vfs);
+            let pinned_catalog = attest_compact_source && read_source.is_packed_snapshot();
             let read = {
                 #[cfg(feature = "tracy")]
                 let _zone = info_span!("streaming.worker.geometry.read").entered();
-                crate::residency::read_range(&vfs, &asset.key, range, resource_len, read_bound)
+                crate::residency::read_range(read_source, &asset.key, range, resource_len, read_bound)
             };
             if let Some(timing) = &mut timing {
                 timing.read_finished = Some(Instant::now());
@@ -883,7 +906,7 @@ impl MeshStream {
                         && let Ok(mesh) = &mut decoded
                     {
                         mesh.compact_source = Some(compact_shadow_sources::StockBytes::from_read(
-                            &vfs,
+                            pinned_catalog,
                             &read.bytes,
                         ));
                     }

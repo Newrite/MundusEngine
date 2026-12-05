@@ -1,20 +1,25 @@
 //! Opens the records profile before the normal world and resource owners initialize.
 
 use std::{
+    collections::BTreeMap,
     error::Error,
     io,
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
 };
 
-use mundus_cook::records::installation::InstalledProfile;
+use mundus_cook::{records::installation::InstalledProfile, resources};
 use mundus_records::{
-    RecordKey, Registry,
+    PackageId, RecordKey, Registry,
     storage::{RecordStore, StorageError, WritablePackage},
 };
 use mundus_vfs::{Mount, Vfs};
-use mundus_world::{WorldIndex, records_native::NativeCatalog};
+use mundus_world::{
+    WorldIndex,
+    records_native::{NativeCatalog, ResourceBindings},
+};
 
 use crate::{editor, game_definitions};
 
@@ -34,6 +39,9 @@ impl SessionRecords {
 }
 pub(super) struct Prepared {
     pub catalog: Arc<NativeCatalog>,
+    pub header: Arc<WorldIndex>,
+    pub assets: Arc<Vfs>,
+    pub resources: Arc<resources::PreparedResources>,
     pub editor: Option<editor::records::Workspace>,
     pub game: Option<game_definitions::Panel>,
     store: Arc<RecordStore>,
@@ -68,6 +76,9 @@ impl Prepared {
                     let object = ObjectDefinition::project(view)?;
                     let geometry = match object.geometry {
                         ObjectGeometry::Mesh { key } => json!({"kind": "mesh", "mesh": key}),
+                        ObjectGeometry::Model { model } => {
+                            json!({"kind": "model", "model": model.key()})
+                        }
                         ObjectGeometry::Primitive { primitive } => match primitive {
                             Primitive::Box { size } => json!({"kind": "box", "sizeMeters": size}),
                             Primitive::Sphere { radius } => {
@@ -94,7 +105,7 @@ impl Prepared {
                         .and_then(|&slot| self.catalog.prepared_material(slot, 0))
                         .map(|material| material.surface().color);
                     json!({"key": key, "provider": snapshot.package(winner.provider), "status": "found",
-                        "geometry": geometry, "material": object.material.key(), "bindings": bindings,
+                        "geometry": geometry, "material": object.material.map(|material| material.key()), "bindings": bindings,
                         "surface_color": color})
                 }
             };
@@ -104,19 +115,94 @@ impl Prepared {
     }
 }
 
+pub(crate) type Providers = BTreeMap<PackageId, Range<usize>>;
+
+pub(super) fn inspect_resources(
+    installed: Option<RecordStore>,
+    installed_owners: Option<Providers>,
+    mounts: &[Mount],
+    overlay_paths: &[PathBuf],
+    cache: &Path,
+    memory: crate::memory::Settings,
+    keys: &[RecordKey],
+) -> Result<(), Box<dyn Error>> {
+    use mundus_records::Lookup;
+    use mundus_world::records_native::IMAGE_SCHEMA;
+    use serde_json::json;
+
+    let source = with_overlays(mounts, overlay_paths)?;
+    let store = match installed {
+        Some(store) => store,
+        None => {
+            let registry = mundus_cook::records::registry()?;
+            RecordStore::open_for_editing(&source, &registry)?
+                .ok_or("resource lookup needs an accepted Records profile")?
+        }
+    };
+    let owners = installed_owners.unwrap_or_else(|| authored_owners(&store));
+    let resources = prepare_resources(&source, &owners, &store, cache, memory)?;
+    let snapshot = store.snapshot();
+    for key in keys {
+        let output = match snapshot.outcome(key) {
+            Lookup::Found(winner) => match resources.selections().get(key) {
+                Some(selection) => json!({
+                    "key": key, "status": "found", "schema": winner.schema,
+                    "record_provider": snapshot.package(winner.provider),
+                    "file_provider": selection.source.provider,
+                    "source": selection.source.path,
+                    "source_bytes": selection.source.fingerprint.len,
+                    "source_digest": blake3::Hash::from_bytes(selection.source.fingerprint.digest).to_hex().to_string(),
+                    "prepared_payload": selection.prepared_payload,
+                }),
+                None if winner.schema.as_str() == IMAGE_SCHEMA => {
+                    let view = store.view_winner(winner)?;
+                    let payload = view
+                        .fields()
+                        .get("payload")
+                        .and_then(|field| field.as_str());
+                    json!({
+                        "key": key, "status": "precompiled", "schema": winner.schema,
+                        "record_provider": snapshot.package(winner.provider), "prepared_payload": payload,
+                    })
+                }
+                None => json!({
+                    "key": key, "status": "unsupported_type", "schema": winner.schema,
+                    "record_provider": snapshot.package(winner.provider),
+                }),
+            },
+            Lookup::Removed(winner) => json!({
+                "key": key, "status": "removed", "record_provider": snapshot.package(winner.provider),
+            }),
+            Lookup::Missing => json!({"key": key, "status": "missing"}),
+        };
+        println!("RESOURCE_RECEIPT {output}");
+    }
+    Ok(())
+}
+
+fn authored_owners(store: &RecordStore) -> Providers {
+    store
+        .authored_mounts()
+        .iter()
+        .map(|(id, &index)| (id.clone(), index..index + 1))
+        .collect()
+}
+
 pub(super) struct Inputs<'a> {
     pub installed: Option<&'a InstalledProfile>,
     pub installed_records: Option<(RecordStore, u128)>,
+    pub installed_owners: Option<&'a Providers>,
     pub portable_cache: Option<&'a Path>,
     pub assets: &'a Arc<Vfs>,
     pub base_mounts: &'a [Mount],
     pub overlay_paths: &'a [PathBuf],
-    pub header: &'a WorldIndex,
+    pub header: &'a Arc<WorldIndex>,
     pub authoring: bool,
     pub writable: Option<&'a Path>,
     pub weapon_queries: &'a [RecordKey],
     pub input_paths: &'a [&'a Path],
     pub cache_override: Option<&'a Path>,
+    pub memory: crate::memory::Settings,
 }
 
 pub(super) fn open(
@@ -126,6 +212,7 @@ pub(super) fn open(
     let Inputs {
         installed,
         installed_records,
+        installed_owners,
         portable_cache,
         assets,
         base_mounts,
@@ -136,18 +223,23 @@ pub(super) fn open(
         weapon_queries,
         input_paths,
         cache_override,
+        memory,
     } = inputs;
     crate::startup::require_current(&current)?;
+    let profile = installed_records
+        .is_none()
+        .then(|| with_overlays(base_mounts, overlay_paths))
+        .transpose()?;
     let (catalog, catalog_open_us) = if let Some((store, elapsed)) = installed_records {
         (Some(store), elapsed)
     } else {
-        let profile = with_overlays(base_mounts, overlay_paths)?;
+        let profile = profile.as_ref().expect("detached Records profile");
         let started = Instant::now();
         let catalog = if authoring {
             let seed = mundus_cook::records::registry()?;
-            RecordStore::open_for_editing(&profile, &seed)?
+            RecordStore::open_for_editing(profile, &seed)?
         } else {
-            RecordStore::open(&profile, &Registry::default())?
+            RecordStore::open_for_editing(profile, &Registry::default())?
         };
         (catalog, started.elapsed().as_micros())
     };
@@ -161,10 +253,32 @@ pub(super) fn open(
         return Ok(None);
     };
     let registry = base.shared_registry();
-    let base = Arc::new(base);
+    let cache = match cache_override {
+        Some(path) => mundus_cook::hlod::dedicated_output(path, input_paths.iter().copied())?,
+        None if portable_cache.is_some() => {
+            portable_cache.expect("available").join("RecordsSurfaces")
+        }
+        None => crate::placement_startup::native_cache_root(input_paths)?.join("records-native-v4"),
+    };
+    let resource_cache = if cache_override.is_some() {
+        cache.join("RegisteredResources")
+    } else {
+        cache.with_file_name("RegisteredResources")
+    };
+    let mut resource_source = Arc::clone(assets);
+    if let Some(profile) = profile
+        && !overlay_paths.is_empty()
+    {
+        resource_source = Arc::new(profile);
+    }
+    let mut owners = installed_owners
+        .cloned()
+        .unwrap_or_else(|| authored_owners(&base));
     let native_started = Instant::now();
     crate::startup::require_current(&current)?;
     if let Some(user_dir) = writable {
+        let portable = installed.is_some();
+        let base = Arc::new(base);
         let root = input_paths
             .first()
             .ok_or("missing authoring baseline")?
@@ -195,31 +309,75 @@ pub(super) fn open(
             WritablePackage::open_vfs_overlay(user_dir, id, &registry)?
         };
         let visible = Arc::new(base.with_writable(editable.document(), &registry)?);
-        let catalog = prepare_catalog(assets, header, &visible, None)?;
+        if !portable {
+            let next = resource_source.authored_layers().count();
+            resource_source =
+                Arc::new(resource_source.with_authored_mount(Mount::loose(user_dir)?));
+            owners.insert(editable.document().id.clone(), next..next + 1);
+        }
+        let resources = Arc::new(prepare_resources(
+            &resource_source,
+            &owners,
+            &visible,
+            &resource_cache,
+            memory,
+        )?);
+        let (effective_header, bindings) = resources.project(header)?;
+        let effective_assets = Arc::new(resources.mount(assets)?);
+        let catalog = prepare_catalog(
+            &effective_assets,
+            &effective_header,
+            &visible,
+            Some(&cache),
+            &bindings,
+        )?;
         crate::startup::require_current(&current)?;
+        let mut editor = editor::records::Workspace::new(
+            base,
+            visible.clone(),
+            registry.clone(),
+            editable,
+            effective_assets.clone(),
+            open_profile,
+        );
+        editor.set_resource_inputs(editor::records::ResourceInputs {
+            header: Arc::clone(header),
+            assets: resource_source,
+            owners,
+            cache: resource_cache,
+            bindings: Arc::new(bindings),
+            resources: resources.clone(),
+            memory,
+        });
         return Ok(Some(Prepared {
             catalog,
-            editor: Some(editor::records::Workspace::new(
-                base,
-                visible.clone(),
-                registry.clone(),
-                editable,
-                assets.clone(),
-                open_profile,
-            )),
+            header: effective_header,
+            assets: effective_assets,
+            resources,
+            editor: Some(editor),
             game: None,
             store: visible,
         }));
     }
 
-    let cache = match cache_override {
-        Some(path) => mundus_cook::hlod::dedicated_output(path, input_paths.iter().copied())?,
-        None if portable_cache.is_some() => {
-            portable_cache.expect("available").join("RecordsSurfaces")
-        }
-        None => crate::placement_startup::native_cache_root(input_paths)?.join("records-native-v4"),
-    };
-    let catalog = prepare_catalog(assets, header, &base, Some(&cache))?;
+    let mut base = base;
+    let resources = Arc::new(prepare_resources(
+        &resource_source,
+        &owners,
+        &base,
+        &resource_cache,
+        memory,
+    )?);
+    let (effective_header, bindings) = resources.project(header)?;
+    let effective_assets = Arc::new(resources.mount(assets)?);
+    let catalog = prepare_catalog(
+        &effective_assets,
+        &effective_header,
+        &base,
+        Some(&cache),
+        &bindings,
+    )?;
+    base.release_sources();
     let native_prepare_us = native_started.elapsed().as_micros();
     crate::startup::require_current(&current)?;
     let game = game_definitions::Panel::open(
@@ -234,10 +392,47 @@ pub(super) fn open(
     crate::startup::require_current(&current)?;
     Ok(Some(Prepared {
         catalog,
+        header: effective_header,
+        assets: effective_assets,
+        resources,
         editor: None,
         game,
-        store: base,
+        store: Arc::new(base),
     }))
+}
+
+fn prepare_resources(
+    source: &Vfs,
+    owners: &Providers,
+    store: &RecordStore,
+    cache: &Path,
+    memory: crate::memory::Settings,
+) -> io::Result<resources::PreparedResources> {
+    let start = Instant::now();
+    let resources = resources::prepare_with_budget(
+        source,
+        owners,
+        store,
+        cache,
+        crate::startup::host_budget(memory),
+    )?;
+    let stats = resources.stats();
+    eprintln!(
+        "mundus_startup event=registered_resources model_metadata_built={} model_metadata_reused={} model_geometry_built={} model_geometry_reused={} image_mips_built={} image_mips_reused={} packed_payloads_written={} packed_bytes_written={} source_fingerprint_read_bytes={} source_decode_read_bytes={} cache_receipt_read_bytes={} elapsed_us={}",
+        stats.model_metadata.built,
+        stats.model_metadata.reused,
+        stats.model_geometry.built,
+        stats.model_geometry.reused,
+        stats.image_mips.built,
+        stats.image_mips.reused,
+        stats.packed_payloads_written,
+        stats.packed_bytes_written,
+        stats.source_fingerprint_read_bytes,
+        stats.source_decode_read_bytes,
+        stats.cache_receipt_read_bytes,
+        start.elapsed().as_micros(),
+    );
+    Ok(resources)
 }
 
 fn prepare_catalog(
@@ -245,9 +440,12 @@ fn prepare_catalog(
     world: &WorldIndex,
     store: &RecordStore,
     cache: Option<&Path>,
+    bindings: &ResourceBindings,
 ) -> io::Result<Arc<NativeCatalog>> {
     let started = Instant::now();
-    let prepared = mundus_cook::records::prepare_catalog(assets, world, store, cache)?;
+    let prepared = mundus_cook::records::prepare_catalog_with_resources(
+        assets, world, store, cache, bindings,
+    )?;
     eprintln!(
         "mundus_records event=native_surfaces status={:?} record_bindings={} texture_dependencies={} elapsed_us={}",
         prepared.status,
@@ -309,7 +507,8 @@ record "test.session.definition" 1 {
     fn bound_world_requires_definitions_in_standalone_and_installed_profiles() {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
         let assets = Arc::new(Vfs::new(vec![Mount::loose(&source).unwrap()]));
-        let header = WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap();
+        let header =
+            Arc::new(WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap());
         let directory = tempfile::tempdir().unwrap();
         let missing = header.record_bases.first().unwrap().definition.to_string();
         for (installed_records, diagnostic) in [
@@ -320,6 +519,7 @@ record "test.session.definition" 1 {
                 Inputs {
                     installed: None,
                     installed_records,
+                    installed_owners: None,
                     portable_cache: Some(directory.path()),
                     assets: &assets,
                     base_mounts: &[],
@@ -330,6 +530,7 @@ record "test.session.definition" 1 {
                     weapon_queries: &[],
                     input_paths: &[],
                     cache_override: None,
+                    memory: Default::default(),
                 },
                 || true,
             )
@@ -347,10 +548,12 @@ record "test.session.definition" 1 {
         let directory = tempfile::tempdir().unwrap();
         let mut header = WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap();
         header.record_bases.clear();
+        let header = Arc::new(header);
         let prepared = open(
             Inputs {
                 installed: None,
                 installed_records: Some((store, 0)),
+                installed_owners: None,
                 portable_cache: Some(directory.path()),
                 assets: &assets,
                 base_mounts: &[],
@@ -361,6 +564,7 @@ record "test.session.definition" 1 {
                 weapon_queries: &[],
                 input_paths: &[],
                 cache_override: None,
+                memory: Default::default(),
             },
             || true,
         )
@@ -442,16 +646,20 @@ record "test.session.definition" 1 {
             Inputs {
                 installed: None,
                 installed_records: Some((store, 0)),
+                installed_owners: None,
                 portable_cache: Some(writable.path()),
                 assets: &assets,
                 base_mounts: &[],
                 overlay_paths: &[],
-                header: &WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap(),
+                header: &Arc::new(
+                    WorldIndex::from_bytes(&assets.read(WORLD_INDEX_KEY).unwrap()).unwrap(),
+                ),
                 authoring: false,
                 writable: Some(writable.path()),
                 weapon_queries: &[],
                 input_paths: &[packed.path()],
                 cache_override: None,
+                memory: Default::default(),
             },
             || true,
         )

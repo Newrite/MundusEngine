@@ -1,16 +1,20 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
 use bevy::{
     prelude::*,
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
 use bevy_egui::{EguiContexts, egui};
+use mundus_cook::resources::PreparedResources;
 use mundus_records::{
     COMPONENTS_FIELD, Lookup, Operation, RecordKey, Registry, SchemaKind, authoring,
     storage::{OperationDocument, PackageDocument, RecordStore, StorageError, WritablePackage},
 };
 use mundus_vfs::Vfs;
-use mundus_world::{NativeWorld, records_native::is_native_schema};
+use mundus_world::{
+    NativeWorld, WorldIndex,
+    records_native::{IMAGE_SCHEMA, MODEL_SCHEMA, ResourceBindings, is_native_schema},
+};
 use serde_json::Value;
 
 use super::Editor;
@@ -32,6 +36,7 @@ pub(crate) struct Workspace {
     registry: Arc<Registry>,
     writable: Arc<WritablePackage>,
     assets: Arc<Vfs>,
+    resource_inputs: Option<ResourceInputs>,
     open_profile: Arc<dyn Fn() -> Result<Arc<RecordStore>, StorageError> + Send + Sync>,
     document: Arc<PackageDocument>,
     undo: Vec<Edit>,
@@ -69,12 +74,24 @@ struct Preview {
     document: Arc<PackageDocument>,
     visible: Arc<RecordStore>,
     surfaces: Option<Arc<NativeWorld>>,
+    resources: Option<(Arc<PreparedResources>, Arc<ResourceBindings>)>,
     dirty: bool,
 }
 
 struct Finished {
     generation: u64,
     result: Result<Work, String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ResourceInputs {
+    pub(crate) header: Arc<WorldIndex>,
+    pub(crate) assets: Arc<Vfs>,
+    pub(crate) owners: crate::records_host::Providers,
+    pub(crate) cache: PathBuf,
+    pub(crate) bindings: Arc<ResourceBindings>,
+    pub(crate) resources: Arc<PreparedResources>,
+    pub(crate) memory: crate::memory::Settings,
 }
 
 enum Work {
@@ -85,6 +102,10 @@ enum Work {
 impl Workspace {
     pub(crate) fn set_prepared_assets(&mut self, assets: Arc<Vfs>) {
         self.assets = assets;
+    }
+
+    pub(crate) fn set_resource_inputs(&mut self, inputs: ResourceInputs) {
+        self.resource_inputs = Some(inputs);
     }
 
     pub(crate) fn new(
@@ -102,6 +123,7 @@ impl Workspace {
             document: Arc::new(writable.document().clone()),
             writable: Arc::new(writable),
             assets,
+            resource_inputs: None,
             open_profile: Arc::new(open_profile),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -225,6 +247,7 @@ impl Workspace {
         };
         let key = edit.after.key.clone();
         let surface_change = is_native_schema(edit.after.schema.as_ref());
+        let resource_change = matches!(edit.after.schema.as_ref(), IMAGE_SCHEMA | MODEL_SCHEMA);
         let next = next.cloned();
         let operation = next.as_ref().map(|op| op.op);
         let current = self.document.clone();
@@ -232,6 +255,7 @@ impl Workspace {
         let base = self.base.clone();
         let registry = self.registry.clone();
         let assets = self.assets.clone();
+        let resource_inputs = self.resource_inputs.clone();
         let world = index.0.clone();
         let generation = self.generation;
         self.status = "Preparing record preview".into();
@@ -313,9 +337,31 @@ impl Workspace {
                         return Err(format!("Writable package did not win record {key}"));
                     }
                 }
+                let resources = if resource_change
+                    && let Some(inputs) = &resource_inputs
+                {
+                    let resources = mundus_cook::resources::prepare_with_budget(
+                        &inputs.assets, &inputs.owners, &visible, &inputs.cache,
+                        crate::startup::host_budget(inputs.memory),
+                    ).map_err(|error| error.to_string())?;
+                    let (effective, bindings) = resources.project(&inputs.header)
+                        .map_err(|error| error.to_string())?;
+                    if effective.meshes != world.header().meshes
+                        || effective.textures != world.header().textures
+                    {
+                        return Err("Resource backing changes require reopening the profile to prepare world products".into());
+                    }
+                    Some((Arc::new(resources), Arc::new(bindings)))
+                } else {
+                    None
+                };
                 let surfaces = if surface_change {
-                    let catalog = mundus_cook::records::prepare_catalog_preview(
-                        &assets, world.header(), &visible, world.catalog(),
+                    let default_bindings = ResourceBindings::default();
+                    let bindings = resources.as_ref().map(|(_, bindings)| bindings.as_ref())
+                        .or_else(|| resource_inputs.as_ref().map(|inputs| inputs.bindings.as_ref()))
+                        .unwrap_or(&default_bindings);
+                    let catalog = mundus_cook::records::prepare_catalog_preview_with_resources(
+                        &assets, world.header(), &visible, world.catalog(), bindings,
                     ).map_err(|error| error.to_string())?;
                     if catalog == **world.catalog() {
                         None
@@ -323,7 +369,9 @@ impl Workspace {
                         if !world.catalog().changed_geometry_base_slots(&catalog).is_empty() {
                             return Err("Object geometry changes require reopening the profile to prepare spatial pages".into());
                         }
-                        let stock = Arc::new(NativeWorld::new(world.header().clone(), Arc::new(catalog))
+                        let stock = Arc::new(NativeWorld::new_with_source(
+                            world.header().clone(), world.source_header().clone(), Arc::new(catalog),
+                        )
                             .map_err(|error| error.to_string())?);
                         let next = mundus_cook::mesh::vegetation::open(&assets, &stock)
                             .map_err(|error| error.to_string())?
@@ -341,6 +389,7 @@ impl Workspace {
                     document: Arc::new(document),
                     visible,
                     surfaces,
+                    resources,
                     dirty,
                 })))
             })();
@@ -437,6 +486,12 @@ impl Workspace {
         self.generation += 1;
         self.document = preview.document;
         self.visible = preview.visible;
+        if let Some((resources, bindings)) = preview.resources
+            && let Some(inputs) = &mut self.resource_inputs
+        {
+            inputs.bindings = bindings;
+            inputs.resources = resources;
+        }
         self.dirty = preview.dirty;
         self.status = if self.dirty {
             "Record preview applied · unsaved changes".into()
@@ -628,9 +683,24 @@ pub(crate) fn panel(
                 );
             });
             let busy = workspace.transaction.is_some();
+            let prepared = workspace
+                .resource_inputs
+                .as_ref()
+                .map(|inputs| inputs.resources.clone());
             if let Some(selection) = workspace.selection.as_mut() {
                 ui.separator();
                 ui.heading(selection.key.to_string());
+                if let Some(source) = prepared
+                    .as_ref()
+                    .and_then(|resources| resources.selections().get(&selection.key))
+                    .map(|selection| &selection.source)
+                {
+                    if let Some(provider) = &source.provider {
+                        ui.label(format!("Asset · {provider} · {}", source.path));
+                    } else {
+                        ui.label(format!("Asset · {}", source.path));
+                    }
+                }
                 if let Some(detail) = &mut selection.detail {
                     show_detail(ui, selection.key.clone(), detail, busy, &mut action);
                 } else if selection.pending.is_some() {

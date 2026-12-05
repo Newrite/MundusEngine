@@ -280,7 +280,7 @@ impl PackedPlacementSource {
         }
         let has_record_bases = !authored.record_bases.is_empty();
         let world = prepare(&authored)?;
-        if world.header() != &authored {
+        if world.source_header() != &authored {
             return Err(invalid(
                 "prepared placement world disagrees with packed header",
             ));

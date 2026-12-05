@@ -4,6 +4,8 @@
 
 The main C3 pass can select authored geometry for an opaque rigid draw with one model row. The physical texel budget covers the transform-scaled error of both tiers. A compatible stock allocation can draw immediately. Packed game startup seals the compact products for the effective forest roster. The runtime reads the demanded tiers and falls back to ready stock geometry if a sealed product becomes unavailable. The compact caster owner can still compile other demanded recipes from certified source bytes. A seeded layer and the cadence depth history retain their existing authority.
 
+Game and Editor seal supported compact layouts of package-registered models during startup. The sealed product holds its immutable pack and validated tier ranges. A view acquires the required tier from that product after the ordinary mesh generation becomes current. The caster recipe uses the mesh payload and layout selected by the effective alpha mode. RGB-only texture changes preserve the compact product. A warm product can be admitted without compiler scratch. If a cold recipe exceeds the host grant, that layout keeps stock coverage and reports `compact_registered_caster_skipped`. The startup receipt `compact_registered_casters` reports builds, reuse, and source and staged bytes. `prepared compact caster geometry` and `compact caster geometry bound` report acquisition and upload separately.
+
 ## Stock geometry and diagnostics
 
 - [local.rs](local.rs) selects independent LODs for point faces and spot slices.

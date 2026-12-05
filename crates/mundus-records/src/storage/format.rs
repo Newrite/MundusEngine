@@ -116,9 +116,12 @@ pub(super) fn stage(
     fs::create_dir_all(&packed).map_err(|error| StorageError::io(CATALOG_KEY, error))?;
     let mut files = Vec::with_capacity(layers.len());
     for (index, layer) in layers.iter().enumerate() {
+        let records = layer.records.as_ref().ok_or_else(|| {
+            invalid("installed asset packages must be published through their package manifest")
+        })?;
         let index = u32::try_from(index).map_err(|_| invalid("too many records packages"))?;
         let key = format!("records/packed/{index:08x}.mrec");
-        fs::write(stage.join(&key), layer.records.bytes())
+        fs::write(stage.join(&key), records.bytes())
             .map_err(|error| StorageError::io(&key, error))?;
         files.push(key);
     }

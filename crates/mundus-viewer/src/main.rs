@@ -175,6 +175,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         placement_lookups,
         records_overlays,
         object_lookups,
+        resource_lookups,
         weapon_lookups,
         records_editor_proof,
         records_cache,
@@ -293,6 +294,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     let alpha_evidence = output
         .or_else(|| capture_spawn.as_deref().and_then(Path::parent))
         .map(Path::to_path_buf);
+    let streaming_evidence = alpha_evidence.as_deref();
     let mut settings = overrides.resolve(
         config_path.as_deref(),
         edit_evidence.is_some(),
@@ -307,18 +309,32 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         .transpose()?;
     timeline.enter(startup::Stage::EffectiveContent);
     let mut installed_records = None;
+    let mut installed_owners = None;
     let (mut vfs, mut authored_mounts) = if let Some(profile) = &installed {
         let start = Instant::now();
-        let prepared = profile.open(user_dir.as_deref())?;
+        let open_profile = |alive: &std::sync::atomic::AtomicBool| {
+            let current = || alive.load(std::sync::atomic::Ordering::Acquire);
+            startup::require_current(current)?;
+            let prepared = profile.open(user_dir.as_deref())?;
+            startup::require_current(current)?;
+            Ok(prepared)
+        };
+        let prepared = if lookup_only || !object_lookups.is_empty() || !resource_lookups.is_empty()
+        {
+            open_profile(&std::sync::atomic::AtomicBool::new(true))?
+        } else {
+            startup::prepare(&timeline, open_profile)?
+        };
         sources = prepared
             .asset_paths
             .into_iter()
             .map(Source::Packed)
             .collect();
-        if sources.is_empty() {
+        if sources.is_empty() && resource_lookups.is_empty() {
             return Err("installed profile declares no asset mounts".into());
         }
         installed_records = Some((prepared.records, start.elapsed().as_micros()));
+        installed_owners = Some(prepared.asset_owners);
         // A portable Records workspace previews the packed world through the normal stream.
         // World/terrain editing is opened only through the separate authored-source workflow.
         let mounts = prepared.asset_mounts;
@@ -330,6 +346,31 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     } else {
         launch::open_inputs(&sources)?
     };
+    if !resource_lookups.is_empty() {
+        let inputs = sources
+            .iter()
+            .map(Source::path)
+            .chain(sources.is_empty().then_some(Path::new(DEFAULT_PACK)))
+            .chain(records_overlays.iter().map(PathBuf::as_path))
+            .collect::<Vec<_>>();
+        let cache = match records_cache {
+            Some(path) => mundus_cook::hlod::dedicated_output(&path, inputs.iter().copied())?,
+            None => portable_cache
+                .clone()
+                .map(Ok)
+                .unwrap_or_else(|| placement_startup::native_cache_root(&inputs))?,
+        };
+        records_host::inspect_resources(
+            installed_records.map(|(records, _)| records),
+            installed_owners,
+            &authored_mounts,
+            &records_overlays,
+            &cache.join("RegisteredResources"),
+            settings.memory,
+            &resource_lookups,
+        )?;
+        return Ok(AppExit::Success);
+    }
     if flight_startup_turn
         && (user_dir.is_some()
             || !vfs.is_packed_snapshot()
@@ -358,7 +399,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             "--capture-spawn-wait-sun-fog requires enabled fog with positive extinction".into(),
         );
     }
-    let header = Arc::new(WorldIndex::from_bytes(
+    let source_header = Arc::new(WorldIndex::from_bytes(
         &vfs.read(mundus_world::WORLD_INDEX_KEY)?,
     )?);
     let records_input_paths: Vec<_> = sources
@@ -373,20 +414,22 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             records_host::Inputs {
                 installed: installed.as_ref(),
                 installed_records,
+                installed_owners: installed_owners.as_ref(),
                 portable_cache: portable_cache.as_deref(),
                 assets: &vfs,
                 base_mounts: &authored_mounts,
                 overlay_paths: &records_overlays,
-                header: &header,
+                header: &source_header,
                 authoring: installed.is_none()
                     && sources
                         .iter()
                         .any(|source| matches!(source, Source::Loose(_)))
-                    && header.representation == mundus_world::WorldRepresentation::Authoring,
+                    && source_header.representation == mundus_world::WorldRepresentation::Authoring,
                 writable: user_dir.as_deref(),
                 weapon_queries: &weapon_lookups,
                 input_paths: &records_input_paths,
                 cache_override: records_cache.as_deref(),
+                memory: settings.memory,
             },
             || alive.load(std::sync::atomic::Ordering::Acquire),
         )
@@ -413,7 +456,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         let records = prepared_records
             .as_ref()
             .ok_or("object lookup requires a Records profile")?;
-        records.inspect_objects(&header, &object_lookups)?;
+        records.inspect_objects(&records.header, &object_lookups)?;
         if !lookup_only {
             return Ok(AppExit::Success);
         }
@@ -422,11 +465,20 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         .as_ref()
         .map(|records| records.catalog.clone())
         .unwrap_or_default();
-    let stock_world = Arc::new(NativeWorld::new(header, catalog.clone())?);
+    let header = if let Some(records) = &prepared_records {
+        vfs = Arc::clone(&records.assets);
+        Arc::clone(&records.header)
+    } else {
+        Arc::clone(&source_header)
+    };
+    let stock_world = Arc::new(NativeWorld::new_with_source(
+        header,
+        source_header,
+        catalog.clone(),
+    )?);
     let vegetation_cache = portable_cache.as_deref();
     let vegetation = launch::prepare_vegetation(
         &sources,
-        &authored_mounts,
         &vfs,
         &stock_world,
         vegetation_cache,
@@ -447,17 +499,34 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         Some(launch::open_world_editor(
             user_dir.as_deref().expect("loose editor directory"),
             &vfs,
-            |_| Ok(catalog.clone()),
+            |authored| {
+                let effective = if let Some(records) = &prepared_records {
+                    records
+                        .resources
+                        .project(authored)
+                        .map_err(|source| mundus_world::WorldError::Io {
+                            key: mundus_world::WORLD_INDEX_KEY.to_owned(),
+                            source,
+                        })?
+                        .0
+                } else {
+                    authored.clone()
+                };
+                Ok(Arc::new(NativeWorld::new_with_source(
+                    effective,
+                    authored.clone(),
+                    catalog.clone(),
+                )?))
+            },
         )?)
     } else {
         None
     };
     let projected_world = match &author {
-        Some(editor) => Arc::new(
-            vegetation
-                .world
-                .with_header(editor.world.index().header().clone())?,
-        ),
+        Some(editor) => Arc::new(vegetation.world.with_headers(
+            editor.world.index().header().clone(),
+            editor.world.index().source_header().clone(),
+        )?),
         None => vegetation.world.clone(),
     };
     let texture_retention = config::texture_retention::TextureRetention::open(
@@ -513,6 +582,27 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             .chain(&hlod_recipe_root)
             .cloned(),
     );
+    let prepare_registered_casters = |alive: &std::sync::atomic::AtomicBool| {
+        render::shadow_lod::products::prewarm_registered(
+            &compact_paths,
+            &vfs,
+            &projected_world,
+            startup::host_budget(settings.memory),
+            || alive.load(std::sync::atomic::Ordering::Acquire),
+        )
+        .map_err(|error| -> Box<dyn Error> {
+            format!("preparing compact registered casters: {error}").into()
+        })
+    };
+    let has_registered_meshes = projected_world
+        .meshes()
+        .iter()
+        .any(|mesh| mesh.key.starts_with(mundus_cook::resources::MESH_PREFIX));
+    let registered_casters = if lookup_only || !has_registered_meshes {
+        None
+    } else {
+        startup::prepare(&timeline, prepare_registered_casters)?
+    };
     let (index, placements, donor, forest, forest_tiers, prepared_forest_casters) =
         if let Some(editor) = &mut author {
             if let (Some(pack), Some(cache)) = (hlod_editor_base.as_deref(), hlod_cache.as_deref())
@@ -569,9 +659,16 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 use std::sync::atomic::Ordering;
 
                 let current = || alive.load(Ordering::Acquire);
-                let base = sources
-                    .first()
-                    .map_or(Path::new(DEFAULT_PACK), Source::path);
+                let base = if installed.is_some() {
+                    let index = vfs
+                        .winning_authored_mount(mundus_world::WORLD_INDEX_KEY, 0..sources.len())?
+                        .ok_or("installed profile lost the world header provider")?;
+                    sources[index].path()
+                } else {
+                    sources
+                        .first()
+                        .map_or(Path::new(DEFAULT_PACK), Source::path)
+                };
                 let authored: Vec<_> = sources
                     .iter()
                     .map(Source::path)
@@ -1058,7 +1155,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             settings.texture,
             settings.texture_read_ahead,
             settings.load_delay,
-            output,
+            streaming_evidence,
         )?
         .with_lod_materials(&scene_index)
         .with_memory(texture_memory),
@@ -1074,7 +1171,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             &scene_index,
             settings.mesh,
             settings.load_delay,
-            output.map(|dir| (dir, settings.mesh_attachments)),
+            streaming_evidence.map(|dir| (dir, settings.mesh_attachments)),
         )?
         .with_memory(mesh_memory)
         .with_schedule_budget(settings.mesh_schedule_budget_us)
@@ -1323,6 +1420,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         compact_paths,
         shadow_policy.directional_lod_error_texels,
         prepared_forest_casters,
+        registered_casters,
     );
     render::shadow_lod::local::install(&mut app, shadow_policy.local_lod_error_texels);
     if let Some(policy) = shadow_policy.mixed_local_seed {

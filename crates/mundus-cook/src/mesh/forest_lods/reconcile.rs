@@ -75,7 +75,7 @@ pub fn reconcile_with_world(
         required_record(&source, WORLD_INDEX_KEY, recipe.limits.world_bytes.get())?;
     let canonical = Arc::new(WorldIndex::from_bytes(&world_bytes)?);
     let world = match world {
-        Some(world) if world.header() == &canonical => world.clone(),
+        Some(world) if world.source_header() == &canonical => world.clone(),
         Some(_) => {
             return Err(invalid(
                 "prepared far forest world differs from the packed header",

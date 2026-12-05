@@ -19,6 +19,13 @@ Run the Records cost probe outside builds and native captures. For comparison, p
 
 To replay inputs of the same schema generation, use `--inputs` to select the original measurement directory and `--probe` to select the executable. That directory contains `portal` and `synthetic` subdirectories. Both have Core and Game MREC and the synthetic input with additional definitions includes `Data/Mods/RecordsBenchmark/Records.mrec`. Keep the original installation asset pack for native catalogue preparation.
 
+The [Model and Image verifier](verify_resource_registration.py) installs an unchanged Portal Lab world with two registered GLBs and an asset-only replacer. On a Vulkan-capable Windows display, it captures Game and Editor before and after a one-pixel RGB edit, then checks warm reuse, a file-only Model replacement and removal of the replacer. The proof records matching loose and packed screenshots, shared texture binding, measured read and GPU-ready telemetry, and startup receipts for resource preparation, pages and compact casters.
+
+```powershell
+cargo build --locked --release -j 2 -p mundus-viewer -p mundus-cook -p mundus-vfs
+python -B tools/verify_resource_registration.py artifacts/resource-registration
+```
+
 | Work | Entry points |
 | --- | --- |
 | Records | [Portal Lab](verify_records_slice.py) captures focused Game frames with material, GPU, alpha-mode and schema-access receipts, plus the Editor save/reopen transaction. [Extension packages](verify_records_extensions.py) exercise new data types and components using fixed release binaries. [Independent reader](read_mrec.py) interprets MREC in Python. [Definition measurements](bench/measure_records.py) use identical MREC inputs and allocator boundaries on Portal Lab and a synthetic workload. |

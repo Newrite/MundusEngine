@@ -6,9 +6,9 @@ pub use publish::{
     DeltaPublication, DeltaPublishStats, PrivatePackReconciliation, PrivatePackScrub,
     PublicationGuard, PublishStats, lock_private_pack_reconciliation_if_current, publish,
     publish_delta, publish_delta_growth_if_current, publish_delta_guarded,
-    publish_delta_if_current, repair_private_delta, repair_private_delta_growth_guarded,
-    repair_private_delta_growth_if_current, repair_private_delta_guarded,
-    repair_private_delta_if_current, scrub_private_pack_if_current,
+    publish_delta_if_current, publish_private_mirror, repair_private_delta,
+    repair_private_delta_growth_guarded, repair_private_delta_growth_if_current,
+    repair_private_delta_guarded, repair_private_delta_if_current, scrub_private_pack_if_current,
 };
 
 use catalog::{Catalog, Entry};
@@ -366,6 +366,66 @@ impl Vfs {
             .map(|mount| Self::new(vec![mount.clone()]))
     }
 
+    /// Pin one package's mount for reads relative to the selected source file.
+    pub fn authored_layer(&self, index: usize) -> Option<Self> {
+        self.mounts[..self.authored_mounts]
+            .get(index)
+            .map(|mount| Self::new(vec![mount.clone()]))
+    }
+
+    /// Locate a public file replacement among the specified package mounts.
+    /// A conflicting namespace or an unreadable winner is an error.
+    pub fn winning_authored_mount(
+        &self,
+        key: &str,
+        mounts: Range<usize>,
+    ) -> io::Result<Option<usize>> {
+        validate_key(key)?;
+        let start = mounts.start;
+        let layers = self.mounts[..self.authored_mounts]
+            .get(mounts)
+            .ok_or_else(|| argument("invalid authored mount range"))?;
+        for (index, layer) in layers.iter().enumerate().rev() {
+            if layer.resolve(key)?.is_some() {
+                return Ok(Some(start + index));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Pin the exact packed winner even when another resource comes from a loose mount.
+    pub fn packed_resource_snapshot(&self, key: &str) -> io::Result<Option<Self>> {
+        let (index, location) = self.resolve(key)?;
+        Ok(match location {
+            ResourceLocation::Packed { .. } => Some(Self::new(vec![self.mounts[index].clone()])),
+            ResourceLocation::Loose(_) => None,
+        })
+    }
+
+    pub fn with_authored_mount(&self, mount: Mount) -> Self {
+        let mut next = self.clone();
+        next.mounts.insert(self.authored_mounts, mount);
+        next.authored_mounts += 1;
+        next
+    }
+
+    /// Add immutable importer outputs. Their cache catalog is not an authored
+    /// input and may only serve the generated resource namespace.
+    pub fn with_private_native_resources(&self, mount: Mount) -> io::Result<Self> {
+        if !is_native_resource_pack(&mount) {
+            return Err(argument("expected a packed native-resources namespace"));
+        }
+        if self.mounts[self.authored_mounts..]
+            .iter()
+            .any(is_native_resource_pack)
+        {
+            return Err(argument("native resources are already mounted"));
+        }
+        let mut next = self.clone();
+        next.mounts.push(mount);
+        Ok(next)
+    }
+
     /// Match the exact snapshots originally used to construct this VFS in the
     /// same precedence order, including when it holds private derived data.
     pub fn matches_authored_mounts(&self, mounts: &[Mount]) -> bool {
@@ -388,7 +448,9 @@ impl Vfs {
         profile: &str,
     ) -> io::Result<Self> {
         if !self.is_packed_snapshot()
-            || self.authored_mounts != self.mounts.len()
+            || !self.mounts[self.authored_mounts..]
+                .iter()
+                .all(is_native_resource_pack)
             || world.contains('/')
             || profile.contains('/')
         {
@@ -661,6 +723,16 @@ impl Vfs {
         }
         Ok(resource)
     }
+}
+
+fn is_native_resource_pack(mount: &Mount) -> bool {
+    let Backend::Packed(catalog) = mount.backend.as_ref() else {
+        return false;
+    };
+    // The catalog is ordered. Its endpoints prove the whole range shares the prefix.
+    [catalog.first_key_value(), catalog.last_key_value()]
+        .into_iter()
+        .all(|entry| entry.is_some_and(|(key, _)| key.starts_with("native-resources/")))
 }
 
 fn range_len(range: &Range<u64>, resource_len: u64) -> Option<u64> {

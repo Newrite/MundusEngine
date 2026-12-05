@@ -1,13 +1,15 @@
 use super::{
-    BTreeMap, BTreeSet, BoundMaterial, NativeCatalog, PreparedGeometry, PreparedObject,
-    ResourceFingerprint, TextureVersion, WorldIndex,
-    inputs::{LayoutProofs, MaterialInput},
+    BTreeMap, BTreeSet, BoundMaterial, CatalogInputs, NativeCatalog, PreparedGeometry,
+    PreparedObject, ResourceFingerprint, TextureVersion, WorldIndex,
+    inputs::{LayoutProofs, MaterialInput, TextureSource},
+    texture_version,
 };
 use mundus_records::{LocalId, PackageId, RecordKey};
+use mundus_vfs::Vfs;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{collections::btree_map::Entry, sync::Arc};
 
-const VERSION: u32 = 4;
+const VERSION: u32 = 6;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,8 +19,15 @@ struct Prepared {
     recipes: Vec<MaterialInput>,
     materials: Vec<(Key, u32)>,
     objects: Vec<ObjectRow>,
-    textures: Vec<(u32, TextureVersion)>,
+    textures: Vec<PreparedTexture>,
     meshes: Vec<(u32, u64, [u8; 32])>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum PreparedTexture {
+    Fixed(u32, TextureVersion),
+    Managed(super::inputs::ManagedTexture),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -55,7 +64,12 @@ fn stable_key(key: Key, packages: &[PackageId]) -> Result<RecordKey, String> {
 }
 
 impl NativeCatalog {
+    /// Encode a standalone copy tied to this catalogue's exact physical backing.
     pub fn encode(&self) -> Result<Vec<u8>, String> {
+        self.encode_product(None)
+    }
+
+    fn encode_product(&self, inputs: Option<&CatalogInputs<'_>>) -> Result<Vec<u8>, String> {
         let materials: BTreeMap<_, _> = self
             .definitions
             .values()
@@ -90,20 +104,54 @@ impl NativeCatalog {
             .collect::<Result<_, String>>()?;
         let mut recipes = Vec::new();
         let mut recipe_slots = BTreeMap::new();
+        let mut textures = Vec::new();
+        let mut texture_slots = BTreeMap::new();
         let materials = materials
             .into_iter()
             .map(|(key, recipe)| {
-                let slot = *recipe_slots.entry(Arc::as_ptr(recipe)).or_insert_with(|| {
-                    let slot = recipes.len();
-                    recipes.push(recipe.input());
-                    slot
-                });
+                let sources = match inputs {
+                    Some(inputs) => inputs
+                        .materials
+                        .get(key)
+                        .ok_or("prepared material is absent from the accepted inputs")?
+                        .map_textures(|texture| texture.source.clone()),
+                    None => recipe
+                        .input()
+                        .map_textures(|slot| TextureSource::Fixed(*slot)),
+                };
+                let mut mapped = [None; 3];
+                for (target, source) in mapped.iter_mut().zip(sources.textures.into_iter()) {
+                    let Some(source) = source else { continue };
+                    let slot = match texture_slots.entry(source) {
+                        Entry::Occupied(entry) => *entry.get(),
+                        Entry::Vacant(entry) => {
+                            let slot = narrow(textures.len())?;
+                            textures.push(match entry.key() {
+                                TextureSource::Fixed(slot) => PreparedTexture::Fixed(
+                                    *slot,
+                                    self.texture_versions[&(*slot as usize)],
+                                ),
+                                TextureSource::Managed(source) => {
+                                    PreparedTexture::Managed(source.clone())
+                                }
+                            });
+                            *entry.insert(slot)
+                        }
+                    };
+                    *target = Some(slot);
+                }
+                let slot = *recipe_slots
+                    .entry((Arc::as_ptr(recipe), mapped))
+                    .or_insert_with(|| {
+                        let slot = recipes.len();
+                        recipes.push(MaterialInput {
+                            textures: mapped,
+                            ..recipe.input()
+                        });
+                        slot
+                    });
                 Ok((prepared_key(key, &packages)?, narrow(slot)?))
             })
-            .collect::<Result<_, String>>()?;
-        let textures = self
-            .texture_versions()
-            .map(|(slot, version)| Ok((narrow(slot)?, version)))
             .collect::<Result<_, String>>()?;
         let meshes = self
             .mesh_versions()
@@ -124,6 +172,14 @@ impl NativeCatalog {
     /// Decode checked bytes from the derived store. The caller validates their
     /// receipt against the effective native winners and physical asset inputs.
     pub fn decode(bytes: &[u8], world: &WorldIndex) -> Result<Self, String> {
+        Self::decode_product(bytes, world, None)
+    }
+
+    fn decode_product(
+        bytes: &[u8],
+        world: &WorldIndex,
+        managed: Option<(&CatalogInputs<'_>, &Vfs)>,
+    ) -> Result<Self, String> {
         let prepared: Prepared =
             serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
         if prepared.version != VERSION {
@@ -136,17 +192,57 @@ impl NativeCatalog {
             return Err("duplicate or unordered prepared definition package slot".into());
         }
         let mut table = Self::default();
-        for (slot, version) in prepared.textures {
+        let mut texture_slots = Vec::with_capacity(prepared.textures.len());
+        let mut texture_sources = BTreeSet::new();
+        let mut managed_versions = BTreeMap::new();
+        for texture in prepared.textures {
+            let (source, slot, version) = match texture {
+                PreparedTexture::Fixed(slot, version) => {
+                    if let Some((inputs, _)) = managed
+                        && !inputs.is_fixed_texture(slot as usize)
+                    {
+                        return Err("unknown fixed texture selector".into());
+                    }
+                    (TextureSource::Fixed(slot), slot, version)
+                }
+                PreparedTexture::Managed(source) => {
+                    let (inputs, assets) =
+                        managed.ok_or("managed textures need accepted bindings")?;
+                    let slot = *inputs
+                        .managed_textures
+                        .get(&source)
+                        .ok_or("unknown managed texture selector")?;
+                    let version = match managed_versions.entry(slot) {
+                        Entry::Occupied(entry) => *entry.get(),
+                        Entry::Vacant(entry) => {
+                            *entry.insert(texture_version(world, assets, slot as usize)?)
+                        }
+                    };
+                    (TextureSource::Managed(source), slot, version)
+                }
+            };
+            if !texture_sources.insert(source) {
+                return Err("duplicate prepared texture source".into());
+            }
+            texture_slots.push(slot);
             let slot = slot as usize;
             if world
                 .textures
                 .get(slot)
                 .and_then(|texture| texture.layout())
                 .is_none_or(|layout| layout.byte_len() != version.len)
-                || table.texture_versions.insert(slot, version).is_some()
+                || table
+                    .texture_versions
+                    .insert(slot, version)
+                    .is_some_and(|prior| prior != version)
             {
                 return Err("invalid or duplicate prepared texture slot".into());
             }
+        }
+        if let Some((inputs, _)) = managed
+            && texture_sources.len() != inputs.fixed_textures.len() + inputs.managed_textures.len()
+        {
+            return Err("prepared texture selectors differ from the accepted layout".into());
         }
         for (slot, len, digest) in prepared.meshes {
             let slot = slot as usize;
@@ -163,14 +259,19 @@ impl NativeCatalog {
         let recipes = prepared
             .recipes
             .into_iter()
-            .map(|input| {
-                used_textures.extend(input.textures.into_iter().flatten());
+            .map(|mut input| {
+                for slot in input.textures.iter_mut().flatten() {
+                    used_textures.insert(*slot);
+                    *slot = *texture_slots
+                        .get(*slot as usize)
+                        .ok_or("invalid prepared texture selector")?;
+                }
                 Ok(table
                     .materials
                     .intern(input.prepare(world, &table.texture_versions)?))
             })
             .collect::<Result<Vec<_>, String>>()?;
-        if used_textures.len() != table.texture_versions.len() {
+        if used_textures.len() != texture_slots.len() {
             return Err("unused prepared texture slot".into());
         }
         let mut used_recipes = BTreeSet::new();
@@ -247,5 +348,21 @@ impl NativeCatalog {
             table.texture_versions.keys().copied(),
         )?;
         Ok(table)
+    }
+}
+
+impl CatalogInputs<'_> {
+    /// Persist the recipe structure while leaving managed backing to admission.
+    pub fn encode_product(&self, catalog: &NativeCatalog) -> Result<Vec<u8>, String> {
+        catalog.encode_product(Some(self))
+    }
+
+    /// Bind cached recipes to the managed descriptors selected by this profile.
+    pub fn decode_product(&self, assets: &Vfs, bytes: &[u8]) -> Result<NativeCatalog, String> {
+        NativeCatalog::decode_product(bytes, self.world, Some((self, assets)))
+    }
+
+    pub fn is_fixed_texture(&self, slot: usize) -> bool {
+        self.fixed_textures.contains(&slot)
     }
 }

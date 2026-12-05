@@ -2,15 +2,20 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
+    ops::Range,
     path::{Component, Path, PathBuf},
 };
 
-use mundus_records::{PackageId, Registry, SchemaImport, mrec, storage::RecordStore};
-use mundus_vfs::Mount;
+use mundus_records::{
+    PackageId, Registry, SchemaImport, mrec,
+    storage::{AssetPackage, InstalledInput, RecordStore},
+};
+use mundus_vfs::{Mount, ResourceFingerprint};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub const DEFAULT_PROFILE: &str = "Default";
 pub const MANIFEST: &str = "Manifest.json";
+pub const MANIFEST_VERSION: u32 = 2;
 pub const WRITABLE_RECORDS: &str = "Records.mrec";
 
 #[derive(Clone, Debug)]
@@ -31,7 +36,8 @@ pub struct PackageManifest {
     pub version: u32,
     pub id: PackageId,
     pub release: u32,
-    pub records: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub records: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires: Option<BTreeMap<PackageId, u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,6 +52,9 @@ pub struct PreparedProfile {
     pub records: RecordStore,
     pub asset_mounts: Vec<Mount>,
     pub asset_paths: Vec<PathBuf>,
+    /// Ordered ranges in the effective VFS. The end of an empty range still
+    /// marks its package position relative to later file providers.
+    pub asset_owners: BTreeMap<PackageId, Range<usize>>,
 }
 
 #[derive(Debug)]
@@ -55,7 +64,7 @@ pub struct InstalledProfile {
     pub profile: Profile,
 }
 
-pub type PackedInputs = Vec<(String, Vec<u8>)>;
+pub type PackedInputs = Vec<InstalledInput>;
 
 impl GameRoot {
     pub fn resolve(explicit: Option<&Path>) -> io::Result<Self> {
@@ -189,7 +198,7 @@ impl GameRoot {
         match read_json::<PackageManifest>(&manifest) {
             Ok(existing)
                 if existing.id == id
-                    && existing.records == Path::new(WRITABLE_RECORDS)
+                    && existing.records.as_deref() == Some(Path::new(WRITABLE_RECORDS))
                     && existing.requires.is_none()
                     && existing.imports.is_none() => {}
             Ok(_) => {
@@ -200,10 +209,10 @@ impl GameRoot {
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let fresh = PackageManifest {
-                    version: 1,
+                    version: MANIFEST_VERSION,
                     id,
                     release: 1,
-                    records: WRITABLE_RECORDS.into(),
+                    records: Some(WRITABLE_RECORDS.into()),
                     requires: None,
                     imports: None,
                     schemas: Vec::new(),
@@ -220,13 +229,23 @@ impl GameRoot {
 impl PackageManifest {
     pub fn read(dir: &Path) -> io::Result<Self> {
         let manifest: Self = read_json(&confined(dir, Path::new(MANIFEST))?)?;
-        if manifest.version != 1 || manifest.release == 0 {
+        if manifest.version != MANIFEST_VERSION || manifest.release == 0 {
             return Err(invalid(format!(
                 "{}: unsupported manifest version or invalid release",
                 dir.display()
             )));
         }
-        manifest.records_path(dir)?;
+        if manifest.records.is_some() {
+            manifest.records_path(dir)?;
+        } else if manifest.assets.is_empty()
+            || !manifest.schemas.is_empty()
+            || manifest.imports.is_some()
+        {
+            return Err(invalid(format!(
+                "{}: a package without Records must declare assets and cannot declare schemas or imports",
+                dir.display()
+            )));
+        }
         for path in &manifest.schemas {
             if !path.starts_with("Schemas")
                 || path.extension().and_then(|v| v.to_str()) != Some("kdl")
@@ -254,10 +273,14 @@ impl PackageManifest {
         confined(dir, path)
     }
     pub fn records_path(&self, dir: &Path) -> io::Result<PathBuf> {
-        if self.records.extension().and_then(|v| v.to_str()) != Some("mrec") {
+        let records = self
+            .records
+            .as_deref()
+            .ok_or_else(|| invalid(format!("{}: package has no Records file", dir.display())))?;
+        if records.extension().and_then(|v| v.to_str()) != Some("mrec") {
             return Err(invalid("manifest records path must use .mrec"));
         }
-        confined(dir, &self.records)
+        confined(dir, records)
     }
 
     pub fn validate_packed(&self, data: &mrec::Metadata<'_>) -> io::Result<()> {
@@ -315,6 +338,26 @@ impl InstalledProfile {
             .filter(|dir| exclude != Some(dir.as_path()))
         {
             let manifest = PackageManifest::read(&dir)?;
+            let dirs = manifest
+                .assets
+                .iter()
+                .map(|path| confined(&dir, path))
+                .collect::<io::Result<Vec<_>>>()?;
+            if files.assets.insert(manifest.id.clone(), dirs).is_some() {
+                return Err(invalid(format!(
+                    "duplicate package identity {}",
+                    manifest.id
+                )));
+            }
+            if manifest.records.is_none() {
+                files.inputs.push(InstalledInput::Assets(AssetPackage {
+                    id: manifest.id.clone(),
+                    release: manifest.release,
+                    requires: manifest.requires.clone().unwrap_or_default(),
+                    manifest: ResourceFingerprint::from_bytes(&serde_json::to_vec(&manifest)?),
+                }));
+                continue;
+            }
             let records = manifest.records_path(&dir)?;
             let name = records.display().to_string();
             let bytes = match read(&records) {
@@ -330,21 +373,10 @@ impl InstalledProfile {
                 }
                 result => result?,
             };
-            let dirs = manifest
-                .assets
-                .iter()
-                .map(|path| confined(&dir, path))
-                .collect::<io::Result<Vec<_>>>()?;
-            if files.assets.insert(manifest.id.clone(), dirs).is_some() {
-                return Err(invalid(format!(
-                    "duplicate package identity {}",
-                    manifest.id
-                )));
-            }
             if files.manifests.insert(name.clone(), manifest).is_some() {
                 return Err(invalid(format!("multiple manifest entries for {name}")));
             }
-            files.inputs.push((name, bytes));
+            files.inputs.push(InstalledInput::Records(name, bytes));
         }
         Ok(files)
     }
@@ -353,7 +385,10 @@ impl InstalledProfile {
         let ProfileFiles {
             inputs, manifests, ..
         } = self.read_profile_files(exclude, None)?;
-        for (name, bytes) in &inputs {
+        for input in &inputs {
+            let InstalledInput::Records(name, bytes) = input else {
+                continue;
+            };
             let path = Path::new(name);
             let info = mrec::inspect(bytes).map_err(|error| at(path, error))?;
             manifests[name]
@@ -369,31 +404,34 @@ impl InstalledProfile {
             manifests,
             mut assets,
         } = self.read_profile_files(None, writable)?;
-        let records =
-            RecordStore::from_packed_checked(inputs, writable.is_some(), |name, metadata| {
-                manifests[name].validate_packed(metadata).map_err(|error| {
-                    mundus_records::storage::StorageError::Invalid(format!("{name}: {error}"))
-                })
+        let records = RecordStore::from_installed_checked(inputs, true, |name, metadata| {
+            manifests[name].validate_packed(metadata).map_err(|error| {
+                mundus_records::storage::StorageError::Invalid(format!("{name}: {error}"))
             })
-            .map_err(io::Error::other)?;
+        })
+        .map_err(io::Error::other)?;
         let snapshot = records.snapshot();
         let mut asset_paths = Vec::new();
+        let mut asset_owners = BTreeMap::new();
         for symbol in snapshot.load_order() {
             let id = snapshot.package(*symbol).expect("resolved package");
+            let first = asset_paths.len();
             asset_paths.extend(
                 assets
                     .remove(id)
                     .expect("profile package has asset declaration"),
             );
+            asset_owners.insert(id.clone(), first..asset_paths.len());
         }
         let asset_mounts = asset_paths
             .iter()
-            .map(|path| Mount::packed(path))
+            .map(|path| crate::installed_assets::open(&self.root, path))
             .collect::<io::Result<_>>()?;
         Ok(PreparedProfile {
             records,
             asset_mounts,
             asset_paths,
+            asset_owners,
         })
     }
 }
@@ -433,7 +471,10 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 pub fn descriptor_registry(inputs: &PackedInputs) -> io::Result<Registry> {
     let mut registry = Registry::default();
-    for (name, bytes) in inputs {
+    for input in inputs {
+        let InstalledInput::Records(name, bytes) = input else {
+            continue;
+        };
         for schema in mrec::inspect(bytes)
             .map_err(|error| invalid(format!("{name}: {error}")))?
             .schemas

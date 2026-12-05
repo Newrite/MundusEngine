@@ -67,6 +67,7 @@ pub(super) fn publish_world(
     staged: Vfs,
     effective: Arc<NativeWorld>,
     destination: &Path,
+    resources: Option<&mundus_cook::resources::PreparedResources>,
 ) -> Result<PublishStats, Box<dyn Error>> {
     let work = tempfile::Builder::new()
         .prefix(".forest-world-")
@@ -75,6 +76,10 @@ pub(super) fn publish_world(
     publish(&staged, &baseline)?;
     let baseline = Mount::packed(&baseline)?;
     let source = Vfs::new(vec![baseline.clone()]);
+    let source = match resources {
+        Some(resources) => resources.mount(&source)?,
+        None => source,
+    };
     let forest = work.path().join("forest");
     mundus_cook::mesh::forest_lods::cook_with_world(
         &source,
@@ -91,7 +96,7 @@ pub(super) fn publish_world(
             );
         }
     }
-    let combined = Vfs::new(vec![baseline.clone(), forest.clone()]);
+    let combined = source.with_authored_mount(forest.clone());
     verify(&combined, effective.clone())?;
     let visual = work.path().join("visual");
     std::fs::create_dir(&visual)?;

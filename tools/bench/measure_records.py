@@ -51,7 +51,7 @@ def profile_inputs(install, root, additional):
         package = root / PACKAGE_DIR
         package.mkdir(parents=True)
         write(package / "Manifest.json", {
-            "version": 1, "id": PACKAGE_ID, "release": 1, "records": "Records.mrec",
+            "version": 2, "id": PACKAGE_ID, "release": 1, "records": "Records.mrec",
             "requires": {"mundus.base": 1},
         })
         source = Path("Projects/Benchmark.kdl")

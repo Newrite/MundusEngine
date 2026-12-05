@@ -1,8 +1,10 @@
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -10,15 +12,16 @@ use std::time::Instant;
 
 use mundus_cook::cache::ProductCache;
 use mundus_cook::mesh;
-use mundus_cook::records;
 use mundus_cook::source_provenance::{self, AuthoringProvenance};
 use mundus_cook::staged_file;
+use mundus_cook::{records, resources};
+use mundus_records::PackageId;
 use mundus_vfs::{Mount, ResourceFingerprint, Vfs, publish};
 use mundus_world::hlod::HlodNode;
 use mundus_world::hlod::forest_geometry::far_forest_level;
 use mundus_world::{
     CookOptions, NativeWorld, PackedPlacementStartup, USER_LAYER_KEY, WORLD_INDEX_KEY, WorldError,
-    WorldIndex, records_native::NativeCatalog,
+    WorldIndex,
 };
 
 mod forest_canopy_command;
@@ -113,6 +116,8 @@ fn run() -> Result<(), Box<dyn Error>> {
 struct InstalledCatalog {
     records: mundus_records::storage::RecordStore,
     asset_paths: Vec<PathBuf>,
+    asset_mounts: Vec<Option<Mount>>,
+    asset_owners: BTreeMap<PackageId, Range<usize>>,
 }
 fn run_world(
     args: &[PathBuf],
@@ -255,10 +260,18 @@ fn run_world(
     let installed_asset_paths = installed_catalog
         .as_ref()
         .map(|catalog| catalog.asset_paths.clone());
+    let installed_asset_mounts = installed_catalog
+        .as_ref()
+        .map(|catalog| catalog.asset_mounts.as_slice());
     let effective_assets = installed_asset_paths
         .as_deref()
-        .map(|paths| cook_asset_mounts(paths, destination, source))
+        .zip(installed_asset_mounts)
+        .map(|(paths, mounts)| cook_asset_mounts(paths, mounts, destination, source))
         .transpose()?;
+    let installed_asset_mounts = installed_asset_mounts.map(<[Option<Mount>]>::to_vec);
+    let installed_owners = installed_catalog
+        .as_ref()
+        .map(|catalog| catalog.asset_owners.clone());
     let catalog = if cache_root.is_some() {
         installed_catalog.map(|catalog| (catalog.records.registry().clone(), catalog.records))
     } else {
@@ -275,34 +288,78 @@ fn run_world(
             |parent| parent.join("RecordsSurfaces"),
         )
     });
+    let resource_cache = cache_root.and_then(Path::parent).map_or_else(
+        || product_cache.join("registered-resources"),
+        |parent| parent.join("RegisteredResources"),
+    );
+    let prepared_resources = catalog
+        .as_ref()
+        .map(|(_, store)| {
+            let owners = installed_owners.unwrap_or_else(|| {
+                store
+                    .authored_mounts()
+                    .iter()
+                    .map(|(id, &index)| (id.clone(), index..index + 1))
+                    .collect()
+            });
+            resources::prepare(
+                effective_assets.as_ref().unwrap_or(&records_vfs),
+                &owners,
+                store,
+                &resource_cache,
+            )
+        })
+        .transpose()?;
+    let native_assets = match &prepared_resources {
+        Some(resources) => resources.mount(effective_assets.as_ref().unwrap_or(&base))?,
+        None => effective_assets.as_ref().unwrap_or(&base).clone(),
+    };
     let mut prepared = None;
     let project = |world: &Arc<WorldIndex>| {
         let Some((_, store)) = &catalog else {
             if world.record_bases.is_empty() {
-                return Ok(Arc::default());
+                return Ok(Arc::new(NativeWorld::new(world.clone(), Arc::default())?));
             }
             return Err(WorldError::Invalid(format!(
                 "world {} requires an accepted Records profile for record_bases",
                 world.id
             )));
         };
-        let native = records::prepare_catalog(
-            effective_assets.as_ref().unwrap_or(&base),
-            world,
-            store,
-            surface_cache.as_deref(),
-        )
-        .map_err(|source| WorldError::Io {
+        let world_io = |source| WorldError::Io {
             key: WORLD_INDEX_KEY.to_owned(),
             source,
-        })?;
-        let effective = Arc::clone(&native.catalog);
+        };
+        let (effective, bindings) = prepared_resources
+            .as_ref()
+            .expect("prepared Records resources")
+            .project(world)
+            .map_err(world_io)?;
+        let native = records::prepare_catalog_with_resources(
+            &native_assets,
+            &effective,
+            store,
+            surface_cache.as_deref(),
+            &bindings,
+        )
+        .map_err(world_io)?;
+        let effective = Arc::new(NativeWorld::new_with_source(
+            effective,
+            world.clone(),
+            native.catalog.clone(),
+        )?);
         prepared = Some(native);
         Ok(effective)
     };
     let stage_records = |prepared| {
         let assets = match &installed_asset_paths {
-            Some(paths) => cook_asset_mounts(paths, destination, stage.path())?,
+            Some(paths) => cook_asset_mounts(
+                paths,
+                installed_asset_mounts
+                    .as_deref()
+                    .expect("installed asset mounts"),
+                destination,
+                stage.path(),
+            )?,
             None => Vfs::new(vec![Mount::loose(stage.path())?]),
         };
         stage_records(
@@ -312,10 +369,19 @@ fn run_world(
             prepared,
             surface_cache.as_deref(),
             installed_asset_paths.is_none(),
+            prepared_resources.as_ref(),
         )
     };
     if loose {
-        options.cook_to_with_catalog(read, write, copy, project)?;
+        options.cook_to_with_world(read, write, copy, project)?;
+        stage_recoverable_resources(
+            stage.path(),
+            destination,
+            installed_asset_paths.as_deref(),
+            effective_assets.as_ref().unwrap_or(&records_vfs),
+            prepared_resources.as_ref(),
+            provenance.as_ref(),
+        )?;
         stage_vegetation(
             stage.path(),
             None,
@@ -323,6 +389,7 @@ fn run_world(
                 .as_ref()
                 .map(|native| Arc::clone(&native.catalog))
                 .unwrap_or_default(),
+            prepared_resources.as_ref(),
         )?;
         stage_records(prepared)?;
         require_fresh_destination(destination)?;
@@ -335,12 +402,20 @@ fn run_world(
         let forest = options.placement_pages
             && forest_world::stage_settings(&base, stage.path(), provenance.as_ref())?;
         let mut cache = ProductCache::open(product_cache.clone())?;
-        options.cook_cached_to_with_catalog(
+        options.cook_cached_to_with_world(
             read,
             write,
             copy,
             |product, key, compile| cache.product(product, key, compile),
             project,
+        )?;
+        stage_recoverable_resources(
+            stage.path(),
+            destination,
+            installed_asset_paths.as_deref(),
+            effective_assets.as_ref().unwrap_or(&records_vfs),
+            prepared_resources.as_ref(),
+            provenance.as_ref(),
         )?;
         let (vegetation, effective) = stage_vegetation(
             stage.path(),
@@ -349,6 +424,7 @@ fn run_world(
                 .as_ref()
                 .map(|native| Arc::clone(&native.catalog))
                 .unwrap_or_default(),
+            prepared_resources.as_ref(),
         )?;
         stage_records(prepared)?;
         if let Some(provenance) = provenance {
@@ -364,7 +440,12 @@ fn run_world(
         let staged = Vfs::new(vec![Mount::loose(stage.path())?]);
         let start = Instant::now();
         let stats = if forest {
-            forest_world::publish_world(staged, effective, destination)?
+            forest_world::publish_world(
+                staged,
+                effective,
+                destination,
+                prepared_resources.as_ref(),
+            )?
         } else {
             publish(&staged, destination)?
         };
@@ -403,18 +484,125 @@ fn run_world(
     Ok(())
 }
 
-fn cook_asset_mounts(paths: &[PathBuf], destination: &Path, loose: &Path) -> io::Result<Vfs> {
+fn cook_asset_mounts(
+    paths: &[PathBuf],
+    mounts: &[Option<Mount>],
+    destination: &Path,
+    loose: &Path,
+) -> io::Result<Vfs> {
+    assert_eq!(paths.len(), mounts.len());
     paths
         .iter()
-        .map(|path| {
+        .zip(mounts)
+        .map(|(path, mount)| {
             if path == destination {
                 Mount::loose(loose)
             } else {
-                Mount::packed(path)
+                mount.clone().ok_or_else(|| {
+                    io::Error::other(format!("missing installed mount {}", path.display()))
+                })
             }
         })
         .collect::<io::Result<Vec<_>>>()
         .map(Vfs::new)
+}
+
+fn stage_recoverable_resources(
+    stage: &Path,
+    destination: &Path,
+    installed: Option<&[PathBuf]>,
+    source: &Vfs,
+    resources: Option<&resources::PreparedResources>,
+    provenance: Option<&RefCell<AuthoringProvenance>>,
+) -> io::Result<()> {
+    let Some(resources) = resources else {
+        return Ok(());
+    };
+    if let Some(paths) = installed {
+        // Replacing the Game asset mount must keep even currently shadowed
+        // sources so that a later profile can disable its overrides.
+        let mount_index = paths
+            .iter()
+            .position(|path| path == destination)
+            .ok_or_else(|| io::Error::other("installation cook has no Game source mount"))?;
+        let mount = source
+            .authored_layer(mount_index)
+            .ok_or_else(|| io::Error::other("Game source mount is outside the profile"))?;
+        let receipts: BTreeMap<_, _> = resources
+            .selections()
+            .values()
+            .flat_map(|selected| {
+                std::iter::once(&selected.source).chain(selected.private_image.as_ref())
+            })
+            .filter(|input| input.mount == mount_index)
+            .map(|input| (input.path.as_str(), input.fingerprint))
+            .collect();
+        for (&key, &fingerprint) in &receipts {
+            copy_registered_source(&mount, stage, key, fingerprint)?;
+        }
+        for key in mount.keys()? {
+            if (key.ends_with(".glb") || key.ends_with(".png"))
+                && !receipts.contains_key(key.as_str())
+            {
+                let len = mount.resource_len(&key)?;
+                mount.copy_exact_to(&key, len, &mut staged_file(stage, &key)?)?;
+            }
+        }
+        return Ok(());
+    }
+
+    // A detached cooked bundle has one physical mount. It can carry validated
+    // scoped input bytes, provided they have a single meaning at that mount.
+    let mut keys = BTreeMap::new();
+    for selected in resources.selections().values() {
+        if selected.source.provider.as_ref() != Some(&selected.record_provider) {
+            return Err(io::Error::other(
+                "cook a profile with registered file replacers through records-cook to keep its package mounts",
+            ));
+        }
+        for input in std::iter::once(&selected.source).chain(selected.private_image.as_ref()) {
+            if let Some(previous) = keys.insert(input.path.as_str(), input)
+                && previous.fingerprint != input.fingerprint
+            {
+                return Err(io::Error::other(format!(
+                    "multiple private sources use {:?}; use records-cook to keep separate package mounts",
+                    input.path,
+                )));
+            }
+        }
+    }
+    for (key, input) in keys {
+        let mount = source
+            .authored_layer(input.mount)
+            .ok_or_else(|| io::Error::other("registered resource source is outside the profile"))?;
+        copy_registered_source(&mount, stage, key, input.fingerprint)?;
+        if let Some(provenance) = provenance {
+            provenance
+                .borrow_mut()
+                .observe_asset(key, input.fingerprint);
+        }
+    }
+    Ok(())
+}
+
+fn copy_registered_source(
+    mount: &Vfs,
+    stage: &Path,
+    key: &str,
+    expected: ResourceFingerprint,
+) -> io::Result<()> {
+    let mut output = staged_file(stage, key)?;
+    let mut writer = SourcePayload {
+        output: &mut output,
+        hash: blake3::Hasher::new(),
+    };
+    mount.copy_exact_to(key, expected.len, &mut writer)?;
+    if writer.hash.finalize().as_bytes() != &expected.digest {
+        return Err(io::Error::other(format!(
+            "resource {key:?} changed while cooking"
+        )));
+    }
+    Ok(())
 }
 
 fn stage_records(
@@ -427,15 +615,21 @@ fn stage_records(
     prepared: Option<records::PreparedCatalog>,
     cache: Option<&Path>,
     embed_profile: bool,
+    resources: Option<&resources::PreparedResources>,
 ) -> Result<(), Box<dyn Error>> {
     let Some((registry, store)) = catalog else {
         return Ok(());
     };
     let staged = Vfs::new(vec![Mount::loose(stage)?]);
-    let world = WorldIndex::from_bytes(&staged.read(WORLD_INDEX_KEY)?)?;
+    let world = Arc::new(WorldIndex::from_bytes(&staged.read(WORLD_INDEX_KEY)?)?);
+    let resources = resources.expect("prepared Records resources");
+    let (world, bindings) = resources.project(&world)?;
+    let assets = resources.mount(assets)?;
     let prepared = match prepared {
-        Some(prepared) if prepared.matches(assets, &world, store)? => prepared,
-        _ => records::prepare_catalog(assets, &world, store, cache)?,
+        Some(prepared) if prepared.matches_with_resources(&assets, &world, store, &bindings)? => {
+            prepared
+        }
+        _ => records::prepare_catalog_with_resources(&assets, &world, store, cache, &bindings)?,
     };
     println!(
         "Native surface product {:?}, {} texture inputs, {} product bytes.",
@@ -491,11 +685,21 @@ fn pack_records_overlay(source: &Path, destination: &Path) -> Result<(), Box<dyn
 fn stage_vegetation(
     stage: &Path,
     cache: Option<&mut ProductCache>,
-    catalog: Arc<NativeCatalog>,
+    catalog: Arc<mundus_world::records_native::NativeCatalog>,
+    resources: Option<&resources::PreparedResources>,
 ) -> Result<(mesh::vegetation::Prepared, Arc<NativeWorld>), Box<dyn Error>> {
     let source = Vfs::new(vec![Mount::loose(stage)?]);
     let header = Arc::new(WorldIndex::from_bytes(&source.read(WORLD_INDEX_KEY)?)?);
-    let world = Arc::new(NativeWorld::new(header, catalog)?);
+    let (world, source) = if let Some(resources) = resources {
+        let (effective, _) = resources.project(&header)?;
+        (
+            NativeWorld::new_with_source(effective, header, catalog)?,
+            resources.mount(&source)?,
+        )
+    } else {
+        (NativeWorld::new(header, catalog)?, source)
+    };
+    let world = Arc::new(world);
     let output = tempfile::Builder::new()
         .prefix(".vegetation-")
         .tempdir_in(stage.parent().ok_or("expected a cook staging parent")?)?;

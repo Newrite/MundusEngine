@@ -14,6 +14,9 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+mod mirror;
+pub use mirror::publish_private_mirror;
+
 const SHARD_TARGET: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Default)]
@@ -26,6 +29,10 @@ pub struct PublishStats {
     pub new_shards: usize,
     /// Existing content-addressed files restored from independently verified staged bytes.
     pub restored_shards: usize,
+    /// Source payload received while comparing or copying candidate entries.
+    pub source_payload_bytes_read: u64,
+    /// Readback from previously written immutable shards.
+    pub retained_payload_bytes_read: u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -98,7 +105,9 @@ impl Shard {
                 // A prior or interrupted publish may already own this immutable name.
                 check_node(&fs::symlink_metadata(&path)?)?;
                 let mut hash = blake3::Hasher::new();
-                io::copy(&mut File::open(&path)?, &mut hash)?;
+                let read = io::copy(&mut File::open(&path)?, &mut hash)?;
+                stats.retained_payload_bytes_read =
+                    stats.retained_payload_bytes_read.saturating_add(read);
                 if hash.finalize().as_bytes() != &digest {
                     if mode == Publication::Strict {
                         return Err(invalid("existing content-addressed shard is damaged"));
@@ -271,6 +280,15 @@ fn open_for_publish(
     output: &Path,
     current: Current<'_>,
 ) -> io::Result<(PathBuf, File, Option<(Catalog, Digest)>)> {
+    open_for_publish_with_recovery(source, output, current, false)
+}
+
+fn open_for_publish_with_recovery(
+    source: &Vfs,
+    output: &Path,
+    current: Current<'_>,
+    recover_catalog: bool,
+) -> io::Result<(PathBuf, File, Option<(Catalog, Digest)>)> {
     current.check()?;
     let output = destination(output)?;
     if source
@@ -287,7 +305,19 @@ fn open_for_publish(
     let previous = match fs::symlink_metadata(&active) {
         Ok(meta) => {
             check_node(&meta)?;
-            Some(catalog::open(&active)?)
+            match catalog::open(&active) {
+                Ok(previous) => Some(previous),
+                Err(error)
+                    if recover_catalog
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                        ) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
@@ -358,27 +388,47 @@ fn append_candidate(
         .written_bytes
         .checked_add(input.len)
         .ok_or_else(|| invalid("dataset too large"))?;
+    stats.source_payload_bytes_read = stats.source_payload_bytes_read.saturating_add(input.len);
     Ok(())
 }
 
 /// Publishes the complete resolved source namespace. Publishers to one output
 /// serialize. Open packed mounts retain their original immutable shards.
 pub fn publish(source: &Vfs, output: &Path) -> io::Result<PublishStats> {
-    let (output, _lock, previous) = open_for_publish(source, output, Current::Unconditional)?;
+    publish_namespace(source, output, Publication::Strict)
+}
+
+fn publish_namespace(source: &Vfs, output: &Path, mode: Publication) -> io::Result<PublishStats> {
+    let private = mode == Publication::PrivateRepair;
+    let (output, _lock, previous) =
+        open_for_publish_with_recovery(source, output, Current::Unconditional, private)?;
     let mut changed = previous.is_none();
     let mut previous = previous.map(|(entries, _)| entries).unwrap_or_default();
     let mut next = Catalog::new();
     let mut pending: Option<Shard> = None;
     let mut stats = PublishStats::default();
+    let mut stamps = if private {
+        mirror::check_existing(&output, &mut previous, &mut stats, &mut changed)?
+    } else {
+        mirror::Receipt::default()
+    };
     for key in source.keys()? {
         let mut input = source.locate(&key)?;
         if let Some(entry) = previous.remove(&key)
             && entry.len == input.len
-            && entry.digest == resource_digest(&mut input)?
+            && {
+                stats.source_payload_bytes_read =
+                    stats.source_payload_bytes_read.saturating_add(input.len);
+                entry.digest == resource_digest(&mut input)?
+            }
         {
             // Validate retained bytes before committing a catalog that references them.
-            let mut retained = Resource::packed(&output, &key, &entry)?;
-            retained.visit(0..entry.len, |_| Ok(()))?;
+            if !private {
+                let mut retained = Resource::packed(&output, &key, &entry)?;
+                let read = retained.visit(0..entry.len, |_| Ok(()))?;
+                stats.retained_payload_bytes_read =
+                    stats.retained_payload_bytes_read.saturating_add(read);
+            }
             next.insert(key, entry);
             stats.reused_entries += 1;
             continue;
@@ -392,16 +442,19 @@ pub fn publish(source: &Vfs, output: &Path) -> io::Result<PublishStats> {
             &mut stats,
             key,
             &mut input,
-            Publication::Strict,
+            mode,
         )?;
     }
     if let Some(shard) = pending {
-        shard.finish(&output, &mut next, &mut stats, Publication::Strict)?;
+        shard.finish(&output, &mut next, &mut stats, mode)?;
     }
     if changed || !previous.is_empty() {
         let temp = NamedTempFile::new_in(&output)?;
         catalog::write(&next, temp.as_file())?;
         replace_catalog(&output, temp, Current::Unconditional)?;
+    }
+    if private {
+        mirror::update_receipt(&output, &next, &mut stamps)?;
     }
     Ok(stats)
 }

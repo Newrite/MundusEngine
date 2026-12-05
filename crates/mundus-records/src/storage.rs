@@ -222,8 +222,9 @@ impl Profile {
 
 struct Layer {
     package: Package,
-    records: mrec::PackedRecords,
+    records: Option<mrec::PackedRecords>,
     stamp: ResourceFingerprint,
+    authored_mount: Option<usize>,
 }
 
 impl Layer {
@@ -239,8 +240,9 @@ impl Layer {
             .map_err(|error| invalid(format!("{source}: {error}")))?;
         Ok(Self {
             package,
-            records: metadata.into_source(bytes),
+            records: Some(metadata.into_source(bytes)),
             stamp,
+            authored_mount: None,
         })
     }
 
@@ -281,8 +283,24 @@ struct Inputs {
 }
 
 enum Source {
-    Packed(String, Arc<Vec<u8>>),
-    Authored(String, Vec<u8>),
+    Packed(String, Arc<Vec<u8>>, Option<usize>),
+    Authored(String, Vec<u8>, Option<usize>),
+    Assets(AssetPackage),
+}
+
+/// Metadata for a package that participates in profile order without a Records file.
+#[derive(Clone)]
+pub struct AssetPackage {
+    pub id: PackageId,
+    pub release: u32,
+    pub requires: BTreeMap<PackageId, u32>,
+    pub manifest: ResourceFingerprint,
+}
+
+/// Each entry occupies its original position in the installed profile.
+pub enum InstalledInput {
+    Records(String, Vec<u8>),
+    Assets(AssetPackage),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -332,12 +350,13 @@ impl Inputs {
                 metadata_bytes += bytes.len() as u64;
                 let files = format::read_bundle(&vfs, &bytes)?;
                 inputs.extend(files.into_iter().map(|(key, bytes)| {
-                    Source::Packed(format!("mount {mount}/{key}"), Arc::new(bytes))
+                    Source::Packed(format!("mount {mount}/{key}"), Arc::new(bytes), Some(index))
                 }));
             } else if let Some(bytes) = writable {
                 inputs.push(Source::Packed(
                     format!("mount {mount}/{VFS_WRITABLE_KEY}"),
                     Arc::new(bytes),
+                    Some(index),
                 ));
             } else if mode != OpenMode::Runtime
                 && let Some(bytes) = optional_resource(&vfs, AUTHORING_KEY)?
@@ -345,6 +364,7 @@ impl Inputs {
                 inputs.push(Source::Authored(
                     format!("mount {mount}/{AUTHORING_KEY}"),
                     bytes,
+                    Some(index),
                 ));
             }
         }
@@ -368,17 +388,19 @@ impl Inputs {
             .iter()
             .map(|source| -> Result<_, StorageError> {
                 match source {
-                    Source::Packed(name, bytes) => {
+                    Source::Packed(name, bytes, _) => {
                         let metadata = mrec::inspect(bytes)
                             .map_err(|error| invalid(format!("{name}: {error}")))?;
                         check(name, &metadata)?;
                         Ok(Some(metadata))
                     }
-                    Source::Authored(..) => Ok(None),
+                    Source::Authored(..) | Source::Assets(_) => Ok(None),
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let has_authoring = packed.iter().any(Option::is_none);
+        let has_authoring = sources
+            .iter()
+            .any(|source| matches!(source, Source::Authored(..)));
         let mut registry = if has_authoring {
             seed.clone()
         } else {
@@ -406,8 +428,8 @@ impl Inputs {
         registry.validate_links()?;
         let mut result = Self::default();
         for (input, packed) in sources.iter().zip(packed) {
-            let (layer, len) = match (input, packed) {
-                (Source::Packed(name, bytes), Some(metadata)) => (
+            let (mut layer, len, mount) = match (input, packed) {
+                (Source::Packed(name, bytes, mount), Some(metadata)) => (
                     Layer::from_packed(
                         metadata,
                         Arc::clone(bytes),
@@ -415,8 +437,9 @@ impl Inputs {
                         &registry,
                     )?,
                     bytes.len(),
+                    *mount,
                 ),
-                (Source::Authored(name, bytes), None) => {
+                (Source::Authored(name, bytes, mount), None) => {
                     let document = decode_authoring(name, bytes)?;
                     (
                         Layer::from_document(
@@ -426,10 +449,30 @@ impl Inputs {
                             ResourceFingerprint::from_bytes(bytes),
                         )?,
                         bytes.len(),
+                        *mount,
                     )
                 }
+                (Source::Assets(assets), None) => (
+                    Layer {
+                        package: Package {
+                            id: assets.id.clone(),
+                            release: assets.release,
+                            requires: assets.requires.clone(),
+                            before: Vec::new(),
+                            after: Vec::new(),
+                            ledger: IdLedger::default(),
+                            records: Vec::new(),
+                        },
+                        records: None,
+                        stamp: assets.manifest,
+                        authored_mount: None,
+                    },
+                    0,
+                    None,
+                ),
                 _ => unreachable!("input metadata was constructed from the input variant"),
             };
+            layer.authored_mount = mount;
             result.catalog_bytes += len as u64;
             result.layers.push(Arc::new(layer));
         }
@@ -554,6 +597,7 @@ pub struct RecordStore {
     catalog_bytes: u64,
     writable: Option<usize>,
     timings: OpenTimings,
+    authored_mounts: Arc<BTreeMap<PackageId, usize>>,
 }
 
 impl RecordStore {
@@ -575,11 +619,31 @@ impl RecordStore {
         editing: bool,
         check: impl FnMut(&str, &mrec::Metadata<'_>) -> Result<(), StorageError>,
     ) -> Result<Self, StorageError> {
+        Self::from_installed_checked(
+            sources
+                .into_iter()
+                .map(|(name, bytes)| InstalledInput::Records(name, bytes))
+                .collect(),
+            editing,
+            check,
+        )
+    }
+
+    pub fn from_installed_checked(
+        sources: Vec<InstalledInput>,
+        editing: bool,
+        check: impl FnMut(&str, &mrec::Metadata<'_>) -> Result<(), StorageError>,
+    ) -> Result<Self, StorageError> {
         let start = Instant::now();
         let mut inputs = Inputs::decode_checked(
             sources
                 .into_iter()
-                .map(|(name, bytes)| Source::Packed(name, Arc::new(bytes)))
+                .map(|source| match source {
+                    InstalledInput::Records(name, bytes) => {
+                        Source::Packed(name, Arc::new(bytes), None)
+                    }
+                    InstalledInput::Assets(package) => Source::Assets(package),
+                })
                 .collect(),
             &Registry::default(),
             check,
@@ -605,7 +669,7 @@ impl RecordStore {
     /// Validate one detached authoring package with the same compiler and
     /// effective-link checks used by the normal store opener.
     pub fn validate_authoring(text: &str, registry: &Registry) -> Result<(), StorageError> {
-        let source = Source::Authored(AUTHORING_KEY.into(), text.as_bytes().to_vec());
+        let source = Source::Authored(AUTHORING_KEY.into(), text.as_bytes().to_vec(), None);
         let inputs = Inputs::decode(vec![source], registry)?.with_seeded_core()?;
         Self::resolve(inputs, None, OpenMode::Runtime)?;
         Ok(())
@@ -649,8 +713,9 @@ impl RecordStore {
             let providers = inputs
                 .layers
                 .iter()
-                .map(|layer| {
-                    let reader = layer.records.reader(&snapshot)?;
+                .filter_map(|layer| layer.records.as_ref().map(|records| (layer, records)))
+                .map(|(layer, records)| {
+                    let reader = records.reader(&snapshot)?;
                     Ok((&layer.package.id, (&layer.package, reader)))
                 })
                 .collect::<Result<BTreeMap<_, _>, StorageError>>()?;
@@ -683,6 +748,15 @@ impl RecordStore {
             fingerprints,
         });
         let stamp = profile_stamp(&inputs.registry, &inputs.profile, &inputs.layers, None)?;
+        let authored_mounts = inputs
+            .layers
+            .iter()
+            .filter_map(|layer| {
+                layer
+                    .authored_mount
+                    .map(|mount| (layer.package.id.clone(), mount))
+            })
+            .collect();
         let source_layers = (mode != OpenMode::Runtime).then(|| inputs.layers.into());
         Ok(Self {
             source_layers,
@@ -694,6 +768,7 @@ impl RecordStore {
             stamp,
             catalog_bytes: inputs.catalog_bytes,
             writable,
+            authored_mounts: Arc::new(authored_mounts),
             timings: OpenTimings {
                 open_and_decode: inputs.open_and_decode,
                 resolve_and_validate,
@@ -704,6 +779,71 @@ impl RecordStore {
 
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
+    }
+
+    /// Once domain-specific admission is complete, Game only needs the resident winners.
+    pub fn release_sources(&mut self) {
+        self.source_layers = None;
+    }
+
+    /// Inspect shadowed Put bodies of selected types during profile admission.
+    /// An owner may need to validate an origin's public name even under a tombstone.
+    /// Temporary values live for one call and never enter the resident table.
+    pub fn visit_overridden_puts(
+        &self,
+        schemas: &[&str],
+        mut visit: impl FnMut(&RecordKey, &PackageId, RecordView<'_>) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        let Some(layers) = &self.source_layers else {
+            let needs_source = self.snapshot.entries().any(|entry| {
+                schemas.contains(&entry.schema.as_str())
+                    && self
+                        .snapshot
+                        .chain(entry.key)
+                        .is_some_and(|chain| chain.len() > 1)
+            });
+            return if needs_source {
+                Err(invalid(
+                    "source layers must be retained for origin validation",
+                ))
+            } else {
+                Ok(())
+            };
+        };
+        for layer in layers.iter() {
+            let Some(records) = &layer.records else {
+                continue;
+            };
+            let mut reader = None;
+            for (index, row) in layer.package.records.iter().enumerate() {
+                if row.op != Operation::Put || !schemas.contains(&row.schema.as_str()) {
+                    continue;
+                }
+                let key = self.snapshot.packed_key(&row.key).expect("admitted key");
+                if matches!(self.snapshot.outcome_packed(key), Lookup::Found(winner)
+                    if self.snapshot.package(winner.provider) == Some(&layer.package.id))
+                {
+                    continue;
+                }
+                if reader.is_none() {
+                    reader = Some(records.reader(&self.snapshot)?);
+                }
+                let mut builder = ArenaBuilder::default();
+                let root = reader.as_ref().unwrap().record(index, &mut builder)?;
+                let arena = Arc::new(builder.finish());
+                visit(
+                    &row.key,
+                    &layer.package.id,
+                    RecordView::new(&arena, &self.snapshot, key, &root),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Physical providers in profiles opened directly from developer VFS mounts.
+    pub fn authored_mounts(&self) -> &BTreeMap<PackageId, usize> {
+        &self.authored_mounts
     }
 
     pub fn registry(&self) -> &Registry {
@@ -781,16 +921,19 @@ impl RecordStore {
                 invalid("open the profile for editing before applying a writable package")
             })?
             .to_vec();
-        let layer = writable_layer(document, &self.registry)?;
         let previous = self
             .writable
             .or_else(|| layers.iter().position(|old| old.package.id == document.id));
+        let mut layer = writable_layer(document, &self.registry)?;
         let slot = if let Some(index) = previous {
             if layer.package.id != layers[index].package.id {
                 return Err(invalid(
                     "the writable records package changed its PackageId",
                 ));
             }
+            Arc::get_mut(&mut layer)
+                .expect("new writable layer")
+                .authored_mount = layers[index].authored_mount;
             layers[index] = layer;
             index
         } else {
@@ -948,7 +1091,7 @@ pub fn stage_overlay_document(
         .read(document)
         .map_err(|error| StorageError::io(document, error))?;
     let source = if document.ends_with(".kdl") {
-        Source::Authored(document.to_owned(), bytes)
+        Source::Authored(document.to_owned(), bytes, None)
     } else {
         return Err(invalid(format!(
             "{document}: expected a KDL authoring document"

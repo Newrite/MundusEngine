@@ -4,17 +4,157 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use mundus_cook::records::{CatalogCacheStatus, open_catalog, prepare_catalog};
+use mundus_cook::records::{
+    CatalogCacheStatus, open_catalog, prepare_catalog, prepare_catalog_with_resources,
+};
 use mundus_game::{WeaponLookup, read_weapon};
 use mundus_records::{
     Operation, RecordKey, ValueView,
     storage::{AUTHORING_KEY, OperationDocument, PackageDocument, RecordStore},
 };
 use mundus_vfs::{Mount, Vfs, publish};
-use mundus_world::{WORLD_INDEX_FORMAT_VERSION, WORLD_INDEX_KEY, WorldIndex};
+use mundus_world::{
+    BaseAlpha, TextureAsset, TextureFormat, WORLD_INDEX_FORMAT_VERSION, WORLD_INDEX_KEY,
+    WorldIndex,
+    records_native::{PreparedModel, ResourceBindings},
+};
 use serde_json::{Value, json};
 
-const PRODUCT_KEY: &str = "derived/records/native-catalog-v4.bin";
+const PRODUCT_KEY: &str = "derived/records/native-catalog-v6.bin";
+
+#[test]
+fn registered_rgb_edit_reuses_recipes_and_binds_accepted_texture_slots() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = fixture("portal-lab");
+    let world = WorldIndex::from_bytes(&fs::read(source.join(WORLD_INDEX_KEY)).unwrap()).unwrap();
+    let overlay = scratch.path().join("overlay");
+    let mut document = PackageDocument::empty("test.catalog".parse().unwrap());
+    document.requires.insert("mundus.core".parse().unwrap(), 1);
+    document.requires.insert("mundus.base".parse().unwrap(), 1);
+    let objects = [
+        ("sculpture", "mundus.base:0x10"),
+        ("obelisk", "mundus.base:0x11"),
+    ];
+    let mut models = Vec::new();
+    for (name, object) in objects {
+        let key = document.allocate_key().unwrap();
+        document.records.push(OperationDocument {
+            key: key.clone(),
+            schema: "mundus.native.model".parse().unwrap(),
+            version: 1,
+            editor_id: None,
+            op: Operation::Put,
+            value: Some(json!({"payload":format!("models/{name}.glb")})),
+        });
+        document.records.push(OperationDocument {
+            key: object.parse().unwrap(),
+            schema: "mundus.native.base-object".parse().unwrap(),
+            version: 3,
+            editor_id: None,
+            op: Operation::Put,
+            value: Some(json!({"visual":{"geometry":{"kind":"model","model":key}}})),
+        });
+        let mesh = world.meshes.iter().find(|mesh| mesh.id == name).unwrap();
+        models.push((name, key, mesh.key.clone()));
+    }
+    fs::create_dir_all(overlay.join("records")).unwrap();
+    fs::write(
+        overlay.join(AUTHORING_KEY),
+        mundus_records::authoring::render(&document),
+    )
+    .unwrap();
+    let records = Vfs::new(vec![
+        Mount::loose(&source).unwrap(),
+        Mount::loose(&overlay).unwrap(),
+    ]);
+    let registry = mundus_cook::records::registry().unwrap();
+    let store = RecordStore::open_for_cooking(&records, &registry)
+        .unwrap()
+        .unwrap();
+    let cache = scratch.path().join("cache");
+    let descriptors = [
+        ("shared-before", [21, 100, 26, 255]),
+        ("shared-after", [23, 100, 26, 255]),
+        ("private-after", [25, 100, 26, 255]),
+    ];
+    let prepare = |name, selections: [usize; 2], expected_status| {
+        let path = scratch.path().join(name);
+        fs::create_dir_all(path.join("textures")).unwrap();
+        let mut world = world.clone();
+        let selected: std::collections::BTreeSet<_> = selections.iter().copied().collect();
+        for index in selected.into_iter().rev() {
+            let (id, pixel) = descriptors[index];
+            let key = format!("textures/{id}.rgba8");
+            fs::write(path.join(&key), pixel).unwrap();
+            world.textures.push(TextureAsset {
+                id: id.into(),
+                key,
+                width: 1,
+                height: 1,
+                format: TextureFormat::BaseColorSrgb,
+            });
+        }
+        let mut resources = ResourceBindings::default();
+        for ((_, key, mesh), index) in models.iter().zip(selections) {
+            resources.models.insert(
+                key.clone(),
+                PreparedModel {
+                    mesh: mesh.clone(),
+                    slot: Some("stone".into()),
+                    color: [1.0; 3],
+                    alpha: BaseAlpha::Opaque {},
+                    base_color_texture: Some(format!("textures/{}.rgba8", descriptors[index].0)),
+                    metallic_roughness_texture: None,
+                },
+            );
+        }
+        let assets = Vfs::new(vec![
+            Mount::loose(&source).unwrap(),
+            Mount::loose(&path).unwrap(),
+        ]);
+        let prepared =
+            prepare_catalog_with_resources(&assets, &world, &store, Some(&cache), &resources)
+                .unwrap();
+        assert_eq!(prepared.status, expected_status);
+        assert!(
+            prepared
+                .matches_with_resources(&assets, &world, &store, &resources)
+                .unwrap()
+        );
+        for ((name, _, _), index) in models.iter().zip(selections) {
+            let base = prepared
+                .catalog
+                .bases()
+                .iter()
+                .find(|base| &base.id == name)
+                .unwrap();
+            let (texture_slot, texture) = world
+                .textures
+                .iter()
+                .enumerate()
+                .find(|(_, asset)| asset.id == descriptors[index].0)
+                .unwrap();
+            assert_eq!(
+                base.base_color_texture.as_deref(),
+                Some(texture.id.as_str())
+            );
+            let bound = prepared
+                .catalog
+                .texture_versions()
+                .find(|(slot, _)| *slot == texture_slot)
+                .unwrap()
+                .1;
+            assert_eq!(
+                bound.digest,
+                *blake3::hash(&descriptors[index].1).as_bytes()
+            );
+        }
+    };
+    prepare("cold", [0, 0], CatalogCacheStatus::Built);
+    prepare("rgb", [1, 1], CatalogCacheStatus::Private);
+    prepare("split", [1, 2], CatalogCacheStatus::Private);
+    assert_eq!(fs::read_dir(cache).unwrap().count(), 1);
+}
 
 #[test]
 fn cooked_world_keeps_bound_definitions_in_records() {
@@ -451,7 +591,7 @@ fn cook(arguments: &[&Path]) -> String {
 #[test]
 fn installed_compile_preserves_publication_history_and_uses_embedded_schemas() {
     use mundus_cook::records::installation::{
-        GameRoot, MANIFEST, PackageManifest, Profile, write_json,
+        GameRoot, MANIFEST, MANIFEST_VERSION, PackageManifest, Profile, write_json,
     };
     use mundus_records::{Registry, mrec, storage::PackageDocument};
 
@@ -469,10 +609,10 @@ fn installed_compile_preserves_publication_history_and_uses_embedded_schemas() {
         let folder = root_path.join("Data").join(folder);
         let document = PackageDocument::empty(id.parse().unwrap());
         let manifest = PackageManifest {
-            version: 1,
+            version: MANIFEST_VERSION,
             id: document.id.clone(),
             release: 1,
-            records: "Records.mrec".into(),
+            records: Some("Records.mrec".into()),
             requires: None,
             imports: None,
             schemas: vec![],
@@ -503,10 +643,10 @@ record "acceptance.other" 1 {
     )
     .unwrap();
     let mut manifest = PackageManifest {
-        version: 1,
+        version: MANIFEST_VERSION,
         id: "acceptance.mod".parse().unwrap(),
         release: 1,
-        records: "Records.mrec".into(),
+        records: Some("Records.mrec".into()),
         requires: None,
         imports: None,
         schemas: vec!["Schemas/Example.kdl".into()],
@@ -531,10 +671,10 @@ package "acceptance.mod" version=1 release=1 next="0x2" {
         Path::new(source),
     ];
     cook(&args);
-    let original = paths.join(&manifest.records);
+    let original = manifest.records_path(&paths).unwrap();
     let expected = fs::read(&original).unwrap();
-    manifest.records = "Renamed.mrec".into();
-    let renamed = paths.join(&manifest.records);
+    manifest.records = Some("Renamed.mrec".into());
+    let renamed = manifest.records_path(&paths).unwrap();
     fs::rename(&original, &renamed).unwrap();
     write_json(&paths.join(MANIFEST), &manifest).unwrap();
     profile.packages.push(package.into());
@@ -560,7 +700,7 @@ package "acceptance.mod" version=1 release=1 next="0x2" {
 #[test]
 fn installed_editor_keeps_writable_profile_slot_and_dependents() {
     use mundus_cook::records::installation::{
-        GameRoot, MANIFEST, PackageManifest, Profile, write_json,
+        GameRoot, MANIFEST, MANIFEST_VERSION, PackageManifest, Profile, write_json,
     };
     use mundus_records::{
         Operation, Registry, mrec, parse_schemas,
@@ -620,10 +760,10 @@ record "test.game.entry" 1 {
     for (folder, document, schemas, imports) in packages {
         let dir = root.path().join(folder);
         let manifest = PackageManifest {
-            version: 1,
+            version: MANIFEST_VERSION,
             id: document.id.clone(),
             release: 1,
-            records: "Records.mrec".into(),
+            records: Some("Records.mrec".into()),
             requires: None,
             imports: None,
             schemas: vec![],
@@ -634,7 +774,7 @@ record "test.game.entry" 1 {
         };
         write_json(&dir.join(MANIFEST), &manifest).unwrap();
         fs::write(
-            dir.join(&manifest.records),
+            manifest.records_path(&dir).unwrap(),
             mrec::encode(document, schemas, imports, &registry).unwrap(),
         )
         .unwrap();
@@ -724,6 +864,42 @@ record "test.game.entry" 1 {
             .unwrap(),
         stamp
     );
+
+    let replacer_id = "test.files-only".parse().unwrap();
+    let replacer_dir = root.path().join("Data/Mods/Files");
+    let replacer_assets = replacer_dir.join("Assets");
+    fs::create_dir_all(&replacer_assets).unwrap();
+    fs::write(
+        replacer_assets.join("shared.bin"),
+        b"files-only replacement",
+    )
+    .unwrap();
+    write_json(
+        &replacer_dir.join(MANIFEST),
+        &PackageManifest {
+            version: MANIFEST_VERSION,
+            id: replacer_id,
+            release: 1,
+            records: None,
+            requires: Some([(addon.id, 1)].into_iter().collect()),
+            imports: None,
+            schemas: Vec::new(),
+            assets: vec!["Assets".into()],
+        },
+    )
+    .unwrap();
+    // Resolution puts the file-only package after its dependency even when
+    // it appeared first in the profile. There is no MREC in that package.
+    profile.packages.insert(0, "Data/Mods/Files".into());
+    write_json(&profile_path, &profile).unwrap();
+    let initial = open_editor();
+    assert_eq!(initial.asset_paths.last(), Some(&replacer_assets));
+    assert!(Vfs::new(initial.asset_mounts.clone()).is_packed_snapshot());
+    assert_eq!(
+        Vfs::new(initial.asset_mounts).read("shared.bin").unwrap(),
+        b"files-only replacement",
+    );
+    assert_eq!(cost(&initial.records, &key), 30);
 }
 
 fn cost(store: &RecordStore, key: &RecordKey) -> u32 {

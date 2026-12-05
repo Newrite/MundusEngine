@@ -6,14 +6,14 @@ use std::{
 };
 
 use mundus_cook::records::installation::{
-    DEFAULT_PROFILE, GameRoot, MANIFEST, PackageManifest, PackedInputs, Profile, at, atomic_write,
-    descriptor_registry, read, write_json,
+    DEFAULT_PROFILE, GameRoot, MANIFEST, MANIFEST_VERSION, PackageManifest, PackedInputs, Profile,
+    at, atomic_write, descriptor_registry, read, write_json,
 };
 use mundus_records::{
     Registry, Schema, SchemaImport, authoring, mrec, parse_schema_file, render_schema_file,
     storage::{
-        PackageDocument, RecordStore, StorageError, check_packed_publication_history,
-        publish_package_file,
+        InstalledInput, PackageDocument, RecordStore, StorageError,
+        check_packed_publication_history, publish_package_file,
     },
 };
 
@@ -110,7 +110,10 @@ fn read_package(root: &Path, package: &Path, action: PackageAction<'_>) -> Resul
             let mut deps = root
                 .read_profile(DEFAULT_PROFILE)?
                 .packed_inputs(Some(&package))?;
-            deps.push((path.display().to_string(), bytes.clone()));
+            deps.push(InstalledInput::Records(
+                path.display().to_string(),
+                bytes.clone(),
+            ));
             let registry = descriptor_registry(&deps)?;
             let mut declared = imports;
             add_imports(
@@ -145,7 +148,10 @@ fn read_package(root: &Path, package: &Path, action: PackageAction<'_>) -> Resul
             let mut deps = root
                 .read_profile(DEFAULT_PROFILE)?
                 .packed_inputs(Some(&package))?;
-            deps.push((path.display().to_string(), bytes.clone()));
+            deps.push(InstalledInput::Records(
+                path.display().to_string(),
+                bytes.clone(),
+            ));
             let registry = descriptor_registry(&deps)?;
             let document = metadata.decode(&registry)?;
             atomic_write(
@@ -171,7 +177,10 @@ fn read_package(root: &Path, package: &Path, action: PackageAction<'_>) -> Resul
             let mut deps = root
                 .read_profile(DEFAULT_PROFILE)?
                 .packed_inputs(Some(&package))?;
-            deps.push((path.display().to_string(), bytes.clone()));
+            deps.push(InstalledInput::Records(
+                path.display().to_string(),
+                bytes.clone(),
+            ));
             let registry = descriptor_registry(&deps)?;
             let document = metadata.decode(&registry)?;
             print!("{}", authoring::render(&document));
@@ -213,8 +222,11 @@ fn compile(root: &GameRoot, package: &Path, document: PackageDocument) -> Result
                 .is_ok_and(|folder| folder == package)
         })
         .unwrap_or(dependencies.len());
-    dependencies.insert(position, (path.display().to_string(), bytes.clone()));
-    let accepted = RecordStore::from_packed(dependencies)?;
+    dependencies.insert(
+        position,
+        InstalledInput::Records(path.display().to_string(), bytes.clone()),
+    );
+    let accepted = RecordStore::from_installed_checked(dependencies, false, |_, _| Ok(()))?;
     publish_package_file(&path, predecessor, &bytes, || {
         let changed = |error: io::Error| StorageError::Invalid(error.to_string());
         let current_manifest = PackageManifest::read(&package).map_err(changed)?;
@@ -248,7 +260,12 @@ fn compile(root: &GameRoot, package: &Path, document: PackageDocument) -> Result
 fn package_receipts(inputs: &PackedInputs) -> Vec<(String, ResourceFingerprint)> {
     inputs
         .iter()
-        .map(|(name, bytes)| (name.clone(), ResourceFingerprint::from_bytes(bytes)))
+        .map(|input| match input {
+            InstalledInput::Records(name, bytes) => {
+                (name.clone(), ResourceFingerprint::from_bytes(bytes))
+            }
+            InstalledInput::Assets(package) => (package.id.to_string(), package.manifest),
+        })
         .collect()
 }
 
@@ -349,10 +366,13 @@ fn install(root: &Path, source: &Path, example_mod: Option<&Path>) -> Result<()>
             &read(&source.join("schemas").join(schema))?,
         )?;
     }
-    let (core_name, core_bytes) = install_package(&core_dir, &core_manifest, &core, &Vec::new())?;
-    let mut mounted = vec![(core_name, core_bytes)];
-    let (game_name, game_bytes) = install_package(&game_dir, &game_manifest, &game, &mounted)?;
-    mounted.push((game_name, game_bytes));
+    let mut mounted = vec![install_package(
+        &core_dir,
+        &core_manifest,
+        &core,
+        &Vec::new(),
+    )?];
+    mounted.push(install_package(&game_dir, &game_manifest, &game, &mounted)?);
     let mut packages = vec!["Data/Core".into(), "Data/Game".into()];
     if let Some(example_mod) = example_mod {
         let mod_path = Path::new("Data/Mods/ExampleWeapons");
@@ -372,8 +392,10 @@ fn install(root: &Path, source: &Path, example_mod: Option<&Path>) -> Result<()>
         .into());
     }
     let catalog = super::InstalledCatalog {
-        records: RecordStore::from_packed(mounted)?,
+        records: RecordStore::from_installed_checked(mounted, true, |_, _| Ok(()))?,
+        asset_owners: [(game.id.clone(), 0..1)].into_iter().collect(),
         asset_paths: vec![assets.clone()],
+        asset_mounts: vec![None],
     };
     super::run_world(
         &["--placement-pages".into(), source, assets],
@@ -418,6 +440,8 @@ fn recook(root: &Path, source: &Path, layer: Option<&Path>) -> Result<()> {
     let catalog = super::InstalledCatalog {
         records: prepared.records,
         asset_paths: prepared.asset_paths,
+        asset_mounts: prepared.asset_mounts.into_iter().map(Some).collect(),
+        asset_owners: prepared.asset_owners,
     };
     super::run_world(&args, Some(&cache), Some(catalog))
 }
@@ -429,10 +453,10 @@ fn install_manifest(
     assets: Vec<PathBuf>,
 ) -> PackageManifest {
     PackageManifest {
-        version: 1,
+        version: MANIFEST_VERSION,
         id: document.id.clone(),
         release: document.release,
-        records: records.into(),
+        records: Some(records.into()),
         requires: Some(document.requires.clone()),
         imports: None,
         schemas: schema.into_iter().map(PathBuf::from).collect(),
@@ -445,12 +469,12 @@ fn install_package(
     manifest: &PackageManifest,
     document: &PackageDocument,
     dependencies: &PackedInputs,
-) -> Result<(String, Vec<u8>)> {
+) -> Result<InstalledInput> {
     let path = manifest.records_path(dir)?;
     let bytes = compile_bytes(dir, manifest, document, dependencies)?;
     atomic_write(&path, &bytes)?;
     write_json(&dir.join(MANIFEST), manifest)?;
-    Ok((path.display().to_string(), bytes))
+    Ok(InstalledInput::Records(path.display().to_string(), bytes))
 }
 
 fn read_authoring(path: &Path) -> Result<PackageDocument> {

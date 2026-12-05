@@ -18,19 +18,29 @@ mod inputs;
 mod interning;
 mod prepared;
 mod projections;
+mod resources;
 
 pub use inputs::CatalogInputs;
 use inputs::LayoutProofs;
 use interning::MaterialInterner;
 pub use interning::{PreparedMaterial, TextureVersion};
 pub use projections::{Material, ObjectDefinition, ObjectGeometry, Texture};
+pub use resources::{
+    ImageSource, ModelSource, PreparedModel, ResourceBindings, ResourceDefinitions,
+    resource_definitions,
+};
 
 pub const MATERIAL_SCHEMA: &str = "mundus.native.material";
 pub const BASE_OBJECT_SCHEMA: &str = "mundus.native.base-object";
 pub const TEXTURE_SCHEMA: &str = "mundus.native.texture";
+pub const IMAGE_SCHEMA: &str = "mundus.native.image";
+pub const MODEL_SCHEMA: &str = "mundus.native.model";
 
 pub fn is_native_schema(id: &str) -> bool {
-    matches!(id, MATERIAL_SCHEMA | BASE_OBJECT_SCHEMA | TEXTURE_SCHEMA)
+    matches!(
+        id,
+        MATERIAL_SCHEMA | BASE_OBJECT_SCHEMA | TEXTURE_SCHEMA | IMAGE_SCHEMA | MODEL_SCHEMA
+    )
 }
 
 /// Built-in native schema source for cooking loose content and fixtures.
@@ -164,7 +174,7 @@ impl NativeCatalog {
     }
 
     fn from_inputs(
-        inputs: CatalogInputs<'_>,
+        inputs: &CatalogInputs<'_>,
         assets: &Vfs,
         previous: Option<&Self>,
     ) -> Result<Self, String> {
@@ -188,7 +198,9 @@ impl NativeCatalog {
             .materials
             .iter()
             .map(|(key, input)| {
-                let recipe = input.prepare(world, &catalog.texture_versions)?;
+                let recipe = input
+                    .map_textures(|texture| texture.slot)
+                    .prepare(world, &catalog.texture_versions)?;
                 Ok((key, catalog.materials.intern(recipe)))
             })
             .collect::<Result<BTreeMap<_, _>, String>>()?;
@@ -211,7 +223,7 @@ impl NativeCatalog {
             );
         }
         catalog.bind_spatial_slots(world, |binding, error| inputs.context(binding, error))?;
-        catalog.layouts = inputs.layouts;
+        catalog.layouts = inputs.layouts.clone();
         Ok(catalog)
     }
 
@@ -301,7 +313,9 @@ impl NativeCatalog {
 
     /// The authored binding for the stock material or an explicit tier.
     pub fn material_key(&self, base: usize, tier: usize) -> Option<&RecordKey> {
-        Some(&self.definition(base)?.binding(tier)?.key)
+        let binding = self.definition(base)?.binding(tier)?;
+        // A per-object assembled surface has no separately authored Material.
+        (!self.definitions.contains_key(&binding.key)).then_some(&binding.key)
     }
 
     pub fn prepared_material(&self, base: usize, tier: usize) -> Option<&Arc<PreparedMaterial>> {

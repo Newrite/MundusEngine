@@ -34,9 +34,9 @@ Data/Mods/ExampleWeapons/ExampleWeapons.mrec
 Cache/Cook/
 ```
 
-The example mod overrides Core and Game types. Mods that export their own types list their KDL descriptors under `Schemas/` in their package manifest. Game and the installed Editor read the accepted descriptors from MREC and can open the same profile without the KDL sidecars or authoring projects. Mod asset mounts use the same VFS index and shard format as the Game asset mount. Each manifest selects package-relative paths for its own MREC, schema sidecars and asset mounts. Its package ID must match the embedded package ID.
+The example mod overrides Core and Game types. Mods that export their own types list their KDL descriptors under `Schemas/` in their package manifest. Game and the installed Editor read the accepted descriptors from MREC and can open the same profile without the KDL sidecars or authoring projects. Manifest v2 accepts both loose asset directories and indexed packs. GameRoot caches immutable snapshots of installed loose mounts so the selected content stays consistent while the world is running. A records package names its MREC, optional schema sidecars and asset mounts using package-relative paths. Its ID must match the embedded package ID. An asset-only mod omits the `records` field and declares its asset mounts. It can replace a registered GLB or PNG by placing a file at its public path.
 
-`Profiles/Default/Profile.json` lists the required `Data/Core` and `Data/Game` packages and any enabled `Data/Mods/<Package>` folders in proposed order. The same dependency-adjusted order resolves Records and mounts assets. Each asset mount belongs to the package whose manifest lists it. Later successfully mounted candidates win a VFS resource key. An override may retain a reference to a resource from an earlier package. Record provenance reports the provider of the complete operation, while the VFS resolves the provider of the referenced asset independently.
+`Profiles/Default/Profile.json` lists `Data/Core`, `Data/Game` and enabled mod folders. The same dependency-adjusted order resolves Records and mounts each package's assets. For a live Model or Image, the winning Put supplies its source in that package's asset mounts. A later package may replace it at the registered public path. Missing or invalid winning sources fail profile preparation. A file cannot restore a removed definition. Unbound relative GLB images resolve inside the actual model provider's mount.
 
 The executable directory is the default GameRoot, even when the working directory is somewhere else. Use `--game-root C:\path\to\install` to select an installation explicitly and `--profile Name` to select `Profiles/Name/Profile.json`. Its optional config is a GameRoot-relative path. Cache products are derived under `Cache/`. Explicit output paths in installed mode, including captures under `Screenshots/` and receipts under `Logs/`, are resolved inside GameRoot. Tools take a GameRoot argument. Authoring inputs can live under `Projects/<Project>/`. Saves will be owned by the save subsystem when it is implemented.
 
@@ -50,7 +50,10 @@ A package manifest may omit `requires` and `imports` when the `.mrec` supplies d
 & "$root/Tools/mundus-cook.exe" records-verify $root Data/Mods/Example
 & "$root/Tools/mundus-cook.exe" records-schemas $root Data/Mods/Example Projects/Example/CompiledSchemas.kdl
 & "$root/Tools/mundus-cook.exe" records-export $root Data/Mods/Example Projects/Example/Exported.kdl
+& "$root/Game.exe" --lookup-resource example.mod:0x1
 ```
+
+Resource lookup prints the selected Record and file providers, authored path and prepared payload for supported Model and Image definitions. It runs before the world opens.
 
 Keep comments and formatting in the author's source files. `records-verify` compares the manifest's KDL sidecars and inferred or explicit imports with the packed descriptors. `records-inspect` and `records-export` read the packed data using the compiled dependencies from the `Default` profile. `records-schemas` exports the compiled descriptors and import pins. Export preserves authored field presence, component bodies and qualified references. Compile validates the candidate package in the installed profile before replacing its `.mrec` in a single-file publication.
 

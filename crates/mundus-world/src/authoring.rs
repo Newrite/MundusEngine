@@ -202,8 +202,18 @@ impl WorldEditor {
 
     /// Open an authoring header and resolve its native bases before loading scenes.
     pub fn open_index_with_catalog(
-        mut read: impl FnMut(&str) -> io::Result<Vec<u8>>,
+        read: impl FnMut(&str) -> io::Result<Vec<u8>>,
         catalog: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeCatalog>, WorldError>,
+    ) -> Result<Self, WorldError> {
+        Self::open_index_with_world(read, |index| {
+            Ok(Arc::new(NativeWorld::new(index.clone(), catalog(index)?)?))
+        })
+    }
+
+    /// Resolve file-backed definitions from the effective resource generation.
+    pub fn open_index_with_world(
+        mut read: impl FnMut(&str) -> io::Result<Vec<u8>>,
+        project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeWorld>, WorldError>,
     ) -> Result<Self, WorldError> {
         let mut world_source = None;
         let (mut index, mut edits) = read_header(&mut |key| {
@@ -217,8 +227,7 @@ impl WorldEditor {
             .apply_portals(&mut index)
             .map_err(|error| resource_validation(USER_LAYER_KEY, error))?;
         let index = Arc::new(index);
-        let catalog = catalog(&index)?;
-        let index = Arc::new(NativeWorld::new(index, catalog)?);
+        let index = project(&index)?;
         Ok(Self {
             space_slots: index
                 .spaces

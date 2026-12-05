@@ -49,6 +49,7 @@ fn invalid_native_preview_keeps_the_accepted_workspace() {
         records_host::Inputs {
             installed: None,
             installed_records: None,
+            installed_owners: None,
             portable_cache: None,
             assets: &assets,
             base_mounts: &[mount],
@@ -59,6 +60,7 @@ fn invalid_native_preview_keeps_the_accepted_workspace() {
             weapon_queries: &[],
             input_paths: &[source.as_path()],
             cache_override: None,
+            memory: Default::default(),
         },
         || true,
     )

@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{BaseAlpha, Primitive, RecordBase, TextureAsset, WorldError, WorldIndex, invalid};
 
-use super::{BASE_OBJECT_SCHEMA, MATERIAL_SCHEMA, NativeCatalog, TEXTURE_SCHEMA};
+use super::{BASE_OBJECT_SCHEMA, IMAGE_SCHEMA, MATERIAL_SCHEMA, NativeCatalog, TEXTURE_SCHEMA};
 
 /// A claim on the origin package's ledger. Editor identity is an authoring aid.
 pub type AllocationRequest = (SchemaId, String);
@@ -170,11 +170,20 @@ impl NativeAuthoring {
     }
 
     pub fn texture(&mut self, name: &str, texture: &TextureAsset) -> Result<RecordKey, WorldError> {
+        let image = self.put(
+            IMAGE_SCHEMA,
+            name,
+            json!({
+                "payload": texture.key,
+                "interpretation": texture.format,
+                "prepared": true,
+            }),
+        )?;
         self.put(
             TEXTURE_SCHEMA,
             name,
             json!({
-                "payload": texture.key,
+                "image": image,
                 "interpretation": texture.format,
             }),
         )
@@ -322,8 +331,8 @@ pub fn open_generated_catalog(
 
 fn schema_version(schema: &str) -> Result<u32, WorldError> {
     match schema {
-        TEXTURE_SCHEMA | BASE_OBJECT_SCHEMA => Ok(2),
-        MATERIAL_SCHEMA => Ok(1),
+        TEXTURE_SCHEMA | BASE_OBJECT_SCHEMA => Ok(3),
+        IMAGE_SCHEMA | MATERIAL_SCHEMA => Ok(1),
         _ => Err(invalid(format!(
             "{schema} is not a native authoring contract"
         ))),

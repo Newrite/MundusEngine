@@ -1,9 +1,7 @@
 use crate::{config, editor, route, spawn_capture};
 use mundus_cook::records::installation::{DEFAULT_PROFILE, GameRoot, InstalledProfile};
 use mundus_vfs::{Mount, Vfs};
-use mundus_world::{
-    NativeWorld, USER_LAYER_KEY, WorldEditor, WorldIndex, records_native::NativeCatalog,
-};
+use mundus_world::{NativeWorld, USER_LAYER_KEY, WorldEditor, WorldIndex};
 use std::{
     collections::BTreeSet,
     error::Error,
@@ -39,6 +37,7 @@ Use --lookup-placement SPACE/ID with packed inputs to print one JSON result per 
 Use --records-overlay DIR to add an ordered loose or packed records-only package. The editor keeps one --loose world baseline.
 Use --records-cache DIR to choose a private surface preparation cache outside the authored inputs.
 Use --lookup-object PACKAGE:0xID to inspect the accepted visual definition and its local bindings before room admission and exit.
+Use --lookup-resource PACKAGE:0xID to inspect the accepted Model or Image source without opening a world.
 Use --lookup-weapon PACKAGE:0xID to print a RECORDS_RECEIPT before loading a room, then continue normal startup.
 Press F10 in Game to open the weapon definitions panel when a records profile is active.
 All modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-read-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.
@@ -113,10 +112,10 @@ pub(super) fn prepare_world_editor_baseline(
 pub(super) fn open_world_editor(
     directory: &Path,
     assets: &Vfs,
-    project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeCatalog>, mundus_world::WorldError>,
+    project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeWorld>, mundus_world::WorldError>,
 ) -> Result<editor::Editor, Box<dyn Error>> {
     let user = Vfs::new(vec![Mount::loose(directory)?]);
-    let world = WorldEditor::open_index_with_catalog(
+    let world = WorldEditor::open_index_with_world(
         |key| {
             if key == USER_LAYER_KEY {
                 user.read(key)
@@ -137,7 +136,6 @@ pub(super) struct PreparedVegetation {
 
 pub(super) fn prepare_vegetation(
     sources: &[Source],
-    mounts: &[Mount],
     vfs: &Arc<Vfs>,
     stock: &Arc<NativeWorld>,
     portable_cache: Option<&Path>,
@@ -177,10 +175,8 @@ pub(super) fn prepare_vegetation(
         if !vegetation_publication_matches(&private, &world)? {
             return Ok(None);
         }
-        let mut prepared_mounts = mounts.to_vec();
-        prepared_mounts.push(mount.clone());
         Ok(Some(PreparedVegetation {
-            vfs: Arc::new(Vfs::new(prepared_mounts)),
+            vfs: Arc::new(vfs.with_authored_mount(mount.clone())),
             world,
             mount: Some(mount),
         }))
@@ -230,6 +226,7 @@ pub(super) struct LaunchOptions {
     pub(super) placement_lookups: Vec<(String, String)>,
     pub(super) records_overlays: Vec<PathBuf>,
     pub(super) object_lookups: Vec<mundus_records::RecordKey>,
+    pub(super) resource_lookups: Vec<mundus_records::RecordKey>,
     pub(super) weapon_lookups: Vec<mundus_records::RecordKey>,
     pub(super) records_editor_proof: Option<PathBuf>,
     pub(super) records_cache: Option<PathBuf>,
@@ -411,6 +408,7 @@ pub(super) fn parse_args(
             "--records-overlay" => options.records_overlays.push(PathBuf::from(value)),
             "--records-cache" => options.records_cache = Some(PathBuf::from(value)),
             "--lookup-object" => options.object_lookups.push(text()?.parse()?),
+            "--lookup-resource" => options.resource_lookups.push(text()?.parse()?),
             "--lookup-weapon" => options.weapon_lookups.push(text()?.parse()?),
             "--records-editor-proof" => options.records_editor_proof = Some(PathBuf::from(value)),
             "--route" => options.evidence = Some(PathBuf::from(value)),
@@ -637,6 +635,17 @@ pub(super) fn parse_args(
     }
     if routes != 0 && options.capture_spawn.is_some() {
         return Err("--capture-spawn and scripted routes are mutually exclusive".into());
+    }
+    if !options.resource_lookups.is_empty()
+        && (routes != 0
+            || options.capture_spawn.is_some()
+            || options.shadow_atlas_export.is_some()
+            || options.user_dir.is_some()
+            || !options.placement_lookups.is_empty()
+            || !options.object_lookups.is_empty()
+            || !options.weapon_lookups.is_empty())
+    {
+        return Err("--lookup-resource requires a read-only launch".into());
     }
     if routes > 1 {
         return Err("choose one route per viewer run".into());

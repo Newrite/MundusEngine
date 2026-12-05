@@ -83,19 +83,21 @@ fn project_alpha(fields: StructView<'_>) -> Result<BaseAlpha, String> {
 /// Authored geometry of a placeable object. Mesh keys resolve through the VFS.
 pub enum ObjectGeometry<'a> {
     Mesh { key: &'a str },
+    Model { model: ReferenceView<'a> },
     Primitive { primitive: Primitive },
 }
 
 /// Borrow an object's complete visual definition from an accepted snapshot.
 pub struct ObjectDefinition<'a> {
     pub geometry: ObjectGeometry<'a>,
-    pub material: ReferenceView<'a>,
+    pub material: Option<ReferenceView<'a>>,
     pub tiers: BTreeMap<usize, ReferenceView<'a>>,
+    pub base_color_override: Option<(&'a str, ReferenceView<'a>)>,
 }
 
 impl RecordType for ObjectDefinition<'_> {
     const SCHEMA: &'static str = BASE_OBJECT_SCHEMA;
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     const OWNER: Option<&'static str> = Some("mundus.core");
 }
 
@@ -107,9 +109,27 @@ impl<'a> ObjectDefinition<'a> {
         let fields = view.fields();
         let visual = required(fields, 6, "visual", ValueView::as_struct)?;
         check_fields(fields, &[6], "object definition")?;
-        check_fields(visual, &[1, 2, 3], "visual")?;
+        check_fields(visual, &[1, 2, 3, 4], "visual")?;
         let geometry = project_geometry(required(visual, 1, "geometry", ValueView::as_struct)?)?;
-        let material = required(visual, 2, "material", ValueView::as_reference)?;
+        let material = optional(visual, 2, "material", ValueView::as_reference)?;
+        let base_color_override = optional(visual, 4, "baseColorOverride", ValueView::as_struct)?
+            .map(|fields| {
+                let slot = required(fields, 1, "slot", ValueView::as_str)?;
+                if slot.trim().is_empty() {
+                    return Err("baseColorOverride requires a nonempty slot name".into());
+                }
+                let texture = required(fields, 2, "texture", ValueView::as_reference)?;
+                Ok::<_, String>((slot, texture))
+            })
+            .transpose()?;
+        if !matches!(geometry, ObjectGeometry::Model { .. }) {
+            if material.is_none() {
+                return Err("mesh and primitive geometry require an explicit Material".into());
+            }
+            if base_color_override.is_some() {
+                return Err("baseColorOverride requires model geometry".into());
+            }
+        }
         let mut tiers = BTreeMap::new();
         for tier in optional(visual, 3, "tiers", ValueView::as_list)?
             .into_iter()
@@ -127,6 +147,7 @@ impl<'a> ObjectDefinition<'a> {
             geometry,
             material,
             tiers,
+            base_color_override,
         })
     }
 }
@@ -139,6 +160,11 @@ fn project_geometry(fields: StructView<'_>) -> Result<ObjectGeometry<'_>, String
             let key = required(fields, 2, "mesh", ValueView::as_str)?;
             validate_payload_key(key, ".mesh").map_err(|error| error.to_string())?;
             return Ok(ObjectGeometry::Mesh { key });
+        }
+        "model" => {
+            check_fields(fields, &[1, 6], kind)?;
+            let model = required(fields, 6, "model", ValueView::as_reference)?;
+            return Ok(ObjectGeometry::Model { model });
         }
         "box" => {
             check_fields(fields, &[1, 3], kind)?;
@@ -187,13 +213,13 @@ fn check_fields(fields: StructView<'_>, allowed: &[u16], path: &str) -> Result<(
 
 /// A texture resource address and its intended interpretation.
 pub struct Texture<'a> {
-    pub payload: &'a str,
+    pub image: ReferenceView<'a>,
     pub interpretation: TextureFormat,
 }
 
 impl RecordType for Texture<'_> {
     const SCHEMA: &'static str = TEXTURE_SCHEMA;
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     const OWNER: Option<&'static str> = Some("mundus.core");
 }
 
@@ -202,24 +228,27 @@ impl<'a> Texture<'a> {
         view.require_binding::<Self>()
             .map_err(|error| error.to_string())?;
         let fields = view.fields();
-        check_fields(fields, &[3, 4], "texture")?;
-        let payload = required(fields, 3, "payload", ValueView::as_str)?;
-        let interpretation = match required(fields, 4, "interpretation", ValueView::as_str)? {
-            "base_color_srgb" => TextureFormat::BaseColorSrgb,
-            "normal_xy" => TextureFormat::NormalXy,
-            "metallic_roughness" => TextureFormat::MetallicRoughness,
-            value => return Err(format!("unknown texture interpretation {value}")),
-        };
-        validate_payload_key(payload, interpretation.extension())
-            .map_err(|error| error.to_string())?;
+        check_fields(fields, &[4, 5], "texture")?;
+        let interpretation =
+            texture_format(required(fields, 4, "interpretation", ValueView::as_str)?)?;
+        let image = required(fields, 5, "image", ValueView::as_reference)?;
         Ok(Self {
-            payload,
+            image,
             interpretation,
         })
     }
 }
 
-fn required<'a, T>(
+pub(super) fn texture_format(value: &str) -> Result<TextureFormat, String> {
+    match value {
+        "base_color_srgb" => Ok(TextureFormat::BaseColorSrgb),
+        "normal_xy" => Ok(TextureFormat::NormalXy),
+        "metallic_roughness" => Ok(TextureFormat::MetallicRoughness),
+        value => Err(format!("unknown texture interpretation {value}")),
+    }
+}
+
+pub(super) fn required<'a, T>(
     fields: StructView<'a>,
     id: u16,
     name: &str,
@@ -228,7 +257,7 @@ fn required<'a, T>(
     optional(fields, id, name, read)?.ok_or_else(|| format!("missing field {name}"))
 }
 
-fn optional<'a, T>(
+pub(super) fn optional<'a, T>(
     fields: StructView<'a>,
     id: u16,
     name: &str,

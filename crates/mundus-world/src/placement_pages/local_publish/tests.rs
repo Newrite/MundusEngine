@@ -108,6 +108,40 @@ fn seed_with_header(
     (packed(&base).unwrap(), pack)
 }
 
+#[test]
+fn prepared_placement_source_authenticates_the_header_before_appended_descriptors() {
+    let (fixture, _) = records();
+    let mut source = fixture.header().as_ref().clone();
+    source.record_bases.clear();
+    let source = Arc::new(source);
+    let dir = tempfile::tempdir().unwrap();
+    let loose = dir.path().join("source");
+    let file = loose.join(crate::WORLD_INDEX_KEY);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, encode(source.as_ref()).unwrap()).unwrap();
+    let pack_path = dir.path().join("pack");
+    let vfs = Vfs::new(vec![Mount::loose(&loose).unwrap()]);
+    mundus_vfs::publish(&vfs, &pack_path).unwrap();
+    let assets = packed(&pack_path).unwrap();
+
+    let mut effective = source.as_ref().clone();
+    effective.textures.push(crate::TextureAsset {
+        id: "shared".into(),
+        key: "textures/shared.rgba8".into(),
+        format: crate::TextureFormat::BaseColorSrgb,
+        width: 1,
+        height: 1,
+    });
+    let effective = Arc::new(effective);
+    let world = Arc::new(
+        NativeWorld::new_with_source(effective.clone(), source.clone(), Arc::default()).unwrap(),
+    );
+    assert!(PackedPlacementSource::load_prepared(&assets, 1 << 20, world).is_ok());
+
+    let wrong = Arc::new(NativeWorld::new(effective, Arc::default()).unwrap());
+    assert!(PackedPlacementSource::load_prepared(&assets, 1 << 20, wrong).is_err());
+}
+
 fn mods(root: &Path, edits: Vec<(&str, PlacementOverride)>) -> (Vfs, BTreeSet<String>) {
     let mut ids = BTreeSet::new();
     for (id, op) in edits {

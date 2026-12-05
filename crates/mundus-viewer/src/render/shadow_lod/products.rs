@@ -21,7 +21,9 @@ use mundus_cook::mesh::shadow::{
 };
 use mundus_vfs::Vfs;
 use mundus_world::{
-    NativeWorld, hlod::donors::geometry::GroupPlacementBases, shadow_geometry::ShadowLayout,
+    NativeWorld,
+    hlod::donors::geometry::GroupPlacementBases,
+    shadow_geometry::{ShadowLayout, ShadowProduct},
 };
 
 use crate::{
@@ -39,6 +41,7 @@ pub(crate) fn install(
     paths: Paths,
     directional_error_texels: f32,
     prepared_forest: Option<PreparedForestCasters>,
+    registered_casters: Option<PreparedRegisteredCasters>,
 ) {
     {
         let mut meshes = app.world_mut().resource_mut::<MeshStream>();
@@ -59,6 +62,7 @@ pub(crate) fn install(
             paths,
             account,
             prepared_forest,
+            registered_casters,
             directional_error_texels: f64::from(directional_error_texels),
             cache,
             worker: None,
@@ -147,11 +151,43 @@ pub(crate) fn prewarm_forest(
     Ok(PreparedForestCasters { recipes, stores })
 }
 
+pub(crate) type PreparedRegisteredCasters = shadow::PreparedRegisteredCasters;
+
+pub(crate) fn prewarm_registered(
+    paths: &Paths,
+    source: &Vfs,
+    world: &NativeWorld,
+    host_grant: u64,
+    current: impl Fn() -> bool,
+) -> Result<Option<PreparedRegisteredCasters>, CompileError> {
+    let registered =
+        |mesh: &mundus_world::MeshAsset| mesh.key.starts_with(mundus_cook::resources::MESH_PREFIX);
+    if world.meshes().iter().all(|mesh| !registered(mesh)) {
+        return Ok(None);
+    }
+    let mut stores = Stores::open(paths, &current)?;
+    let prepared = shadow::prewarm_registered(
+        source,
+        world,
+        &mut stores.private,
+        &stores.prewarmed,
+        host_grant,
+        current,
+        registered,
+    )?;
+    eprintln!(
+        "mundus_startup event=compact_registered_casters stats={:?}",
+        prepared.stats()
+    );
+    Ok(Some(prepared))
+}
+
 #[derive(Resource)]
 struct Products {
     paths: Paths,
     account: Account,
     prepared_forest: Option<shadow::PreparedForestCasters>,
+    registered_casters: Option<PreparedRegisteredCasters>,
     directional_error_texels: f64,
     cache: Option<Stores>,
     worker: Option<Task<Built>>,
@@ -172,6 +208,11 @@ struct Product {
     generated: Option<GeneratedCasterTier>,
     bytes: Vec<u8>,
     _staging: Lease,
+}
+
+enum Admission {
+    Registered,
+    Existing { reused: bool, sealed_forest: bool },
 }
 
 fn request(
@@ -301,28 +342,44 @@ fn request(
     candidates.sort_unstable_by_key(|&(_, alternate, discovers_far_caster, saved, indices, _)| {
         std::cmp::Reverse((alternate, discovers_far_caster, saved, indices))
     });
-    let Some((key, ticket, layout, work, staging, may_generate)) =
-        candidates
-            .into_iter()
-            .find_map(|(key, _, _, _, _, max_bytes)| {
-                let ticket = meshes.compact_shadow_ticket(key.mesh)?;
-                let layout = layout(key);
-                let work = ShadowWork::for_asset(&ticket.asset, layout, ticket.far_vegetation)?;
-                let may_generate = products
-                    .prepared_forest
-                    .as_ref()
-                    .is_none_or(|prepared| !prepared.contains(&ticket.asset.id, layout));
-                // A sealed recipe only reads its header and the selected tier.
-                // The header range bound also covers one integrity-block scratch.
-                let scratch = if may_generate {
-                    work.working_bytes
-                } else {
-                    max_bytes.checked_add(work.product_header_bytes)?
-                };
-                let peak = ticket.capture_bytes().checked_add(scratch)?;
-                let staging = products.account.reserve_staged(0, peak, 0)?;
-                Some((key, ticket, layout, work, staging, may_generate))
-            })
+    let Some((key, ticket, layout, work, staging, may_generate, registered)) = candidates
+        .into_iter()
+        .find_map(|(key, _, _, _, _, max_bytes)| {
+            let ticket = meshes.compact_shadow_ticket(key.mesh)?;
+            let layout = layout(key);
+            let registered = products
+                .registered_casters
+                .as_ref()
+                .and_then(|accepted| accepted.product(&ticket.asset, layout));
+            if registered.is_none()
+                && ticket
+                    .asset
+                    .key
+                    .starts_with(mundus_cook::resources::MESH_PREFIX)
+            {
+                // This layout was not admitted for the current model. Stock
+                // remains available, including after a live material edit.
+                return None;
+            }
+            let work = ShadowWork::for_asset(&ticket.asset, layout, ticket.far_vegetation)?;
+            let may_generate = products
+                .prepared_forest
+                .as_ref()
+                .is_none_or(|prepared| !prepared.contains(&ticket.asset.id, layout));
+            // A sealed recipe only reads its header and the selected tier.
+            // The header range bound also covers one integrity-block scratch.
+            let capture_bytes = registered
+                .as_ref()
+                .map_or_else(|| ticket.capture_bytes(), |_| 0);
+            let scratch = if registered.is_none() && may_generate {
+                work.working_bytes
+            } else {
+                max_bytes.checked_add(work.product_header_bytes)?
+            };
+            let peak = capture_bytes.checked_add(scratch)?;
+            let staging = products.account.reserve_staged(0, peak, 0)?;
+            Some((key, ticket, layout, work, staging, may_generate, registered))
+        })
     else {
         return;
     };
@@ -332,13 +389,24 @@ fn request(
         let generation = ticket.generation();
         let mut cache = cache;
         let result = (|| {
+            let tier = requested_tier(key.tier, ticket.level());
+            if let Some(product) = registered.as_deref() {
+                return acquire(
+                    product,
+                    &ticket,
+                    tier,
+                    layout,
+                    staging,
+                    Admission::Registered,
+                );
+            }
             if cache.is_none() {
                 cache = Some(Stores::open(&paths, || ticket.current())?);
             }
             prepare(
                 cache.as_mut().expect("opened caster cache"),
                 &ticket,
-                requested_tier(key.tier, ticket.level()),
+                tier,
                 layout,
                 work,
                 staging,
@@ -458,6 +526,30 @@ fn prepare(
     let Some(product) = product.filter(|_| ticket.current()) else {
         return Ok(None);
     };
+    acquire(
+        &product,
+        ticket,
+        tier,
+        layout,
+        staging,
+        Admission::Existing {
+            reused,
+            sealed_forest: !may_generate,
+        },
+    )
+}
+
+fn acquire(
+    product: &ShadowProduct,
+    ticket: &ShadowMeshTicket,
+    tier: CompactShadowProductTier,
+    layout: ShadowLayout,
+    staging: Lease,
+    admission: Admission,
+) -> Result<Option<Product>, CompileError> {
+    if !ticket.current() {
+        return Ok(None);
+    }
     let generation = ticket.generation();
     let fingerprint = product.fingerprint().digest;
     let generated = product
@@ -473,7 +565,7 @@ fn prepare(
             surface_error: tier.surface_error,
             far_only: ticket.asset.lods.len() > 1,
         });
-    let (vertices, indices, bytes) = match tier {
+    let (vertices, indices, bytes, payload_bytes_read) = match tier {
         CompactShadowProductTier::Authored(level) => {
             let Some(exact) = product.tiers().get(level) else {
                 return Ok(None);
@@ -483,6 +575,7 @@ fn prepare(
                 exact.vertices,
                 exact.indices,
                 product.read_tier(level, bound)?,
+                bound,
             )
         }
         CompactShadowProductTier::Generated => {
@@ -496,6 +589,7 @@ fn prepare(
                 generated.vertices,
                 generated.indices,
                 product.read_generated(bound)?,
+                bound,
             )
         }
     };
@@ -506,11 +600,20 @@ fn prepare(
         vertices,
         indices,
     };
+    let (reused, sealed_forest, sealed_registered) = match admission {
+        Admission::Registered => (true, false, true),
+        Admission::Existing {
+            reused,
+            sealed_forest,
+        } => (reused, sealed_forest, false),
+    };
     debug!(
         recipe = product.key(),
         ?tier,
         reused,
-        sealed_forest = !may_generate,
+        sealed_forest,
+        sealed_registered,
+        payload_bytes_read,
         bytes = bytes.len(),
         "prepared compact caster geometry"
     );

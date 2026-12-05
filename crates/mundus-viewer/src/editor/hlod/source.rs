@@ -13,12 +13,40 @@ use mundus_cook::source_provenance::AuthoringProvenance;
 use mundus_vfs::{Mount, PublicationGuard, ResourceFingerprint, Vfs};
 use mundus_world::hlod::service::HlodProductTarget;
 use mundus_world::placement_overrides::{self, PlacementOverride};
+use mundus_world::records_native::{mesh_version, texture_version};
 use mundus_world::{
     EditorPlacementSource, NativeWorld, PackedPlacementSource, ResolvedPlacements, WORLD_INDEX_KEY,
     WorldError,
 };
 
 use super::RebuildError;
+
+fn verify_managed_backing(pack: &Vfs, world: &NativeWorld) -> Result<(), WorldError> {
+    let source = world.source_header();
+    let header = world.header();
+    let catalog = world.catalog();
+    for (slot, expected) in catalog.mesh_versions() {
+        if slot >= source.meshes.len()
+            && mesh_version(header, pack, slot).map_err(WorldError::Invalid)? != expected
+        {
+            return Err(WorldError::Invalid(format!(
+                "managed mesh differs from the packed HLOD baseline: {}",
+                header.meshes[slot].key
+            )));
+        }
+    }
+    for (slot, expected) in catalog.texture_versions() {
+        if slot >= source.textures.len()
+            && texture_version(header, pack, slot).map_err(WorldError::Invalid)? != expected
+        {
+            return Err(WorldError::Invalid(format!(
+                "managed texture differs from the packed HLOD baseline: {}",
+                header.textures[slot].key
+            )));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone)]
 pub(super) struct Source {
@@ -116,15 +144,28 @@ impl Source {
             return Err("editor header exceeds its source grant".into());
         }
         let baseline = PackedPlacementSource::load_with_native(&pack, world_grant, |packed| {
-            if packed.record_bases != native.header().record_bases
-                || packed.meshes != native.header().meshes
-                || packed.textures != native.header().textures
+            let source = native.source_header();
+            if packed.record_bases != source.record_bases
+                || packed.meshes != source.meshes
+                || packed.textures != source.textures
             {
                 return Err(WorldError::Invalid(
                     "editor bindings or resources differ from the packed HLOD baseline".into(),
                 ));
             }
-            let stock = Arc::new(NativeWorld::new(packed.clone(), native.catalog().clone())?);
+            let mut projected = packed.as_ref().clone();
+            projected
+                .meshes
+                .extend_from_slice(&native.header().meshes[source.meshes.len()..]);
+            projected
+                .textures
+                .extend_from_slice(&native.header().textures[source.textures.len()..]);
+            let stock = Arc::new(NativeWorld::new_with_source(
+                Arc::new(projected),
+                packed.clone(),
+                native.catalog().clone(),
+            )?);
+            verify_managed_backing(&pack, &stock)?;
             let cooked = mundus_cook::mesh::vegetation::open(&pack, &stock)
                 .map_err(|error| WorldError::Invalid(error.to_string()))?
                 .ok_or_else(|| WorldError::Invalid("packed vegetation needs preparation".into()))?;
@@ -159,13 +200,13 @@ impl Source {
                 format!("ordinary cooked baseline contains placement overrides: {error}")
             })?;
         let assets: BTreeSet<_> = world
-            .header()
+            .source_header()
             .meshes
             .iter()
             .map(|mesh| mesh.key.as_str())
             .chain(
                 world
-                    .header()
+                    .source_header()
                     .textures
                     .iter()
                     .map(|texture| texture.key.as_str()),
@@ -307,7 +348,9 @@ impl Source {
             {
                 return Err("editor preview changed spatial bindings or derived resources".into());
             }
-            let cooked = Arc::new(native.with_header(previous.header().clone())?);
+            let cooked = Arc::new(
+                native.with_headers(previous.header().clone(), previous.source_header().clone())?,
+            );
             Some(PackedPlacementSource::load_prepared(
                 &verified.unmodified,
                 self.grant.world_bytes.get(),

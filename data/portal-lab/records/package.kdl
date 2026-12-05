@@ -1,4 +1,4 @@
-package "mundus.base" version=1 release=1 next="0x9c" {
+package "mundus.base" version=1 release=1 next="0x9e" {
     requires "mundus.core" 1
     put "mundus.base:0x1" "mundus.native.material" version=1 {
         list "color" {
@@ -16,7 +16,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
         field "damage" 10
         field "massGrams" 800
     }
-    put "mundus.base:0x10" "mundus.native.base-object" version=2 {
+    put "mundus.base:0x10" "mundus.native.base-object" version=3 {
         struct "visual" {
             struct "geometry" {
                 field "kind" "mesh"
@@ -25,7 +25,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x1"
         }
     }
-    put "mundus.base:0x11" "mundus.native.base-object" version=2 {
+    put "mundus.base:0x11" "mundus.native.base-object" version=3 {
         struct "visual" {
             struct "geometry" {
                 field "kind" "mesh"
@@ -34,15 +34,15 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x1"
         }
     }
-    put "mundus.base:0x20" "mundus.native.texture" version=2 editor-id="texture:mosaic" {
-        field "payload" "world/portal-lab/textures/mosaic.rgba8"
+    put "mundus.base:0x20" "mundus.native.texture" version=3 editor-id="texture:mosaic" {
+        field "image" "mundus.base:0x9c"
         field "interpretation" "base_color_srgb"
     }
-    put "mundus.base:0x21" "mundus.native.texture" version=2 editor-id="texture:solar" {
-        field "payload" "world/portal-lab/textures/solar.rgba8"
+    put "mundus.base:0x21" "mundus.native.texture" version=3 editor-id="texture:solar" {
+        field "image" "mundus.base:0x9d"
         field "interpretation" "base_color_srgb"
     }
-    put "mundus.base:0x22" "mundus.native.base-object" version=2 {
+    put "mundus.base:0x22" "mundus.native.base-object" version=3 {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -485,7 +485,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             item 0.24
         }
     }
-    put "mundus.base:0x60" "mundus.native.base-object" version=2 editor-id="object:courtyard-basin-base" {
+    put "mundus.base:0x60" "mundus.native.base-object" version=3 editor-id="object:courtyard-basin-base" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "cylinder"
@@ -495,7 +495,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x24"
         }
     }
-    put "mundus.base:0x61" "mundus.native.base-object" version=2 editor-id="object:courtyard-basin-marker" {
+    put "mundus.base:0x61" "mundus.native.base-object" version=3 editor-id="object:courtyard-basin-marker" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "cylinder"
@@ -505,7 +505,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x25"
         }
     }
-    put "mundus.base:0x62" "mundus.native.base-object" version=2 editor-id="object:courtyard-basin-orb" {
+    put "mundus.base:0x62" "mundus.native.base-object" version=3 editor-id="object:courtyard-basin-orb" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "sphere"
@@ -514,7 +514,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x26"
         }
     }
-    put "mundus.base:0x63" "mundus.native.base-object" version=2 editor-id="object:courtyard-basin-rim" {
+    put "mundus.base:0x63" "mundus.native.base-object" version=3 editor-id="object:courtyard-basin-rim" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "cylinder"
@@ -524,7 +524,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x27"
         }
     }
-    put "mundus.base:0x64" "mundus.native.base-object" version=2 editor-id="object:courtyard-courtyard-cap-east" {
+    put "mundus.base:0x64" "mundus.native.base-object" version=3 editor-id="object:courtyard-courtyard-cap-east" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "cylinder"
@@ -534,7 +534,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x28"
         }
     }
-    put "mundus.base:0x65" "mundus.native.base-object" version=2 editor-id="object:courtyard-courtyard-cap-west" {
+    put "mundus.base:0x65" "mundus.native.base-object" version=3 editor-id="object:courtyard-courtyard-cap-west" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "cylinder"
@@ -544,7 +544,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x29"
         }
     }
-    put "mundus.base:0x66" "mundus.native.base-object" version=2 editor-id="object:courtyard-courtyard-column-east" {
+    put "mundus.base:0x66" "mundus.native.base-object" version=3 editor-id="object:courtyard-courtyard-column-east" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "cylinder"
@@ -554,7 +554,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x2a"
         }
     }
-    put "mundus.base:0x67" "mundus.native.base-object" version=2 editor-id="object:courtyard-courtyard-column-west" {
+    put "mundus.base:0x67" "mundus.native.base-object" version=3 editor-id="object:courtyard-courtyard-column-west" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "cylinder"
@@ -564,7 +564,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x2b"
         }
     }
-    put "mundus.base:0x68" "mundus.native.base-object" version=2 editor-id="object:courtyard-garden-edge-east" {
+    put "mundus.base:0x68" "mundus.native.base-object" version=3 editor-id="object:courtyard-garden-edge-east" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -577,7 +577,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x2c"
         }
     }
-    put "mundus.base:0x69" "mundus.native.base-object" version=2 editor-id="object:courtyard-garden-edge-north" {
+    put "mundus.base:0x69" "mundus.native.base-object" version=3 editor-id="object:courtyard-garden-edge-north" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -590,7 +590,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x2d"
         }
     }
-    put "mundus.base:0x6a" "mundus.native.base-object" version=2 editor-id="object:courtyard-garden-edge-south" {
+    put "mundus.base:0x6a" "mundus.native.base-object" version=3 editor-id="object:courtyard-garden-edge-south" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -603,7 +603,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x2e"
         }
     }
-    put "mundus.base:0x6b" "mundus.native.base-object" version=2 editor-id="object:courtyard-plaza-wall-east" {
+    put "mundus.base:0x6b" "mundus.native.base-object" version=3 editor-id="object:courtyard-plaza-wall-east" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -616,7 +616,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x2f"
         }
     }
-    put "mundus.base:0x6c" "mundus.native.base-object" version=2 editor-id="object:courtyard-plaza-wall-south" {
+    put "mundus.base:0x6c" "mundus.native.base-object" version=3 editor-id="object:courtyard-plaza-wall-south" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -629,7 +629,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x30"
         }
     }
-    put "mundus.base:0x6d" "mundus.native.base-object" version=2 editor-id="object:courtyard-plaza-wall-west" {
+    put "mundus.base:0x6d" "mundus.native.base-object" version=3 editor-id="object:courtyard-plaza-wall-west" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -642,7 +642,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x31"
         }
     }
-    put "mundus.base:0x6e" "mundus.native.base-object" version=2 editor-id="object:courtyard-portal-jamb-east" {
+    put "mundus.base:0x6e" "mundus.native.base-object" version=3 editor-id="object:courtyard-portal-jamb-east" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -655,7 +655,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x32"
         }
     }
-    put "mundus.base:0x6f" "mundus.native.base-object" version=2 editor-id="object:courtyard-portal-jamb-west" {
+    put "mundus.base:0x6f" "mundus.native.base-object" version=3 editor-id="object:courtyard-portal-jamb-west" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -668,7 +668,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x33"
         }
     }
-    put "mundus.base:0x70" "mundus.native.base-object" version=2 editor-id="object:courtyard-portal-lintel" {
+    put "mundus.base:0x70" "mundus.native.base-object" version=3 editor-id="object:courtyard-portal-lintel" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -681,7 +681,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x34"
         }
     }
-    put "mundus.base:0x71" "mundus.native.base-object" version=2 editor-id="object:courtyard-portal-wall-east" {
+    put "mundus.base:0x71" "mundus.native.base-object" version=3 editor-id="object:courtyard-portal-wall-east" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -694,7 +694,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x35"
         }
     }
-    put "mundus.base:0x72" "mundus.native.base-object" version=2 editor-id="object:courtyard-portal-wall-lintel" {
+    put "mundus.base:0x72" "mundus.native.base-object" version=3 editor-id="object:courtyard-portal-wall-lintel" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -707,7 +707,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x36"
         }
     }
-    put "mundus.base:0x73" "mundus.native.base-object" version=2 editor-id="object:courtyard-portal-wall-west" {
+    put "mundus.base:0x73" "mundus.native.base-object" version=3 editor-id="object:courtyard-portal-wall-west" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -720,7 +720,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x37"
         }
     }
-    put "mundus.base:0x74" "mundus.native.base-object" version=2 editor-id="object:courtyard-spillway-bank-east" {
+    put "mundus.base:0x74" "mundus.native.base-object" version=3 editor-id="object:courtyard-spillway-bank-east" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -733,7 +733,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x38"
         }
     }
-    put "mundus.base:0x75" "mundus.native.base-object" version=2 editor-id="object:courtyard-spillway-bank-north" {
+    put "mundus.base:0x75" "mundus.native.base-object" version=3 editor-id="object:courtyard-spillway-bank-north" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -746,7 +746,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x39"
         }
     }
-    put "mundus.base:0x76" "mundus.native.base-object" version=2 editor-id="object:courtyard-spillway-bank-south" {
+    put "mundus.base:0x76" "mundus.native.base-object" version=3 editor-id="object:courtyard-spillway-bank-south" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -759,7 +759,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x3a"
         }
     }
-    put "mundus.base:0x77" "mundus.native.base-object" version=2 editor-id="object:courtyard-spillway-bank-west" {
+    put "mundus.base:0x77" "mundus.native.base-object" version=3 editor-id="object:courtyard-spillway-bank-west" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -772,7 +772,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x3b"
         }
     }
-    put "mundus.base:0x78" "mundus.native.base-object" version=2 editor-id="object:courtyard-spillway-bed" {
+    put "mundus.base:0x78" "mundus.native.base-object" version=3 editor-id="object:courtyard-spillway-bed" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -785,7 +785,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x3c"
         }
     }
-    put "mundus.base:0x79" "mundus.native.base-object" version=2 editor-id="object:courtyard-walkway" {
+    put "mundus.base:0x79" "mundus.native.base-object" version=3 editor-id="object:courtyard-walkway" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -798,7 +798,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x3d"
         }
     }
-    put "mundus.base:0x7a" "mundus.native.base-object" version=2 editor-id="object:courtyard-walkway-inlay-left" {
+    put "mundus.base:0x7a" "mundus.native.base-object" version=3 editor-id="object:courtyard-walkway-inlay-left" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -811,7 +811,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x3e"
         }
     }
-    put "mundus.base:0x7b" "mundus.native.base-object" version=2 editor-id="object:courtyard-walkway-inlay-right" {
+    put "mundus.base:0x7b" "mundus.native.base-object" version=3 editor-id="object:courtyard-walkway-inlay-right" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -824,7 +824,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x3f"
         }
     }
-    put "mundus.base:0x7c" "mundus.native.base-object" version=2 editor-id="object:observatory-alcove-center" {
+    put "mundus.base:0x7c" "mundus.native.base-object" version=3 editor-id="object:observatory-alcove-center" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -837,7 +837,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x40"
         }
     }
-    put "mundus.base:0x7d" "mundus.native.base-object" version=2 editor-id="object:observatory-alcove-north" {
+    put "mundus.base:0x7d" "mundus.native.base-object" version=3 editor-id="object:observatory-alcove-north" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -850,7 +850,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x41"
         }
     }
-    put "mundus.base:0x7e" "mundus.native.base-object" version=2 editor-id="object:observatory-alcove-south" {
+    put "mundus.base:0x7e" "mundus.native.base-object" version=3 editor-id="object:observatory-alcove-south" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -863,7 +863,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x42"
         }
     }
-    put "mundus.base:0x7f" "mundus.native.base-object" version=2 editor-id="object:observatory-far-globe-north" {
+    put "mundus.base:0x7f" "mundus.native.base-object" version=3 editor-id="object:observatory-far-globe-north" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "sphere"
@@ -872,7 +872,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x43"
         }
     }
-    put "mundus.base:0x80" "mundus.native.base-object" version=2 editor-id="object:observatory-far-globe-south" {
+    put "mundus.base:0x80" "mundus.native.base-object" version=3 editor-id="object:observatory-far-globe-south" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "sphere"
@@ -881,7 +881,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x44"
         }
     }
-    put "mundus.base:0x81" "mundus.native.base-object" version=2 editor-id="object:observatory-far-plinth-north" {
+    put "mundus.base:0x81" "mundus.native.base-object" version=3 editor-id="object:observatory-far-plinth-north" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -894,7 +894,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x45"
         }
     }
-    put "mundus.base:0x82" "mundus.native.base-object" version=2 editor-id="object:observatory-far-plinth-south" {
+    put "mundus.base:0x82" "mundus.native.base-object" version=3 editor-id="object:observatory-far-plinth-south" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -907,7 +907,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x46"
         }
     }
-    put "mundus.base:0x83" "mundus.native.base-object" version=2 editor-id="object:observatory-floor" {
+    put "mundus.base:0x83" "mundus.native.base-object" version=3 editor-id="object:observatory-floor" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -920,7 +920,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x47"
         }
     }
-    put "mundus.base:0x84" "mundus.native.base-object" version=2 editor-id="object:observatory-gallery-frieze" {
+    put "mundus.base:0x84" "mundus.native.base-object" version=3 editor-id="object:observatory-gallery-frieze" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -933,7 +933,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x48"
         }
     }
-    put "mundus.base:0x85" "mundus.native.base-object" version=2 editor-id="object:observatory-gallery-runner" {
+    put "mundus.base:0x85" "mundus.native.base-object" version=3 editor-id="object:observatory-gallery-runner" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -946,7 +946,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x49"
         }
     }
-    put "mundus.base:0x86" "mundus.native.base-object" version=2 editor-id="object:observatory-gallery-wall-east" {
+    put "mundus.base:0x86" "mundus.native.base-object" version=3 editor-id="object:observatory-gallery-wall-east" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -959,7 +959,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x4a"
         }
     }
-    put "mundus.base:0x87" "mundus.native.base-object" version=2 editor-id="object:observatory-gallery-wall-north" {
+    put "mundus.base:0x87" "mundus.native.base-object" version=3 editor-id="object:observatory-gallery-wall-north" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -972,7 +972,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x4b"
         }
     }
-    put "mundus.base:0x88" "mundus.native.base-object" version=2 editor-id="object:observatory-gallery-wall-south" {
+    put "mundus.base:0x88" "mundus.native.base-object" version=3 editor-id="object:observatory-gallery-wall-south" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -985,7 +985,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x4c"
         }
     }
-    put "mundus.base:0x89" "mundus.native.base-object" version=2 editor-id="object:observatory-mid-column" {
+    put "mundus.base:0x89" "mundus.native.base-object" version=3 editor-id="object:observatory-mid-column" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "cylinder"
@@ -995,7 +995,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x4d"
         }
     }
-    put "mundus.base:0x8a" "mundus.native.base-object" version=2 editor-id="object:observatory-mid-column-cap" {
+    put "mundus.base:0x8a" "mundus.native.base-object" version=3 editor-id="object:observatory-mid-column-cap" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "cylinder"
@@ -1005,7 +1005,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x4e"
         }
     }
-    put "mundus.base:0x8b" "mundus.native.base-object" version=2 editor-id="object:observatory-near-column" {
+    put "mundus.base:0x8b" "mundus.native.base-object" version=3 editor-id="object:observatory-near-column" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "cylinder"
@@ -1015,7 +1015,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x4f"
         }
     }
-    put "mundus.base:0x8c" "mundus.native.base-object" version=2 editor-id="object:observatory-near-column-cap" {
+    put "mundus.base:0x8c" "mundus.native.base-object" version=3 editor-id="object:observatory-near-column-cap" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "cylinder"
@@ -1025,7 +1025,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x50"
         }
     }
-    put "mundus.base:0x8d" "mundus.native.base-object" version=2 editor-id="object:observatory-near-column-foot" {
+    put "mundus.base:0x8d" "mundus.native.base-object" version=3 editor-id="object:observatory-near-column-foot" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -1038,7 +1038,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x51"
         }
     }
-    put "mundus.base:0x8e" "mundus.native.base-object" version=2 editor-id="object:observatory-orrery-arm" {
+    put "mundus.base:0x8e" "mundus.native.base-object" version=3 editor-id="object:observatory-orrery-arm" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -1051,7 +1051,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x52"
         }
     }
-    put "mundus.base:0x8f" "mundus.native.base-object" version=2 editor-id="object:observatory-orrery-axis" {
+    put "mundus.base:0x8f" "mundus.native.base-object" version=3 editor-id="object:observatory-orrery-axis" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "cylinder"
@@ -1061,7 +1061,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x53"
         }
     }
-    put "mundus.base:0x90" "mundus.native.base-object" version=2 editor-id="object:observatory-orrery-moon-north" {
+    put "mundus.base:0x90" "mundus.native.base-object" version=3 editor-id="object:observatory-orrery-moon-north" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "sphere"
@@ -1070,7 +1070,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x54"
         }
     }
-    put "mundus.base:0x91" "mundus.native.base-object" version=2 editor-id="object:observatory-orrery-moon-south" {
+    put "mundus.base:0x91" "mundus.native.base-object" version=3 editor-id="object:observatory-orrery-moon-south" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "sphere"
@@ -1079,7 +1079,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x55"
         }
     }
-    put "mundus.base:0x92" "mundus.native.base-object" version=2 editor-id="object:observatory-orrery-platform" {
+    put "mundus.base:0x92" "mundus.native.base-object" version=3 editor-id="object:observatory-orrery-platform" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "cylinder"
@@ -1089,7 +1089,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x56"
         }
     }
-    put "mundus.base:0x93" "mundus.native.base-object" version=2 editor-id="object:observatory-orrery-stem" {
+    put "mundus.base:0x93" "mundus.native.base-object" version=3 editor-id="object:observatory-orrery-stem" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "cylinder"
@@ -1099,7 +1099,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x57"
         }
     }
-    put "mundus.base:0x94" "mundus.native.base-object" version=2 editor-id="object:observatory-orrery-step" {
+    put "mundus.base:0x94" "mundus.native.base-object" version=3 editor-id="object:observatory-orrery-step" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "cylinder"
@@ -1109,7 +1109,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x58"
         }
     }
-    put "mundus.base:0x95" "mundus.native.base-object" version=2 editor-id="object:observatory-orrery-sun" {
+    put "mundus.base:0x95" "mundus.native.base-object" version=3 editor-id="object:observatory-orrery-sun" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "sphere"
@@ -1118,7 +1118,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x59"
         }
     }
-    put "mundus.base:0x96" "mundus.native.base-object" version=2 editor-id="object:observatory-portal-jamb-north" {
+    put "mundus.base:0x96" "mundus.native.base-object" version=3 editor-id="object:observatory-portal-jamb-north" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -1131,7 +1131,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x5a"
         }
     }
-    put "mundus.base:0x97" "mundus.native.base-object" version=2 editor-id="object:observatory-portal-jamb-south" {
+    put "mundus.base:0x97" "mundus.native.base-object" version=3 editor-id="object:observatory-portal-jamb-south" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -1144,7 +1144,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x5b"
         }
     }
-    put "mundus.base:0x98" "mundus.native.base-object" version=2 editor-id="object:observatory-portal-lintel" {
+    put "mundus.base:0x98" "mundus.native.base-object" version=3 editor-id="object:observatory-portal-lintel" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -1157,7 +1157,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x5c"
         }
     }
-    put "mundus.base:0x99" "mundus.native.base-object" version=2 editor-id="object:observatory-portal-wall-lintel" {
+    put "mundus.base:0x99" "mundus.native.base-object" version=3 editor-id="object:observatory-portal-wall-lintel" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -1170,7 +1170,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x5d"
         }
     }
-    put "mundus.base:0x9a" "mundus.native.base-object" version=2 editor-id="object:observatory-portal-wall-north" {
+    put "mundus.base:0x9a" "mundus.native.base-object" version=3 editor-id="object:observatory-portal-wall-north" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -1183,7 +1183,7 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             field "material" "mundus.base:0x5e"
         }
     }
-    put "mundus.base:0x9b" "mundus.native.base-object" version=2 editor-id="object:observatory-portal-wall-south" {
+    put "mundus.base:0x9b" "mundus.native.base-object" version=3 editor-id="object:observatory-portal-wall-south" {
         struct "visual" {
             struct "geometry" {
                 field "kind" "box"
@@ -1195,5 +1195,15 @@ package "mundus.base" version=1 release=1 next="0x9c" {
             }
             field "material" "mundus.base:0x5f"
         }
+    }
+    put "mundus.base:0x9c" "mundus.native.image" version=1 editor-id="image:mosaic" {
+        field "payload" "world/portal-lab/textures/mosaic.rgba8"
+        field "interpretation" "base_color_srgb"
+        field "prepared" #true
+    }
+    put "mundus.base:0x9d" "mundus.native.image" version=1 editor-id="image:solar" {
+        field "payload" "world/portal-lab/textures/solar.rgba8"
+        field "interpretation" "base_color_srgb"
+        field "prepared" #true
     }
 }

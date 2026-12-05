@@ -14,6 +14,7 @@ use crate::{
 /// A checked immutable binding of world-local spatial IDs to native definitions.
 #[derive(Clone, Debug)]
 pub struct NativeWorld {
+    source_header: Arc<WorldIndex>,
     header: Arc<WorldIndex>,
     catalog: Arc<NativeCatalog>,
     geometry: Arc<GeometryLookup>,
@@ -40,12 +41,23 @@ pub struct RenderVariant {
 
 impl NativeWorld {
     pub fn new(header: Arc<WorldIndex>, catalog: Arc<NativeCatalog>) -> Result<Self, WorldError> {
+        Self::new_with_source(Arc::clone(&header), header, catalog)
+    }
+
+    /// Bind an effective descriptor catalogue to the exact header it extends.
+    pub fn new_with_source(
+        header: Arc<WorldIndex>,
+        source_header: Arc<WorldIndex>,
+        catalog: Arc<NativeCatalog>,
+    ) -> Result<Self, WorldError> {
+        check_header_projection(&header, &source_header)?;
         catalog.check_world(&header).map_err(invalid)?;
         let geometry = Arc::new(GeometryLookup {
             bases: lookup(catalog.bases().iter().map(|base| base.id.as_str())),
             meshes: lookup(header.meshes.iter().map(|mesh| mesh.id.as_str())),
         });
         Ok(Self {
+            source_header,
             header,
             catalog,
             geometry,
@@ -57,6 +69,11 @@ impl NativeWorld {
 
     pub fn header(&self) -> &Arc<WorldIndex> {
         &self.header
+    }
+
+    /// The parsed input before adding descriptors prepared for the active profile.
+    pub fn source_header(&self) -> &Arc<WorldIndex> {
+        &self.source_header
     }
 
     pub fn catalog(&self) -> &Arc<NativeCatalog> {
@@ -109,14 +126,24 @@ impl NativeWorld {
 
     /// Rebind checked definitions to another header with compatible authored resources.
     pub fn with_header(&self, header: Arc<WorldIndex>) -> Result<Self, WorldError> {
-        self.catalog.check_world(&header).map_err(invalid)?;
+        self.with_headers(Arc::clone(&header), header)
+    }
+
+    pub fn with_headers(
+        &self,
+        header: Arc<WorldIndex>,
+        source_header: Arc<WorldIndex>,
+    ) -> Result<Self, WorldError> {
         if self.header.meshes == header.meshes && self.header.textures == header.textures {
+            check_header_projection(&header, &source_header)?;
+            self.catalog.check_world(&header).map_err(invalid)?;
             return Ok(Self {
+                source_header,
                 header,
                 ..self.clone()
             });
         }
-        Self::new(header, Arc::clone(&self.catalog))
+        Self::new_with_source(header, source_header, Arc::clone(&self.catalog))
     }
 
     /// Variant descriptors are accepted by the product owner before being installed here.
@@ -246,7 +273,13 @@ impl NativeWorld {
     }
 
     pub(crate) fn replace_portal(&mut self, slot: usize, portal: &Portal) {
+        let shared = Arc::ptr_eq(&self.header, &self.source_header);
         Arc::make_mut(&mut self.header).portals[slot].clone_from(portal);
+        if shared {
+            self.source_header = Arc::clone(&self.header);
+        } else {
+            Arc::make_mut(&mut self.source_header).portals[slot].clone_from(portal);
+        }
     }
 
     /// Fixture inputs for algorithms tested below the Records projection boundary.
@@ -265,8 +298,10 @@ impl NativeWorld {
             bases: lookup(bases.iter().map(|base| base.id.as_str())),
             meshes: lookup(header.meshes.iter().map(|mesh| mesh.id.as_str())),
         });
+        let header = Arc::new(header);
         Self {
-            header: Arc::new(header),
+            source_header: Arc::clone(&header),
+            header,
             catalog: Arc::default(),
             geometry,
             variants: None,
@@ -297,6 +332,28 @@ impl NativeWorld {
         };
         Arc::new(Self::new(header, Arc::new(catalog)).unwrap())
     }
+}
+
+fn check_header_projection(
+    effective: &Arc<WorldIndex>,
+    source: &Arc<WorldIndex>,
+) -> Result<(), WorldError> {
+    if Arc::ptr_eq(effective, source)
+        || (effective.version == source.version
+            && effective.representation == source.representation
+            && effective.id == source.id
+            && effective.spawn == source.spawn
+            && effective.spaces == source.spaces
+            && effective.portals == source.portals
+            && effective.record_bases == source.record_bases
+            && effective.meshes.starts_with(&source.meshes)
+            && effective.textures.starts_with(&source.textures))
+    {
+        return Ok(());
+    }
+    Err(invalid(
+        "prepared world must extend the authenticated header with mesh and texture descriptors",
+    ))
 }
 
 impl Deref for NativeWorld {

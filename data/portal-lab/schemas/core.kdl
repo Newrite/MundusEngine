@@ -1,12 +1,34 @@
 // KDL 2.0. The Core package owns the native contracts.
-// Field IDs 1–2 belonged to the former world/legacyId export.
-record "mundus.native.texture" 2 {
-    field 3 "payload" "text"
+record "mundus.native.model" 1 {
+    field 1 "payload" "text"
+    field 2 "publicPath" "text" optional=#true
+    field 3 "images" "list" optional=#true {
+        item "struct" {
+            field 1 "uri" "text"
+            field 2 "image" "ref" target="mundus.native.image"
+        }
+    }
+}
+
+record "mundus.native.image" 1 {
+    field 1 "payload" "text"
+    field 2 "publicPath" "text" optional=#true
+    field 3 "interpretation" "enum" {
+        case "base_color_srgb"
+        case "normal_xy"
+        case "metallic_roughness"
+    }
+    field 4 "prepared" "bool" optional=#true
+}
+
+// Field IDs 1–3 belonged to the former direct-payload definitions.
+record "mundus.native.texture" 3 {
     field 4 "interpretation" "enum" {
         case "base_color_srgb"
         case "normal_xy"
         case "metallic_roughness"
     }
+    field 5 "image" "ref" target="mundus.native.image"
 }
 
 record "mundus.native.material" 1 {
@@ -28,11 +50,12 @@ record "mundus.native.material" 1 {
 }
 
 // Field IDs 1–5 belonged to the former world/legacyId export.
-record "mundus.native.base-object" 2 extensions=#true {
+record "mundus.native.base-object" 3 extensions=#true {
     field 6 "visual" "struct" {
         field 1 "geometry" "struct" {
             field 1 "kind" "enum" {
                 case "mesh"
+                case "model"
                 case "box"
                 case "sphere"
                 case "cylinder"
@@ -43,13 +66,18 @@ record "mundus.native.base-object" 2 extensions=#true {
             }
             field 4 "radiusMeters" "f32" min=0.0 optional=#true
             field 5 "heightMeters" "f32" min=0.0 optional=#true
+            field 6 "model" "ref" target="mundus.native.model" optional=#true
         }
-        field 2 "material" "ref" target="mundus.native.material"
+        field 2 "material" "ref" target="mundus.native.material" optional=#true
         field 3 "tiers" "list" optional=#true {
             item "struct" {
                 field 1 "level" "u32" min=1
                 field 2 "material" "ref" target="mundus.native.material"
             }
+        }
+        field 4 "baseColorOverride" "struct" optional=#true {
+            field 1 "slot" "text"
+            field 2 "texture" "ref" target="mundus.native.texture"
         }
     }
 }

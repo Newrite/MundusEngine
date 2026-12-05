@@ -10,7 +10,10 @@ pub mod allocate;
 pub mod installation;
 mod surfaces;
 
-pub use surfaces::{CatalogCacheStatus, PreparedCatalog, prepare_catalog, prepare_catalog_preview};
+pub use surfaces::{
+    CatalogCacheStatus, PreparedCatalog, prepare_catalog, prepare_catalog_preview,
+    prepare_catalog_preview_with_resources, prepare_catalog_with_resources,
+};
 
 /// Open the checked catalog before selecting or validating a native view.
 pub fn open_catalog(records: &Vfs) -> io::Result<Option<(Registry, RecordStore)>> {

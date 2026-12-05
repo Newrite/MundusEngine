@@ -7,7 +7,7 @@ use mundus_records::{
 use mundus_vfs::{Mount, Vfs};
 use mundus_world::{
     BaseAlpha, BaseGeometry, NativeWorld, Primitive, SpaceScene, TextureFormat, WorldIndex,
-    records_native::{self, CatalogInputs, NativeCatalog},
+    records_native::{self, CatalogInputs, NativeCatalog, PreparedModel, ResourceBindings},
 };
 use serde_json::{Value, json};
 
@@ -47,6 +47,65 @@ fn project(
 
 fn source_root() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab")
+}
+
+#[test]
+fn origin_reserves_public_resource_path_across_puts_and_tombstones() {
+    let origin = r#"package "origin" version=1 release=1 next="0x2" {
+        requires "mundus.core" 1
+        put "origin:0x1" "mundus.native.model" version=1 {
+            field "payload" "private/first.glb"
+            field "publicPath" "models/original.glb"
+        }
+    }"#;
+    let test = |ops: &str| {
+        let overlay = format!(
+            r#"package "overlay" version=1 release=1 next="0x2" {{
+            requires "origin" 1
+            requires "mundus.core" 1
+            {ops}
+        }}"#
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let vfs = Vfs::new(vec![
+            mount(
+                &tmp.path().join("source"),
+                &authoring::parse(origin).unwrap(),
+            ),
+            mount(
+                &tmp.path().join("overlay"),
+                &authoring::parse(&overlay).unwrap(),
+            ),
+        ]);
+        let mut registry = Registry::new();
+        records_native::register(&mut registry).unwrap();
+        let store = RecordStore::open_for_cooking(&vfs, &registry)
+            .unwrap()
+            .unwrap();
+        records_native::resource_definitions(&store)
+    };
+    let replacement = r#"put "origin:0x1" "mundus.native.model" version=1 {
+        field "payload" "private/second.glb"
+        field "publicPath" "models/original.glb"
+    }"#;
+    assert!(test(replacement).is_ok());
+    let changed = replacement.replace("models/original.glb", "models/renamed.glb");
+    assert!(
+        test(&changed)
+            .err()
+            .unwrap()
+            .contains("public path changed")
+    );
+    let conflicting = r#"remove "origin:0x1" "mundus.native.model" version=1
+        put "overlay:0x1" "mundus.native.model" version=1 {
+            field "payload" "models/original.glb"
+        }"#;
+    assert!(
+        test(conflicting)
+            .err()
+            .unwrap()
+            .contains("registered by both")
+    );
 }
 
 fn record_mut<'a>(document: &'a mut PackageDocument, key: &str) -> &'a mut OperationDocument {
@@ -93,6 +152,94 @@ fn one_definition_projects_all_spatial_aliases_and_does_not_replace_the_canonica
     assert_eq!(decoded.base_slots(&key), &[original, alias]);
     assert_eq!(decoded, table);
     decoded.check_world(&canonical).unwrap();
+}
+
+#[test]
+fn model_default_surface_resolves_through_existing_spatial_alias() {
+    let mut world = WorldIndex::from_bytes(INDEX).unwrap();
+    let reflectance = "textures/model-reflectance.rgba8";
+    world.textures.push(mundus_world::TextureAsset {
+        id: "model-reflectance".into(),
+        key: reflectance.into(),
+        width: 1,
+        height: 1,
+        format: TextureFormat::MetallicRoughness,
+    });
+    let mut source = native_only(BASE);
+    let mesh = value_mut(&mut source, "mundus.base:0x10")["visual"]["geometry"]["mesh"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let model = source.allocate_key().unwrap();
+    source.records.push(OperationDocument {
+        key: model.clone(),
+        schema: records_native::MODEL_SCHEMA.parse().unwrap(),
+        version: 1,
+        op: Operation::Put,
+        editor_id: None,
+        value: Some(json!({"payload": "models/sculpture.glb"})),
+    });
+    let visual = &mut value_mut(&mut source, "mundus.base:0x10")["visual"];
+    *visual = json!({
+        "geometry": {"kind": "model", "model": model},
+        "baseColorOverride": {"slot": "stone", "texture": "mundus.base:0x21"},
+    });
+    let mosaic = world
+        .textures
+        .iter()
+        .find(|asset| asset.id == "mosaic")
+        .unwrap();
+    let mut resources = ResourceBindings::default();
+    resources.models.insert(
+        model,
+        PreparedModel {
+            mesh,
+            slot: Some("stone".into()),
+            color: [0.2, 0.4, 0.8],
+            alpha: BaseAlpha::Opaque {},
+            base_color_texture: Some(mosaic.key.clone()),
+            metallic_roughness_texture: Some(reflectance.into()),
+        },
+    );
+    let root = tempfile::tempdir().unwrap();
+    let records = Vfs::new(vec![mount(root.path(), &source)]);
+    let mut registry = Registry::new();
+    records_native::register(&mut registry).unwrap();
+    let store = RecordStore::open_for_cooking(&records, &registry)
+        .unwrap()
+        .unwrap();
+    fs::create_dir(root.path().join("textures")).unwrap();
+    fs::write(root.path().join(reflectance), [255, 51, 153, 255]).unwrap();
+    let assets = Vfs::new(vec![
+        Mount::loose(&source_root()).unwrap(),
+        Mount::loose(root.path()).unwrap(),
+    ]);
+    let catalog = CatalogInputs::resolve_with_resources(&world, &store, &resources)
+        .unwrap()
+        .build(&assets, None)
+        .unwrap();
+    let sculpture = slot(&world, "sculpture");
+    let surface = catalog.prepared_material(sculpture, 0).unwrap().surface();
+    assert_eq!(surface.color, [0.2, 0.4, 0.8]);
+    assert_eq!(surface.base_color_texture.as_deref(), Some("solar"));
+    assert_eq!(
+        surface.metallic_roughness_texture.as_deref(),
+        Some("model-reflectance"),
+    );
+    assert!(catalog.material_key(sculpture, 0).is_none());
+    assert_eq!(
+        NativeCatalog::decode(&catalog.encode().unwrap(), &world).unwrap(),
+        catalog,
+    );
+
+    resources.models.values_mut().next().unwrap().slot = Some("different".into());
+    let error = CatalogInputs::resolve_with_resources(&world, &store, &resources)
+        .err()
+        .unwrap();
+    assert!(
+        error.contains("lacks baseColor in slot \"stone\""),
+        "{error}"
+    );
 }
 
 #[test]
@@ -177,7 +324,7 @@ fn shared_surface_overrides_preserve_canonical_world_and_reuse_one_prepared_reci
     ));
     let bytes = incoming.encode().unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["version"], 4);
+    assert_eq!(body["version"], 6);
     assert_eq!(NativeCatalog::decode(&bytes, &canonical).unwrap(), incoming);
     assert_eq!(incoming.texture_versions().count(), 2);
 }
@@ -332,7 +479,11 @@ fn texture_binding_uses_a_vfs_address_and_checks_the_descriptor_format() {
         "{error}"
     );
 
-    value_mut(&mut source, "mundus.base:0x20")["payload"] = json!("textures/not-listed.rgba8");
+    let image = value_mut(&mut source, "mundus.base:0x20")["image"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    value_mut(&mut source, &image)["payload"] = json!("textures/not-listed.rgba8");
     let error = project(&world, &source, None).unwrap_err();
     assert!(
         error.contains("no texture descriptor") && error.contains("not-listed.rgba8"),
@@ -552,7 +703,7 @@ fn rejects_object_tombstones_and_damaged_prepared_geometry() {
     overlay.records.push(OperationDocument {
         key: "mundus.base:0x10".parse().unwrap(),
         schema: records_native::BASE_OBJECT_SCHEMA.parse().unwrap(),
-        version: 2,
+        version: 3,
         op: Operation::Remove,
         editor_id: None,
         value: None,

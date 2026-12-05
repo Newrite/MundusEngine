@@ -18,8 +18,8 @@ pub(super) enum StockBytes {
 }
 
 impl StockBytes {
-    pub(super) fn from_read(vfs: &Vfs, bytes: &[u8]) -> Self {
-        if vfs.is_packed_snapshot() {
+    pub(super) fn from_read(pinned_catalog: bool, bytes: &[u8]) -> Self {
+        if pinned_catalog {
             Self::PinnedCatalog
         } else {
             Self::Captured(ResourceFingerprint::from_bytes(bytes))

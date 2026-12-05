@@ -7,11 +7,14 @@ use mundus_records::storage::RecordStore;
 use mundus_vfs::Vfs;
 use mundus_world::{
     WorldIndex,
-    records_native::{CatalogInputs, NativeCatalog, mesh_version, texture_version},
+    records_native::{
+        CatalogInputs, NativeCatalog, ResourceBindings, TextureVersion, mesh_version,
+        texture_version,
+    },
 };
 
-const KEY: &str = "derived/records/native-catalog-v4.bin";
-const MAGIC: [u8; 4] = *b"MSF4";
+const KEY: &str = "derived/records/native-catalog-v6.bin";
+const MAGIC: [u8; 4] = *b"MSF6";
 const HEADER_BYTES: usize = MAGIC.len() + 3 * 32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,12 +47,27 @@ impl PreparedCatalog {
         world: &WorldIndex,
         store: &RecordStore,
     ) -> io::Result<bool> {
-        let inputs = CatalogInputs::resolve(world, store).map_err(invalid)?;
+        self.matches_with_resources(assets, world, store, &ResourceBindings::default())
+    }
+
+    pub fn matches_with_resources(
+        &self,
+        assets: &Vfs,
+        world: &WorldIndex,
+        store: &RecordStore,
+        resources: &ResourceBindings,
+    ) -> io::Result<bool> {
+        let inputs =
+            CatalogInputs::resolve_with_resources(world, store, resources).map_err(invalid)?;
         if self.body[4..36] != inputs.fingerprint().map_err(invalid)? {
             return Ok(false);
         }
-        Ok(asset_inputs_current(assets, world, &self.catalog)?
-            && self.body[36..68] == asset_proof(world, &self.catalog)?)
+        Ok(asset_inputs_current(
+            assets,
+            world,
+            &self.catalog,
+            self.catalog.texture_versions(),
+        )? && self.body[36..68] == asset_proof(world, &self.catalog, &inputs)?)
     }
 }
 
@@ -60,24 +78,46 @@ pub fn prepare_catalog(
     store: &RecordStore,
     cache: Option<&Path>,
 ) -> io::Result<PreparedCatalog> {
-    let inputs = CatalogInputs::resolve(world, store).map_err(invalid)?;
+    prepare_catalog_with_resources(assets, world, store, cache, &ResourceBindings::default())
+}
+
+pub fn prepare_catalog_with_resources(
+    assets: &Vfs,
+    world: &WorldIndex,
+    store: &RecordStore,
+    cache: Option<&Path>,
+    resources: &ResourceBindings,
+) -> io::Result<PreparedCatalog> {
+    let inputs = CatalogInputs::resolve_with_resources(world, store, resources).map_err(invalid)?;
     let input = inputs.fingerprint().map_err(invalid)?;
     if let Some(bytes) = optional(assets.read(KEY))?
-        && let Some(prepared) =
-            open_product(bytes, input, assets, world, CatalogCacheStatus::Shipped)?
+        && let Some(prepared) = open_product(
+            bytes,
+            input,
+            assets,
+            world,
+            &inputs,
+            CatalogCacheStatus::Shipped,
+        )?
     {
         return Ok(prepared);
     }
     let cache_file = cache.map(|path| path.join(blake3::Hash::from_bytes(input).to_hex().as_str()));
     if let Some(path) = &cache_file
         && let Some(bytes) = optional(fs::read(path))?
-        && let Some(prepared) =
-            open_product(bytes, input, assets, world, CatalogCacheStatus::Private)?
+        && let Some(prepared) = open_product(
+            bytes,
+            input,
+            assets,
+            world,
+            &inputs,
+            CatalogCacheStatus::Private,
+        )?
     {
         return Ok(prepared);
     }
     let catalog = inputs.build(assets, None).map_err(invalid)?;
-    let prepared = build_product(world, catalog, input)?;
+    let prepared = build_product(world, catalog, &inputs, input)?;
     if let Some(path) = cache_file {
         let parent = path.parent().expect("cache file has a parent");
         fs::create_dir_all(parent)?;
@@ -99,14 +139,27 @@ pub fn prepare_catalog_preview(
     NativeCatalog::build(world, store, assets, Some(previous)).map_err(invalid)
 }
 
+pub fn prepare_catalog_preview_with_resources(
+    assets: &Vfs,
+    world: &WorldIndex,
+    store: &RecordStore,
+    previous: &NativeCatalog,
+    resources: &ResourceBindings,
+) -> io::Result<NativeCatalog> {
+    CatalogInputs::resolve_with_resources(world, store, resources)
+        .and_then(|inputs| inputs.build(assets, Some(previous)))
+        .map_err(invalid)
+}
+
 fn build_product(
     world: &WorldIndex,
     catalog: NativeCatalog,
+    inputs: &CatalogInputs<'_>,
     input: [u8; 32],
 ) -> io::Result<PreparedCatalog> {
-    let assets = asset_proof(world, &catalog)?;
+    let assets = asset_proof(world, &catalog, inputs)?;
     let texture_count = catalog.texture_versions().count();
-    let payload = catalog.encode().map_err(invalid)?;
+    let payload = inputs.encode_product(&catalog).map_err(invalid)?;
     let mut body = Vec::with_capacity(HEADER_BYTES + payload.len());
     body.extend(MAGIC);
     body.extend(input);
@@ -129,8 +182,9 @@ fn asset_inputs_current(
     assets: &Vfs,
     world: &WorldIndex,
     catalog: &NativeCatalog,
+    textures: impl Iterator<Item = (usize, TextureVersion)>,
 ) -> io::Result<bool> {
-    for (slot, expected) in catalog.texture_versions() {
+    for (slot, expected) in textures {
         if texture_version(world, assets, slot).map_err(invalid)? != expected {
             return Ok(false);
         }
@@ -143,9 +197,24 @@ fn asset_inputs_current(
     Ok(true)
 }
 
-fn asset_proof(world: &WorldIndex, catalog: &NativeCatalog) -> io::Result<[u8; 32]> {
-    let mut hash = blake3::Hasher::new_derive_key("mundus.records/native-catalog-assets/v4");
-    for (slot, version) in catalog.texture_versions() {
+fn fixed_textures<'a>(
+    catalog: &'a NativeCatalog,
+    inputs: &'a CatalogInputs<'_>,
+) -> impl Iterator<Item = (usize, TextureVersion)> + 'a {
+    catalog
+        .texture_versions()
+        .filter(|(slot, _)| inputs.is_fixed_texture(*slot))
+}
+
+fn asset_proof(
+    world: &WorldIndex,
+    catalog: &NativeCatalog,
+    inputs: &CatalogInputs<'_>,
+) -> io::Result<[u8; 32]> {
+    // Managed backing is checked from the current VFS on decode. Its selector
+    // and layout enter the structural receipt, which survives RGB edits.
+    let mut hash = blake3::Hasher::new_derive_key("mundus.records/native-catalog-assets/v6");
+    for (slot, version) in fixed_textures(catalog, inputs) {
         serde_json::to_writer(
             &mut hash,
             &("texture", &world.textures[slot].key, version.len),
@@ -166,6 +235,7 @@ fn open_product(
     input: [u8; 32],
     assets: &Vfs,
     world: &WorldIndex,
+    inputs: &CatalogInputs<'_>,
     status: CatalogCacheStatus,
 ) -> io::Result<Option<PreparedCatalog>> {
     let Some((head, body)) = bytes.split_at_checked(HEADER_BYTES) else {
@@ -181,12 +251,13 @@ fn open_product(
     if digest.as_bytes() != &head[68..] {
         return Ok(None);
     }
-    let Ok(catalog) = NativeCatalog::decode(body, world) else {
+    let Ok(catalog) = inputs.decode_product(assets, body) else {
         return Ok(None);
     };
     // Diagnose a failed cached dependency from the current winning definition.
-    if head[36..68] != asset_proof(world, &catalog)?
-        || !asset_inputs_current(assets, world, &catalog).unwrap_or(false)
+    if head[36..68] != asset_proof(world, &catalog, inputs)?
+        || !asset_inputs_current(assets, world, &catalog, fixed_textures(&catalog, inputs))
+            .unwrap_or(false)
     {
         return Ok(None);
     }

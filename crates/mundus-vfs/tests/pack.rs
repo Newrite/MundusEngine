@@ -95,6 +95,27 @@ fn private_forest_pack_changes_only_its_profile_without_changing_authored_identi
     let source_digest = world.packed_input_digest("sun-horizon/");
     assert!(source_digest.is_some());
     assert_eq!(effective.packed_input_digest("sun-horizon/"), source_digest);
+    let image = "native-resources/image/stone.rgba8";
+    let resources = pack("resources", &[(image, b"mip")])?;
+    let foreign = pack("overreach", &[(image, b"mip"), ("world.json", b"modified")])?;
+    assert!(world.with_private_native_resources(foreign).is_err());
+    let with_resources = world.with_private_native_resources(resources.clone())?;
+    assert!(
+        with_resources
+            .with_private_native_resources(resources)
+            .is_err()
+    );
+    let both = with_resources.with_private_forest_geometry(private.clone(), "grove", "far")?;
+    assert_eq!(both.packed_input_digest("sun-horizon/"), source_digest);
+    assert_eq!(both.read(image)?, b"mip");
+    assert_eq!(both.read(MESH)?, b"mesh");
+    assert_eq!(both.winning_authored_mount(image, 0..1)?, None);
+    let loose_overlay = Mount::loose(&temp.path().join("foreign-source"))?;
+    let mixed = both.with_authored_mount(loose_overlay);
+    let pinned = mixed.packed_resource_snapshot(image)?.unwrap();
+    assert!(pinned.is_packed_snapshot());
+    assert_eq!(pinned.read(image)?, b"mip");
+    assert!(mixed.packed_resource_snapshot(OUTSIDE)?.is_none());
     assert_ne!(
         Vfs::new(vec![authored, private]).packed_input_digest("sun-horizon/"),
         source_digest

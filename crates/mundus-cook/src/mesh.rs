@@ -197,7 +197,7 @@ fn validate_targets(targets: &[LodTarget], detail_triangles: u32) -> Result<(), 
     Ok(())
 }
 
-fn geometry_bounds(
+pub(crate) fn geometry_bounds(
     geometry: &MeshGeometry,
 ) -> Result<(Bounds, Option<f64>), mundus_world::WorldError> {
     if let Some(skin) = &geometry.skin {

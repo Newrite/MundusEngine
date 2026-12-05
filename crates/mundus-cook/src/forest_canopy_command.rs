@@ -72,13 +72,7 @@ pub(super) fn run(mut args: &[PathBuf]) -> Result<(), Box<dyn Error>> {
         resolution.elapsed(),
         effective.reads
     );
-    let mut host = sysinfo::System::new();
-    host.refresh_memory();
-    let physical = host.available_memory();
-    let host_budget_bytes = host
-        .cgroup_limits()
-        .map_or(physical, |group| physical.min(group.free_memory))
-        .saturating_sub(512 << 20);
+    let host_budget_bytes = mundus_cook::cli_host_budget();
     println!("Forest canopy fit host budget bytes={host_budget_bytes}");
     let options = ForestPreprocessOptions {
         canopy: true,

@@ -14,6 +14,7 @@ DEFAULT_VIEWER = ROOT / "target/release" / f"mundus-viewer{EXE}"
 WORLD_INDEX = "world/portal-lab/index.json"
 TEXTURE_ROLES = ("baseColorTexture", "normalTexture", "metallicRoughnessTexture")
 TEXTURE = "mundus.native.texture"
+IMAGE = "mundus.native.image"
 MATERIAL = "mundus.native.material"
 OBJECT = "mundus.native.base-object"
 
@@ -74,12 +75,12 @@ def publish(cooker, source, predecessor, document):
 def add_visual_records(cooker, source, index, package, *, materials, objects, textures=()):
     """Append authored definitions and matching world bindings using the fixture ledger.
 
-    The caller owns the asset descriptors in the world index. Texture records choose
-    one existing descriptor by local ID before writing a direct payload link.
+    The generator supplies prepared image payloads and binds each Texture to its Image.
     """
     requests = [
         (schema, f"{label}:{name}")
         for schema, label, rows in (
+            (IMAGE, "image", textures),
             (TEXTURE, "texture", textures),
             (MATERIAL, "material", materials),
             (OBJECT, "object", objects),
@@ -92,8 +93,14 @@ def add_visual_records(cooker, source, index, package, *, materials, objects, te
     for name in sorted(textures):
         label = f"texture:{name}"
         asset = descriptors[name]
-        operations.extend(operation(TEXTURE, 2, label, keys[TEXTURE, label], [
+        image = keys[IMAGE, f"image:{name}"]
+        operations.extend(operation(IMAGE, 1, f"image:{name}", image, [
             field("payload", asset["key"], 2),
+            field("interpretation", asset["format"], 2),
+            '        field "prepared" #true',
+        ]))
+        operations.extend(operation(TEXTURE, 3, label, keys[TEXTURE, label], [
+            field("image", image, 2),
             field("interpretation", asset["format"], 2),
         ]))
     for name, material in sorted(materials.items()):
@@ -127,7 +134,7 @@ def add_visual_records(cooker, source, index, package, *, materials, objects, te
             field("material", material_key, 3),
             "        }",
         ])
-        operations.extend(operation(OBJECT, 2, label, key, body))
+        operations.extend(operation(OBJECT, 3, label, key, body))
         binding = bindings.get(name)
         if binding is None:
             bindings[name] = {"id": name, "definition": key}

@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "id": "example.loadout",
   "release": 1,
   "requires": {"example.extension": 1},

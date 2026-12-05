@@ -123,7 +123,7 @@ impl<'a> PlacementPagePublisher<'a> {
         }
         let mut remaining = max_read_bytes;
         let (world_bytes, world_fp) = asset(assets, crate::WORLD_INDEX_KEY, &mut remaining)?;
-        if crate::WorldIndex::from_bytes(&world_bytes)? != **world.header() {
+        if crate::WorldIndex::from_bytes(&world_bytes)? != **world.source_header() {
             return Err(invalid("placement world differs from its current asset"));
         }
         drop(world_bytes);

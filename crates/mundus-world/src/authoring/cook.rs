@@ -82,7 +82,20 @@ impl CookOptions {
         stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
         catalog: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeCatalog>, WorldError>,
     ) -> Result<(), WorldError> {
-        cook(read, write, stage_payload, None, self, catalog)
+        self.cook_to_with_world(read, write, stage_payload, |index| {
+            Ok(Arc::new(NativeWorld::new(index.clone(), catalog(index)?)?))
+        })
+    }
+
+    /// Validate and build products from the effective world while publishing the authored header.
+    pub fn cook_to_with_world(
+        self,
+        read: impl FnMut(&str) -> io::Result<Vec<u8>>,
+        write: impl FnMut(&str, &[u8]) -> io::Result<()>,
+        stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
+        project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeWorld>, WorldError>,
+    ) -> Result<(), WorldError> {
+        cook(read, write, stage_payload, None, self, project)
     }
 
     /// Stage world products while reusing verified cache entries as in [`cook_cached_to`].
@@ -106,14 +119,32 @@ impl CookOptions {
         read: impl FnMut(&str) -> io::Result<Vec<u8>>,
         write: impl FnMut(&str, &[u8]) -> io::Result<()>,
         stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
-        mut cache: impl FnMut(
+        cache: impl FnMut(
             CookProduct,
             [u8; 32],
             &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
         ) -> Result<Vec<u8>, WorldError>,
         catalog: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeCatalog>, WorldError>,
     ) -> Result<(), WorldError> {
-        cook(read, write, stage_payload, Some(&mut cache), self, catalog)
+        self.cook_cached_to_with_world(read, write, stage_payload, cache, |index| {
+            Ok(Arc::new(NativeWorld::new(index.clone(), catalog(index)?)?))
+        })
+    }
+
+    /// Reuse existing derived products for the caller's effective world projection.
+    pub fn cook_cached_to_with_world(
+        self,
+        read: impl FnMut(&str) -> io::Result<Vec<u8>>,
+        write: impl FnMut(&str, &[u8]) -> io::Result<()>,
+        stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
+        mut cache: impl FnMut(
+            CookProduct,
+            [u8; 32],
+            &mut dyn FnMut() -> Result<Vec<u8>, WorldError>,
+        ) -> Result<Vec<u8>, WorldError>,
+        project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeWorld>, WorldError>,
+    ) -> Result<(), WorldError> {
+        cook(read, write, stage_payload, Some(&mut cache), self, project)
     }
 }
 
@@ -123,14 +154,14 @@ fn cook(
     mut stage_payload: impl FnMut(&str, u64) -> io::Result<()>,
     mut cache: Option<&mut ProductCache<'_>>,
     options: CookOptions,
-    catalog: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeCatalog>, WorldError>,
+    project: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeWorld>, WorldError>,
 ) -> Result<(), WorldError> {
     let (mut index, mut edits) = read_header(&mut read)?;
     edits
         .apply_portals(&mut index)
         .map_err(|error| resource_validation(USER_LAYER_KEY, error))?;
     let index = Arc::new(index);
-    let effective = NativeWorld::new(Arc::clone(&index), catalog(&index)?)?;
+    let effective = project(&index)?;
     let placement_pages = options.placement_pages || !index.record_bases.is_empty();
     if let Some((_, categories)) = crate::LodCategories::read_record(&effective, &mut read)? {
         let key = crate::LodCategories::key(&index.id);

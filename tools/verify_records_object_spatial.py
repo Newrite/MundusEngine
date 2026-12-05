@@ -28,7 +28,7 @@ CONTROLS = ((COURTYARD, "floor"), (OBSERVATORY, "floor"), (COURTYARD, "obelisk")
 
 
 def object_put(key, geometry, material=MATERIAL):
-    return f'''    put "{key}" "mundus.native.base-object" version=2 {{
+    return f'''    put "{key}" "mundus.native.base-object" version=3 {{
         struct "visual" {{
             struct "geometry" {{
                 {geometry}
@@ -121,7 +121,7 @@ def add_mod(check, root, name, operations, *, new_id=False, compile_ok=True, ass
     package = Path("Data/Mods") / name
     source = Path("Projects") / name / "Package.kdl"
     dump(root / package / "Manifest.json", {
-        "version": 1, "id": identifier, "release": 1, "records": "Records.mrec",
+        "version": 2, "id": identifier, "release": 1, "records": "Records.mrec",
         **({"assets": ["Assets"]} if assets else {}),
     })
     path = root / source
@@ -327,7 +327,7 @@ def verify(check):
     add_mod(check, installation, "BadGeometry", object_put(
         SCULPTURE, f'field "kind" "box"\n                field "mesh" "{SCULPTURE_MESH}"'))
     add_mod(check, installation, "RemovedTarget",
-            f'    remove "{OBELISK}" "mundus.native.base-object" version=2\n')
+            f'    remove "{OBELISK}" "mundus.native.base-object" version=3\n')
     old_schema = add_mod(check, installation, "OldDefinition",
                          f'''    put "{SCULPTURE}" "mundus.native.base-object" version=1 {{
         field "world" "{WORLD_ID}"

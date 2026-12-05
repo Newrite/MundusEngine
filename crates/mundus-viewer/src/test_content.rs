@@ -62,7 +62,7 @@ pub(super) fn open_editor(
         } else {
             portal_world(header.clone())
         };
-        Ok(native.catalog().clone())
+        Ok(native)
     })
     .unwrap();
     (vfs, editor)

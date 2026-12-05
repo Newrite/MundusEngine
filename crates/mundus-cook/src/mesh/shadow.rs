@@ -22,7 +22,9 @@ pub type CompileError = Box<dyn Error + Send + Sync>;
 pub use mundus_world::shadow_geometry::ShadowMeshSource;
 mod generated;
 mod offline;
-pub use offline::{PreparedForestCasters, prewarm, prewarm_forest};
+pub use offline::{
+    PreparedForestCasters, PreparedRegisteredCasters, prewarm, prewarm_forest, prewarm_registered,
+};
 #[cfg(test)]
 mod tests;
 const STORE_MARKER: &str = "shadow-geometry/store-v3";
@@ -104,6 +106,9 @@ pub struct ShadowBuild {
     pub reused: usize,
     pub source_bytes: u64,
     pub staged_bytes: u64,
+    /// Includes packed integrity blocks touched while validating product headers.
+    pub product_header_bytes_read: u64,
+    pub budget_skipped: usize,
     pub generated: usize,
     pub reused_generated: usize,
     pub generated_source_triangles: u64,
@@ -274,10 +279,22 @@ impl ShadowCache {
         grant: ShadowWork,
         current: impl Fn() -> bool,
     ) -> Result<ShadowBuild, CompileError> {
+        self.reconcile_with_products(planned, prewarmed, grant, current, None)
+    }
+
+    fn reconcile_with_products<'a>(
+        &mut self,
+        planned: impl IntoIterator<Item = (String, ShadowRecipe<'a>)>,
+        prewarmed: &[ShadowCache],
+        grant: ShadowWork,
+        current: impl Fn() -> bool,
+        mut accepted: Option<&mut BTreeMap<String, Option<Arc<ShadowProduct>>>>,
+    ) -> Result<ShadowBuild, CompileError> {
         let mut stats = ShadowBuild::default();
         let mut header_grant = grant.product_header_bytes;
         let mut stage = None;
         let mut changed = Vec::new();
+        let mut built_recipes = Vec::new();
         for (key, recipe) in planned {
             check_current(&current)?;
             // Missing keys cost no payload I/O. A hit reads just its bounded header.
@@ -289,9 +306,29 @@ impl ShadowCache {
                 existing = cache.lookup_recipe(&recipe, header_grant)?;
             }
             if let Some(product) = existing {
-                header_grant -= product.header_read_bound();
+                let bytes = product.header_read_bound();
+                header_grant -= bytes;
+                stats.product_header_bytes_read += bytes;
                 stats.reused += 1;
                 stats.reused_generated += usize::from(product.generated_tier().is_some());
+                if let Some(products) = accepted.as_deref_mut() {
+                    products.insert(key, Some(Arc::new(product)));
+                }
+                continue;
+            }
+            let work = recipe_work(&recipe)?;
+            if let Some(products) = accepted.as_deref_mut()
+                && work.working_bytes > grant.working_bytes
+            {
+                eprintln!(
+                    "mundus_startup event=compact_registered_caster_skipped mesh={} recipe={} reason=host_grant required_bytes={} granted_bytes={}",
+                    recipe.mesh().id,
+                    key,
+                    work.working_bytes,
+                    grant.working_bytes,
+                );
+                stats.budget_skipped += 1;
+                products.insert(key, None);
                 continue;
             }
             let stage = match &stage {
@@ -303,10 +340,13 @@ impl ShadowCache {
                 ),
             };
             let mut out = BufWriter::new(crate::staged_file(stage.path(), &key)?);
-            let size = compile(&recipe, &mut out, grant, &mut stats, &current)?;
+            let size = compile(&recipe, &mut out, work, grant, &mut stats, &current)?;
             out.flush()?;
             stats.staged_bytes += size;
             stats.built += 1;
+            if accepted.is_some() {
+                built_recipes.push(recipe);
+            }
             changed.push(key);
         }
         let Some(stage) = stage else {
@@ -342,6 +382,18 @@ impl ShadowCache {
             &current,
         )?;
         self.refresh(&current)?;
+        if let Some(products) = accepted {
+            for recipe in built_recipes {
+                check_current(&current)?;
+                let product = self
+                    .lookup_recipe(&recipe, header_grant)?
+                    .ok_or("published shadow recipe is missing")?;
+                let bytes = product.header_read_bound();
+                header_grant -= bytes;
+                stats.product_header_bytes_read += bytes;
+                products.insert(recipe.key(), Some(Arc::new(product)));
+            }
+        }
         check_current(&current)?;
         Ok(stats)
     }
@@ -398,21 +450,25 @@ fn check_current(current: &impl Fn() -> bool) -> io::Result<()> {
     Ok(())
 }
 
+fn recipe_work(recipe: &ShadowRecipe<'_>) -> Result<ShadowWork, CompileError> {
+    ShadowWork::for_asset(
+        recipe.mesh(),
+        recipe.layout(),
+        recipe.generated_source().is_some_and(|level| level > 0),
+    )
+    .ok_or_else(|| "shadow compile size overflow".into())
+}
+
 fn compile(
     recipe: &ShadowRecipe<'_>,
     out: &mut BufWriter<fs::File>,
+    work: ShadowWork,
     grant: ShadowWork,
     stats: &mut ShadowBuild,
     current: &impl Fn() -> bool,
 ) -> Result<u64, CompileError> {
     let mesh = recipe.mesh();
     let layout = recipe.layout();
-    let work = ShadowWork::for_asset(
-        mesh,
-        layout,
-        recipe.generated_source().is_some_and(|level| level > 0),
-    )
-    .ok_or("shadow compile size overflow")?;
     if work.working_bytes > grant.working_bytes {
         return Err("shadow compile scratch exceeds working grant".into());
     }

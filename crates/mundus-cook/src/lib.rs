@@ -5,10 +5,23 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 pub mod cache;
 pub mod hlod;
+pub(crate) mod installed_assets;
 pub mod mesh;
 pub mod records;
+mod resource_import;
+pub mod resources;
 pub mod source_provenance;
 pub mod texture;
+
+/// Startup host-memory grant for standalone cooker commands.
+pub fn cli_host_budget() -> u64 {
+    let mut host = sysinfo::System::new();
+    host.refresh_memory();
+    let physical = host.available_memory();
+    host.cgroup_limits()
+        .map_or(physical, |group| physical.min(group.free_memory))
+        .saturating_sub(512 << 20)
+}
 
 /// Reject obsolete recipes before interpreting their fields as the current schema.
 fn decode_versioned_json<T: DeserializeOwned>(

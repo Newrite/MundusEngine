@@ -34,7 +34,15 @@ fn pack(root: &Path, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
             .unwrap();
         let mesh = |slot: usize| AuthoredGeometry::Mesh(world.meshes[slot].key.clone());
         let receiver = records
-            .base("receiver", None, mesh(0), AuthoredMaterial::default())
+            .base(
+                "receiver",
+                None,
+                mesh(0),
+                AuthoredMaterial {
+                    base_color_texture: Some(texture.clone()),
+                    ..AuthoredMaterial::default()
+                },
+            )
             .unwrap();
         let material = records
             .material(
@@ -695,6 +703,7 @@ fn stock_fallback_for_unknown_material_behavior() {
     base.alpha = mundus_world::BaseAlpha::Blend { opacity: 0.3 };
     assert_eq!(ShadowLayout::for_base(&base), Err(SourceRaster::Blended));
     base.alpha = mundus_world::BaseAlpha::Mask { cutoff: 0.5 };
+    base.base_color_texture = None;
     assert_eq!(
         ShadowLayout::for_base(&base),
         Err(SourceRaster::MissingMask)
@@ -760,6 +769,111 @@ fn sparse_reconciliation_preserves_other_products_across_writers_and_edits() {
     );
     let changed = prewarm(&output, &[base, overlay], || true).unwrap();
     assert_eq!((changed.built, changed.reused), (1, 2));
+}
+
+#[test]
+fn registered_caster_startup_seals_mixed_sources_and_reuses_opaque_geometry_after_rgb_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = pack(
+        temp.path(),
+        "base",
+        &[
+            (WORLD_INDEX_KEY, &serde_json::to_vec(&world()).unwrap()),
+            (MESH_KEY, &mesh()),
+        ],
+    );
+    let compiler = open(&[&base]);
+    let overlay = temp.path().join("assets");
+    fs::create_dir(&overlay).unwrap();
+    let source = Vfs::new(vec![
+        Mount::packed(&base).unwrap(),
+        Mount::loose(&overlay).unwrap(),
+    ]);
+    let cache_path = temp.path().join("cache");
+    let prepare = |source, world| {
+        let mut cache =
+            ShadowCache::open(&cache_path, [base.as_path(), overlay.as_path()], || true).unwrap();
+        prewarm_registered(
+            source,
+            world,
+            &mut cache,
+            &[],
+            WORK.working_bytes,
+            || true,
+            |asset| asset.key == MESH_KEY,
+        )
+        .unwrap()
+    };
+    let cold = prepare(&source, &compiler.world);
+    assert_eq!((cold.stats().built, cold.stats().reused), (2, 0));
+    assert!(cold.stats().source_bytes > 0);
+    let product = cold
+        .product(&compiler.world.meshes()[0], ShadowLayout::Position)
+        .unwrap();
+    let bytes = product
+        .read_tier(0, product.read_bound(0).unwrap())
+        .unwrap();
+
+    fs::write(overlay.join("mask.rgba8"), [255, 0, 0, 255]).unwrap();
+    let canonical =
+        Arc::new(WorldIndex::from_bytes(&source.read(WORLD_INDEX_KEY).unwrap()).unwrap());
+    let world = crate::records::cooked_world_view(&source, &canonical).unwrap();
+    assert_eq!(world.bases()[0].base_color_texture.as_deref(), Some("mask"));
+    let changed = prepare(&source, &world);
+    assert_eq!((changed.stats().built, changed.stats().reused), (0, 2));
+    assert_eq!(
+        (changed.stats().source_bytes, changed.stats().staged_bytes),
+        (0, 0)
+    );
+    let reused = changed
+        .product(&world.meshes()[0], ShadowLayout::Position)
+        .unwrap();
+    assert_eq!(reused.fingerprint(), product.fingerprint());
+    assert_eq!(
+        reused.read_tier(0, reused.read_bound(0).unwrap()).unwrap(),
+        bytes
+    );
+}
+
+#[test]
+fn registered_caster_budget_miss_keeps_stock_and_reuses_other_warm_layouts() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = pack(
+        temp.path(),
+        "base",
+        &[
+            (WORLD_INDEX_KEY, &serde_json::to_vec(&world()).unwrap()),
+            (MESH_KEY, &mesh()),
+        ],
+    );
+    let compiler = open(&[&base]);
+    let asset = &compiler.world.meshes()[0];
+    let mut cache =
+        ShadowCache::open(&temp.path().join("cache"), [base.as_path()], || true).unwrap();
+    let warm = compiler
+        .reconcile(
+            &mut cache,
+            [(asset.id.as_str(), ShadowLayout::Position)],
+            WORK,
+            || true,
+        )
+        .unwrap();
+    assert_eq!(warm.built, 1);
+    let accepted = prewarm_registered(
+        &compiler.source,
+        &compiler.world,
+        &mut cache,
+        &[],
+        0,
+        || true,
+        |asset| asset.key == MESH_KEY,
+    )
+    .unwrap();
+    let stats = accepted.stats();
+    assert_eq!((stats.built, stats.reused, stats.budget_skipped), (0, 1, 1));
+    assert_eq!((stats.source_bytes, stats.staged_bytes), (0, 0));
+    assert!(accepted.product(asset, ShadowLayout::Position).is_some());
+    assert!(accepted.product(asset, ShadowLayout::PositionUv).is_none());
 }
 
 #[test]

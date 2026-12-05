@@ -19,6 +19,38 @@ impl PreparedForestCasters {
     }
 }
 
+/// Accepted compact streams for package-registered stock models. The source key
+/// identifies the immutable geometry product, independently of surface backing.
+pub struct PreparedRegisteredCasters {
+    products: BTreeMap<String, RegisteredCaster>,
+    stats: ShadowBuild,
+}
+
+struct RegisteredCaster {
+    source_key: String,
+    layouts: BTreeMap<ShadowLayout, Arc<ShadowProduct>>,
+}
+
+#[derive(Default)]
+struct PendingCasters {
+    products: BTreeMap<String, Option<Arc<ShadowProduct>>>,
+    addresses: Vec<(String, String, ShadowLayout, String)>,
+}
+
+impl PreparedRegisteredCasters {
+    pub fn stats(&self) -> &ShadowBuild {
+        &self.stats
+    }
+
+    pub fn product(&self, mesh: &MeshAsset, layout: ShadowLayout) -> Option<Arc<ShadowProduct>> {
+        let accepted = self.products.get(&mesh.id)?;
+        if accepted.source_key != mesh.key {
+            return None;
+        }
+        accepted.layouts.get(&layout).cloned()
+    }
+}
+
 /// Prewarm the same packed products used by live workers, in cancellable batches.
 /// The ordinary cooker runs this after its independent authored-pack commit.
 pub fn prewarm(
@@ -37,19 +69,13 @@ pub fn prewarm(
     let selections = compiler.selections().into_iter().map(|(id, layout)| {
         let slot = compiler.meshes[id];
         (
+            &compiler.source,
             &compiler.world.meshes()[slot],
             layout,
             compiler.forest.contains(&slot),
         )
     });
-    prewarm_recipes(
-        &compiler.source,
-        &mut cache,
-        &[],
-        selections,
-        u64::MAX,
-        current,
-    )
+    prewarm_recipes(&mut cache, &[], selections, u64::MAX, current, None)
 }
 
 /// Reconcile the supported stock layouts for the effective forest base roster.
@@ -67,12 +93,7 @@ pub fn prewarm_forest(
     if !source.is_packed_snapshot() || world.representation != WorldRepresentation::Cooked {
         return Err("forest caster preprocessing requires an immutable cooked source".into());
     }
-    let categories = LodCategories::read(world, |key| source.read(key))?;
-    let far = categories
-        .as_ref()
-        .map_or_else(BTreeSet::new, |categories| {
-            far_vegetation_slots(world, categories)
-        });
+    let far = far_slots(world, source)?;
     let meshes: BTreeMap<_, _> = world
         .meshes()
         .iter()
@@ -80,11 +101,100 @@ pub fn prewarm_forest(
         .filter(|(_, mesh)| mesh.skin.is_none())
         .map(|(slot, mesh)| (mesh.id.as_str(), slot))
         .collect();
+    let layouts = caster_layouts(world, &meshes, |base| bases.contains(base));
+    let selections = layouts.iter().flat_map(|(id, layouts)| {
+        let slot = meshes[id.as_str()];
+        let mesh = &world.meshes()[slot];
+        let far = far.contains(&slot);
+        layouts
+            .iter()
+            .map(move |&layout| (source, mesh, layout, far))
+    });
+    let stats = prewarm_recipes(cache, prewarmed, selections, host_grant, current, None)?;
+    Ok(PreparedForestCasters { layouts, stats })
+}
+
+pub fn prewarm_registered(
+    source: &Vfs,
+    world: &NativeWorld,
+    cache: &mut ShadowCache,
+    prewarmed: &[ShadowCache],
+    host_grant: u64,
+    current: impl Fn() -> bool,
+    is_registered: impl Fn(&MeshAsset) -> bool,
+) -> Result<PreparedRegisteredCasters, CompileError> {
+    let meshes: BTreeMap<_, _> = world
+        .meshes()
+        .iter()
+        .enumerate()
+        .filter(|(_, mesh)| mesh.skin.is_none() && is_registered(mesh))
+        .map(|(slot, mesh)| (mesh.id.as_str(), slot))
+        .collect();
+    let layouts = caster_layouts(world, &meshes, |_| true);
+    let far = far_slots(world, source)?;
+    let mut sources = Vec::with_capacity(layouts.len());
+    for (id, layouts) in &layouts {
+        check_current(&current)?;
+        let slot = meshes[id.as_str()];
+        let mesh = &world.meshes()[slot];
+        let packed = source
+            .packed_resource_snapshot(&mesh.key)?
+            .ok_or("registered shadow geometry is missing a pinned mesh product")?;
+        sources.push((packed, mesh, layouts, far.contains(&slot)));
+    }
+    let selections = sources.iter().flat_map(|(packed, mesh, layouts, far)| {
+        layouts
+            .iter()
+            .map(move |&layout| (packed, *mesh, layout, *far))
+    });
+    let mut pending = PendingCasters::default();
+    let stats = prewarm_recipes(
+        cache,
+        prewarmed,
+        selections,
+        host_grant,
+        current,
+        Some(&mut pending),
+    )?;
+    let mut products = BTreeMap::new();
+    for (mesh, source_key, layout, key) in pending.addresses {
+        let Some(product) = pending
+            .products
+            .get(&key)
+            .ok_or("unsealed registered caster")?
+        else {
+            continue;
+        };
+        products
+            .entry(mesh)
+            .or_insert_with(|| RegisteredCaster {
+                source_key,
+                layouts: BTreeMap::new(),
+            })
+            .layouts
+            .insert(layout, product.clone());
+    }
+    Ok(PreparedRegisteredCasters { products, stats })
+}
+
+fn far_slots(world: &NativeWorld, source: &Vfs) -> Result<BTreeSet<usize>, CompileError> {
+    Ok(LodCategories::read(world, |key| source.read(key))?
+        .as_ref()
+        .map_or_else(BTreeSet::new, |categories| {
+            far_vegetation_slots(world, categories)
+        }))
+}
+
+fn caster_layouts(
+    world: &NativeWorld,
+    meshes: &BTreeMap<&str, usize>,
+    includes: impl Fn(&str) -> bool,
+) -> BTreeMap<String, BTreeSet<ShadowLayout>> {
     let mut layouts = BTreeMap::<String, BTreeSet<_>>::new();
     for base in world
         .render_bases()
         .iter()
-        .filter(|base| bases.contains(&base.id))
+        .filter(|base| includes(&base.id))
     {
         let BaseGeometry::Mesh { mesh } = &base.geometry else {
             continue;
@@ -95,25 +205,20 @@ pub fn prewarm_forest(
         let supported = (0..world.meshes()[slot].lods.len())
             .filter_map(|level| ShadowLayout::for_lod(base, level).ok())
             .map(|(_, layout)| layout);
-        layouts.entry(mesh.clone()).or_default().extend(supported);
+        for layout in supported {
+            layouts.entry(mesh.clone()).or_default().insert(layout);
+        }
     }
-    let selections = layouts.iter().flat_map(|(id, layouts)| {
-        let slot = meshes[id.as_str()];
-        let mesh = &world.meshes()[slot];
-        let far = far.contains(&slot);
-        layouts.iter().map(move |&layout| (mesh, layout, far))
-    });
-    let stats = prewarm_recipes(source, cache, prewarmed, selections, host_grant, current)?;
-    Ok(PreparedForestCasters { layouts, stats })
+    layouts
 }
 
 fn prewarm_recipes<'a>(
-    source: &'a Vfs,
     cache: &mut ShadowCache,
     prewarmed: &[ShadowCache],
-    selections: impl IntoIterator<Item = (&'a MeshAsset, ShadowLayout, bool)>,
+    selections: impl IntoIterator<Item = (&'a Vfs, &'a MeshAsset, ShadowLayout, bool)>,
     host_grant: u64,
     current: impl Fn() -> bool,
+    mut accepted: Option<&mut PendingCasters>,
 ) -> Result<ShadowBuild, CompileError> {
     let mut total = ShadowBuild::default();
     let mut selections = selections.into_iter().peekable();
@@ -126,7 +231,7 @@ fn prewarm_recipes<'a>(
             working_bytes: 0,
             publish_bytes: 0,
         };
-        while let Some(&(mesh, layout, far_vegetation)) = selections.peek() {
+        while let Some(&(source, mesh, layout, far_vegetation)) = selections.peek() {
             check_current(&current)?;
             let source_len = mesh.byte_len().ok_or("shadow mesh length overflow")?;
             // Limit transaction granularity while allowing an individually large asset.
@@ -154,7 +259,13 @@ fn prewarm_recipes<'a>(
                 .checked_add(asset.product_header_bytes)
                 .ok_or("shadow header grant overflow")?;
             work.working_bytes = work.working_bytes.max(asset.working_bytes.min(host_grant));
-            batch.entry(recipe.key()).or_insert(recipe);
+            let key = recipe.key();
+            if let Some(pending) = accepted.as_deref_mut() {
+                pending
+                    .addresses
+                    .push((mesh.id.clone(), mesh.key.clone(), layout, key.clone()));
+            }
+            batch.entry(key).or_insert(recipe);
         }
         // Keep space for the predecessor catalog and added entries, including their
         // key strings and integrity-block digests. The VFS enforces the write limit.
@@ -166,11 +277,19 @@ fn prewarm_recipes<'a>(
         work.publish_bytes = catalog_bytes
             .saturating_add(work.staged_bytes.saturating_mul(2))
             .saturating_add(1024 * (1 + batch.len() as u64));
-        let result = cache.reconcile_recipes(batch, prewarmed, work, &current)?;
+        let result = cache.reconcile_with_products(
+            batch,
+            prewarmed,
+            work,
+            &current,
+            accepted.as_deref_mut().map(|pending| &mut pending.products),
+        )?;
         total.reused += result.reused;
         total.built += result.built;
         total.staged_bytes += result.staged_bytes;
         total.source_bytes += result.source_bytes;
+        total.product_header_bytes_read += result.product_header_bytes_read;
+        total.budget_skipped += result.budget_skipped;
         total.generated += result.generated;
         total.reused_generated += result.reused_generated;
         total.generated_source_triangles += result.generated_source_triangles;

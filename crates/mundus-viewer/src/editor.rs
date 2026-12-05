@@ -652,10 +652,10 @@ impl Editor {
                     EditorChange::Portal => {
                         self.portal_revision = self.portal_revision.wrapping_add(1);
                         self.portal_draft = None;
-                        let header = self.world.index().header().clone();
+                        let source = self.world.index();
                         let updated = index
                             .0
-                            .with_header(header)
+                            .with_headers(source.header().clone(), source.source_header().clone())
                             .expect("only the portal changed");
                         *index = SceneIndex::new(Arc::new(updated));
                     }

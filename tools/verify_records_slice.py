@@ -345,9 +345,9 @@ class Check:
         }, migrated
         for base in ["sculpture", "obelisk", "courtyard-floor"]:
             key = migrated[base]["definition"]
-            assert f'put "{key}" "mundus.native.base-object" version=2' in content
+            assert f'put "{key}" "mundus.native.base-object" version=3' in content
         for texture in ("mundus.base:0x20", "mundus.base:0x21"):
-            assert f'put "{texture}" "mundus.native.texture" version=2' in content
+            assert f'put "{texture}" "mundus.native.texture" version=3' in content
         assert all(f'"{field}"' not in content for field in ("tierNumbers", "tierMaterials"))
         for block in re.findall(r'put "[^"]+" "mundus\.native\.base-object".*?(?=\n    put |\n})',
                                 content, re.DOTALL):

@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "id": "example.extension",
   "release": 1,
   "records": "Records.mrec",

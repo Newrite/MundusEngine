@@ -4038,6 +4038,7 @@ dependencies = [
  "bevy_mikktspace",
  "blake3",
  "glam",
+ "gltf",
  "image",
  "meshopt",
  "mundus-game",

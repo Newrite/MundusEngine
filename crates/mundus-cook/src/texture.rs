@@ -1,6 +1,6 @@
 use std::error::Error;
 use std::fs::{self, File};
-use std::io::{BufReader, Write};
+use std::io::{self, BufRead, BufReader, Seek, Write};
 use std::path::Path;
 
 use image::{ImageFormat, ImageReader, Rgba, RgbaImage};
@@ -11,11 +11,8 @@ pub fn convert_png(
     destination: &Path,
     format: TextureFormat,
 ) -> Result<(), Box<dyn Error>> {
-    let reader = ImageReader::with_format(BufReader::new(File::open(source)?), ImageFormat::Png);
-    let mut image = reader.decode()?.into_rgba8();
+    let (image, layout) = decode_png_texture(BufReader::new(File::open(source)?), format)?;
     let (width, height) = image.dimensions();
-    let layout = TextureLayout::with_format(width, height, format)
-        .ok_or("invalid PNG texture dimensions")?;
     let parent = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -23,17 +20,6 @@ pub fn convert_png(
     fs::create_dir_all(parent)?;
     let mut output = tempfile::NamedTempFile::new_in(parent)?;
 
-    if format == TextureFormat::NormalXy {
-        // The shader reconstructs +Z from the two stored tangent-space components.
-        for pixel in image.pixels_mut() {
-            let [r, g, b, _] = pixel.0;
-            let normal = [r, g, b].map(|byte| f32::from(byte) / 127.5 - 1.);
-            if normal[2] < -1. / 255. {
-                return Err("a two-component normal map requires positive tangent-space Z".into());
-            }
-            *pixel = normal_pixel(normal);
-        }
-    }
     write_mips(&mut output, image, layout, format)?;
 
     output.as_file().sync_all()?;
@@ -46,6 +32,47 @@ pub fn convert_png(
         layout.byte_len(),
     );
     Ok(())
+}
+
+pub(crate) fn decode_png_texture(
+    reader: impl BufRead + Seek,
+    format: TextureFormat,
+) -> io::Result<(RgbaImage, TextureLayout)> {
+    decode_png_texture_with_limit(reader, format, image::Limits::default().max_alloc)
+}
+
+pub(crate) fn decode_png_texture_with_limit(
+    reader: impl BufRead + Seek,
+    format: TextureFormat,
+    max_alloc: Option<u64>,
+) -> io::Result<(RgbaImage, TextureLayout)> {
+    let mut reader = ImageReader::with_format(reader, ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_alloc = max_alloc;
+    reader.limits(limits);
+    let mut image = reader
+        .decode()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+        .into_rgba8();
+    let (width, height) = image.dimensions();
+    let layout = TextureLayout::with_format(width, height, format).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "invalid PNG texture dimensions")
+    })?;
+    if format == TextureFormat::NormalXy {
+        // The shader reconstructs +Z from the two stored tangent-space components.
+        for pixel in image.pixels_mut() {
+            let [r, g, b, _] = pixel.0;
+            let normal = [r, g, b].map(|byte| f32::from(byte) / 127.5 - 1.);
+            if normal[2] < -1. / 255. {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a two-component normal map requires positive tangent-space Z",
+                ));
+            }
+            *pixel = normal_pixel(normal);
+        }
+    }
+    Ok((image, layout))
 }
 
 pub(crate) fn write_mips(
