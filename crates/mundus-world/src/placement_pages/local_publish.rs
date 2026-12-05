@@ -122,14 +122,20 @@ impl<'a> PlacementPagePublisher<'a> {
             return Err(invalid("placement resolver refers to a different world"));
         }
         let mut remaining = max_read_bytes;
-        let (world_bytes, world_fp) = asset(assets, crate::WORLD_INDEX_KEY, &mut remaining)?;
-        if crate::WorldIndex::from_bytes(&world_bytes)? != **world.source_header() {
-            return Err(invalid("placement world differs from its current asset"));
-        }
-        drop(world_bytes);
-        let (scene_bytes, scene_fp) = asset(assets, &space.scene, &mut remaining)?;
-        let mut canonical = SpaceScene::from_bytes(&scene_bytes)?;
-        drop(scene_bytes);
+        let world_fp = world.authenticate_source_header(assets, &mut remaining)?;
+        let (mut canonical, scene_fp) =
+            match world.read_projected_scene(assets, &space.id, &mut remaining)? {
+                Some((scene, _)) => (
+                    scene,
+                    world
+                        .prepared_scene_fingerprint(&space.id)
+                        .expect("prepared scene has a stored fingerprint"),
+                ),
+                None => {
+                    let (bytes, fingerprint) = asset(assets, &space.scene, &mut remaining)?;
+                    (SpaceScene::from_bytes(&bytes)?, fingerprint)
+                }
+            };
         if !overrides.matches_base(&canonical) {
             return Err(invalid(
                 "placement resolver differs from its current base scene",
@@ -142,7 +148,7 @@ impl<'a> PlacementPagePublisher<'a> {
             &environment_key(&pages.prefix),
             pages.environment_byte_len(),
         )?;
-        if pages.read_metadata()? != canonical {
+        if pages.read_source_metadata()? != canonical {
             return Err(invalid(
                 "placement page environment or metadata differs from its current base",
             ));

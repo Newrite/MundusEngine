@@ -1,0 +1,50 @@
+{
+  "version": 2,
+  "operations": [
+    {
+      "op": "put",
+      "key": "mundus.base:0x4",
+      "space": "acceptance.portal-obelisk:0x1",
+      "definition": "mundus.base:0x11",
+      "baseAlias": "obelisk",
+      "pose": {"translation": [0, 0.95, -2.75], "rotation": [0, 0, 0, 1]},
+      "marker": "inspectable",
+      "origin": "records/placements.json#obelisk"
+    },
+    {
+      "op": "put",
+      "key": "acceptance.portal-obelisk:0x10",
+      "space": "acceptance.portal-obelisk:0x1",
+      "definition": "acceptance.portal-obelisk:0x8",
+      "pose": {"translation": [0, -0.125, -1], "rotation": [0, 0, 0, 1]}
+    },
+    {
+      "op": "put",
+      "key": "acceptance.portal-obelisk:0x11",
+      "space": "acceptance.portal-obelisk:0x1",
+      "definition": "acceptance.portal-obelisk:0x9",
+      "pose": {"translation": [0, 1.9, -6.0], "rotation": [0, 0, 0, 1]}
+    },
+    {
+      "op": "put",
+      "key": "acceptance.portal-obelisk:0x12",
+      "space": "acceptance.portal-obelisk:0x1",
+      "definition": "acceptance.portal-obelisk:0xa",
+      "pose": {"translation": [-4.5, 1.9, -1], "rotation": [0, 0, 0, 1]}
+    },
+    {
+      "op": "put",
+      "key": "acceptance.portal-obelisk:0x13",
+      "space": "acceptance.portal-obelisk:0x1",
+      "definition": "acceptance.portal-obelisk:0xa",
+      "pose": {"translation": [4.5, 1.9, -1], "rotation": [0, 0, 0, 1]}
+    },
+    {
+      "op": "put",
+      "key": "acceptance.portal-obelisk:0x14",
+      "space": "acceptance.portal-obelisk:0x1",
+      "definition": "acceptance.portal-obelisk:0xb",
+      "pose": {"translation": [0, 0.15, -2.75], "rotation": [0, 0, 0, 1]}
+    }
+  ]
+}

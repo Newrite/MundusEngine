@@ -45,7 +45,9 @@ def profile_inputs(install, root, additional):
         shutil.copytree(install / folder, root / folder, ignore=shutil.ignore_patterns("Assets"))
     profile = root / "Profiles/Default"
     profile.mkdir(parents=True)
-    write(profile / "Profile.json", {"version": 1, "packages": ["Data/Core", "Data/Game"]})
+    installed = json.loads((install / "Profiles/Default/Profile.json").read_text(encoding="utf-8"))
+    selected = {"version": installed["version"], "world": installed["world"], "packages": ["Data/Core", "Data/Game"]}
+    write(profile / "Profile.json", selected)
     if additional:
         tool = install / "Tools" / f"mundus-cook{EXE}"
         package = root / PACKAGE_DIR
@@ -57,9 +59,8 @@ def profile_inputs(install, root, additional):
         source = Path("Projects/Benchmark.kdl")
         generate(root / source, additional)
         subprocess.run([tool, "records-compile", root, PACKAGE_DIR, source], check=True, cwd=root)
-        write(profile / "Profile.json", {
-            "version": 1, "packages": ["Data/Core", "Data/Game", PACKAGE_DIR.as_posix()],
-        })
+        selected["packages"].append(PACKAGE_DIR.as_posix())
+        write(profile / "Profile.json", selected)
     return input_paths(root, additional)
 
 

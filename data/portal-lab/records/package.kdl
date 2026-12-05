@@ -1,4 +1,4 @@
-package "mundus.base" version=1 release=1 next="0x9e" {
+package "mundus.base" version=1 release=1 next="0xa6" {
     requires "mundus.core" 1
     put "mundus.base:0x1" "mundus.native.material" version=1 {
         list "color" {
@@ -1205,5 +1205,142 @@ package "mundus.base" version=1 release=1 next="0x9e" {
         field "payload" "world/portal-lab/textures/solar.rgba8"
         field "interpretation" "base_color_srgb"
         field "prepared" #true
+    }
+
+    put "mundus.base:0xa0" "mundus.native.world" version=1 {
+        field "id" "portal-lab"
+        field "startSpace" "mundus.base:0xa1"
+        struct "startPose" {
+            list "translation" {
+                item 0.0
+                item 1.7
+                item 8.0
+            }
+            list "rotation" {
+                item 0.0
+                item 0.0
+                item 0.0
+                item 1.0
+            }
+        }
+        field "header" "world/portal-lab/index.json"
+    }
+
+    put "mundus.base:0xa1" "mundus.native.space" version=1 {
+        field "world" "mundus.base:0xa0"
+        field "id" "courtyard"
+        struct "bounds" {
+            list "min" {
+                item -11.0
+                item -1.0
+                item -1.0
+            }
+            list "max" {
+                item 11.0
+                item 7.0
+                item 13.0
+            }
+        }
+        field "scene" "world/portal-lab/spaces/courtyard.json"
+        field "environment" "mundus.base:0xa4"
+    }
+
+    put "mundus.base:0xa2" "mundus.native.space" version=1 {
+        field "world" "mundus.base:0xa0"
+        field "id" "observatory"
+        struct "bounds" {
+            list "min" {
+                item -7.0
+                item -1.0
+                item -9.0
+            }
+            list "max" {
+                item 14.0
+                item 7.0
+                item 9.0
+            }
+        }
+        field "scene" "world/portal-lab/spaces/observatory.json"
+        field "environment" "mundus.base:0xa5"
+    }
+
+    put "mundus.base:0xa3" "mundus.native.portal" version=1 {
+        field "id" "courtyard-observatory"
+        struct "a" {
+            field "space" "mundus.base:0xa1"
+            struct "pose" {
+                list "translation" {
+                    item 0.0
+                    item 1.65
+                    item 0.0
+                }
+                list "rotation" {
+                    item 0.0
+                    item 0.0
+                    item 0.0
+                    item 1.0
+                }
+            }
+        }
+        struct "b" {
+            field "space" "mundus.base:0xa2"
+            struct "pose" {
+                list "translation" {
+                    item -6.0
+                    item 1.65
+                    item 0.0
+                }
+                list "rotation" {
+                    item 0.0
+                    item 0.70710678
+                    item 0.0
+                    item 0.70710678
+                }
+            }
+        }
+        list "frameHalfSize" {
+            item 1.25
+            item 1.65
+        }
+        list "halfSize" {
+            item 1.25
+            item 1.65
+        }
+    }
+
+    put "mundus.base:0xa4" "mundus.native.space-environment" version=1 {
+        struct "sun" {
+            list "direction" {
+                item 0.58
+                item -0.78
+                item -0.36
+            }
+            list "color" {
+                item 1.0
+                item 0.98
+                item 0.94
+            }
+            field "illuminance" 6300.0
+            field "shadows" #true
+            field "shadowDistance" 32.0
+        }
+    }
+
+    put "mundus.base:0xa5" "mundus.native.space-environment" version=1 {
+        struct "sun" {
+            list "direction" {
+                item 0.62
+                item -0.72
+                item -0.34
+            }
+            list "color" {
+                item 1.0
+                item 0.94
+                item 0.84
+            }
+            field "illuminance" 5950.0
+            field "shadows" #false
+            field "shadowDistance" 24.0
+        }
     }
 }

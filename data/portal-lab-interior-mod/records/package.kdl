@@ -1,0 +1,108 @@
+package "acceptance.portal-obelisk" version=1 release=1 next="0x18" {
+    requires "mundus.base" 1
+    requires "mundus.core" 1
+
+    put "acceptance.portal-obelisk:0x1" "mundus.native.space" version=1 {
+        field "world" "mundus.base:0xa0"
+        field "id" "gallery-annex"
+        field "environment" "acceptance.portal-obelisk:0x2"
+        struct "bounds" {
+            list "min" { item -5.0; item -1.0; item -7.0; }
+            list "max" { item 5.0; item 5.0; item 6.0; }
+        }
+    }
+
+    put "acceptance.portal-obelisk:0x2" "mundus.native.space-environment" version=1 {
+        struct "sun" {
+            list "direction" { item -0.35; item -0.85; item 0.39; }
+            list "color" { item 1.0; item 0.92; item 0.75; }
+            field "illuminance" 38000.0
+            field "shadows" #true
+            field "shadowDistance" 40.0
+        }
+    }
+
+    put "acceptance.portal-obelisk:0x3" "mundus.native.portal" version=1 {
+        field "id" "courtyard-gallery-annex"
+        struct "a" {
+            field "space" "mundus.base:0xa1"
+            struct "pose" {
+                list "translation" { item -1.6; item 1.65; item 5.25; }
+                list "rotation" { item 0.0; item 0.0; item 0.0; item 1.0; }
+            }
+        }
+        struct "b" {
+            field "space" "acceptance.portal-obelisk:0x1"
+            struct "pose" {
+                list "translation" { item -1.6; item 1.65; item 5.25; }
+                list "rotation" { item 0.0; item 1.0; item 0.0; item 0.0; }
+            }
+        }
+        list "frameHalfSize" { item 1.0; item 1.5; }
+        list "halfSize" { item 1.0; item 1.5; }
+    }
+
+    put "acceptance.portal-obelisk:0x4" "mundus.native.world" version=1 {
+        field "id" "gallery-study"
+        field "header" "world/gallery-study/index.json"
+        field "startSpace" "acceptance.portal-obelisk:0x5"
+        struct "startPose" {
+            list "translation" { item 1.5; item 1.7; item 3.0; }
+            list "rotation" { item 0.0; item 0.0; item 0.0; item 1.0; }
+        }
+    }
+
+    put "acceptance.portal-obelisk:0x5" "mundus.native.space" version=1 {
+        field "world" "acceptance.portal-obelisk:0x4"
+        field "id" "study"
+        field "scene" "world/gallery-study/study.json"
+        field "environment" "acceptance.portal-obelisk:0x2"
+        struct "bounds" {
+            list "min" { item -5.0; item -1.0; item -7.0; }
+            list "max" { item 5.0; item 5.0; item 5.0; }
+        }
+    }
+
+    put "acceptance.portal-obelisk:0x6" "mundus.native.material" version=1 {
+        list "color" { item 0.25; item 0.37; item 0.45; }
+    }
+    put "acceptance.portal-obelisk:0x7" "mundus.native.material" version=1 {
+        list "color" { item 0.57; item 0.41; item 0.29; }
+    }
+    put "acceptance.portal-obelisk:0x8" "mundus.native.base-object" version=4 {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" { item 9.0; item 0.25; item 10.0; }
+            }
+            field "material" "acceptance.portal-obelisk:0x6"
+        }
+    }
+    put "acceptance.portal-obelisk:0x9" "mundus.native.base-object" version=4 {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" { item 9.0; item 3.8; item 0.35; }
+            }
+            field "material" "acceptance.portal-obelisk:0x7"
+        }
+    }
+    put "acceptance.portal-obelisk:0xa" "mundus.native.base-object" version=4 {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" { item 0.4; item 3.8; item 10.0; }
+            }
+            field "material" "acceptance.portal-obelisk:0x6"
+        }
+    }
+    put "acceptance.portal-obelisk:0xb" "mundus.native.base-object" version=4 {
+        struct "visual" {
+            struct "geometry" {
+                field "kind" "box"
+                list "sizeMeters" { item 1.35; item 0.30; item 1.35; }
+            }
+            field "material" "acceptance.portal-obelisk:0x7"
+        }
+    }
+}

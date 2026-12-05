@@ -38,6 +38,12 @@ The [stable placement move verifier](verify_stable_placement_move.py) applies in
 python -B tools/verify_stable_placement_move.py artifacts/stable-placement-move
 ```
 
+The [installed portal graph verifier](verify_installed_portal_graph.py) installs the [Gallery Annex package](../data/portal-lab-interior-mod/records/package.kdl) alongside an independent pose override. It checks the package's new Space, environment and Portal, then crosses the new edge in both directions in Game and Editor and uses the Editor viewport to select the original obelisk key. The proof compares physical page and locator changes against the stock observatory, checks that disabling the package restores the pose override, and selects the package's second World and header through the installed profile. Both installed hosts exercise fully loose and packed inputs on a Vulkan-capable Windows display.
+
+```powershell
+python -B tools/verify_installed_portal_graph.py artifacts/installed-portal-graph
+```
+
 | Work | Entry points |
 | --- | --- |
 | Records | [Portal Lab](verify_records_slice.py) captures focused Game frames with material, GPU, alpha-mode and schema-access receipts, plus the Editor save/reopen transaction. [Extension packages](verify_records_extensions.py) exercise new data types and components using fixed release binaries. [Independent reader](read_mrec.py) interprets MREC in Python. [Definition measurements](bench/measure_records.py) use identical MREC inputs and allocator boundaries on Portal Lab and a synthetic workload. |

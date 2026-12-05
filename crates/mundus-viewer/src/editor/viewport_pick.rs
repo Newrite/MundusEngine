@@ -351,9 +351,26 @@ pub(crate) fn pick(
         |position, _| click = Some(position),
     );
 
+    let aperture = (click.is_some() || clicks.pending.is_some())
+        .then(|| {
+            portal::candidate(
+                &index,
+                &pilot,
+                portal::aspect(window),
+                stream.crossing_portal.as_deref(),
+            )
+            .filter(|candidate| candidate.visible)
+        })
+        .flatten();
+    let visible_portal = aperture
+        .as_ref()
+        .map(|candidate| candidate.portal.id.as_str());
+
     if (superseded
         || clicks.pending.as_ref().is_some_and(|pending| {
-            !pending.matches_view(view, &pilot.space) || !pending.matches_forest(forest.as_deref())
+            !pending.matches_view(view, &pilot.space)
+                || !pending.matches_forest(forest.as_deref())
+                || pending.portal.as_deref() != visible_portal
         }))
         && let Some(pending) = clicks.pending.take()
     {
@@ -375,6 +392,7 @@ pub(crate) fn pick(
             space: pilot.space.clone(),
             view,
             started,
+            portal: visible_portal.map(str::to_owned),
             forest: forest.as_ref().map(|forest| {
                 forest.placement_cut_snapshot(view.view.scene.root, view.view.camera)
             }),
@@ -385,8 +403,7 @@ pub(crate) fn pick(
         if let Some(pending) = take_matching_pick(&mut clicks.pending, result.id) {
             let placement = result.placement_tag.and_then(|tag| {
                 let point = result.world?;
-                if let Some(aperture) = portal::candidate(&index, &pilot, portal::aspect(window))
-                    && aperture.visible
+                if let Some(aperture) = aperture.as_ref()
                     && aperture_covers_surface(
                         crate::transform(aperture.source.pose),
                         aperture.portal.frame_half_size,
@@ -448,6 +465,7 @@ struct DepthPick<C> {
     space: String,
     view: DepthView<C>,
     started: std::time::Instant,
+    portal: Option<String>,
     forest: Option<PlacementCutSnapshot>,
 }
 
@@ -642,6 +660,7 @@ mod depth_tests {
             space: SPACE.into(),
             view,
             started: std::time::Instant::now(),
+            portal: None,
             forest: None,
         };
         assert!(current.matches_view(Some(view), SPACE));

@@ -273,6 +273,15 @@ impl Workspace {
             }
         };
         let key = edit.after.key.clone();
+        use mundus_world::records_native::spatial::{
+            ENVIRONMENT_SCHEMA, PORTAL_SCHEMA, SPACE_SCHEMA, WORLD_SCHEMA,
+        };
+        if matches!(
+            edit.after.schema.as_ref(),
+            WORLD_SCHEMA | SPACE_SCHEMA | ENVIRONMENT_SCHEMA | PORTAL_SCHEMA
+        ) {
+            return Err("Spatial records are validated when opening an installed profile. Compile the package and reopen the profile to apply them.".into());
+        }
         let surface_change = is_native_schema(edit.after.schema.as_ref());
         let resource_change = matches!(edit.after.schema.as_ref(), IMAGE_SCHEMA | MODEL_SCHEMA);
         let next = next.cloned();
@@ -396,10 +405,13 @@ impl Workspace {
                         if !world.catalog().changed_geometry_base_slots(&catalog).is_empty() {
                             return Err("Object geometry changes require reopening the profile to prepare spatial pages".into());
                         }
-                        let stock = Arc::new(NativeWorld::new_with_source(
-                            world.header().clone(), world.source_header().clone(), Arc::new(catalog),
-                        )
-                            .map_err(|error| error.to_string())?);
+                        let header = world.header().clone();
+                        let source = world.source_header().clone();
+                        let catalog = Arc::new(catalog);
+                        let stock = Arc::new(match world.graph() {
+                            Some(graph) => NativeWorld::new_with_graph(header, source, catalog, graph.clone()),
+                            None => NativeWorld::new_with_source(header, source, catalog),
+                        }.map_err(|error| error.to_string())?);
                         let next = mundus_cook::mesh::vegetation::open(&assets, &stock)
                             .map_err(|error| error.to_string())?
                             .ok_or("Changed vegetation inputs require reopening the profile for preparation")?;

@@ -81,12 +81,17 @@ pub fn cook_with_world(
         .iter()
         .map(|selection| (selection.base.as_str(), selection))
         .collect();
-    let world_bytes = bounded_record(source, WORLD_INDEX_KEY, recipe.limits.world_bytes.get())?;
-    let canonical = Arc::new(WorldIndex::from_bytes(&world_bytes)?);
+    let mut world_grant = recipe.limits.world_bytes.get();
     let world = match world {
-        Some(world) if world.source_header() == &canonical => world.clone(),
-        Some(_) => return Err("prepared forest world differs from the packed header".into()),
-        None => crate::records::cooked_world_view(source, &canonical)?,
+        Some(world) => {
+            world.authenticate_source_header(source, &mut world_grant)?;
+            world.clone()
+        }
+        None => {
+            let bytes = bounded_record(source, WORLD_INDEX_KEY, world_grant)?;
+            let canonical = Arc::new(WorldIndex::from_bytes(&bytes)?);
+            crate::records::cooked_world_view(source, &canonical)?
+        }
     };
     if world.id != recipe.world || world.representation != WorldRepresentation::Cooked {
         return Err("forest LOD recipe requires the exact cooked world".into());

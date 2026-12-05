@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use bevy::{input::mouse::AccumulatedMouseMotion, prelude::*};
 use bevy_egui::input::EguiWantsInput;
 use mundus_world::{Portal, PortalEndpoint, Pose};
@@ -55,8 +57,31 @@ pub struct Candidate<'a> {
     pub demand: bool,
 }
 
-pub fn candidate<'a>(index: &'a SceneIndex, pilot: &Pilot, aspect: f32) -> Option<Candidate<'a>> {
+pub(super) fn compare_portal_order(
+    index: &SceneIndex,
+    first: &Portal,
+    second: &Portal,
+) -> Ordering {
+    index
+        .0
+        .portal_priority(&first.id)
+        .cmp(&index.0.portal_priority(&second.id))
+        .then_with(|| {
+            index
+                .0
+                .portal_key(&first.id)
+                .cmp(&index.0.portal_key(&second.id))
+        })
+}
+
+pub fn candidate<'a>(
+    index: &'a SceneIndex,
+    pilot: &Pilot,
+    aspect: f32,
+    crossing: Option<&str>,
+) -> Option<Candidate<'a>> {
     let eye = transform(pilot.pose);
+    let installed_graph = index.0.graph().is_some();
     index
         .portals(&pilot.space)
         .filter_map(|portal| {
@@ -69,7 +94,7 @@ pub fn candidate<'a>(index: &'a SceneIndex, pilot: &Pilot, aspect: f32) -> Optio
             let visible = in_view(portal, source, eye, aspect);
             let demand = pilot.open && distance <= PREFETCH_DISTANCE && (visible || distance < 2.0);
             Some((
-                demand,
+                crossing == Some(portal.id.as_str()) && demand,
                 distance,
                 Candidate {
                     portal,
@@ -80,7 +105,19 @@ pub fn candidate<'a>(index: &'a SceneIndex, pilot: &Pilot, aspect: f32) -> Optio
                 },
             ))
         })
-        .min_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.total_cmp(&b.1)))
+        .min_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.2.demand.cmp(&a.2.demand))
+                .then_with(|| {
+                    if installed_graph {
+                        b.2.visible.cmp(&a.2.visible)
+                    } else {
+                        Ordering::Equal
+                    }
+                })
+                .then_with(|| compare_portal_order(index, a.2.portal, b.2.portal))
+                .then_with(|| a.1.total_cmp(&b.1))
+        })
         .map(|(_, _, c)| c)
 }
 
@@ -92,7 +129,10 @@ pub fn aspect(window: &Window) -> f32 {
 mod tests {
     use std::sync::Arc;
 
-    use mundus_world::WorldIndex;
+    use mundus_records::{SpaceKey, WorldKey};
+    use mundus_world::{
+        GraphPortal, GraphSpace, NativeWorld, SpatialGraphBindings, SpatialGraphInputs, WorldIndex,
+    };
 
     use super::*;
 
@@ -137,7 +177,17 @@ mod tests {
                 [first.id.as_str(), "second"]
             );
         }
-        assert_eq!(candidate(&index, &pilot, 1.).unwrap().portal.id, first.id);
+        assert_eq!(
+            candidate(&index, &pilot, 1., None).unwrap().portal.id,
+            first.id
+        );
+        assert_eq!(
+            candidate(&index, &pilot, 1., Some("second"))
+                .unwrap()
+                .portal
+                .id,
+            "second"
+        );
         assert_eq!(
             index.space("courtyard-1023").unwrap().scene,
             "world/portal-lab/spaces/courtyard-1023.json"
@@ -156,6 +206,92 @@ mod tests {
                     < 1e-4
             );
         }
+    }
+
+    #[test]
+    fn installed_portal_selection_uses_priority_key_and_pending_crossing() {
+        let source = Arc::new(
+            WorldIndex::from_bytes(include_bytes!(
+                "../../../data/portal-lab/world/portal-lab/index.json"
+            ))
+            .unwrap(),
+        );
+        let world: WorldKey = "test.base:0x1".parse().unwrap();
+        let courtyard: SpaceKey = "test.base:0x2".parse().unwrap();
+        let observatory: SpaceKey = "test.base:0x3".parse().unwrap();
+        let provider = world.origin().clone();
+        let mut projected = (*source).clone();
+        let template = projected.portals.pop().unwrap();
+        let portals = [("first", 1, 4), ("larger-key", 0, 6), ("smaller-key", 0, 5)]
+            .into_iter()
+            .map(|(id, priority, key)| {
+                let mut portal = template.clone();
+                id.clone_into(&mut portal.id);
+                projected.portals.push(portal);
+                GraphPortal {
+                    key: format!("test.base:0x{key}").parse().unwrap(),
+                    id: id.into(),
+                    label: id.into(),
+                    provider: provider.clone(),
+                    ends: [courtyard.clone(), observatory.clone()],
+                    priority,
+                }
+            })
+            .collect();
+        let spaces = [
+            (courtyard, template.a.space.clone()),
+            (observatory, template.b.space.clone()),
+        ]
+        .map(|(key, room)| GraphSpace {
+            key,
+            label: room.clone(),
+            room,
+            provider: provider.clone(),
+            environment: "test.base:0x7".parse().unwrap(),
+            environment_provider: provider.clone(),
+        });
+        let catalog = crate::test_content::portal_world(Arc::clone(&source))
+            .catalog()
+            .clone();
+        let header = Arc::new(projected);
+        let graph = SpatialGraphBindings::new(SpatialGraphInputs {
+            space_owners: spaces
+                .iter()
+                .map(|space| (space.key.clone(), world.clone()))
+                .collect(),
+            world,
+            provider,
+            source_key: mundus_world::WORLD_INDEX_KEY.into(),
+            source_mount: 0,
+            source_header: Arc::clone(&source),
+            header: Arc::clone(&header),
+            spaces: spaces.into(),
+            portals,
+            sun: Default::default(),
+            scenes: Default::default(),
+        })
+        .unwrap();
+        let index = SceneIndex::new(Arc::new(
+            NativeWorld::new_with_graph(header, source, catalog, Arc::new(graph)).unwrap(),
+        ));
+        let pilot = Pilot {
+            space: template.a.space.clone(),
+            pose: template.a.pose,
+            open: true,
+            crossings: 0,
+            blocked: 0,
+        };
+        assert_eq!(
+            candidate(&index, &pilot, 1., None).unwrap().portal.id,
+            "smaller-key"
+        );
+        assert_eq!(
+            candidate(&index, &pilot, 1., Some("first"))
+                .unwrap()
+                .portal
+                .id,
+            "first"
+        );
     }
 }
 
@@ -232,11 +368,13 @@ pub fn advance(
     coverage_control: Option<Res<FlightTerrainCoverageControl>>,
 ) {
     let Some(mut eye) = motion.0.take() else {
+        stream.crossing_portal = None;
         return;
     };
     pilot.pose.rotation = eye.rotation.to_array();
     let previous = pilot.pose.translation;
     if eye.translation == Vec3::from_array(previous) {
+        stream.crossing_portal = None;
         terrain.request_steps((&pilot.space, eye.translation), None, None);
         return;
     }
@@ -258,7 +396,10 @@ pub fn advance(
                 Vec3::from_array(hit.intersection).distance_squared(Vec3::from_array(previous));
             Some((distance, portal, hit, inside_opening))
         })
-        .min_by(|a, b| a.0.total_cmp(&b.0));
+        .min_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| compare_portal_order(&index, a.1, b.1))
+        });
     if let Some((_, portal, hit, inside_opening)) = first {
         let intersection = Vec3::from_array(hit.intersection);
         let mut destination = hit.pose;
@@ -288,13 +429,23 @@ pub fn advance(
             && stream.covered_pose(&terrain, hit.destination_space, destination)
         {
             info!(
-                "cross {} -> {} via {}",
-                pilot.space, hit.destination_space, portal.id
+                portal_key = ?index.0.portal_key(&portal.id).map(ToString::to_string),
+                "cross {} -> {} via {}", pilot.space, hit.destination_space, portal.id,
             );
+            stream.crossing_portal = None;
             pilot.space = hit.destination_space.to_owned();
             pilot.pose = destination;
             pilot.crossings += 1;
         } else if let Some((endpoint, _)) = portal.endpoints(&pilot.space) {
+            // A real move into this aperture outranks passive prefetch. Keep
+            // the room, mapped eye and rendered cut on the same destination.
+            if inside_opening && pilot.open {
+                if stream.crossing_portal.as_deref() != Some(portal.id.as_str()) {
+                    stream.crossing_portal = Some(portal.id.clone());
+                }
+            } else {
+                stream.crossing_portal = None;
+            }
             let inward = Quat::from_array(endpoint.pose.rotation) * Vec3::Z;
             let held = intersection + HOLD_DISTANCE * inward;
             pilot.pose = Pose {
@@ -304,6 +455,7 @@ pub fn advance(
             pilot.blocked += 1;
         }
     } else {
+        stream.crossing_portal = None;
         let delta = eye.translation.xz() - Vec3::from_array(previous).xz();
         terrain.request_steps((&pilot.space, eye.translation), None, Some(delta));
         if coverage_control.is_none()

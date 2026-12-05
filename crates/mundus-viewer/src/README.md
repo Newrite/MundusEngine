@@ -18,7 +18,18 @@ including while preparation waits for a private catalogue lock. A contended
 private placement or far-geometry publication reopens and validates the winning
 catalogue against the same authored snapshot before startup proceeds.
 
-[Records startup](records_host.rs) opens the installed profile and validates its resident definitions before preparing the native catalogue. Game and the Editor can read the same packed-only installation. The Editor publishes a writable overlay. WorldIndex v10 keeps authored local IDs, provenance and RecordKeys. Placement lookup and page validation use the stock geometry of the accepted `NativeWorld`. Material-only edits retain that spatial snapshot. Surface and mesh consumers use checked native slots. Use `--lookup-object PACKAGE:0xID` for pre-room definition and binding receipts. [Profiles and launch options](../../../docs/records-installation.md)
+[Records startup](records_host.rs) opens the installed profile and resolves its
+selected World key. One accepted graph supplies spaces, environments and
+portals to Game and Editor before the native catalogue and room pages are
+prepared. WorldIndex v10 keeps the source geometry bindings. Added graph
+rooms prepare their pages during startup. Material-only Editor previews reuse
+the current graph and placement snapshot. The Editor checks the writable
+package receipt before using that snapshot.
+
+Use `--lookup-world` for the installed graph, `--lookup-placement-key
+PACKAGE:0xID` for a package placement, and `--lookup-object PACKAGE:0xID` for
+definition and surface bindings before room admission.
+[Profiles and launch options](../../../docs/records-installation.md)
 
 [The weapon definitions panel](game_definitions.rs) consumes the game module's typed records. Game reads the first card before room admission. F10 opens it, and an explicit Open resolves a card in the current resident snapshot. Use `--lookup-weapon PACKAGE:0xID` for pre-room receipts with the winner, reached native base and bytes read for the lookup.
 
@@ -53,7 +64,10 @@ catalogue against the same authored snapshot before startup proceeds.
 
 - [portal.rs](portal.rs) applies free-flight input, computes endpoint visibility,
   and gates transfer into a prepared destination room.
-  [aperture.wesl](aperture.wesl) samples the portal camera.
+  The single secondary view prefers demanded, visible portals by ascending
+  priority and PortalKey. A pending crossing gives its aperture precedence
+  until the destination is ready. [aperture.wesl](aperture.wesl) samples the
+  portal camera.
 - [editor.rs](editor.rs) owns the interactive authoring session and shares
   resident placement and terrain paths with runtime. [Editor](editor/README.md)
 - [environment.rs](environment.rs) turns authored sun, local light, and water

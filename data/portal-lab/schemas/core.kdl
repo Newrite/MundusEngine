@@ -84,3 +84,79 @@ record "mundus.native.base-object" 4 extensions=#true {
         }
     }
 }
+
+record "mundus.native.world" 1 {
+    field 1 "id" "text"
+    field 2 "startSpace" "ref" target="mundus.native.space"
+    field 3 "startPose" "struct" {
+        field 1 "translation" "list" min=3 max=3 {
+            item "f32"
+        }
+        field 2 "rotation" "list" min=4 max=4 {
+            item "f32"
+        }
+    }
+    field 4 "header" "text"
+}
+
+record "mundus.native.space" 1 {
+    field 1 "world" "ref" target="mundus.native.world"
+    field 2 "id" "text"
+    field 3 "bounds" "struct" {
+        field 1 "min" "list" min=3 max=3 {
+            item "f32"
+        }
+        field 2 "max" "list" min=3 max=3 {
+            item "f32"
+        }
+    }
+    field 4 "scene" "text" optional=#true
+    field 5 "environment" "ref" target="mundus.native.space-environment"
+}
+
+record "mundus.native.space-environment" 1 {
+    field 1 "sun" "struct" optional=#true {
+        field 1 "direction" "list" min=3 max=3 {
+            item "f32"
+        }
+        field 2 "color" "list" min=3 max=3 {
+            item "f32"
+        }
+        field 3 "illuminance" "f32"
+        field 4 "shadows" "bool"
+        field 5 "shadowDistance" "f32"
+    }
+}
+
+record "mundus.native.portal" 1 {
+    field 1 "id" "text"
+    field 2 "a" "struct" {
+        field 1 "space" "ref" target="mundus.native.space"
+        field 2 "pose" "struct" {
+            field 1 "translation" "list" min=3 max=3 {
+                item "f32"
+            }
+            field 2 "rotation" "list" min=4 max=4 {
+                item "f32"
+            }
+        }
+    }
+    field 3 "b" "struct" {
+        field 1 "space" "ref" target="mundus.native.space"
+        field 2 "pose" "struct" {
+            field 1 "translation" "list" min=3 max=3 {
+                item "f32"
+            }
+            field 2 "rotation" "list" min=4 max=4 {
+                item "f32"
+            }
+        }
+    }
+    field 4 "frameHalfSize" "list" min=2 max=2 {
+        item "f32"
+    }
+    field 5 "halfSize" "list" min=2 max=2 {
+        item "f32"
+    }
+    field 6 "priority" "u32" optional=#true
+}

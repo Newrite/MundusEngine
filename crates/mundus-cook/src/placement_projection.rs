@@ -1,15 +1,72 @@
 //! Bind the winning package operations to physical rows of the accepted world.
 use crate::placement_input::{EffectivePlacements, PlacementPut, ResolvedPlacement};
-use mundus_records::PlacementKey;
+use mundus_records::{PlacementKey, SpaceKey};
 use mundus_world::{
     KeyedPlacementBinding, NativeWorld, Placement, PlacementPageId, PlacementProjection,
-    WorldError, placement_overrides::PlacementOverride,
+    RecordBase, WorldError, WorldIndex, placement_overrides::PlacementOverride,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 pub struct ProjectedPlacements {
     pub pages: Arc<PlacementProjection>,
     pub bindings: BTreeMap<PlacementKey, KeyedPlacementBinding>,
+}
+
+/// Extend the base table for package objects used in this world. Canonical
+/// aliases retain their ordinals and authored roles. New bindings use the
+/// definition key so independent mods can share objects and display names.
+pub fn extend_record_bases(
+    header: &mut WorldIndex,
+    placements: &EffectivePlacements,
+    rooms: &BTreeMap<SpaceKey, String>,
+) -> Result<(), WorldError> {
+    let existing: BTreeSet<_> = header
+        .record_bases
+        .iter()
+        .map(|base| &base.definition)
+        .collect();
+    let names: BTreeSet<_> = header
+        .record_bases
+        .iter()
+        .map(|base| base.id.as_str())
+        .collect();
+    let mut additional = BTreeMap::new();
+    for (key, row) in &placements.rows {
+        let Some(put) = &row.put else { continue };
+        if !rooms.contains_key(&row.space) || existing.contains(&put.definition) {
+            continue;
+        }
+        if let Some(alias) = &put.base_alias {
+            return Err(WorldError::Invalid(format!(
+                "placement {key} requests undeclared base alias {alias:?} for {}",
+                put.definition
+            )));
+        }
+        if let std::collections::btree_map::Entry::Vacant(slot) = additional.entry(&put.definition)
+        {
+            let id = format!(
+                "base-{}-{:08x}",
+                put.definition.origin().as_str().replace('.', "_"),
+                put.definition.local().get()
+            );
+            if names.contains(id.as_str()) {
+                return Err(WorldError::Invalid(format!(
+                    "authored base {id} collides with generated binding for {}",
+                    put.definition
+                )));
+            }
+            slot.insert(RecordBase {
+                id,
+                definition: put.definition.clone(),
+                origin: None,
+            });
+        }
+    }
+    header.record_bases.extend(additional.into_values());
+    Ok(())
 }
 
 pub fn project(
@@ -25,7 +82,9 @@ pub fn project(
                 resolved.provider
             ))
         })?;
-        bindings.insert(key.clone(), binding);
+        if let Some(binding) = binding {
+            bindings.insert(key.clone(), binding);
+        }
     }
     Ok(ProjectedPlacements {
         pages: Arc::new(pages),
@@ -38,27 +97,29 @@ fn project_one(
     world: &NativeWorld,
     key: &PlacementKey,
     resolved: &ResolvedPlacement,
-) -> Result<KeyedPlacementBinding, WorldError> {
-    let original = resolved.original.as_ref();
-    let put = resolved.put.as_ref();
-    let at_source = original
-        .zip(put)
-        .is_some_and(|(source, put)| source.space == put.space);
-    if let Some(source) = original.filter(|_| !at_source) {
-        pages.insert(
-            world,
-            &source.space,
-            &source.id,
-            true,
-            PlacementOverride::Remove {},
-        )?;
+) -> Result<Option<KeyedPlacementBinding>, WorldError> {
+    // Key types and liveness are checked at profile acceptance. Each world
+    // publishes only its own physical pages, including removal of a moved anchor.
+    let original = resolved.original.as_ref().and_then(|row| {
+        world
+            .space_id(&row.space)
+            .map(|room| (room, row.id.as_str()))
+    });
+    let target = world.space_id(&resolved.space);
+    let at_source =
+        resolved.put.is_some() && original.is_some_and(|(room, _)| Some(room) == target);
+    if let Some((room, id)) = original.filter(|_| !at_source) {
+        pages.insert(world, room, id, true, PlacementOverride::Remove {})?;
     }
-    let provider = resolved.provider.clone();
-    let Some(put) = put else {
-        return Ok(KeyedPlacementBinding::Removed { provider });
+    let Some(target) = target else {
+        return Ok(None);
     };
-    let id = if let Some(source) = original.filter(|_| at_source) {
-        source.id.clone()
+    let provider = resolved.provider.clone();
+    let Some(put) = &resolved.put else {
+        return Ok(Some(KeyedPlacementBinding::Removed { provider }));
+    };
+    let id = if let Some((_, id)) = original.filter(|_| at_source) {
+        id.to_owned()
     } else {
         // Package names cannot contain underscores. This is a reversible address
         // for the existing per-room page writer, independent of the winning mod.
@@ -78,17 +139,17 @@ fn project_one(
     };
     pages.insert(
         world,
-        &put.space,
+        target,
         &id,
         at_source,
         PlacementOverride::Put { placement },
     )?;
-    Ok(KeyedPlacementBinding::Found {
-        room: put.space.clone(),
+    Ok(Some(KeyedPlacementBinding::Found {
+        room: target.to_owned(),
         home: PlacementPageId::cell_for_pose(put.pose),
         id,
         provider,
-    })
+    }))
 }
 
 fn base_alias(world: &NativeWorld, put: &PlacementPut) -> Result<String, WorldError> {

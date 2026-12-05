@@ -312,12 +312,26 @@ class Check:
         return log
 
     def prepare(self):
+        from native_record_authoring import number_list
+
         self.out.mkdir(parents=True, exist_ok=False)
         src = self.out / "source"
         shutil.copytree(SOURCE, src)
         index = read(src / WORLD)
         assert index["version"] == 10 and "base_objects" not in index, index
-        index["spawn"]["pose"]["translation"] = [0, 1.7, 11.6]
+        # Use the same camera for the authored-source and installed Records probes.
+        original_pose = index["spawn"]["pose"]["translation"]
+        capture_pose = [0, 1.7, 11.6]
+        package = src / "records/package.kdl"
+        document = package.read_text(encoding="utf-8")
+
+        def start_translation(pose):
+            return '\n'.join(['        struct "startPose" {', *number_list("translation", pose, 3)])
+
+        previous = start_translation(original_pose)
+        assert document.count(previous) == 1, package
+        package.write_text(document.replace(previous, start_translation(capture_pose)), encoding="utf-8")
+        index["spawn"]["pose"]["translation"] = capture_pose
         dump(src / WORLD, index)
         mod = self.out / "mod-source"
         shutil.copytree(MOD, mod)

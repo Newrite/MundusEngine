@@ -228,6 +228,56 @@ impl FromStr for PlacementKey {
 
 impl_string_wire!(PlacementKey);
 
+macro_rules! spatial_key {
+    ($name:ident) => {
+        #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        pub struct $name(RecordKey);
+
+        impl $name {
+            pub fn new(origin: PackageId, local: LocalId) -> Self {
+                Self(RecordKey::new(origin, local))
+            }
+
+            pub fn origin(&self) -> &PackageId {
+                self.0.origin()
+            }
+
+            pub fn local(&self) -> LocalId {
+                self.0.local()
+            }
+
+            pub fn as_record_key(&self) -> &RecordKey {
+                &self.0
+            }
+
+            fn write(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.write(out)
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = Error;
+
+            fn from_str(s: &str) -> Result<Self, Error> {
+                s.parse::<RecordKey>().map(Self)
+            }
+        }
+
+        impl From<RecordKey> for $name {
+            fn from(value: RecordKey) -> Self {
+                Self(value)
+            }
+        }
+
+        impl_string_wire!($name);
+    };
+}
+
+spatial_key!(WorldKey);
+spatial_key!(SpaceKey);
+spatial_key!(SpaceEnvironmentKey);
+spatial_key!(PortalKey);
+
 /// Persistent part of a package manifest. IDs below the high-water mark are
 /// reserved, even if they have no live record.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

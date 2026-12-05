@@ -7,8 +7,9 @@ use std::{
 
 use mundus_cook::placement_input::PlacementSectionMount;
 use mundus_cook::records::installation::{
-    DEFAULT_PROFILE, GameRoot, InstalledProfile, MANIFEST, MANIFEST_VERSION, PackageManifest,
-    PackedInputs, Profile, at, atomic_write, descriptor_registry, read, write_json,
+    DEFAULT_PROFILE, GameRoot, InstalledProfile, MANIFEST, MANIFEST_VERSION, PROFILE_VERSION,
+    PackageManifest, PackedInputs, Profile, at, atomic_write, descriptor_registry, read,
+    write_json,
 };
 use mundus_records::{
     Registry, Schema, SchemaImport, authoring, mrec, parse_schema_file, render_schema_file,
@@ -19,6 +20,7 @@ use mundus_records::{
 };
 
 use mundus_vfs::{Mount, ResourceFingerprint};
+use mundus_world::records_native::spatial::{SpatialDefinitions, WORLD_SCHEMA};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -228,6 +230,9 @@ fn compile(root: &GameRoot, package: &Path, document: PackageDocument) -> Result
         InstalledInput::Records(path.display().to_string(), bytes.clone()),
     );
     let accepted = RecordStore::from_installed_checked(dependencies, false, |_, _| Ok(()))?;
+    // Both endpoints and the spawn must agree in the complete candidate
+    // generation before publishing new spatial definitions.
+    SpatialDefinitions::read(&accepted)?;
     publish_package_file(&path, predecessor, &bytes, || {
         let changed = |error: io::Error| StorageError::Invalid(error.to_string());
         let current_manifest = PackageManifest::read(&package).map_err(changed)?;
@@ -350,6 +355,23 @@ fn install(root: &Path, source: &Path, example_mod: Option<&Path>) -> Result<()>
     let game_dir = root.package_dir(Path::new("Data/Game"))?;
     let core = PackageDocument::empty("mundus.core".parse()?);
     let game = read_authoring(&source.join("records/package.kdl"))?;
+    // This installer cooks one source header. Later launches select it through
+    // the profile, which may also point at a world supplied by a mod.
+    let mut worlds = game.records.iter().filter(|row| {
+        row.schema.as_str() == WORLD_SCHEMA
+            && row
+                .value
+                .as_ref()
+                .and_then(|value| value["header"].as_str())
+                == Some(mundus_world::WORLD_INDEX_KEY)
+    });
+    let selected = worlds
+        .next()
+        .ok_or("installation source requires a World record naming its source header")?;
+    if worlds.next().is_some() {
+        return Err("installation source has more than one World for its default header".into());
+    }
+    let world = selected.key.clone().into();
     let core_manifest = install_manifest(&core, "Core.mrec", Some("Schemas/core.kdl"), Vec::new());
     let mut game_manifest = install_manifest(
         &game,
@@ -401,7 +423,8 @@ fn install(root: &Path, source: &Path, example_mod: Option<&Path>) -> Result<()>
         root: root.clone(),
         name: DEFAULT_PROFILE.into(),
         profile: Profile {
-            version: 1,
+            version: PROFILE_VERSION,
+            world,
             packages,
             config: Some(config.clone()),
         },
@@ -439,6 +462,16 @@ fn cook_installed_world(
     let assets = root.checked_path(Path::new("Data/Game/Assets"))?;
     let cache = root.checked_path(Path::new("Cache/Cook"))?;
     let prepared = profile.open_with_asset_override(None, &assets, Mount::loose(&source)?)?;
+    if !SpatialDefinitions::read(&prepared.records)?
+        .worlds
+        .contains_key(&profile.profile.world)
+    {
+        return Err(format!(
+            "selected World {} is missing or removed",
+            profile.profile.world
+        )
+        .into());
+    }
     let mut args = vec!["--placement-pages".into(), source, assets.clone()];
     if let Some(layer) = layer {
         args.push(root.checked_path(layer)?);

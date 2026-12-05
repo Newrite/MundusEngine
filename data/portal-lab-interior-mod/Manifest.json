@@ -1,0 +1,9 @@
+{
+  "version": 2,
+  "id": "acceptance.portal-obelisk",
+  "release": 1,
+  "records": "Records.mrec",
+  "requires": {"mundus.base": 1, "mundus.core": 1},
+  "assets": ["Assets"],
+  "placements": [{"mount": 0, "key": "records/placements.json"}]
+}

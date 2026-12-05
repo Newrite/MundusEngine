@@ -133,7 +133,16 @@ impl Startup {
         current: impl Fn() -> bool,
     ) -> Result<Self, Box<dyn Error>> {
         Self::prepare_game_with_keys(
-            vfs, projected, base_pack, authored, cache_root, donor_room, forest, None, timeline,
+            vfs,
+            projected,
+            base_pack,
+            authored,
+            cache_root,
+            donor_room,
+            forest,
+            None,
+            Default::default(),
+            timeline,
             current,
         )
     }
@@ -147,6 +156,7 @@ impl Startup {
         donor_room: Option<(&str, &str)>,
         forest: Option<ForestStartupInputs<'_>>,
         keyed: Option<KeyedStartupInputs<'_>>,
+        memory: crate::memory::Settings,
         timeline: Option<&Timeline>,
         current: impl Fn() -> bool,
     ) -> Result<Self, Box<dyn Error>> {
@@ -162,12 +172,12 @@ impl Startup {
             let grants = policy.budget.per_room();
             grants.source_bytes.saturating_add(grants.metadata_bytes)
         });
-        let budget = match (policy, &keyed) {
-            (Some(policy), _) => Some(policy.budget),
-            (None, Some(keyed)) => Some(PlacementStartupBudget::from_host_grant(
-                crate::startup::host_budget(keyed.memory),
-            )?),
-            (None, None) => None,
+        let budget = match policy {
+            Some(policy) => Some(policy.budget),
+            None if keyed.is_some() || projected.graph().is_some() => Some(
+                PlacementStartupBudget::from_host_grant(crate::startup::host_budget(memory))?,
+            ),
+            None => None,
         };
         let Some(budget) = budget else {
             if let Some(timeline) = timeline {
@@ -207,7 +217,17 @@ impl Startup {
             Some(path) => cache_directory(path, authored)?,
             None => native_cache_root(authored)?,
         };
-        let namespace = packed_game_cache_namespace(&root, base_pack, authored)?;
+        let namespace = match projected.graph() {
+            Some(graph) => {
+                let key = blake3::derive_key(
+                    "mundus.game-world-cache/v1",
+                    graph.world_key().to_string().as_bytes(),
+                );
+                let name = blake3::Hash::from_bytes(key).to_hex();
+                cache_directory(&root.join(name.as_str()), authored)?
+            }
+            None => packed_game_cache_namespace(&root, base_pack, authored)?,
+        };
         let placement_store = cache_directory(&namespace.join("placements"), authored)?;
         let products = donor_room
             .map(|_| {
@@ -269,6 +289,9 @@ impl Startup {
                 if let Some(projected) = &projected_rooms {
                     changed.extend(projected.spaces().map(str::to_owned));
                 }
+                if let Some(graph) = world.graph() {
+                    changed.extend(graph.rooms_with_projected_metadata().map(str::to_owned));
+                }
                 selected_rooms(world, vfs, Some(budget), &required, changed)
                     .map_err(|e| e.to_string())
             },
@@ -301,6 +324,8 @@ impl Startup {
                 let published_catalog_bytes = room.publication.as_ref().map_or(0, |p| p.catalog_bytes);
                 serde_json::json!({
                     "space": space,
+                    "space_key": self.world.space_key(space),
+                    "projected_source": self.world.prepared_scene_fingerprint(space).is_some(),
                     "geometry_key": hex(room.geometry_key),
                     "page_backing": hex(room.page_backing),
                     "locator_backing": hex(room.locator_backing),

@@ -9,7 +9,8 @@ mod schema;
 pub mod storage;
 
 pub use identity::{
-    IdLedger, LocalId, PackageId, PackedKey, PlacementKey, RecordKey, SchemaId, SymbolId,
+    IdLedger, LocalId, PackageId, PackedKey, PlacementKey, PortalKey, RecordKey, SchemaId,
+    SpaceEnvironmentKey, SpaceKey, SymbolId, WorldKey,
 };
 pub use resident::{
     FieldAccessError, FieldHandle, ListView, RecordView, ReferenceView, ResidentStats, StructView,

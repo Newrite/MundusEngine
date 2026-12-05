@@ -384,7 +384,7 @@ pub fn update_views(
     );
     let aspect = portal::aspect(&window);
     let (camera, rtt_transform, projection, rtt_layers, render_target) = &mut *rtt;
-    let candidate = portal::candidate(&index, &pilot, aspect);
+    let candidate = portal::candidate(&index, &pilot, aspect, stream.crossing_portal.as_deref());
     stream.prepare_view(
         &pilot.space,
         surface.main_camera,

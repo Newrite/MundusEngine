@@ -732,6 +732,7 @@ pub struct Stream {
     page_apply_debt: Duration,
     pub(crate) require_all_placement_pages: bool,
     placement_step: Option<PlacementEyes>,
+    pub(crate) crossing_portal: Option<String>,
     packed_page_admission: Option<String>,
     placement_assets: PlacementAssets,
     resident: BTreeMap<String, Resident>,
@@ -1177,6 +1178,7 @@ impl Stream {
             placement_page_read_bytes: crate::config::DEFAULT_PLACEMENT_PAGE_READ_BYTES.get(),
             require_all_placement_pages: false,
             placement_step: None,
+            crossing_portal: None,
             packed_page_admission: None,
             placement_assets: default(),
             resident: BTreeMap::new(),
@@ -4737,7 +4739,8 @@ pub fn stream_spaces(
     let phase = phase.as_deref().copied().unwrap_or_default();
     stream.packed_page_admission = None;
     let aspect = portal::aspect(&window);
-    let candidate = portal::candidate(&index, &pilot, aspect).filter(|c| c.demand);
+    let candidate = portal::candidate(&index, &pilot, aspect, stream.crossing_portal.as_deref())
+        .filter(|c| c.demand);
     let target = candidate.as_ref().map(|c| c.target.space.as_str());
     let mapped = candidate.as_ref().and_then(|c| {
         Some((
@@ -5946,7 +5949,13 @@ fn read_runtime(
     budget: Option<&crate::rtgi::environment::EnvironmentBudget>,
 ) -> Result<PreparedRoom, String> {
     let key = &space.scene;
-    let (scene, scene_bytes) = {
+    if index.prepared_scene_fingerprint(&space.id).is_some() {
+        return Err(format!(
+            "graph space {} is missing its startup placement pages",
+            space.id
+        ));
+    }
+    let (mut scene, scene_bytes) = {
         let bytes = {
             #[cfg(feature = "tracy")]
             let _zone = info_span!("streaming.worker.room.read").entered();
@@ -5959,6 +5968,7 @@ fn read_runtime(
             bytes.len() as u64,
         )
     };
+    scene.sun = index.effective_sun(&space.id, scene.sun);
     index
         .check_scene(space, &scene)
         .map_err(|e| format!("{key}: {e}"))?;

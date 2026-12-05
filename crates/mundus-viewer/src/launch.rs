@@ -35,6 +35,7 @@ Use --large-terrain-edit-route OUTPUT_DIR --large-terrain-edit-mode live|held|ca
 Use --authoring-residency-route OUTPUT_DIR with --editor to exercise room loading and editing. Add --authoring-residency-reopen to verify a saved layer.
 Use --lookup-placement SPACE/ID with packed inputs to print one JSON result per occurrence before loading any room.
 Use --lookup-placement-key PACKAGE:0xID to resolve an installed placement and its winning provider before room admission.
+Use --lookup-world to print the selected installed spatial graph and prepared room receipts before room admission.
 Use --placement-lifecycle PACKAGE:0xID to observe lookup before streaming and after eviction in the running Game or Editor.
 Use --records-overlay DIR to add an ordered loose or packed records-only package. The editor keeps one --loose world baseline.
 Use --records-cache DIR to choose a private surface preparation cache outside the authored inputs.
@@ -227,6 +228,7 @@ pub(super) struct LaunchOptions {
     pub(super) sources: Vec<Source>,
     pub(super) placement_lookups: Vec<(String, String)>,
     pub(super) placement_key_lookups: Vec<mundus_records::PlacementKey>,
+    pub(super) world_lookup: bool,
     pub(super) placement_lifecycle: Option<mundus_records::PlacementKey>,
     pub(super) records_overlays: Vec<PathBuf>,
     pub(super) object_lookups: Vec<mundus_records::RecordKey>,
@@ -352,6 +354,10 @@ pub(super) fn parse_args(
     while let Some(flag) = args.next() {
         let flag = flag.to_str().ok_or(USAGE)?;
         match flag {
+            "--lookup-world" => {
+                options.world_lookup = true;
+                continue;
+            }
             "--help" | "-h" => return Ok(None),
             "--capture-spawn-wait-ray" => {
                 options
@@ -630,19 +636,20 @@ pub(super) fn parse_args(
             || options.capture_spawn.is_some()
             || !options.placement_key_lookups.is_empty()
             || !options.placement_lookups.is_empty()
+            || options.world_lookup
             || !options.object_lookups.is_empty()
             || !options.resource_lookups.is_empty()
             || options.shadow_atlas_export.is_some())
     {
         return Err("--placement-lifecycle needs its own interactive session".into());
     }
-    if !options.placement_key_lookups.is_empty()
+    if (options.world_lookup || !options.placement_key_lookups.is_empty())
         && (routes != 0
             || options.capture_spawn.is_some()
             || !options.object_lookups.is_empty()
             || options.shadow_atlas_export.is_some())
     {
-        return Err("--lookup-placement-key resolves before room streaming".into());
+        return Err("world and placement-key lookups resolve before room streaming".into());
     }
     if !options.placement_lookups.is_empty()
         && (routes != 0
@@ -668,6 +675,7 @@ pub(super) fn parse_args(
             || options.user_dir.is_some()
             || !options.placement_lookups.is_empty()
             || !options.placement_key_lookups.is_empty()
+            || options.world_lookup
             || !options.object_lookups.is_empty()
             || !options.weapon_lookups.is_empty())
     {
@@ -698,6 +706,37 @@ Set MUNDUS_MEMORY_PRESSURE_SCRIPT to apply staged memory limits during ordinary 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn world_lookup_keeps_editor_and_placement_queries_in_one_headless_profile() {
+        let options = parse_args(
+            [
+                "--lookup-world",
+                "--editor",
+                "Data/Mods/Editor",
+                "--lookup-placement-key",
+                "mundus.base:0xa0",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(options.world_lookup);
+        assert_eq!(
+            options.user_dir.as_deref(),
+            Some(Path::new("Data/Mods/Editor"))
+        );
+        assert_eq!(options.placement_key_lookups.len(), 1);
+        assert!(
+            parse_args(
+                ["--lookup-world", "--capture-spawn", "Screenshots/live.png"]
+                    .into_iter()
+                    .map(OsString::from),
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn private_vegetation_publication_rejects_spatial_keys() {

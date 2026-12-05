@@ -71,18 +71,18 @@ pub fn reconcile_with_world(
     let recipe = ForestGeometryRecipe::decode(&recipe_bytes)?;
     let (bands_body, bands) = forest_distance_bands(&source)?.unzip();
     let manifest_grant = max_record_bytes - recipe_body.len;
-    let (_, world_bytes) =
-        required_record(&source, WORLD_INDEX_KEY, recipe.limits.world_bytes.get())?;
-    let canonical = Arc::new(WorldIndex::from_bytes(&world_bytes)?);
+    let mut world_grant = recipe.limits.world_bytes.get();
     let world = match world {
-        Some(world) if world.source_header() == &canonical => world.clone(),
-        Some(_) => {
-            return Err(invalid(
-                "prepared far forest world differs from the packed header",
-            ));
+        Some(world) => {
+            world.authenticate_source_header(&source, &mut world_grant)?;
+            world.clone()
         }
-        None => crate::records::cooked_world_view(&source, &canonical)
-            .map_err(|error| io_error(WORLD_INDEX_KEY, error))?,
+        None => {
+            let (_, bytes) = required_record(&source, WORLD_INDEX_KEY, world_grant)?;
+            let canonical = Arc::new(WorldIndex::from_bytes(&bytes)?);
+            crate::records::cooked_world_view(&source, &canonical)
+                .map_err(|error| io_error(WORLD_INDEX_KEY, error))?
+        }
     };
     if recipe.world != world.id || world.representation != WorldRepresentation::Cooked {
         return Err(invalid(
@@ -92,7 +92,7 @@ pub fn reconcile_with_world(
     let namespace = format!("forest-geometry/{}/{}", recipe.world, recipe.profile);
     let marker = format!("{namespace}/index.json");
     let prefix = format!("{namespace}/");
-    if [WORLD_INDEX_KEY, recipe_key]
+    if [world.source_header_key(), recipe_key]
         .into_iter()
         .chain(world.spaces.iter().map(|space| space.scene.as_str()))
         .chain(world.meshes().iter().map(|mesh| mesh.key.as_str()))

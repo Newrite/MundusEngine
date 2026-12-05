@@ -52,6 +52,82 @@ fn source_root() -> std::path::PathBuf {
 }
 
 #[test]
+fn portal_lab_spatial_definitions_preserve_authoring_geometry() {
+    use mundus_records::{mrec, parse_schemas};
+    use mundus_world::records_native::spatial::SpatialDefinitions;
+
+    let core = PackageDocument::empty("mundus.core".parse().unwrap());
+    let source = native_only(BASE);
+    let schemas = parse_schemas(
+        &core.id,
+        include_str!("../../../data/portal-lab/schemas/core.kdl"),
+    )
+    .unwrap();
+    let imports = schemas
+        .iter()
+        .map(|schema| schema.import())
+        .collect::<Vec<_>>();
+    let mut registry = Registry::new();
+    records_native::register(&mut registry).unwrap();
+    let store = RecordStore::from_packed(vec![
+        (
+            "Core".into(),
+            mrec::encode(&core, &schemas, &[], &registry).unwrap(),
+        ),
+        (
+            "Game".into(),
+            mrec::encode(&source, &[], &imports, &registry).unwrap(),
+        ),
+    ])
+    .unwrap();
+    let spatial = SpatialDefinitions::read(&store).unwrap();
+    let header = WorldIndex::from_bytes(INDEX).unwrap();
+    let world = &spatial.worlds[&"mundus.base:0xa0".parse().unwrap()];
+    assert_eq!(world.id, header.id);
+    assert_eq!(world.header, mundus_world::WORLD_INDEX_KEY);
+    assert_eq!(world.start_pose, header.spawn.pose);
+    assert_eq!(spatial.spaces[&world.start_space].id, header.spawn.space);
+    for (key, source) in [
+        ("mundus.base:0xa1", &header.spaces[0]),
+        ("mundus.base:0xa2", &header.spaces[1]),
+    ] {
+        let space = &spatial.spaces[&key.parse().unwrap()];
+        assert_eq!(space.id, source.id);
+        assert_eq!(space.scene.as_deref(), Some(source.scene.as_str()));
+        assert_eq!(space.bounds, source.bounds);
+        let scene =
+            SpaceScene::from_bytes(&fs::read(source_root().join(&source.scene)).unwrap()).unwrap();
+        assert_eq!(spatial.environments[&space.environment].sun, scene.sun);
+    }
+    let portal = &spatial.portals[&"mundus.base:0xa3".parse().unwrap()];
+    let expected = &header.portals[0];
+    assert_eq!(portal.a.pose, expected.a.pose);
+    assert_eq!(portal.b.pose, expected.b.pose);
+    assert_eq!(portal.half_size, expected.half_size);
+    assert_eq!(portal.frame_half_size, expected.frame_half_size);
+}
+
+#[test]
+fn spatial_projection_rejects_a_portal_frame_outside_its_endpoint_space() {
+    use mundus_world::records_native::spatial::SpatialDefinitions;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut source = native_only(BASE);
+    value_mut(&mut source, "mundus.base:0xa3")["frameHalfSize"] = json!([25, 30]);
+    let reader = Vfs::new(vec![mount(temp.path(), &source)]);
+    let mut registry = Registry::new();
+    records_native::register(&mut registry).unwrap();
+    let store = RecordStore::open_for_cooking(&reader, &registry)
+        .unwrap()
+        .unwrap();
+    let error = SpatialDefinitions::read(&store).err().unwrap().to_string();
+    assert!(
+        error.contains("mundus.base:0xa3") && error.contains("outside space"),
+        "{error}"
+    );
+}
+
+#[test]
 fn origin_reserves_public_resource_path_across_puts_and_tombstones() {
     let origin = r#"package "origin" version=1 release=1 next="0x2" {
         requires "mundus.core" 1

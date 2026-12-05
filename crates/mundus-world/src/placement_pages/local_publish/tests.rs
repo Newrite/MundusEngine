@@ -79,6 +79,277 @@ fn seed(root: &Path, world: &NativeWorld, scene: &SpaceScene) -> (Vfs, PathBuf) 
 }
 
 #[test]
+fn selected_graph_header_and_new_room_preserve_existing_room_authority() {
+    use crate::{
+        GraphPortal, GraphSceneSource, GraphSpace, Portal, PortalEndpoint, SpatialGraphBindings,
+        SpatialGraphInputs, Sun,
+    };
+    use mundus_records::{SpaceKey, WorldKey};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (fixture, courtyard) = records();
+    let mut baseline = fixture.header().as_ref().clone();
+    baseline.record_bases.clear();
+    let baseline = Arc::new(baseline);
+    let courtyard = SpaceScene {
+        placements: Vec::new(),
+        ..courtyard
+    };
+    let source_key = "private/world.json";
+    let scene_key = "private/interior.json";
+    let interior_bytes = encode(&SpaceScene {
+        space: "authored-interior".into(),
+        ..courtyard.clone()
+    })
+    .unwrap();
+    let source = temp.path().join("source");
+    for (key, bytes) in [
+        (source_key, encode(baseline.as_ref()).unwrap()),
+        (&baseline.spaces[0].scene, encode(&courtyard).unwrap()),
+    ] {
+        let file = source.join(key);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, bytes).unwrap();
+    }
+    let other = temp.path().join("other");
+    fs::create_dir_all(other.join("private")).unwrap();
+    fs::write(
+        other.join(source_key),
+        b"higher package with unrelated bytes",
+    )
+    .unwrap();
+    fs::write(
+        other.join(scene_key),
+        b"higher package with unrelated scene bytes",
+    )
+    .unwrap();
+    let house = temp.path().join("house");
+    fs::create_dir_all(house.join("private")).unwrap();
+    fs::write(house.join(scene_key), &interior_bytes).unwrap();
+    let pack = |loose: &Path, name| {
+        let path = temp.path().join(name);
+        mundus_vfs::publish(&Vfs::new(vec![Mount::loose(loose).unwrap()]), &path).unwrap();
+        Mount::packed(&path).unwrap()
+    };
+    let assets = Vfs::new(vec![
+        pack(&source, "a"),
+        pack(&house, "mod"),
+        pack(&other, "b"),
+    ]);
+    let world_key: WorldKey = "fixture.native:0x1".parse().unwrap();
+    let courtyard_key: SpaceKey = "fixture.native:0x2".parse().unwrap();
+    let interior_key: SpaceKey = "fixture.mod:0x1".parse().unwrap();
+    let empty_key: SpaceKey = "fixture.mod:0x3".parse().unwrap();
+    let sun = Sun {
+        direction: [0., -1., 0.],
+        color: [1.; 3],
+        illuminance: 100.,
+        shadows: true,
+        shadow_distance: 32.,
+    };
+    let graph = |extended| {
+        let mut header = baseline.as_ref().clone();
+        if extended {
+            header.spaces.push(Space {
+                id: "interior".into(),
+                scene: "prepared-spaces/fixture-mod-1.json".into(),
+                ..header.spaces[0].clone()
+            });
+            header.spaces.push(Space {
+                id: "empty".into(),
+                scene: "prepared-spaces/fixture-mod-3.json".into(),
+                ..header.spaces[0].clone()
+            });
+            header.portals.push(Portal {
+                id: "interior-door".to_owned(),
+                a: PortalEndpoint {
+                    space: "coast".into(),
+                    pose: Pose::IDENTITY,
+                },
+                b: PortalEndpoint {
+                    space: "interior".into(),
+                    pose: Pose::IDENTITY,
+                },
+                frame_half_size: [1., 2.],
+                half_size: [1., 2.],
+            });
+        }
+        let header = Arc::new(header);
+        let scopes = header.spaces.iter().zip([
+            courtyard_key.clone(),
+            interior_key.clone(),
+            empty_key.clone(),
+        ]);
+        let spaces: Vec<GraphSpace> = scopes
+            .map(|(space, key)| GraphSpace {
+                provider: key.origin().clone(),
+                key,
+                room: space.id.clone(),
+                label: if space.id == "interior" {
+                    "authored-interior".into()
+                } else {
+                    space.id.clone()
+                },
+                environment: "fixture.native:0x5".parse().unwrap(),
+                environment_provider: world_key.origin().clone(),
+            })
+            .collect();
+        let space_owners = spaces
+            .iter()
+            .map(|space| (space.key.clone(), world_key.clone()))
+            .collect();
+        let bindings = SpatialGraphBindings::new(SpatialGraphInputs {
+            world: world_key.clone(),
+            provider: world_key.origin().clone(),
+            source_key: source_key.into(),
+            source_mount: 0,
+            source_header: baseline.clone(),
+            header: header.clone(),
+            spaces,
+            portals: extended
+                .then(|| GraphPortal {
+                    key: "fixture.mod:0x2".parse().unwrap(),
+                    id: "interior-door".into(),
+                    label: "Interior Door".into(),
+                    provider: interior_key.origin().clone(),
+                    ends: [courtyard_key.clone(), interior_key.clone()],
+                    priority: 0,
+                })
+                .into_iter()
+                .collect(),
+            space_owners,
+            sun: extended
+                .then(|| ("coast".into(), Some(sun)))
+                .into_iter()
+                .collect(),
+            scenes: extended
+                .then(|| {
+                    [
+                        (
+                            "interior".into(),
+                            GraphSceneSource::Backed {
+                                mount: 1,
+                                key: scene_key.into(),
+                                label: "authored-interior".into(),
+                                fingerprint: ResourceFingerprint::from_bytes(&interior_bytes),
+                            },
+                        ),
+                        ("empty".into(), GraphSceneSource::Empty),
+                    ]
+                })
+                .into_iter()
+                .flatten()
+                .collect(),
+        })
+        .unwrap();
+        Arc::new(
+            NativeWorld::new_with_graph(
+                header,
+                baseline.clone(),
+                Arc::default(),
+                Arc::new(bindings),
+            )
+            .unwrap(),
+        )
+    };
+    let cache = temp.path().join("cache");
+    let original = PackedPlacementSource::load_prepared(&assets, 1 << 20, graph(false)).unwrap();
+    let prior = original
+        .resolve("coast", &assets, &cache, limits(1 << 20), || true)
+        .unwrap();
+    assert_eq!(prior.pages.sun(), None);
+    let mut modified = PackedPlacementSource::load_prepared(&assets, 1 << 20, graph(true)).unwrap();
+    let discovery = modified
+        .discover_geometry_changes(1 << 20, || true)
+        .unwrap();
+    assert_eq!(
+        discovery.changed_rooms,
+        ["empty".to_owned(), "interior".to_owned()].into()
+    );
+    let current = modified
+        .resolve("coast", &assets, &cache, limits(1 << 20), || true)
+        .unwrap();
+    assert_eq!(current.pages.sun(), Some(sun));
+    assert_eq!(current.pages.read_metadata().unwrap().sun, Some(sun));
+    assert_eq!(prior.pages.sun(), None);
+    assert_eq!(
+        current.pages.index_fingerprint(),
+        prior.pages.index_fingerprint()
+    );
+    assert_eq!(current.geometry_key, prior.geometry_key);
+    assert_eq!(current.locator_backing, prior.locator_backing);
+    assert!(current.publication.is_none());
+    let interior = modified
+        .resolve("interior", &assets, &cache, limits(1 << 20), || true)
+        .unwrap();
+    assert_eq!(interior.pages.space().id, "interior");
+    assert_eq!(interior.pages.placement_count(), 0);
+    assert_eq!(
+        interior.reads.canonical_scene_bytes,
+        interior_bytes.len() as u64
+    );
+    assert_ne!(interior.geometry_key, prior.geometry_key);
+    assert!(interior.publication.is_some());
+    let warm = modified
+        .resolve("interior", &assets, &cache, limits(1), || true)
+        .unwrap();
+    assert_eq!(warm.reads.canonical_scene_bytes, 0);
+    assert!(warm.publication.is_none());
+    let denied = modified
+        .resolve(
+            "interior",
+            &assets,
+            &temp.path().join("cold-denied"),
+            limits(1),
+            || true,
+        )
+        .err()
+        .unwrap();
+    assert!(matches!(denied, WorldError::ReadGrant { .. }));
+    let empty = modified
+        .resolve("empty", &assets, &cache, limits(1), || true)
+        .unwrap();
+    assert_eq!(empty.pages.placement_count(), 0);
+    assert_eq!(empty.reads.canonical_scene_bytes, 0);
+
+    // The projected graph still addresses its inherited canonical room at the
+    // original public Scene key. Only the package-local interior is pinned.
+    let replaced = SpaceScene {
+        water_surfaces: vec![WaterSurface {
+            id: "replacement-pool".into(),
+            vertices: vec![[0., 0., 0.], [0., 0., 1.], [1., 0., 0.]],
+            triangles: vec![[0, 1, 2]],
+            color: [0.4; 3],
+            opacity: 0.5,
+            flow: [0.; 2],
+            wave_scale: 1.,
+        }],
+        ..courtyard.clone()
+    };
+    let updated = assets.with_authored_mount(layer(
+        &temp.path().join("public-canonical-replacement"),
+        &[(&baseline.spaces[0].scene, encode(&replaced).unwrap())],
+    ));
+    let project = PackedPlacementSource::load_prepared(&updated, 1 << 20, graph(true)).unwrap();
+    let replaced_room = project
+        .resolve("coast", &updated, &cache, limits(1 << 20), || true)
+        .unwrap();
+    let accepted_environment = replaced_room.pages.read_metadata().unwrap();
+    assert_eq!(accepted_environment.water_surfaces, replaced.water_surfaces);
+    assert_eq!(accepted_environment.sun, Some(sun));
+    assert_ne!(
+        replaced_room.pages.index_fingerprint(),
+        current.pages.index_fingerprint()
+    );
+    assert!(replaced_room.publication.is_some());
+    let warm_replaced = project
+        .resolve("coast", &updated, &cache, limits(0), || true)
+        .unwrap();
+    assert_eq!(warm_replaced.authority, replaced_room.authority);
+    assert!(warm_replaced.publication.is_none());
+}
+
+#[test]
 fn projected_transfer_changes_only_affected_cells_and_retains_previous_readers() {
     let temp = tempfile::tempdir().unwrap();
     let (fixture, courtyard) = records();

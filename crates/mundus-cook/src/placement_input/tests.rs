@@ -13,14 +13,16 @@ use crate::records::installation::{
 };
 
 const SECTION: &str = "placements.json";
+const COURTYARD: &str = "mundus.base:0x3";
+const OBSERVATORY: &str = "mundus.base:0x4";
 const BASE: &str = "mundus.base";
 const KEY: &str = "mundus.base:0x2";
 
 #[test]
 fn installed_loose_and_packed_sections_keep_ownership_and_resolution_order() {
     let fixture = Fixture::new();
-    fixture.overlay("mod.a", put("courtyard", None), true, false);
-    fixture.overlay("mod.b", put("observatory", None), true, true);
+    fixture.overlay("mod.a", put(COURTYARD, None), true, false);
+    fixture.overlay("mod.b", put(OBSERVATORY, None), true, true);
     let key = KEY.parse().unwrap();
 
     let open = |mods: &[&str]| fixture.profile(mods).open(None).unwrap().placements;
@@ -29,13 +31,13 @@ fn installed_loose_and_packed_sections_keep_ownership_and_resolution_order() {
     assert_eq!(origin.provider.as_str(), BASE);
     assert_eq!(origin.original.as_ref().unwrap().id, "obelisk");
     for (order, winner, room) in [
-        (["mod.a", "mod.b"], "mod.b", "observatory"),
-        (["mod.b", "mod.a"], "mod.a", "courtyard"),
+        (["mod.a", "mod.b"], "mod.b", OBSERVATORY),
+        (["mod.b", "mod.a"], "mod.a", COURTYARD),
     ] {
         let accepted = open(&order);
         let row = &accepted.rows[&key];
         assert_eq!(row.provider.as_str(), winner);
-        assert_eq!(row.put.as_ref().unwrap().space, room);
+        assert_eq!(row.space.to_string(), room);
         assert_eq!(row.original, origin.original);
     }
 
@@ -50,7 +52,7 @@ fn installed_loose_and_packed_sections_keep_ownership_and_resolution_order() {
 #[test]
 fn rejects_unauthorized_wrong_type_and_malformed_placement_candidates() {
     let fixture = Fixture::new();
-    fixture.overlay("mod.test", put("courtyard", None), false, false);
+    fixture.overlay("mod.test", put(COURTYARD, None), false, false);
     let problem = fixture.error(&["mod.test"]);
     assert!(
         problem.contains("requires a direct dependency"),
@@ -81,24 +83,26 @@ fn rejects_unauthorized_wrong_type_and_malformed_placement_candidates() {
         "{problem}"
     );
 
-    fixture.overlay("mod.test", put("courtyard", Some("missing")), true, false);
+    fixture.overlay("mod.test", put(COURTYARD, Some("missing")), true, false);
     let problem = fixture.error(&["mod.test"]);
     assert!(problem.contains("foreign placement operation"), "{problem}");
 
-    let mut invalid_pose = put("courtyard", None);
+    for target in ["mundus.base:0xff", "mundus.base:0x1"] {
+        fixture.overlay("mod.test", put(target, None), true, false);
+        assert!(fixture.error(&["mod.test"]).contains("wrong-type Space"));
+    }
+
+    let mut invalid_pose = put(COURTYARD, None);
     invalid_pose["pose"]["rotation"] = json!([0, 0, 0, 0]);
     fixture.overlay("mod.test", invalid_pose, true, false);
     let problem = fixture.error(&["mod.test"]);
-    assert!(
-        problem.contains("invalid Space, base alias or pose"),
-        "{problem}"
-    );
+    assert!(problem.contains("invalid base alias or pose"), "{problem}");
 }
 
 #[test]
 fn rejects_duplicate_operations_across_sections() {
     let fixture = Fixture::new();
-    fixture.overlay("mod.test", put("courtyard", None), true, false);
+    fixture.overlay("mod.test", put(COURTYARD, None), true, false);
     let dir = fixture.root.path().join("Data/Mods/mod.test");
     let mut manifest = PackageManifest::read(&dir).unwrap();
     manifest.placements.push(PlacementSectionMount {
@@ -108,7 +112,7 @@ fn rejects_duplicate_operations_across_sections() {
     write_json(&dir.join(MANIFEST), &manifest).unwrap();
     write_json(
         &dir.join("Assets/more.json"),
-        &json!({"version":1,"operations":[{"op":"remove","key":KEY}]}),
+        &json!({"version":2,"operations":[{"op":"remove","key":KEY}]}),
     )
     .unwrap();
     let problem = fixture.error(&["mod.test"]);
@@ -134,7 +138,7 @@ fn rejects_owned_remove_without_an_origin_put() {
 #[test]
 fn section_read_and_row_decode_respect_memory_grants() {
     let folder = tempfile::tempdir().unwrap();
-    let data = json!({"version":1,"operations":[put("courtyard", Some("obelisk"))]});
+    let data = json!({"version":2,"operations":[put(COURTYARD, Some("obelisk"))]});
     let bytes = serde_json::to_vec(&data).unwrap();
     fs::write(folder.path().join(SECTION), &bytes).unwrap();
     let vfs = Vfs::new(vec![Mount::loose(folder.path()).unwrap()]);
@@ -148,7 +152,7 @@ fn section_read_and_row_decode_respect_memory_grants() {
 #[test]
 fn cook_uses_proposed_base_section_before_asset_pack_exists() {
     let fixture = Fixture::new();
-    fixture.overlay("mod.a", put("observatory", None), true, false);
+    fixture.overlay("mod.a", put(OBSERVATORY, None), true, false);
     let dir = fixture.root.path().join("Data/Game");
     let mut manifest = PackageManifest::read(&dir).unwrap();
     manifest.assets = vec!["Unpublished".into()];
@@ -166,7 +170,7 @@ fn cook_uses_proposed_base_section_before_asset_pack_exists() {
     let row = &prepared.placements.rows[&KEY.parse().unwrap()];
     assert_eq!(row.original.as_ref().unwrap().id, "obelisk");
     assert_eq!(row.provider.as_str(), "mod.a");
-    assert_eq!(row.put.as_ref().unwrap().space, "observatory");
+    assert_eq!(row.space.to_string(), OBSERVATORY);
     let receipt = &prepared.placement_receipts[0];
     assert_eq!(prepared.asset_paths[receipt.mount], dir.join("Unpublished"));
     assert_eq!(receipt.key, SECTION);
@@ -181,15 +185,15 @@ fn cook_rejects_malformed_proposed_section_before_replacing_installed_pack() {
     let fixture = Fixture::new();
     let dir = fixture.root.path().join("Data/Game");
     let mut manifest = PackageManifest::read(&dir).unwrap();
-    fixture.write_section(&dir, &mut manifest, put("courtyard", Some("obelisk")), true);
+    fixture.write_section(&dir, &mut manifest, put(COURTYARD, Some("obelisk")), true);
     let pack_path = dir.join("Packed");
     let before = Mount::packed(&pack_path).unwrap().catalog_digest();
     let candidate = tempfile::tempdir().unwrap();
-    let mut malformed = put("courtyard", Some("obelisk"));
+    let mut malformed = put(COURTYARD, Some("obelisk"));
     malformed["definition"] = Value::Null;
     write_json(
         &candidate.path().join(SECTION),
-        &json!({"version":1,"operations":[malformed]}),
+        &json!({"version":2,"operations":[malformed]}),
     )
     .unwrap();
     let profile = fixture.profile(&[]);
@@ -206,11 +210,9 @@ fn cook_rejects_malformed_proposed_section_before_replacing_installed_pack() {
     let installed = profile.open(None).unwrap();
     assert_eq!(
         installed.placements.rows[&KEY.parse().unwrap()]
-            .put
-            .as_ref()
-            .unwrap()
-            .space,
-        "courtyard"
+            .space
+            .to_string(),
+        COURTYARD
     );
 }
 
@@ -223,7 +225,7 @@ fn put(space: &str, adopted: Option<&str>) -> Value {
         "pose": {"translation":[0,0,0],"rotation":[0,0,0,1]},
     });
     if let Some(id) = adopted {
-        row["source"] = json!({"space":"courtyard","id":id});
+        row["source"] = json!({"space":COURTYARD,"id":id});
     }
     row
 }
@@ -240,12 +242,14 @@ impl Fixture {
         let core = PackageDocument::empty("mundus.core".parse().unwrap());
         let schemas = parse_schemas(
             &core.id,
-            "record \"mundus.native.base-object\" 4 { field 1 \"test\" \"u32\"; }",
+            "record \"mundus.native.base-object\" 4 { field 1 \"test\" \"u32\"; }\nrecord \"mundus.native.space\" 1 { field 1 \"test\" \"u32\"; }",
         )
         .unwrap();
         let schema = &schemas[0];
         let mut registry = Registry::new();
-        registry.register(schema.clone()).unwrap();
+        for schema in &schemas {
+            registry.register(schema.clone()).unwrap();
+        }
         let mut game = PackageDocument::empty(BASE.parse().unwrap());
         game.requires.insert(core.id.clone(), 1);
         let object = game.allocate_key().unwrap();
@@ -258,20 +262,33 @@ impl Fixture {
             op: Operation::Put,
             value: Some(json!({"test":1})),
         });
+        for expected in [COURTYARD, OBSERVATORY] {
+            let key = game.allocate_key().unwrap();
+            assert_eq!(key.to_string(), expected);
+            game.records.push(OperationDocument {
+                key,
+                schema: "mundus.native.space".parse().unwrap(),
+                version: 1,
+                editor_id: None,
+                op: Operation::Put,
+                value: Some(json!({"test":1})),
+            });
+        }
         let this = Self {
             _directory: directory,
             root,
         };
         this.write_records("Data/Core", &core, &schemas, &[], &registry);
-        this.write_records("Data/Game", &game, &[], &[schema.import()], &registry);
+        this.write_records(
+            "Data/Game",
+            &game,
+            &[],
+            &schemas.iter().map(Schema::import).collect::<Vec<_>>(),
+            &registry,
+        );
         let dir = this.root.path().join("Data/Game");
         let mut manifest = PackageManifest::read(&dir).unwrap();
-        this.write_section(
-            &dir,
-            &mut manifest,
-            put("courtyard", Some("obelisk")),
-            false,
-        );
+        this.write_section(&dir, &mut manifest, put(COURTYARD, Some("obelisk")), false);
         this
     }
 
@@ -336,7 +353,7 @@ impl Fixture {
         };
         write_json(
             &staging.join(SECTION),
-            &json!({"version":1,"operations":[operation]}),
+            &json!({"version":2,"operations":[operation]}),
         )
         .unwrap();
         if packed {
@@ -356,7 +373,8 @@ impl Fixture {
         write_json(
             &self.root.path().join("Profiles/Default/Profile.json"),
             &Profile {
-                version: 1,
+                version: 2,
+                world: "mundus.base:0x5".parse().unwrap(),
                 packages,
                 config: None,
             },

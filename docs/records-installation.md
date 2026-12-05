@@ -36,7 +36,7 @@ Cache/Cook/
 
 The example mod overrides Core and Game types. Mods that export their own types list their KDL descriptors under `Schemas/` in their package manifest. Game and the installed Editor read the accepted descriptors from MREC and can open the same profile without the KDL sidecars or authoring projects. Manifest v2 accepts both loose asset directories and indexed packs. GameRoot caches immutable snapshots of installed loose mounts so the selected content stays consistent while the world is running. A records package names its MREC, optional schema sidecars and asset mounts using package-relative paths. Its ID must match the embedded package ID. An asset-only mod omits the `records` field and declares its asset mounts. It can replace a registered GLB or PNG by placing a file at its public path.
 
-`Profiles/Default/Profile.json` lists `Data/Core`, `Data/Game` and enabled mod folders. The same dependency-adjusted order resolves Records and mounts each package's assets. For a live Model or Image, the winning Put supplies its source in that package's asset mounts. A later package may replace it at the registered public path. Missing or invalid winning sources fail profile preparation. A file cannot restore a removed definition. Unbound relative GLB images resolve inside the actual model provider's mount.
+`Profiles/Default/Profile.json` version 2 selects the World by its stable key in `world` and lists `Data/Core`, `Data/Game` and enabled mod folders in `packages`. Portal Lab uses `"world": "mundus.base:0xa0"`. The same dependency-adjusted order resolves Records and mounts each package's assets. For a live Model or Image, the winning Put supplies its source in that package's asset mounts. A later package may replace it at the registered public path. Missing or invalid winning sources fail profile preparation. A file cannot restore a removed definition. Unbound relative GLB images resolve inside the actual model provider's mount.
 
 The executable directory is the default GameRoot, even when the working directory is somewhere else. Use `--game-root C:\path\to\install` to select an installation explicitly and `--profile Name` to select `Profiles/Name/Profile.json`. Its optional config is a GameRoot-relative path. Cache products are derived under `Cache/`. Explicit output paths in installed mode, including captures under `Screenshots/` and receipts under `Logs/`, are resolved inside GameRoot. Tools take a GameRoot argument. Authoring inputs can live under `Projects/<Project>/`. Saves will be owned by the save subsystem when it is implemented.
 
@@ -67,6 +67,14 @@ Open the separate authored-world workflow to edit placement, pose or terrain dat
 
 Use current KDL schemas and package sources to rebuild the installed definitions. Cooked caches are regenerated from effective definitions and assets.
 
+## Add a space to an installed world
+
+A World record names its source header, start Space and start pose. Each Space references its World and SpaceEnvironment, and supplies its local bounds. A Portal record supplies the two Space keys, a local endpoint pose on each side, the opening, the frame and an optional priority. Game and Editor use the accepted records to build both directions of the connection. When equally eligible portals compete for the view, lower priority values win, with PortalKey breaking ties.
+
+The [gallery package](../data/portal-lab-interior-mod) adds a furnished room to the existing courtyard. Its manifest declares the MREC and placement section. Its Space references the base World, its Portal references the courtyard and gallery, and its own environment sets the gallery sunlight. A room populated entirely through placement sections can omit its source scene. The World header and any additional package-owned scene resolve within the key owner's mounts. Rooms adopted from that header retain their canonical scene and support VFS scene replacements. Explicit cooked pages must match the effective scene. The same package includes a second World with a distinct header and start pose.
+
+Install the compiled package and enable its folder in the profile. Reopening Game or Editor accepts the resulting graph. Disabling the package restores the earlier graph and placement winners. `Game.exe --lookup-world` reports the selected World, rooms, environments, portal keys and endpoints before streaming. [Authoring example](../data/portal-lab-interior-mod/records/package.kdl) · [Loose and packed verification](../tools/verify_installed_portal_graph.py)
+
 ## Move an installed placement between spaces
 
 A package can declare placement sections in its manifest. Each section selects a zero-based index in that package's `assets` and a VFS key within that mount. Several packages can use the same section filename. Game and Editor read each declaration from its owner and apply full Put or Remove operations in the profile's resolved order.
@@ -79,18 +87,18 @@ In Portal Lab the base package reserves `mundus.base:0x4` for the courtyard obel
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "operations": [{
-    "op": "put", "key": "mundus.base:0x4", "space": "observatory",
+    "op": "put", "key": "mundus.base:0x4", "space": "mundus.base:0xa2",
     "definition": "mundus.base:0x11", "baseAlias": "obelisk",
     "pose": { "translation": [-3.95, 1.65, -2.1], "rotation": [0, 0, 0, 1] }
   }]
 }
 ```
 
-A later Put can move the same key back to the courtyard. A winning `{"op":"remove","key":"mundus.base:0x4"}` in the operations array resolves to `Removed` with that mod's package ID. Disabling the mod restores the previous winner. An undeclared key resolves to `Missing`. Spaces and base aliases currently come from the selected world's index. The definition must resolve to an ObjectDefinition. Supply `baseAlias` when the world has several aliases for that definition.
+A later Put can move the same key back to the courtyard. A winning `{"op":"remove","key":"mundus.base:0x4"}` in the operations array resolves to `Removed` with that mod's package ID. Disabling the mod restores the previous winner. An undeclared key resolves to `Missing`. The destination and optional source anchor use package-qualified Space keys. A lookup is scoped to the World selected by the profile. The definition must resolve to an ObjectDefinition. A newly placed definition gets a world-local binding during preparation. Supply `baseAlias` to select among existing aliases for the same definition.
 
-An adopted row has one address in the source scene. If a legacy room-local operation and a package section both target that address, profile preparation reports the conflict. Port the legacy operation to a Put or Remove for the registered key to give both packages the same ordering rules.
+An adopted row has one address in the source scene. The origin Space and the most recent destination must resolve in the profile, including when a placement Remove wins. If a legacy room-local operation and a package section both target that address, profile preparation reports the conflict. Port the legacy operation to a Put or Remove for the registered key to give both packages the same ordering rules.
 
 Use the installed host to look up a key before any room request, or Alt-click the admitted object in the installed Editor. The reproducible [G:4 verification](../tools/verify_stable_placement_move.py) exercises load order, removal, lookup after eviction, physical selection, and product reuse.
 

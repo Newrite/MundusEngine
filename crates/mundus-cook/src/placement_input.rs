@@ -6,7 +6,9 @@ use std::{
     ops::Range,
 };
 
-use mundus_records::{IdLedger, Lookup, PackageId, PlacementKey, RecordKey, storage::RecordStore};
+use mundus_records::{
+    IdLedger, Lookup, PackageId, PlacementKey, RecordKey, SpaceKey, storage::RecordStore,
+};
 use mundus_vfs::{Mount, ResourceFingerprint, Vfs};
 use mundus_world::{PlacementMarker, Pose, is_valid_id, records_native::ObjectDefinition};
 use serde::{
@@ -41,6 +43,8 @@ pub struct ResolvedPlacement {
     /// Source row adopted by the origin package. Later operations cannot change it.
     pub original: Option<SourcePlacement>,
     pub provider: PackageId,
+    /// Winning destination, or the last destination when a Remove wins.
+    pub space: SpaceKey,
     /// None denotes a winning Remove. An absent key has no origin declaration.
     pub put: Option<PlacementPut>,
 }
@@ -48,13 +52,12 @@ pub struct ResolvedPlacement {
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourcePlacement {
-    pub space: String,
+    pub space: SpaceKey,
     pub id: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlacementPut {
-    pub space: String,
     pub definition: RecordKey,
     pub pose: Pose,
     pub marker: Option<PlacementMarker>,
@@ -97,7 +100,7 @@ struct PutRow {
     #[serde(rename = "op")]
     _op: Operation,
     key: PlacementKey,
-    space: String,
+    space: SpaceKey,
     definition: RecordKey,
     pose: Pose,
     marker: Option<PlacementMarker>,
@@ -115,54 +118,30 @@ struct RemoveRow {
     key: PlacementKey,
 }
 
-impl Operation {
-    fn decode(
-        raw: &RawValue,
-        provider: &PackageId,
-    ) -> io::Result<(PlacementKey, ResolvedPlacement)> {
+enum SectionRow {
+    Put(PutRow),
+    Remove(RemoveRow),
+}
+
+impl SectionRow {
+    fn decode(raw: &RawValue) -> io::Result<Self> {
         let text = raw.get();
-        let (key, original, put) = match serde_json::from_str::<OperationHeader>(text)
+        match serde_json::from_str::<OperationHeader>(text)
             .map_err(invalid)?
             .op
         {
-            Operation::Put => {
-                let PutRow {
-                    key,
-                    space,
-                    definition,
-                    pose,
-                    marker,
-                    base_alias,
-                    source,
-                    origin,
-                    ..
-                } = serde_json::from_str(text).map_err(invalid)?;
-                (
-                    key,
-                    source,
-                    Some(PlacementPut {
-                        space,
-                        definition,
-                        pose,
-                        marker,
-                        base_alias,
-                        origin,
-                    }),
-                )
-            }
-            Operation::Remove => {
-                let RemoveRow { key, .. } = serde_json::from_str(text).map_err(invalid)?;
-                (key, None, None)
-            }
-        };
-        Ok((
-            key,
-            ResolvedPlacement {
-                original,
-                provider: provider.clone(),
-                put,
-            },
-        ))
+            Operation::Put => serde_json::from_str(text).map(Self::Put).map_err(invalid),
+            Operation::Remove => serde_json::from_str(text)
+                .map(Self::Remove)
+                .map_err(invalid),
+        }
+    }
+
+    fn key(&self) -> &PlacementKey {
+        match self {
+            Self::Put(row) => &row.key,
+            Self::Remove(row) => &row.key,
+        }
     }
 }
 
@@ -213,12 +192,13 @@ pub(crate) fn resolve(
                             "placement operation exceeds available decode memory",
                         ));
                     }
-                    let (key, candidate) = Operation::decode(raw, provider)?;
+                    let operation = SectionRow::decode(raw)?;
+                    let key = operation.key();
                     if !seen.insert(key.clone()) {
                         return Err(invalid(format!("duplicate placement operation for {key}")));
                     }
-                    seen_bytes = seen_bytes.saturating_add(key_bytes(&key));
-                    resolved.apply(records, package, &key, candidate, &mut resident_bytes)?;
+                    seen_bytes = seen_bytes.saturating_add(key_bytes(key));
+                    resolved.apply(records, package, provider, operation, &mut resident_bytes)?;
                     if resident_bytes
                         .saturating_add(seen_bytes)
                         .saturating_add(working_bytes)
@@ -269,7 +249,7 @@ fn visit_section(
     }
     let read = vfs.read_range_exact_measured(key, range, len)?;
     let section: Section<'_> = serde_json::from_slice(&read.bytes).map_err(invalid)?;
-    if section.version != 1 {
+    if section.version != 2 {
         return Err(invalid(format!(
             "unsupported placement section version {}",
             section.version
@@ -336,10 +316,11 @@ impl EffectivePlacements {
         &mut self,
         records: &RecordStore,
         package: &PackagePlacementInput,
-        key: &PlacementKey,
-        mut candidate: ResolvedPlacement,
+        provider: &PackageId,
+        operation: SectionRow,
         resident_bytes: &mut u64,
     ) -> io::Result<()> {
+        let key = operation.key();
         if !matches!(
             records.snapshot().outcome(key.as_record_key()),
             Lookup::Missing
@@ -348,10 +329,11 @@ impl EffectivePlacements {
                 "placement key {key} collides with an MREC record"
             )));
         }
-        let owned = key.origin() == &candidate.provider;
-        require_origin(package, &candidate.provider, key.origin(), key)?;
+        let owned = key.origin() == provider;
+        require_origin(package, provider, key.origin(), key)?;
+        let prior = self.rows.get(key);
         if owned {
-            if candidate.put.is_none() {
+            if matches!(operation, SectionRow::Remove(_)) {
                 return Err(invalid(format!(
                     "{key} has no Placement origin declaration for an owned Remove"
                 )));
@@ -366,44 +348,67 @@ impl EffectivePlacements {
                 })?
                 .validate_live(key.local())
                 .map_err(invalid)?;
-        } else {
-            if candidate.original.is_some() {
-                return Err(invalid(format!(
-                    "foreign placement operation {key} cannot change its origin source"
-                )));
-            }
-            candidate.original = self
-                .rows
-                .get(key)
-                .ok_or_else(|| invalid(format!("{key} has no Placement origin declaration")))?
-                .original
-                .clone();
+        } else if prior.is_none() {
+            return Err(invalid(format!(
+                "{key} has no Placement origin declaration"
+            )));
         }
-        if let Some(source) = &candidate.original {
-            if !is_valid_id(&source.space) || !is_valid_id(&source.id) {
-                return Err(invalid(format!(
-                    "{key} has an invalid imported source address"
-                )));
-            }
-        }
-        if let Some(put) = &candidate.put {
-            if !is_valid_id(&put.space)
-                || put
+        let (key, original, space, put) = match operation {
+            SectionRow::Put(row) => {
+                if !owned && row.source.is_some() {
+                    return Err(invalid(format!(
+                        "foreign placement operation {} cannot change its origin source",
+                        row.key
+                    )));
+                }
+                if let Some(source) = &row.source {
+                    require_origin(package, provider, source.space.origin(), &row.key)?;
+                    if !is_valid_id(&source.id) {
+                        return Err(invalid(format!(
+                            "{} has an invalid imported source address",
+                            row.key
+                        )));
+                    }
+                }
+                if row
                     .base_alias
                     .as_deref()
                     .is_some_and(|alias| !is_valid_id(alias))
-                || !put.pose.is_valid()
-            {
-                return Err(invalid(format!(
-                    "{key} has an invalid Space, base alias or pose"
-                )));
+                    || !row.pose.is_valid()
+                {
+                    return Err(invalid(format!(
+                        "{} has an invalid base alias or pose",
+                        row.key
+                    )));
+                }
+                require_origin(package, provider, row.space.origin(), &row.key)?;
+                require_origin(package, provider, row.definition.origin(), &row.key)?;
+                let original = row
+                    .source
+                    .or_else(|| prior.and_then(|row| row.original.clone()));
+                let put = PlacementPut {
+                    definition: row.definition,
+                    pose: row.pose,
+                    marker: row.marker,
+                    base_alias: row.base_alias,
+                    origin: row.origin,
+                };
+                (row.key, original, row.space, Some(put))
             }
-            require_origin(package, &candidate.provider, put.definition.origin(), key)?;
-        }
-
-        *resident_bytes = resident_bytes.saturating_add(row_bytes(key, &candidate));
+            SectionRow::Remove(row) => {
+                let prior = prior.expect("only declared placements can be removed");
+                (row.key, prior.original.clone(), prior.space.clone(), None)
+            }
+        };
+        let candidate = ResolvedPlacement {
+            original,
+            provider: provider.clone(),
+            space,
+            put,
+        };
+        *resident_bytes = resident_bytes.saturating_add(row_bytes(&key, &candidate));
         if let Some(prior) = self.rows.insert(key.clone(), candidate) {
-            *resident_bytes = resident_bytes.saturating_sub(row_bytes(key, &prior));
+            *resident_bytes = resident_bytes.saturating_sub(row_bytes(&key, &prior));
         }
         Ok(())
     }
@@ -411,6 +416,17 @@ impl EffectivePlacements {
     fn validate_winners(&self, records: &RecordStore) -> io::Result<()> {
         let mut sources = BTreeMap::new();
         for (key, row) in &self.rows {
+            for space in
+                std::iter::once(&row.space).chain(row.original.iter().map(|source| &source.space))
+            {
+                if !matches!(records.snapshot().outcome(space.as_record_key()), Lookup::Found(w) if w.schema.as_str() == mundus_world::records_native::spatial::SPACE_SCHEMA)
+                {
+                    return Err(invalid(format!(
+                        "placement {key} from {} references missing, removed or wrong-type Space {space}",
+                        row.provider
+                    )));
+                }
+            }
             if let Some(source) = &row.original
                 && let Some(previous) = sources.insert(source, key)
             {
@@ -460,17 +476,19 @@ fn key_bytes(key: &PlacementKey) -> u64 {
 }
 
 fn row_bytes(key: &PlacementKey, row: &ResolvedPlacement) -> u64 {
-    let source = row
-        .original
-        .as_ref()
-        .map_or(0, |source| source.space.len() + source.id.len());
+    let source = row.original.as_ref().map_or(0, |source| {
+        source.space.origin().as_str().len() + source.id.len()
+    });
     let put = row.put.as_ref().map_or(0, |put| {
-        put.space.len()
-            + put.definition.origin().as_str().len()
+        put.definition.origin().as_str().len()
             + put.base_alias.as_ref().map_or(0, String::len)
             + put.origin.as_ref().map_or(0, String::len)
     });
-    key_bytes(key) + (2 * (std::mem::size_of::<ResolvedPlacement>() + source + put)) as u64
+    key_bytes(key)
+        + (2 * (std::mem::size_of::<ResolvedPlacement>()
+            + source
+            + put
+            + row.space.origin().as_str().len())) as u64
 }
 
 fn invalid(error: impl std::fmt::Display) -> io::Error {

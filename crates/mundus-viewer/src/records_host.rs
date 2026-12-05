@@ -211,6 +211,7 @@ pub(super) struct Inputs<'a> {
     pub installed: Option<&'a InstalledProfile>,
     pub installed_records: Option<(RecordStore, u128)>,
     pub installed_owners: Option<&'a Providers>,
+    pub writable_predecessor: Option<mundus_vfs::ResourceFingerprint>,
     pub placements: EffectivePlacements,
     pub portable_cache: Option<&'a Path>,
     pub assets: &'a Arc<Vfs>,
@@ -233,6 +234,7 @@ pub(super) fn open(
         installed,
         installed_records,
         installed_owners,
+        writable_predecessor,
         placements,
         portable_cache,
         assets,
@@ -305,13 +307,24 @@ pub(super) fn open(
             .ok_or("missing authoring baseline")?
             .to_path_buf();
         let overlays = overlay_paths.to_vec();
-        let installed = installed.map(|profile| (profile.root.clone(), profile.name.clone()));
+        let installed = installed.map(|profile| {
+            (
+                profile.root.clone(),
+                profile.name.clone(),
+                profile.profile.world.clone(),
+            )
+        });
         let writable = user_dir.to_path_buf();
         let seed = registry.clone();
         let open_profile = move || {
             let context = |error: io::Error| StorageError::Invalid(error.to_string());
-            if let Some((root, name)) = &installed {
+            if let Some((root, name, world)) = &installed {
                 let profile = root.read_profile(name).map_err(context)?;
+                if &profile.profile.world != world {
+                    return Err(StorageError::Invalid(
+                        "The selected World changed. Reopen the editor before saving.".into(),
+                    ));
+                }
                 Ok(Arc::new(
                     profile.open(Some(&writable)).map_err(context)?.records,
                 ))
@@ -329,7 +342,17 @@ pub(super) fn open(
         } else {
             WritablePackage::open_vfs_overlay(user_dir, id, &registry)?
         };
-        let visible = Arc::new(base.with_writable(editable.document(), &registry)?);
+        let visible = if portable {
+            if editable.predecessor() != writable_predecessor {
+                return Err(
+                    "The writable Records package changed during startup. Reopen the editor."
+                        .into(),
+                );
+            }
+            Arc::clone(&base)
+        } else {
+            Arc::new(base.with_writable(editable.document(), &registry)?)
+        };
         if !portable {
             let next = resource_source.authored_layers().count();
             resource_source =
@@ -543,6 +566,7 @@ record "test.session.definition" 1 {
                     installed: None,
                     installed_records,
                     installed_owners: None,
+                    writable_predecessor: None,
                     placements: Default::default(),
                     portable_cache: Some(directory.path()),
                     assets: &assets,
@@ -578,6 +602,7 @@ record "test.session.definition" 1 {
                 installed: None,
                 installed_records: Some((store, 0)),
                 installed_owners: None,
+                writable_predecessor: None,
                 placements: Default::default(),
                 portable_cache: Some(directory.path()),
                 assets: &assets,
@@ -672,6 +697,7 @@ record "test.session.definition" 1 {
                 installed: None,
                 installed_records: Some((store, 0)),
                 installed_owners: None,
+                writable_predecessor: None,
                 placements: Default::default(),
                 portable_cache: Some(writable.path()),
                 assets: &assets,

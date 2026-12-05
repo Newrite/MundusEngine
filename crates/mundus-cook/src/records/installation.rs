@@ -7,7 +7,7 @@ use std::{
 };
 
 use mundus_records::{
-    PackageId, Registry, SchemaImport, mrec,
+    PackageId, Registry, SchemaImport, WorldKey, mrec,
     storage::{AssetPackage, InstalledInput, RecordStore},
 };
 use mundus_vfs::{Mount, ResourceFingerprint};
@@ -18,6 +18,7 @@ use crate::placement_input::{
     PlacementSectionReceipt,
 };
 
+pub const PROFILE_VERSION: u32 = 2;
 pub const DEFAULT_PROFILE: &str = "Default";
 pub const MANIFEST: &str = "Manifest.json";
 pub const MANIFEST_VERSION: u32 = 2;
@@ -30,6 +31,7 @@ pub struct GameRoot(PathBuf);
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub version: u32,
+    pub world: WorldKey,
     pub packages: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<PathBuf>,
@@ -57,6 +59,8 @@ pub struct PackageManifest {
 
 pub struct PreparedProfile {
     pub records: RecordStore,
+    /// Full file receipt of the writable Records layer read in this cut.
+    pub writable_predecessor: Option<ResourceFingerprint>,
     pub asset_mounts: Vec<Mount>,
     pub asset_paths: Vec<PathBuf>,
     /// Ordered ranges in the effective VFS. The end of an empty range still
@@ -150,14 +154,23 @@ impl GameRoot {
         if name.components().count() != 1 {
             return Err(invalid("profile name must be one path component"));
         }
-        let profile: Profile =
-            read_json(&self.checked_path(&Path::new("Profiles").join(name).join("Profile.json"))?)?;
-        if profile.version != 1 {
-            return Err(invalid(format!(
-                "unsupported profile version {}",
-                profile.version
-            )));
+        let path = self.checked_path(&Path::new("Profiles").join(name).join("Profile.json"))?;
+        let bytes = read(&path)?;
+        #[derive(Deserialize)]
+        struct Header {
+            version: u32,
         }
+        let header: Header = serde_json::from_slice(&bytes).map_err(|error| at(&path, error))?;
+        if header.version != PROFILE_VERSION {
+            return Err(at(
+                &path,
+                format!(
+                    "unsupported profile version {}, expected {PROFILE_VERSION}",
+                    header.version
+                ),
+            ));
+        }
+        let profile: Profile = serde_json::from_slice(&bytes).map_err(|error| at(&path, error))?;
         let mut dirs = BTreeSet::new();
         for folder in &profile.packages {
             if !dirs.insert(self.package_dir(folder)?) {
@@ -330,6 +343,7 @@ struct ProfileFiles {
     manifests: BTreeMap<String, PackageManifest>,
     assets: BTreeMap<PackageId, Vec<PathBuf>>,
     placements: BTreeMap<PackageId, PackagePlacementInput>,
+    writable_predecessor: Option<ResourceFingerprint>,
 }
 
 impl InstalledProfile {
@@ -392,6 +406,12 @@ impl InstalledProfile {
             let records = manifest.records_path(&dir)?;
             let name = records.display().to_string();
             let bytes = match read(&records) {
+                Ok(bytes) => {
+                    if writable == Some(dir.as_path()) {
+                        files.writable_predecessor = Some(ResourceFingerprint::from_bytes(&bytes));
+                    }
+                    bytes
+                }
                 Err(error)
                     if writable == Some(dir.as_path())
                         && error.kind() == io::ErrorKind::NotFound =>
@@ -402,7 +422,7 @@ impl InstalledProfile {
                     empty.release = manifest.release;
                     mrec::encode(&empty, &[], &[], &Registry::new()).map_err(io::Error::other)?
                 }
-                result => result?,
+                Err(error) => return Err(error),
             };
             if files.manifests.insert(name.clone(), manifest).is_some() {
                 return Err(invalid(format!("multiple manifest entries for {name}")));
@@ -464,6 +484,7 @@ impl InstalledProfile {
             manifests,
             mut assets,
             mut placements,
+            writable_predecessor,
         } = self.read_profile_files(None, writable)?;
         let records = RecordStore::from_installed_checked(inputs, true, |name, metadata| {
             manifests[name].validate_packed(metadata).map_err(|error| {
@@ -521,6 +542,7 @@ impl InstalledProfile {
         };
         Ok(PreparedProfile {
             records,
+            writable_predecessor,
             asset_mounts,
             asset_paths,
             asset_owners,

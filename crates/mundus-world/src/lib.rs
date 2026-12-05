@@ -23,6 +23,7 @@ pub use native_world::{NativeWorld, RenderVariant};
 pub mod shadow_atlas;
 pub mod shadow_geometry;
 mod skin;
+mod spatial_graph;
 pub mod sun_horizon;
 mod terrain;
 mod terrain_pages;
@@ -58,6 +59,9 @@ pub use records::{
 pub use skin::{
     MeshSkin, PreparedSkinRig, RotationKey, RotationTrack, SkinJoint, SkinLayout, SkinPlayback,
     SkinRig, VertexInfluences,
+};
+pub use spatial_graph::{
+    GraphPortal, GraphSceneSource, GraphSpace, SpatialGraphBindings, SpatialGraphInputs,
 };
 pub use terrain::{
     Terrain, TerrainBrush, TerrainEdit, TerrainSample, TerrainSampleChange, TerrainSurface,

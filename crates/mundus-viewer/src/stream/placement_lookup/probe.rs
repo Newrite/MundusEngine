@@ -22,8 +22,54 @@ pub(crate) fn run(
     queries: &[(String, String)],
     keyed: &[PlacementKey],
     records: Option<&Snapshot>,
+    print_world: bool,
 ) -> Result<AppExit, Box<dyn std::error::Error>> {
     let world: Arc<NativeWorld> = startup.world.clone();
+    if print_world {
+        let graph = world
+            .graph()
+            .ok_or("no installed World graph was accepted")?;
+        let source_spaces: std::collections::BTreeMap<_, _> = world
+            .spaces
+            .iter()
+            .map(|space| (space.id.as_str(), space))
+            .collect();
+        let source_portals: std::collections::BTreeMap<_, _> = world
+            .portals
+            .iter()
+            .map(|portal| (portal.id.as_str(), portal))
+            .collect();
+        let spaces: Vec<_> = graph
+            .spaces()
+            .map(|space| {
+                let header = source_spaces[space.room.as_str()];
+                let pages = startup.cut.as_ref().and_then(|cut| cut.room(&space.room));
+                let sun = pages
+                    .and_then(|(pages, _)| pages.sun())
+                    .or_else(|| graph.effective_sun(&space.room, None));
+                json!({
+                    "key": space.key, "room": space.room, "label": space.label,
+                    "provider": space.provider, "environment": space.environment,
+                    "environment_provider": space.environment_provider,
+                    "scene": header.scene, "bounds": header.bounds, "sun": sun,
+                })
+            })
+            .collect();
+        let portals: Vec<_> = graph.portals().map(|portal| {
+            let runtime = source_portals[portal.id.as_str()];
+            json!({
+                "key": portal.key, "id": portal.id, "label": portal.label, "provider": portal.provider,
+                "ends": portal.ends, "priority": portal.priority, "a": runtime.a, "b": runtime.b,
+                "frame_half_size": runtime.frame_half_size, "half_size": runtime.half_size,
+            })
+        }).collect();
+        let receipt = json!({
+            "world_key": graph.world_key(), "provider": graph.provider(), "world": world.id,
+            "source_key": graph.source_key(), "spawn": world.spawn,
+            "spawn_space_key": graph.space_key(&world.spawn.space), "spaces": spaces, "portals": portals,
+        });
+        println!("SPATIAL_GRAPH_RECEIPT {receipt}");
+    }
     for receipt in startup.lookup_receipts() {
         println!(
             "PLACEMENT_STARTUP_ROOM {}",
@@ -83,7 +129,14 @@ pub(crate) fn run(
                     }
                     _ => false,
                 };
-                (keyed_reply_record(&reply), resident)
+                let mut record = keyed_reply_record(&reply);
+                if let KeyedPlacementLookupOutcome::Found { room, .. } = &reply.outcome
+                    && let Some(graph) = world.graph()
+                {
+                    record["space_key"] = json!(graph.space_key(room));
+                    record["world_key"] = json!(graph.world_key());
+                }
+                (record, resident)
             }
             Err(error) => {
                 failed |= !matches!(error, PlacementLookupError::WrongType { .. });

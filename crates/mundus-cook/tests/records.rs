@@ -606,7 +606,8 @@ fn installed_compile_preserves_publication_history_and_uses_embedded_schemas() {
     let root_path = root.path();
     let profiles = root_path.join("Profiles/Default");
     let mut profile = Profile {
-        version: 1,
+        version: 2,
+        world: "mundus.base:0xa0".parse().unwrap(),
         packages: vec!["Data/Core".into(), "Data/Game".into()],
         config: None,
     };
@@ -798,7 +799,8 @@ record "test.game.entry" 1 {
         }
     }
     let mut profile = Profile {
-        version: 1,
+        version: 2,
+        world: "mundus.base:0xa0".parse().unwrap(),
         config: None,
         packages: packages
             .iter()
@@ -832,6 +834,7 @@ record "test.game.entry" 1 {
 
     let mut writable =
         WritablePackage::open_with_registry(&writer_path, writer.id.clone(), &registry).unwrap();
+    assert_eq!(initial.writable_predecessor, writable.predecessor());
     let mut edit = writable.document().clone();
     edit.records
         .iter_mut()
@@ -843,6 +846,8 @@ record "test.game.entry" 1 {
     assert_eq!(cost(&preview, &writer_key), 22);
     writable.save(&edit, &registry).unwrap();
     let reopened = open_editor();
+    assert_ne!(reopened.writable_predecessor, initial.writable_predecessor);
+    assert_eq!(reopened.writable_predecessor, writable.predecessor());
     assert_eq!(
         reopened
             .records

@@ -9,6 +9,7 @@ Run after a locked release build with a Vulkan-capable Windows display.
 """
 
 import argparse
+import ctypes
 import hashlib
 import json
 import math
@@ -18,6 +19,7 @@ import shutil
 import struct
 import subprocess
 import time
+from ctypes import wintypes
 from pathlib import Path
 
 from capture_editor_picking import Desktop, HEIGHT, WIDTH, wait_for_window
@@ -37,6 +39,7 @@ PACKAGE_B = "acceptance.placement-b"
 SECTION = "records/placements.json"
 COURTYARD = "courtyard"
 OBSERVATORY = "observatory"
+SPACE_KEYS = {COURTYARD: "mundus.base:0xa1", OBSERVATORY: "mundus.base:0xa2"}
 NEIGHBORS = {
     "mundus.base:0x5": (COURTYARD, "portal-wall-west"),
     "mundus.base:0x6": (COURTYARD, "sculpture-west"),
@@ -75,18 +78,13 @@ def contribution(key, space, definition, alias, pose, **fields):
 def seed_source(source):
     shutil.copytree(SOURCE, source)
     assert not (source / "settings/packed-placements.json").exists(), source
-    # Reserve two fixture-only controls in a different locator range.
-    ledger = source / "records/package.kdl"
-    text = ledger.read_text(encoding="utf-8")
-    assert text.splitlines()[0].endswith('next="0x9e" {'), ledger
-    ledger.write_text(text.replace('next="0x9e"', 'next="0xa0"', 1), encoding="utf-8")
     world, rows = original_rows(source)
     definitions = {binding["id"]: binding["definition"] for binding in world["record_bases"]}
     path = source / SECTION
     bulk = read(path)
     origin, = [operation for operation in bulk["operations"] if operation["key"] == KEY]
     obsolete = rows[COURTYARD]["obelisk"]
-    assert origin["source"] == {"space": COURTYARD, "id": "obelisk"}, origin
+    assert bulk["version"] == 2 and origin["source"] == {"space": SPACE_KEYS[COURTYARD], "id": "obelisk"}, origin
     assert origin["pose"] == obsolete["pose"] and origin["definition"] == definitions[obsolete["base"]], origin
     existing = {operation["key"] for operation in bulk["operations"]}
     assert not existing.intersection(NEIGHBORS), existing
@@ -94,8 +92,8 @@ def seed_source(source):
         row = rows[space][label]
         fields = {name: row[name] for name in ("origin", "marker") if name in row}
         bulk["operations"].append(contribution(
-            key, space, definitions[row["base"]], row["base"], row["pose"],
-            source={"space": space, "id": label}, **fields,
+            key, SPACE_KEYS[space], definitions[row["base"]], row["base"], row["pose"],
+            source={"space": SPACE_KEYS[space], "id": label}, **fields,
         ))
     dump(path, bulk)
     sources = [WORLD, *(space["scene"] for space in world["spaces"])]
@@ -123,20 +121,27 @@ def install(check, form, source):
     return installation
 
 
-def mount_package(check, installation, form, directory, package, authored):
+def mount_package(check, installation, form, directory, package, authored, *, document=None, manifest=None):
     target = installation / directory
-    dump(target / "Manifest.json", {
-        "version": 2, "id": package, "release": 1, "assets": ["Assets"], "records": "Records.mrec",
-        "placements": [{"mount": 0, "key": SECTION}],
-    })
+    if manifest is None:
+        dump(target / "Manifest.json", {
+            "version": 2, "id": package, "release": 1, "assets": ["Assets"], "records": "Records.mrec",
+            "placements": [{"mount": 0, "key": SECTION}],
+        })
+    else:
+        target.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(manifest, target / "Manifest.json")
     path = Path("Projects") / directory.name / "Package.kdl"
     project = installation / path
     project.parent.mkdir(parents=True)
-    project.write_text(f'''package "{package}" version=1 release=1 next="0x1" {{
+    if document is None:
+        project.write_text(f'''package "{package}" version=1 release=1 next="0x1" {{
     requires "mundus.base" 1
     requires "mundus.core" 1
 }}
 ''', encoding="utf-8")
+    else:
+        shutil.copyfile(document, project)
     if form == "packed":
         check.run(f"{form}-{directory.name}-pack", [
             check.binaries / "mundus-pack.exe", "pack", authored, target / "Assets",
@@ -158,8 +163,8 @@ def prepare_mods(check, installation, form, origin):
         fields = {"origin": f"acceptance/{directory.name.lower()}/records/placements.json"}
         if package == PACKAGE_A:
             fields["marker"] = "inspectable"
-        operation = contribution(KEY, space, origin["definition"], origin["baseAlias"], pose, **fields)
-        dump(authored / SECTION, {"version": 1, "operations": [operation]})
+        operation = contribution(KEY, SPACE_KEYS[space], origin["definition"], origin["baseAlias"], pose, **fields)
+        dump(authored / SECTION, {"version": 2, "operations": [operation]})
         mount_package(check, installation, form, directory, package, authored)
         paths[directory] = authored
     return paths
@@ -174,32 +179,36 @@ def select_mods(installation, mods):
     dump(path, profile)
 
 
-def remove_in_b(check, installation, form, authored):
-    dump(authored / SECTION, {"version": 1, "operations": [{"op": "remove", "key": KEY}]})
+def write_b_section(check, installation, form, authored, section, label):
+    dump(authored / SECTION, section)
     mounted = installation / MOD_B / "Assets"
     if form == "packed":
-        check.run(f"{form}-b-remove-pack", [
+        check.run(f"{form}-b-{label}-pack", [
             check.binaries / "mundus-pack.exe", "repack", authored, mounted,
         ])
     else:
         shutil.copyfile(authored / SECTION, mounted / SECTION)
 
 
-def lookup(check, installation, form, phase, editor=False):
+def lookup(check, installation, form, phase, editor=False, *, queries=QUERIES,
+           expected_rooms=(COURTYARD, OBSERVATORY), graph=False):
     name = f"{form}-{phase}-lookup-{'editor' if editor else 'game'}"
     print(f"Lookup {name}", flush=True)
     args = [installation / "Game.exe",
-            *(arg for key in QUERIES for arg in ("--lookup-placement-key", key))]
+            *(arg for key in queries for arg in ("--lookup-placement-key", key))]
+    if graph:
+        args += ["--lookup-world"]
     if editor:
         args += ["--editor", "Data/Mods/Editor"]
     log = check.run(name, args)
     text = log.read_text(encoding="utf-8")
     observed = receipts(text, "PLACEMENT_KEY_RECEIPT")
-    assert [row["key"] for row in observed] == list(QUERIES), (log, observed)
+    assert [row["key"] for row in observed] == list(queries), (log, observed)
     assert all(not row["room_resident"] and row["room_requests"] == 0 for row in observed), observed
     assert "stage=initial_streaming" not in text, log
     rooms = receipts(text, "PLACEMENT_STARTUP_ROOM")
-    assert {room["space"] for room in rooms} == {COURTYARD, OBSERVATORY}, (log, rooms)
+    if expected_rooms is not None:
+        assert {room["space"] for room in rooms} == set(expected_rooms), (log, rooms)
     stats, = receipts(text, "PLACEMENT_KEYED_STARTUP")
     pages = {room["space"]: inspect_pages(room) for room in rooms}
     keyed, buckets = inspect_locator(stats, pages)
@@ -222,17 +231,24 @@ def lookup(check, installation, form, phase, editor=False):
             assert result["page_bytes"] == 0 and result["bucket_bytes"] == bucket["bytes"], result
         else:
             assert key not in keyed and result["page_bytes"] == result["bucket_bytes"] == 0, result
-    return {
+    result = {
         "keys": keys,
         "rooms": {row["space"]: row for row in rooms},
         "locator": stats, "pages": pages, "locator_entries": keyed, "locator_buckets": buckets,
     }
+    if graph:
+        result["graph"], = receipts(text, "SPATIAL_GRAPH_RECEIPT")
+        result["native_surfaces"] = surface_witness(text)
+        result["registered_resources"] = startup_counters(text, "registered_resources")
+    return result
 
 
-def probe_phase(check, installation, form, phase):
-    game = lookup(check, installation, form, phase)
-    editor = lookup(check, installation, form, phase, editor=True)
-    for field in ("keys", "pages", "locator_entries"):
+def probe_phase(check, installation, form, phase, **options):
+    game = lookup(check, installation, form, phase, **options)
+    editor = lookup(check, installation, form, phase, editor=True, **options)
+    for field in ("keys", "pages", "locator_entries", "graph"):
+        if field not in game:
+            continue
         assert game[field] == editor[field], (phase, field)
     assert editor["locator"]["reused"] and editor["locator"]["published_bytes"] == 0, editor["locator"]
     assert all(not room["published"] and not room["page_changes"] for room in editor["rooms"].values()), editor["rooms"]
@@ -415,7 +431,7 @@ def leg(ms, translation, rotation):
     return {"duration_ms": ms, "translation": translation, "rotation": rotation}
 
 
-def capture_args(installation, name, editor=False, interior=False, placement=None):
+def capture_args(installation, name, editor=False, interior=False, placement=None, approach=None):
     directory = Path("Screenshots") / name
     fixture = directory / "fixture.json"
     photo = directory / "world.png"
@@ -423,8 +439,10 @@ def capture_args(installation, name, editor=False, interior=False, placement=Non
     scenario["initial"] = {"translation": [0, 1.65, 0.45] if interior else CAMERA_A, "rotation": STANDING}
     if interior:
         scenario["motion"] = [leg(500, [0, 1.65, -0.2], STANDING), leg(850, CAMERA_B, EAST)]
+    if approach is not None:
+        scenario.update(approach)
     if placement:
-        scenario["material_placements"] = [{"placement": placement}]
+        scenario["material_placements"] = [{"placement": placement}, *scenario.get("material_placements", ())]
     dump(installation / fixture, scenario)
     args = [installation / "Game.exe", "--resolution", f"{WIDTH}x{HEIGHT}", "--capture-spawn", photo,
             "--capture-spawn-fixture", fixture, "--capture-spawn-fixed-environment"]
@@ -439,7 +457,7 @@ def visual_receipts(log, directory, photo, placement, space):
     frame, = re.findall(r"spawn capture receipt mesh_frame=(\d+)", text)
     draw, = [row for row in receipts(text, "RECORDS_MATERIAL_RECEIPT") if row["mesh_frame"] == int(frame)]
     assert draw["space"] == space and draw["generic_schema_lookups"] == 0, draw
-    row, = draw["bindings"]
+    row, = [binding for binding in draw["bindings"] if binding["target"] == {"placement": placement}]
     assert row["target"] == {"placement": placement} and row["base"] == "obelisk", row
     assert row["base_color_texture"] == "mosaic" and row["texture_gpu_id"] and row["mesh_handle"], row
     mesh = read_witness(directory / "meshes.csv", "mesh")["obelisk"]
@@ -454,12 +472,14 @@ def visual_receipts(log, directory, photo, placement, space):
             "native_surfaces": native}
 
 
-def capture_target(check, installation, form, phase, placement, interior=False):
+def capture_target(check, installation, form, phase, placement, interior=False,
+                   *, space=None, approach=None):
     name = f"{form}-{phase}-game"
     print(f"Capture {name}", flush=True)
-    args, directory, photo = capture_args(installation, name, interior=interior, placement=placement)
+    args, directory, photo = capture_args(installation, name, interior=interior, placement=placement,
+                                          approach=approach)
     log = run_autonomous_capture(check, name, args)
-    return visual_receipts(log, directory, photo, placement, OBSERVATORY if interior else COURTYARD)
+    return visual_receipts(log, directory, photo, placement, space or (OBSERVATORY if interior else COURTYARD))
 
 
 def run_autonomous_capture(check, name, args):
@@ -475,6 +495,14 @@ def run_autonomous_capture(check, name, args):
 
 
 def click_in_editor(desktop, process, window, pixel):
+    cursor_position = desktop.user.GetCursorPos
+    cursor_position.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    cursor_position.restype = wintypes.BOOL
+    window_at_cursor = desktop.user.WindowFromPoint
+    window_at_cursor.argtypes = [wintypes.POINT]
+    window_at_cursor.restype = wintypes.HWND
+    pointer = wintypes.POINT()
+    pointed_window = None
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
         if process.poll() is not None or desktop.primary(process.pid) != window:
@@ -485,20 +513,48 @@ def click_in_editor(desktop, process, window, pixel):
             if str(error) != "could not focus the measured viewer":
                 raise
         if desktop.user.GetForegroundWindow() == window:
+            x, y = desktop.origin(window)
+            # A newly focused window may not have a recorded cursor position
+            # when the physical pointer was already at the requested pixel.
+            if not desktop.user.SetCursorPos(x + pixel[0] + 20, y + pixel[1] + 20):
+                raise RuntimeError("could not move the cursor into Editor's viewport")
+            time.sleep(0.10)
+            if desktop.user.GetForegroundWindow() != window:
+                continue
+            if not desktop.user.SetCursorPos(x + pixel[0], y + pixel[1]):
+                raise RuntimeError("could not move the cursor into Editor's viewport")
+            time.sleep(0.10)
+            if not cursor_position(ctypes.byref(pointer)):
+                raise RuntimeError("could not read the physical Windows cursor position")
+            pointed_window = window_at_cursor(pointer)
+            if desktop.user.GetForegroundWindow() != window or pointed_window != window:
+                continue
+            desktop.user.keybd_event(0xA4, 0, 0, 0)  # VK_LMENU
             try:
-                return desktop.click(window, pixel)
-            except RuntimeError as error:
-                # This guard fires before Desktop sends any input.
-                if str(error) != "viewer lost foreground before the click":
-                    raise
+                time.sleep(0.14)
+                if desktop.user.GetForegroundWindow() != window:
+                    continue
+                desktop.user.mouse_event(0x0002, 0, 0, 0, 0)  # left button down
+                try:
+                    time.sleep(0.12)
+                    release = {"release_utc_ns": time.time_ns(), "release_qpc_ns": time.perf_counter_ns(),
+                               "screen_pixel": [pointer.x, pointer.y]}
+                finally:
+                    desktop.user.mouse_event(0x0004, 0, 0, 0, 0)  # left button up
+                time.sleep(0.13)
+                return release
+            finally:
+                desktop.user.keybd_event(0xA4, 0, 2, 0)  # VK_LMENU, KEYEVENTF_KEYUP
         time.sleep(0.08)
-    raise RuntimeError("could not secure Editor foreground for Alt-click")
+    raise RuntimeError(f"could not secure Editor foreground for Alt-click at "
+                       f"{pointer.x},{pointer.y}: expected HWND {window}, observed {pointed_window}")
 
 
 def wait_for_editor_pick(desktop, process, window, pixel, log):
     attempts = []
-    for _ in range(3):
-        attempts.append(click_in_editor(desktop, process, window, pixel))
+    for dx, dy in ((0, 0), (-20, -8), (20, 9)):
+        at = [pixel[0] + dx, pixel[1] + dy]
+        attempts.append({"requested_pixel": at, **click_in_editor(desktop, process, window, at)})
         deadline = time.monotonic() + 0.7
         while process.poll() is None and time.monotonic() < deadline:
             if "viewport depth submitted" in log.read_text(encoding="utf-8"):
@@ -507,10 +563,11 @@ def wait_for_editor_pick(desktop, process, window, pixel, log):
     raise RuntimeError(f"Editor never submitted a viewport pick after {len(attempts)} physical Alt-clicks: {log}")
 
 
-def capture_editor_pick(check, installation, form, placement):
+def capture_editor_pick(check, installation, form, placement, *, space=OBSERVATORY,
+                        provider=PACKAGE_B, approach=None):
     name = f"{form}-b-editor-pick"
     print(f"Pick {name}", flush=True)
-    args, directory, photo = capture_args(installation, name, True, True, placement=placement)
+    args, directory, photo = capture_args(installation, name, True, True, placement=placement, approach=approach)
     destination = check.out / (name + ".log")
     environment = dict(
         os.environ, WGPU_BACKEND="vulkan", NO_COLOR="1",
@@ -528,24 +585,30 @@ def capture_editor_pick(check, installation, form, placement):
             deadline = time.monotonic() + 55
             while process.poll() is None and time.monotonic() < deadline:
                 text = destination.read_text(encoding="utf-8")
-                if "cross courtyard -> observatory" in text and "leg=1 target=" in text:
+                if f"cross {COURTYARD} -> {space}" in text and "leg=1 target=" in text:
                     break
                 time.sleep(0.04)
             else:
-                raise RuntimeError(f"Editor never crossed to observatory: {destination}")
+                raise RuntimeError(f"Editor never crossed to {space}: {destination}")
             time.sleep(1.7)
-            click, attempts = wait_for_editor_pick(desktop, process, window, pixel, destination)
+            try:
+                click, attempts = wait_for_editor_pick(desktop, process, window, pixel, destination)
+            except RuntimeError:
+                # Preserve the frame and log for diagnosing rejected input.
+                process.wait(timeout=55)
+                raise
             assert process.wait(timeout=55) == 0, destination
         finally:
             if process.poll() is None:
                 process.kill()
                 process.wait()
-    result = editor_pick_receipt(destination, directory, photo, placement, pixel)
+    result = editor_pick_receipt(destination, directory, photo, placement, pixel, space=space, provider=provider)
     result["pick"].update(click, input_attempts=attempts)
     return result
 
 
-def editor_pick_receipt(destination, directory, photo, placement, requested_pixel):
+def editor_pick_receipt(destination, directory, photo, placement, requested_pixel,
+                        *, space=OBSERVATORY, provider=PACKAGE_B):
     text = destination.read_text(encoding="utf-8")
     submitted, resolved = native_requests(text)
     request, (_, at, _) = list(submitted)[0]
@@ -553,41 +616,41 @@ def editor_pick_receipt(destination, directory, photo, placement, requested_pixe
     assert hit["outcome"] == "accepted" and hit["placement"] == placement, hit
     assert hit["raw_tag"] == hit["placement_tag"] and hit["main_depth"] == hit["prepass_depth"], hit
     resolution, = [line for line in text.splitlines() if f"resolved request_id={request} " in line]
-    identity, provider = re.search(
+    identity, winner = re.search(
         r'\bplacement_key=Some\("([^"]+)"\) placement_provider=Some\("([^"]+)"\)', resolution
     ).groups()
-    assert (identity, provider) == (KEY, PACKAGE_B), resolution
-    result = visual_receipts(destination, directory, photo, placement, OBSERVATORY)
-    result["pick"] = {"pixel": at, "requested_pixel": requested_pixel, "key": identity, "provider": provider,
+    assert (identity, winner) == (KEY, provider), resolution
+    result = visual_receipts(destination, directory, photo, placement, space)
+    result["pick"] = {"pixel": at, "requested_pixel": requested_pixel, "key": identity, "provider": winner,
                       "accepted": hit, "log": resolution}
     return result
 
 
-def capture_lifecycle(check, installation, form, editor):
+def capture_lifecycle(check, installation, form, editor, **expected):
     name = f"{form}-lifecycle-{'editor' if editor else 'game'}"
     print(f"Lifecycle {name}", flush=True)
     args = [installation / "Game.exe", "--resolution", f"{WIDTH}x{HEIGHT}", "--placement-lifecycle", KEY]
     if editor:
         args += ["--editor", "Data/Mods/Editor"]
     log = run_autonomous_capture(check, name, args)
-    return placement_lifecycle_receipt(log)
+    return placement_lifecycle_receipt(log, **expected)
 
 
-def placement_lifecycle_receipt(log):
+def placement_lifecycle_receipt(log, *, space=OBSERVATORY, provider=PACKAGE_B, pose=POSE_B, marker=None):
     text = log.read_text(encoding="utf-8")
     assert "Vulkan" in text, log
-    sequence = ["cross courtyard -> observatory", "cross observatory -> courtyard", "release observatory"]
+    sequence = [f"cross {COURTYARD} -> {space}", f"cross {space} -> {COURTYARD}", f"release {space}"]
     assert sorted(text.index(event) for event in sequence) == [text.index(event) for event in sequence], log
     observed = receipts(text, "PLACEMENT_LIFECYCLE")
     assert [row["phase"] for row in observed] == ["before_admission", "resident", "after_eviction"], observed
     before, during, after = observed
-    assert all(row["key"] == KEY and row["room"] == OBSERVATORY for row in observed), observed
+    assert all(row["key"] == KEY and row["room"] == space for row in observed), observed
     assert before["room_requests"] == 0 and not before["room_resident"], before
     assert during["room_resident"] and during["crossings"] == 1 and during["room_root"], during
     assert not after["room_resident"] and after["same_result"], after
     assert after["crossings"] == 2 and after["live_room"] == COURTYARD, after
     assert after["evicted_root"] == during["room_root"] and after["result"] == before["result"], observed
-    expect_placement(before["result"], OBSERVATORY, PACKAGE_B, POSE_B)
+    expect_placement(before["result"], space, provider, pose, marker=marker)
     return observed
 
 
@@ -672,7 +735,6 @@ def verify(check, installation, form, source, origin, rows, packages):
     phases["a"] = probe_phase(check, installation, form, "a")
     expect_placement(phases["a"]["keys"][KEY], COURTYARD, PACKAGE_A, POSE_A, marker="inspectable")
     backing_a = cooked_backing(check, installation, form, "a", source)
-    native_a = capture_target(check, installation, form, "a", phases["a"]["keys"][KEY]["placement"]["id"])
 
     select_mods(installation, [MOD_A, MOD_B])
     phases["b"] = probe_phase(check, installation, form, "b")
@@ -680,14 +742,13 @@ def verify(check, installation, form, source, origin, rows, packages):
     expect_placement(b, OBSERVATORY, PACKAGE_B, POSE_B)
     backing_b = cooked_backing(check, installation, form, "b", source)
     assert backing_a == backing_b, (backing_a, backing_b)
-    native_b = capture_target(check, installation, form, "b", b["placement"]["id"], interior=True)
-    editor_pick = capture_editor_pick(check, installation, form, b["placement"]["id"])
-    lifecycle = [capture_lifecycle(check, installation, form, editor) for editor in (False, True)]
 
     select_mods(installation, [MOD_B, MOD_A])
     phases["reorder"] = probe_phase(check, installation, form, "b-a")
     expect_placement(phases["reorder"]["keys"][KEY], COURTYARD, PACKAGE_A, POSE_A, marker="inspectable")
-    remove_in_b(check, installation, form, packages[MOD_B])
+    original_b = read(packages[MOD_B] / SECTION)
+    write_b_section(check, installation, form, packages[MOD_B],
+                    {"version": 2, "operations": [{"op": "remove", "key": KEY}]}, "remove")
     select_mods(installation, [MOD_A, MOD_B])
     phases["removed"] = probe_phase(check, installation, form, "b-remove")
     tombstone = phases["removed"]["keys"][KEY]
@@ -700,9 +761,17 @@ def verify(check, installation, form, source, origin, rows, packages):
     shifted = verify_move(phases)
     assert original_pack == hash_pack(installation / "Data/Game/Assets")
     assert loose_origin == loose_base_hashes(installation)
-    return {"phases": phases, "native_a": native_a, "native_b": native_b, "editor_pick": editor_pick,
-            "lifecycle": lifecycle, "shifted_locator_rows": shifted, "original_pack_sha256": original_pack,
-            "loose_base_sha256": loose_origin, "cooked_backing": backing_b}
+    proof = {"phases": phases, "shifted_locator_rows": shifted, "original_pack_sha256": original_pack,
+             "loose_base_sha256": loose_origin, "cooked_backing": backing_b}
+    dump(check.out / f"startup-{form}.json", proof)
+    native_a = capture_target(check, installation, form, "a", phases["a"]["keys"][KEY]["placement"]["id"])
+    write_b_section(check, installation, form, packages[MOD_B], original_b, "restore")
+    select_mods(installation, [MOD_A, MOD_B])
+    native_b = capture_target(check, installation, form, "b", b["placement"]["id"], interior=True)
+    lifecycle = [capture_lifecycle(check, installation, form, editor) for editor in (False, True)]
+    editor_pick = capture_editor_pick(check, installation, form, b["placement"]["id"])
+    select_mods(installation, [MOD_A])
+    return {**proof, "native_a": native_a, "native_b": native_b, "editor_pick": editor_pick, "lifecycle": lifecycle}
 
 
 def summary_for(proof):

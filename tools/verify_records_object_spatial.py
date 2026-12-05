@@ -1,12 +1,13 @@
 """Focused packed acceptance for the native ObjectDefinition spatial cut."""
 
 import hashlib
+import re
 import shutil
 from pathlib import Path
 
 from verify_records_slice import MATERIAL, ROOT, SOURCE, WORLD, assert_color, dump, read, receipts
 from bench.check_placement_lookup import receipts as lookup_receipts
-from native_record_authoring import add_visual_records
+from native_record_authoring import add_visual_records, field, number_list, operation
 
 
 WORLD_ID = "portal-lab"
@@ -20,6 +21,8 @@ SCULPTURE_MESH = "world/portal-lab/meshes/sculpture.mesh"
 OBELISK_MESH = "world/portal-lab/meshes/obelisk.mesh"
 PAINT = "acceptance.paint:0x1"
 AUTHORITY_FIELDS = ("geometry_key", "page_backing", "locator_backing")
+SPACE = "mundus.native.space"
+ENVIRONMENT = "mundus.native.space-environment"
 SCULPTURE_PLACEMENTS = (
     (COURTYARD, "sculpture-west"), (COURTYARD, "sculpture-east"),
     (OBSERVATORY, "sculpture"), (COURTYARD, "sculpture-alias"),
@@ -95,6 +98,7 @@ def author_fixture(source, cooker):
         "id": "witness", "base": "records-control-base", "origin": control_scene + "#witness",
         "pose": {"translation": [0, 0, 0], "rotation": [0, 0, 0, 1]},
     }]))
+    add_control_space(source, control_scene, world["spaces"][-1]["bounds"], observatory["sun"])
 
     ceiling = 4 << 20
     dump(source / "settings/packed-placements.json", {"version": 1, "budget": {
@@ -104,6 +108,43 @@ def author_fixture(source, cooker):
     }})
     assert not (source / "placement-overrides").exists()
     return control["definition"]
+
+
+def add_control_space(source, scene, bounds, sun):
+    space_name = f"space:{CONTROL}"
+    environment_name = f"environment:{CONTROL}"
+    package = source / "records/package.kdl"
+    prior = package.read_text(encoding="utf-8")
+    header = prior.splitlines()[0]
+    match = re.search(r'next="0x([0-9a-f]+)"', header)
+    assert match, header
+    local = int(match[1], 16)
+    space = f"mundus.base:{local:#x}"
+    environment = f"mundus.base:{local + 1:#x}"
+    space_body = [
+        field("world", "mundus.base:0xa0", 2),
+        field("id", CONTROL, 2),
+        '        struct "bounds" {',
+        *number_list("min", bounds["min"], 3),
+        *number_list("max", bounds["max"], 3),
+        "        }",
+        field("scene", scene, 2),
+        field("environment", environment, 2),
+    ]
+    sun_body = [
+        '        struct "sun" {',
+        *number_list("direction", sun["direction"], 3),
+        *number_list("color", sun["color"], 3),
+        field("illuminance", float(sun["illuminance"]), 3),
+        f'            field "shadows" #{"true" if sun["shadows"] else "false"}',
+        field("shadowDistance", float(sun["shadow_distance"]), 3),
+        "        }",
+    ]
+    rows = operation(SPACE, 1, space_name, space, space_body)
+    rows += operation(ENVIRONMENT, 1, environment_name, environment, sun_body)
+    updated = prior.replace(match[0], f'next="{local + 2:#x}"', 1).rstrip()
+    assert updated.endswith("}")
+    package.write_text(updated[:-1] + "\n".join(rows) + "\n}\n", encoding="utf-8")
 
 
 def hash_pack(path):
@@ -163,7 +204,13 @@ def seed_origin_mod(check, root, source, out):
     alias["origin"] = "acceptance/alias-origin-only"
     overlay = out / "origin-only-source"
     dump(overlay / WORLD, world)
-    add_mod(check, root, "Origin", "", assets=overlay)
+    destination = root / "Data/Mods/Origin"
+    dump(destination / "Manifest.json", {
+        "version": 2, "id": "acceptance.origin", "release": 1,
+        "requires": {"mundus.base": 1}, "assets": ["Assets"],
+    })
+    check.run("object-pack-Origin", [check.binaries / "mundus-pack.exe", "pack",
+                                      overlay, destination / "Assets"])
 
 
 def run_objects(check, root, name, expected, *, profile, cwd):
@@ -305,9 +352,9 @@ def verify(check):
     out.mkdir()
     verify_strict_world_headers(check, out)
     _, unindexed = run_placements(check, check.out / "packed-only", "ordinary-packed", "Base",
-                                  Path("Cache/PlacementUnused"), [(COURTYARD, "sculpture-west")],
+                                  Path("Cache/PlacementUnused"), [(OBSERVATORY, "sculpture")],
                                   statuses=["index_unavailable"])
-    assert not unindexed, unindexed
+    assert OBSERVATORY not in unindexed, unindexed
     log = check.run("object-loose-lookup", [check.viewer, "--loose", SOURCE, "--lookup-placement",
                     f"{COURTYARD}/sculpture-west"], success=False)
     assert "requires packed Game input" in log.read_text(encoding="utf-8")
@@ -380,8 +427,9 @@ def verify(check):
     cache = Path("Cache/PlacementProof")
     seed_rows, seed = run_placements(check, root, "control-cold", "Control", cache,
                                     [control, (COURTYARD, "sculpture-west"), (OBSERVATORY, "sculpture")],
-                                    statuses=["found", "index_unavailable", "index_unavailable"])
-    assert set(seed) == {CONTROL} and seed[CONTROL]["regenerated"] and seed[CONTROL]["published"], seed
+                                    statuses=["found", "found", "index_unavailable"])
+    assert set(seed) == {COURTYARD, CONTROL}, seed
+    assert seed[CONTROL]["regenerated"] and seed[CONTROL]["published"], seed
     geo_rows, geometry = run_placements(check, root, "geometry-cold", "Geometry", cache, query)
     assert set(geometry) == {COURTYARD, OBSERVATORY, CONTROL}, geometry
     for room in (COURTYARD, OBSERVATORY):
@@ -461,9 +509,8 @@ def verify(check):
         SCULPTURE: ("acceptance.geometry", OBELISK_MESH, MATERIAL),
     }, profile="Origin", cwd=unrelated)
     before_binding, before_alias = geometry_wins[SCULPTURE]["bindings"]
-    assert origin_objects[SCULPTURE]["bindings"] == [
-        before_binding, dict(before_alias, origin="acceptance/alias-origin-only"),
-    ], origin_objects
+    assert before_alias["origin"] == "acceptance/alias", before_alias
+    assert origin_objects[SCULPTURE]["bindings"] == [before_binding, before_alias], origin_objects
     for key in (SCULPTURE, OBELISK):
         assert_color(geometry_wins[key]["surface_color"], [0.8, 0.6, 0.4])
         assert_color(rgb_objects[key]["surface_color"], [0.2, 0.7, 0.9])

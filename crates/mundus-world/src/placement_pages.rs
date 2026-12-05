@@ -208,9 +208,7 @@ impl PlacementPages {
             return Err(invalid("placement pages require a cooked world index"));
         }
         let space_slot = world
-            .spaces
-            .iter()
-            .position(|entry| entry.id == space)
+            .space_slot(space)
             .ok_or_else(|| invalid(format!("unknown space {space:?}")))?;
         let prefix = space_prefix(&world.id, space);
         let key = index_key(&prefix);
@@ -241,11 +239,18 @@ impl PlacementPages {
     }
 
     pub fn sun(&self) -> Option<Sun> {
-        self.index.scene.sun
+        self.world
+            .effective_sun(&self.space().id, self.index.scene.sun)
     }
 
     /// Complete cooked scene metadata. Only this read needs the water and grass payload.
     pub fn read_metadata(&self) -> Result<SpaceScene, WorldError> {
+        let mut scene = self.read_source_metadata()?;
+        scene.sun = self.world.effective_sun(&scene.space, scene.sun);
+        Ok(scene)
+    }
+
+    fn read_source_metadata(&self) -> Result<SpaceScene, WorldError> {
         let mut scene = self.index.scene.clone();
         let Some(payload) = &self.index.environment else {
             return Ok(scene);

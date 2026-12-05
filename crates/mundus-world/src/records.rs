@@ -321,7 +321,7 @@ impl WorldIndex {
         Ok(())
     }
 
-    fn validate(&self) -> Result<(), WorldError> {
+    pub(crate) fn validate(&self) -> Result<(), WorldError> {
         validate_id(&self.id)?;
         let mut spaces_by_id = BTreeMap::new();
         let mut resource_keys = BTreeSet::from([WORLD_INDEX_KEY, USER_LAYER_KEY]);
@@ -522,7 +522,7 @@ impl Bounds {
         }
     }
 
-    fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         self.min
             .into_iter()
             .zip(self.max)

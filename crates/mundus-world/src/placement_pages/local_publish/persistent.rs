@@ -310,7 +310,10 @@ impl PackedPlacementSource {
         max_world_bytes: u64,
         world: Arc<NativeWorld>,
     ) -> Result<Self, WorldError> {
-        Self::load_with_native(assets, max_world_bytes, |_| Ok(world))
+        require_packed_assets(assets)?;
+        let mut remaining = max_world_bytes;
+        world.authenticate_source_header(assets, &mut remaining)?;
+        Self::from_authenticated(assets, world)
     }
 
     /// Apply the accepted native definitions to the authenticated cooked header.
@@ -330,9 +333,7 @@ impl PackedPlacementSource {
         max_world_bytes: u64,
         prepare: impl FnOnce(&Arc<WorldIndex>) -> Result<Arc<NativeWorld>, WorldError>,
     ) -> Result<Self, WorldError> {
-        if !assets.is_packed_snapshot() {
-            return Err(invalid("placement source requires immutable packed assets"));
-        }
+        require_packed_assets(assets)?;
         let mut remaining = max_world_bytes;
         let (bytes, _) = asset(assets, WORLD_INDEX_KEY, &mut remaining)?;
         let authored = Arc::new(WorldIndex::from_bytes(&bytes)?);
@@ -341,17 +342,25 @@ impl PackedPlacementSource {
                 "persistent placement source requires a cooked world",
             ));
         }
-        let has_record_bases = !authored.record_bases.is_empty();
         let world = prepare(&authored)?;
         if world.source_header() != &authored {
             return Err(invalid(
                 "prepared placement world disagrees with packed header",
             ));
         }
+        Self::from_authenticated(assets, world)
+    }
+
+    fn from_authenticated(assets: &Vfs, world: Arc<NativeWorld>) -> Result<Self, WorldError> {
+        if world.representation != WorldRepresentation::Cooked {
+            return Err(invalid(
+                "persistent placement source requires a cooked world",
+            ));
+        }
         Ok(Self {
+            has_record_bases: !world.record_bases.is_empty(),
             world,
             assets: assets.clone(),
-            has_record_bases,
             room_geometry: BTreeMap::new(),
             retain_lookup_source: false,
             projection: None,
@@ -366,14 +375,25 @@ impl PackedPlacementSource {
         current: impl Fn() -> bool,
     ) -> Result<PlacementGeometryDiscovery, WorldError> {
         let mut discovery = PlacementGeometryDiscovery::default();
-        if !self.has_record_bases {
-            return Ok(discovery);
-        }
         let geometry = self.world.geometry_lookup();
         let mut bases = BTreeMap::new();
         for space in &self.world.spaces {
             if !current() {
                 return Err(invalid("placement source generation changed"));
+            }
+            if self.world.prepared_scene_fingerprint(&space.id).is_some()
+                || (self.world.graph().is_some()
+                    && self
+                        .world
+                        .source_space(&space.id)
+                        .is_some_and(|source| source != space))
+            {
+                discovery.changed_rooms.insert(space.id.clone());
+                discovery.rooms_examined += 1;
+                continue;
+            }
+            if !self.has_record_bases {
+                continue;
             }
             match self.room_input(space, &geometry, &mut bases, per_room_metadata_bytes)? {
                 Some((room, stale, bytes)) => {
@@ -396,6 +416,15 @@ impl PackedPlacementSource {
     }
 
     fn has_canonical_page_index(&self, space: &Space) -> Result<bool, WorldError> {
+        if self.world.prepared_scene_fingerprint(&space.id).is_some()
+            || (self.world.graph().is_some()
+                && self
+                    .world
+                    .source_space(&space.id)
+                    .is_none_or(|source| source.scene != space.scene))
+        {
+            return Ok(false);
+        }
         let key = PlacementPages::index_key(&self.world.id, &space.id);
         let index = self
             .assets
@@ -605,10 +634,22 @@ impl PackedPlacementSource {
             return Err(invalid("placement source generation changed"));
         }
         let space = self.world.require_space(space)?;
-        let scene = self
-            .assets
-            .resource_fingerprint(&space.scene, 0)
-            .map_err(|e| resource_io(&space.scene, e))?;
+        let (scene, scene_mount) = match self.world.prepared_scene_fingerprint(&space.id) {
+            Some(fingerprint) => (fingerprint, None),
+            None => {
+                let receipt = self
+                    .assets
+                    .resource_fingerprint(&space.scene, 0)
+                    .map_err(|error| resource_io(&space.scene, error))?;
+                (receipt.fingerprint, Some(receipt.mount_index))
+            }
+        };
+        if scene_mount.is_none() && !cooked.is_empty() {
+            return Err(invalid(format!(
+                "packed placement candidates cannot replace graph-prepared scene {}/{}",
+                self.world.id, space.id
+            )));
+        }
         let room_proof = if let Some(&room) = self.room_geometry.get(&space.id) {
             Some(room)
         } else if self.has_record_bases && self.has_canonical_page_index(space)? {
@@ -633,10 +674,10 @@ impl PackedPlacementSource {
                 )?)
                 .into(),
             };
-        let source = [room, scene.fingerprint.into()];
+        let source = [room, scene.into()];
         let prefix = space_prefix(&self.world.id, &space.id);
         let mut hash = blake3::Hasher::new_derive_key("mundus.persistent-placement-namespace/v2");
-        hash.update(prefix.as_bytes());
+        update_room_scope(&mut hash, &prefix, &self.world, space);
         for s in source {
             hash.update(&s.len.to_le_bytes());
             hash.update(&s.digest);
@@ -678,7 +719,7 @@ impl PackedPlacementSource {
             space,
             source,
             room_proof: room_proof.is_some(),
-            scene_mount: scene.mount_index,
+            scene_mount,
             prefix,
             directory,
             mounts,
@@ -705,12 +746,59 @@ impl PackedPlacementSource {
     }
 }
 
+fn require_packed_assets(assets: &Vfs) -> Result<(), WorldError> {
+    if !assets.is_packed_snapshot() {
+        return Err(invalid("placement source requires immutable packed assets"));
+    }
+    Ok(())
+}
+
+impl NativeWorld {
+    /// Authenticate the exact packed header selected by this checked world.
+    /// A typed selection reads the package's own layer before VFS overlays.
+    pub fn authenticate_source_header(
+        &self,
+        assets: &Vfs,
+        remaining: &mut u64,
+    ) -> Result<ResourceFingerprint, WorldError> {
+        let key = self.source_header_key();
+        let selected = self
+            .source_header_mount()
+            .map(|mount| {
+                assets
+                    .authored_layer(mount)
+                    .ok_or_else(|| invalid("selected world header mount is unavailable"))
+            })
+            .transpose()?;
+        let (bytes, fingerprint) = asset(selected.as_ref().unwrap_or(assets), key, remaining)?;
+        if WorldIndex::from_bytes(&bytes)? != **self.source_header() {
+            return Err(invalid(format!(
+                "prepared world disagrees with packed header {key}"
+            )));
+        }
+        Ok(fingerprint)
+    }
+}
+
+fn update_room_scope(hash: &mut blake3::Hasher, prefix: &str, world: &NativeWorld, space: &Space) {
+    hash.update(prefix.as_bytes());
+    if let Some(graph) = world.graph() {
+        hash.update(b"\0typed-room\0");
+        hash.update(graph.world_key().to_string().as_bytes());
+        hash.update(&[0]);
+        let space = graph
+            .space_key(&space.id)
+            .expect("accepted graph owns every room");
+        hash.update(space.to_string().as_bytes());
+    }
+}
+
 struct Resolution<'a> {
     owner: &'a PackedPlacementSource,
     space: &'a Space,
     source: [Stamp; 2],
     room_proof: bool,
-    scene_mount: usize,
+    scene_mount: Option<usize>,
     prefix: String,
     directory: PathBuf,
     mounts: &'a Vfs,
@@ -800,6 +888,9 @@ impl Resolution<'_> {
         canonical: Option<ResourceFingerprint>,
         base_index: Stamp,
     ) -> Result<(), WorldError> {
+        let Some(scene_mount) = self.scene_mount else {
+            return Ok(());
+        };
         let optional = |key: &str| match self.owner.assets.resource_fingerprint(key, 0) {
             Ok(read) => Ok(Some(read)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -810,12 +901,12 @@ impl Resolution<'_> {
         let body = optional(&environment_key(&self.prefix))?;
         if body
             .as_ref()
-            .is_some_and(|b| b.mount_index >= self.scene_mount && Some(b.fingerprint) != canonical)
+            .is_some_and(|b| b.mount_index >= scene_mount && Some(b.fingerprint) != canonical)
         {
             return Err(error());
         }
         let key = index_key(&self.prefix);
-        let Some(index) = optional(&key)?.filter(|i| i.mount_index >= self.scene_mount) else {
+        let Some(index) = optional(&key)?.filter(|i| i.mount_index >= scene_mount) else {
             return Ok(());
         };
         if index.fingerprint != base_index.into() {
@@ -888,7 +979,7 @@ impl Resolution<'_> {
     ) -> ResolvedPlacements {
         self.reads.metadata_bytes = self.budget.metadata_bytes - self.metadata;
         let mut geometry = blake3::Hasher::new_derive_key("mundus.placement-room-geometry/v1");
-        geometry.update(self.prefix.as_bytes());
+        update_room_scope(&mut geometry, &self.prefix, &self.owner.world, self.space);
         for stamp in self.source {
             geometry.update(&stamp.len.to_le_bytes());
             geometry.update(&stamp.digest);
@@ -911,7 +1002,7 @@ impl Resolution<'_> {
             locator.update(&stamp.digest);
         }
         let mut authority = blake3::Hasher::new_derive_key("mundus.effective-placement-input/v2");
-        authority.update(self.prefix.as_bytes());
+        update_room_scope(&mut authority, &self.prefix, &self.owner.world, self.space);
         authority.update(&marker.digest);
         let lookup_source = (self.owner.retain_lookup_source && self.mounts.is_packed_snapshot())
             .then(|| {
@@ -942,15 +1033,23 @@ impl Resolution<'_> {
         current: SourceRequest<'_>,
         repair: Option<Repair>,
     ) -> Result<ResolvedPlacements, WorldError> {
-        let bytes = read_checked(
+        let mut scene = if let Some((scene, read_bytes)) = self.owner.world.read_projected_scene(
             &self.owner.assets,
-            &self.space.scene,
-            self.source[1],
+            &self.space.id,
             &mut self.data,
-        )?;
-        self.reads.canonical_scene_bytes = bytes.len() as u64;
-        let mut scene = SpaceScene::from_bytes(&bytes)?;
-        drop(bytes);
+        )? {
+            self.reads.canonical_scene_bytes = read_bytes;
+            scene
+        } else {
+            let bytes = read_checked(
+                &self.owner.assets,
+                &self.space.scene,
+                self.source[1],
+                &mut self.data,
+            )?;
+            self.reads.canonical_scene_bytes = bytes.len() as u64;
+            SpaceScene::from_bytes(&bytes)?
+        };
         if scene.space != self.space.id || scene.placements.len() > self.budget.max_placements {
             return Err(invalid(
                 "wrong canonical placement scene or count exceeds grant",

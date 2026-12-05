@@ -4,6 +4,8 @@
 
 ## Мир, пространства и экземпляры
 
+В установленном профиле WorldKey выбирает мир, а записи Space, SpaceEnvironment и Portal из MREC задают его граф. Строки таблицы ниже описывают авторский WorldIndex, Scene и их локальные идентификаторы. Подготовка связывает этот исходный формат с ключами пакетов. [Установка пространственного пакета](../records-installation.md#add-a-space-to-an-installed-world)
+
 WorldIndex v10 содержит обязательное `record_bases`. У строки есть world-local `id`, типизированная цель `definition` и опциональный `origin`. Пространственная строка хранит local base ID. `NativeWorld` разрешает его через единую таблицу слотов принятой проекции. [Нативный каталог](../records-materials.md).
 
 Core владеет форматом и валидацией пространственных данных. Game и моды поставляют содержимое через действующие authoring и VFS-слои. Все XYZ, полуразмеры и другие расстояния указаны в метрах. `WorldId`, `SpaceId`, `PlacementId` и `PortalId` используют действующий синтаксис `[a-z0-9][a-z0-9_-]*`. Для полей в таблицах требуется явное значение, если указано отсутствие или default — действует описанная семантика. [World DTO](../../crates/mundus-world/src/records.rs) · [IDs и версии](../../crates/mundus-world/src/lib.rs) · [Порталы](../../crates/mundus-world/src/portal.rs)

@@ -13,6 +13,7 @@ pub mod records;
 mod resource_import;
 pub mod resources;
 pub mod source_provenance;
+pub mod spatial_graph;
 pub mod texture;
 
 /// Startup host-memory grant for standalone cooker commands.

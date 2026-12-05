@@ -174,6 +174,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         placement_lookups,
         placement_key_lookups,
         placement_lifecycle,
+        world_lookup,
         records_overlays,
         object_lookups,
         resource_lookups,
@@ -229,7 +230,13 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         _ => None,
     };
     let loose_editor = editor_baseline.is_some();
-    let lookup_only = !placement_lookups.is_empty() || !placement_key_lookups.is_empty();
+    let lookup_only =
+        world_lookup || !placement_lookups.is_empty() || !placement_key_lookups.is_empty();
+    if world_lookup && installed.is_none() {
+        return Err(
+            "--lookup-world requires an installed profile with a selected World key".into(),
+        );
+    }
     if records_editor_proof.is_some() && user_dir.is_none() {
         return Err("--records-editor-proof requires --editor".into());
     }
@@ -311,6 +318,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     timeline.enter(startup::Stage::EffectiveContent);
     let mut installed_records = None;
     let mut installed_owners = None;
+    let mut writable_predecessor = None;
     let mut installed_placements = Default::default();
     let (mut vfs, mut authored_mounts) = if let Some(profile) = &installed {
         let start = Instant::now();
@@ -333,11 +341,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             .into_iter()
             .map(Source::Packed)
             .collect();
-        if sources.is_empty() && resource_lookups.is_empty() {
-            return Err("installed profile declares no asset mounts".into());
-        }
         installed_records = Some((prepared.records, start.elapsed().as_micros()));
         installed_owners = Some(prepared.asset_owners);
+        writable_predecessor = prepared.writable_predecessor;
         installed_placements = prepared.placements;
         // A portable Records workspace previews the packed world through the normal stream.
         // World/terrain editing is opened only through the separate authored-source workflow.
@@ -403,13 +409,43 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             "--capture-spawn-wait-sun-fog requires enabled fog with positive extinction".into(),
         );
     }
-    let source_header = Arc::new(WorldIndex::from_bytes(
-        &vfs.read(mundus_world::WORLD_INDEX_KEY)?,
-    )?);
+    let spatial_graph = if let Some(profile) = &installed {
+        let project = |alive: &std::sync::atomic::AtomicBool| {
+            let current = || alive.load(std::sync::atomic::Ordering::Acquire);
+            startup::require_current(current)?;
+            let graph = mundus_cook::spatial_graph::project(
+                &vfs,
+                installed_owners.as_ref().expect("installed asset owners"),
+                &installed_records.as_ref().expect("installed Records").0,
+                &profile.profile.world,
+                &installed_placements,
+                startup::host_budget(settings.memory),
+            )?;
+            startup::require_current(current)?;
+            Ok(graph)
+        };
+        Some(if lookup_only || !object_lookups.is_empty() {
+            project(&std::sync::atomic::AtomicBool::new(true))?
+        } else {
+            startup::prepare(&timeline, project)?
+        })
+    } else {
+        None
+    };
+    let source_header = if let Some(graph) = &spatial_graph {
+        Arc::clone(&graph.source_header)
+    } else {
+        Arc::new(WorldIndex::from_bytes(
+            &vfs.read(mundus_world::WORLD_INDEX_KEY)?,
+        )?)
+    };
+    let spatial_header = spatial_graph
+        .as_ref()
+        .map_or(&source_header, |graph| &graph.header);
     let records_input_paths: Vec<_> = sources
         .iter()
         .map(Source::path)
-        .chain(sources.is_empty().then_some(Path::new(DEFAULT_PACK)))
+        .chain((installed.is_none() && sources.is_empty()).then_some(Path::new(DEFAULT_PACK)))
         .chain(records_overlays.iter().map(PathBuf::as_path))
         .chain(user_dir.as_deref())
         .collect();
@@ -419,12 +455,13 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 installed: installed.as_ref(),
                 installed_records,
                 installed_owners: installed_owners.as_ref(),
+                writable_predecessor,
                 placements: installed_placements,
                 portable_cache: portable_cache.as_deref(),
                 assets: &vfs,
                 base_mounts: &authored_mounts,
                 overlay_paths: &records_overlays,
-                header: &source_header,
+                header: spatial_header,
                 authoring: installed.is_none()
                     && sources
                         .iter()
@@ -474,13 +511,14 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         vfs = Arc::clone(&records.assets);
         Arc::clone(&records.header)
     } else {
-        Arc::clone(&source_header)
+        Arc::clone(spatial_header)
     };
-    let stock_world = Arc::new(NativeWorld::new_with_source(
-        header,
-        source_header,
-        catalog.clone(),
-    )?);
+    let stock_world = Arc::new(match spatial_graph {
+        Some(graph) => {
+            NativeWorld::new_with_graph(header, source_header, catalog.clone(), graph.bindings)?
+        }
+        None => NativeWorld::new_with_source(header, source_header, catalog.clone())?,
+    });
     let vegetation_cache = portable_cache.as_deref();
     let vegetation = launch::prepare_vegetation(
         &sources,
@@ -667,11 +705,18 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 use std::sync::atomic::Ordering;
 
                 let current = || alive.load(Ordering::Acquire);
-                let base = if installed.is_some() {
-                    let index = vfs
-                        .winning_authored_mount(mundus_world::WORLD_INDEX_KEY, 0..sources.len())?
-                        .ok_or("installed profile lost the world header provider")?;
-                    sources[index].path()
+                let base = if let Some(profile) = &installed {
+                    if let Some(index) = projected_world
+                        .graph()
+                        .and_then(|graph| graph.source_mount())
+                    {
+                        sources
+                            .get(index)
+                            .ok_or("selected World header provider is outside the profile")?
+                            .path()
+                    } else {
+                        profile.root.path()
+                    }
                 } else {
                     sources
                         .first()
@@ -680,7 +725,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 let authored: Vec<_> = sources
                     .iter()
                     .map(Source::path)
-                    .chain(sources.is_empty().then_some(base))
+                    .chain((installed.is_none() && sources.is_empty()).then_some(base))
                     .chain(hlod_recipe_root.as_deref())
                     .collect();
                 let policy = water_settings
@@ -749,6 +794,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                         .map(|t| (t.world.as_str(), t.space.as_str())),
                     forest_source,
                     keyed,
+                    settings.memory,
                     Some(&timeline),
                     &current,
                 )?;
@@ -934,6 +980,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             prepared_records
                 .as_ref()
                 .map(records_host::Prepared::snapshot),
+            world_lookup,
         );
     }
     timeline.enter(startup::Stage::WorldInitialization);

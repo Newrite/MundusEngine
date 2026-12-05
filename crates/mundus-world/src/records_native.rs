@@ -20,6 +20,7 @@ mod interning;
 mod prepared;
 mod projections;
 mod resources;
+pub mod spatial;
 
 pub use inputs::CatalogInputs;
 use inputs::LayoutProofs;
@@ -55,7 +56,15 @@ impl SurfaceKey {
 pub fn is_native_schema(id: &str) -> bool {
     matches!(
         id,
-        MATERIAL_SCHEMA | BASE_OBJECT_SCHEMA | TEXTURE_SCHEMA | IMAGE_SCHEMA | MODEL_SCHEMA
+        MATERIAL_SCHEMA
+            | BASE_OBJECT_SCHEMA
+            | TEXTURE_SCHEMA
+            | IMAGE_SCHEMA
+            | MODEL_SCHEMA
+            | spatial::WORLD_SCHEMA
+            | spatial::SPACE_SCHEMA
+            | spatial::ENVIRONMENT_SCHEMA
+            | spatial::PORTAL_SCHEMA
     )
 }
 

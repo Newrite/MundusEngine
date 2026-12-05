@@ -1,4 +1,6 @@
 //! The checked native world view and optional derived draw variants.
+use mundus_records::{PortalKey, SpaceKey, WorldKey};
+use mundus_vfs::{ResourceFingerprint, Vfs};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Deref,
@@ -7,8 +9,8 @@ use std::{
 
 use crate::{
     BaseAlpha, BaseGeometry, BaseObject, LodMaterial, MeshAsset, Portal, Space, SpaceScene,
-    TextureAsset, TextureFormat, WorldError, WorldIndex, invalid, records::validate_base_materials,
-    records_native::NativeCatalog,
+    SpatialGraphBindings, Sun, TextureAsset, TextureFormat, WorldError, WorldIndex, invalid,
+    records::validate_base_materials, records_native::NativeCatalog,
 };
 
 /// A checked immutable binding of world-local spatial IDs to native definitions.
@@ -19,6 +21,7 @@ pub struct NativeWorld {
     catalog: Arc<NativeCatalog>,
     geometry: Arc<GeometryLookup>,
     variants: Option<Arc<DrawVariants>>,
+    graph: Option<Arc<SpatialGraphBindings>>,
     #[cfg(test)]
     test_bases: Option<Arc<[BaseObject]>>,
 }
@@ -50,7 +53,35 @@ impl NativeWorld {
         source_header: Arc<WorldIndex>,
         catalog: Arc<NativeCatalog>,
     ) -> Result<Self, WorldError> {
-        check_header_projection(&header, &source_header)?;
+        Self::new_projected(header, source_header, catalog, None)
+    }
+
+    pub fn new_with_graph(
+        header: Arc<WorldIndex>,
+        source_header: Arc<WorldIndex>,
+        catalog: Arc<NativeCatalog>,
+        graph: Arc<SpatialGraphBindings>,
+    ) -> Result<Self, WorldError> {
+        Self::new_projected(header, source_header, catalog, Some(graph))
+    }
+
+    fn new_projected(
+        header: Arc<WorldIndex>,
+        source_header: Arc<WorldIndex>,
+        catalog: Arc<NativeCatalog>,
+        graph: Option<Arc<SpatialGraphBindings>>,
+    ) -> Result<Self, WorldError> {
+        let projected = if let Some(graph) = &graph {
+            if graph.source_header() != &source_header {
+                return Err(invalid(
+                    "spatial graph belongs to a different source world header",
+                ));
+            }
+            graph.header()
+        } else {
+            &source_header
+        };
+        check_header_projection(&header, projected)?;
         catalog.check_world(&header).map_err(invalid)?;
         let geometry = Arc::new(GeometryLookup {
             bases: lookup(catalog.bases().iter().map(|base| base.id.as_str())),
@@ -62,6 +93,7 @@ impl NativeWorld {
             catalog,
             geometry,
             variants: None,
+            graph,
             #[cfg(test)]
             test_bases: None,
         })
@@ -74,6 +106,90 @@ impl NativeWorld {
     /// The parsed input before adding descriptors prepared for the active profile.
     pub fn source_header(&self) -> &Arc<WorldIndex> {
         &self.source_header
+    }
+
+    pub fn source_space(&self, room: &str) -> Option<&Space> {
+        match &self.graph {
+            Some(graph) => graph.source_space(room),
+            None => self.source_header.space(room),
+        }
+    }
+
+    pub fn space(&self, room: &str) -> Option<&Space> {
+        Some(&self.spaces[self.space_slot(room)?])
+    }
+
+    pub(crate) fn space_slot(&self, room: &str) -> Option<usize> {
+        match &self.graph {
+            Some(graph) => graph.space_slot(room),
+            None => self.spaces.iter().position(|space| space.id == room),
+        }
+    }
+
+    pub(crate) fn require_space(&self, room: &str) -> Result<&Space, WorldError> {
+        self.space(room)
+            .ok_or_else(|| invalid(format!("unknown space {room:?}")))
+    }
+
+    pub fn source_header_key(&self) -> &str {
+        self.graph
+            .as_ref()
+            .and_then(|graph| graph.source_key())
+            .unwrap_or(crate::WORLD_INDEX_KEY)
+    }
+
+    pub fn source_header_mount(&self) -> Option<usize> {
+        self.graph.as_ref().and_then(|graph| graph.source_mount())
+    }
+
+    pub fn graph(&self) -> Option<&Arc<SpatialGraphBindings>> {
+        self.graph.as_ref()
+    }
+
+    pub fn space_key(&self, room: &str) -> Option<&SpaceKey> {
+        self.graph.as_ref()?.space_key(room)
+    }
+
+    pub fn space_id(&self, key: &SpaceKey) -> Option<&str> {
+        self.graph.as_ref()?.room_for(key)
+    }
+
+    pub fn space_world(&self, key: &SpaceKey) -> Option<&WorldKey> {
+        self.graph.as_ref()?.space_world(key)
+    }
+
+    pub fn portal_key(&self, id: &str) -> Option<&PortalKey> {
+        self.graph.as_ref()?.portal_key(id)
+    }
+
+    pub fn portal_priority(&self, id: &str) -> u32 {
+        self.graph
+            .as_ref()
+            .map_or(0, |graph| graph.portal_priority(id))
+    }
+
+    /// Read a graph-owned room source for cold page preparation. The page
+    /// writer checks its native placements against this same world.
+    pub fn read_projected_scene(
+        &self,
+        assets: &Vfs,
+        room: &str,
+        remaining: &mut u64,
+    ) -> Result<Option<(SpaceScene, u64)>, WorldError> {
+        let Some(graph) = &self.graph else {
+            return Ok(None);
+        };
+        graph.read_scene(assets, room, remaining)
+    }
+
+    pub fn prepared_scene_fingerprint(&self, room: &str) -> Option<ResourceFingerprint> {
+        self.graph.as_ref()?.prepared_scene_fingerprint(room)
+    }
+
+    pub fn effective_sun(&self, room: &str, fallback: Option<Sun>) -> Option<Sun> {
+        self.graph
+            .as_ref()
+            .map_or(fallback, |graph| graph.effective_sun(room, fallback))
     }
 
     pub fn catalog(&self) -> &Arc<NativeCatalog> {
@@ -154,7 +270,17 @@ impl NativeWorld {
         source_header: Arc<WorldIndex>,
     ) -> Result<Self, WorldError> {
         if self.header.meshes == header.meshes && self.header.textures == header.textures {
-            check_header_projection(&header, &source_header)?;
+            let projected = if let Some(graph) = &self.graph {
+                if graph.source_header() != &source_header {
+                    return Err(invalid(
+                        "spatial graph belongs to a different source world header",
+                    ));
+                }
+                graph.header()
+            } else {
+                &source_header
+            };
+            check_header_projection(&header, projected)?;
             self.catalog.check_world(&header).map_err(invalid)?;
             return Ok(Self {
                 source_header,
@@ -162,7 +288,12 @@ impl NativeWorld {
                 ..self.clone()
             });
         }
-        Self::new_with_source(header, source_header, Arc::clone(&self.catalog))
+        Self::new_projected(
+            header,
+            source_header,
+            Arc::clone(&self.catalog),
+            self.graph.clone(),
+        )
     }
 
     /// Variant descriptors are accepted by the product owner before being installed here.
@@ -294,6 +425,9 @@ impl NativeWorld {
     pub(crate) fn replace_portal(&mut self, slot: usize, portal: &Portal) {
         let shared = Arc::ptr_eq(&self.header, &self.source_header);
         Arc::make_mut(&mut self.header).portals[slot].clone_from(portal);
+        if self.graph.is_some() {
+            return;
+        }
         if shared {
             self.source_header = Arc::clone(&self.header);
         } else {
@@ -324,6 +458,7 @@ impl NativeWorld {
             catalog: Arc::default(),
             geometry,
             variants: None,
+            graph: None,
             test_bases: Some(bases.into()),
         }
     }

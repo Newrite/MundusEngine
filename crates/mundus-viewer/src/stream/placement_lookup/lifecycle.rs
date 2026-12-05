@@ -26,6 +26,7 @@ struct Lifecycle {
     max_read_bytes: u64,
     deadline: Instant,
     stage: Stage,
+    entry_portal: Option<String>,
 }
 
 enum Stage {
@@ -75,12 +76,14 @@ pub(crate) fn install(app: &mut App, key: PlacementKey, max_read_bytes: u64) -> 
     let KeyedPlacementLookupOutcome::Found { room, .. } = &first.outcome else {
         return Err(io::Error::other("placement lifecycle requires a found key"));
     };
+    let index = app.world().resource::<SceneIndex>();
     println!(
         "PLACEMENT_LIFECYCLE {}",
         json!({
             "phase": "before_admission",
             "key": key,
             "room": room,
+            "space_key": index.0.space_key(room),
             "room_requests": stream.requested,
             "room_resident": false,
             "result": keyed_reply_record(&first),
@@ -93,6 +96,7 @@ pub(crate) fn install(app: &mut App, key: PlacementKey, max_read_bytes: u64) -> 
         max_read_bytes,
         deadline: Instant::now() + TIMEOUT,
         stage: Stage::Enter,
+        entry_portal: None,
     })
     .add_systems(
         Update,
@@ -111,6 +115,7 @@ struct Scene<'w, 's> {
     memory: Res<'w, Memory>,
     records: Option<Res<'w, SessionRecords>>,
     entities: Query<'w, 's, ()>,
+    suns: Query<'w, 's, (&'static DirectionalLight, &'static Transform)>,
     pilot: ResMut<'w, Pilot>,
     motion: ResMut<'w, portal::Motion>,
 }
@@ -144,7 +149,11 @@ fn step(lifecycle: &mut Lifecycle, scene: &mut Scene) -> Result<bool, String> {
     let next = match &mut lifecycle.stage {
         Stage::Enter => {
             if scene.pilot.space != room {
-                aim_through_portal(scene, Some(room))?;
+                let edge =
+                    aim_through_portal(scene, Some(room), lifecycle.entry_portal.as_deref())?;
+                if lifecycle.entry_portal.is_none() {
+                    lifecycle.entry_portal = Some(edge.to_owned());
+                }
                 return Ok(false);
             }
             if !scene.stream.ready(room) {
@@ -163,13 +172,27 @@ fn step(lifecycle: &mut Lifecycle, scene: &mut Scene) -> Result<bool, String> {
                     "room_resident": true,
                     "room_root": root.to_bits(),
                     "crossings": scene.pilot.crossings,
+                    "portal_key": lifecycle.entry_portal.as_deref()
+                        .and_then(|id| scene.index.0.portal_key(id)),
+                    "space_key": scene.index.0.space_key(room),
+                    "active_sun": scene.stream.resident_sun(room).and_then(|sun| {
+                        let (light, transform) = scene.suns.get(sun.light).ok()?;
+                        let color = light.color.to_srgba();
+                        Some(json!({
+                            "owner": sun.root.to_bits(),
+                            "illuminance": light.illuminance,
+                            "color_srgb": [color.red, color.green, color.blue],
+                            "direction": transform.forward().to_array(),
+                            "shadows": light.shadow_maps_enabled,
+                        }))
+                    }),
                 })
             );
             Stage::Depart(root)
         }
         Stage::Depart(root) => {
             if scene.pilot.space == room {
-                aim_through_portal(scene, None)?;
+                aim_through_portal(scene, None, lifecycle.entry_portal.as_deref())?;
                 return Ok(false);
             }
             scene.pilot.open = false;
@@ -223,6 +246,7 @@ fn step(lifecycle: &mut Lifecycle, scene: &mut Scene) -> Result<bool, String> {
                     "phase": "after_eviction",
                     "key": lifecycle.key,
                     "room": room,
+                    "space_key": scene.index.0.space_key(room),
                     "room_requests": scene.stream.requested,
                     "room_resident": false,
                     "evicted_root": root.to_bits(),
@@ -240,15 +264,24 @@ fn step(lifecycle: &mut Lifecycle, scene: &mut Scene) -> Result<bool, String> {
     Ok(false)
 }
 
-fn aim_through_portal(scene: &mut Scene, destination: Option<&str>) -> Result<(), String> {
+fn aim_through_portal<'a>(
+    scene: &'a mut Scene,
+    destination: Option<&str>,
+    portal_id: Option<&str>,
+) -> Result<&'a str, String> {
     let room = &scene.pilot.space;
-    let frame = scene
+    let (portal, frame) = scene
         .index
         .portals(room)
-        .filter_map(|portal| portal.endpoints(room))
-        .find(|(_, target)| destination.is_none_or(|room| target.space == room))
-        .map(|(source, _)| transform(source.pose))
-        .ok_or_else(|| format!("no portal from {room} to {destination:?}"))?;
+        .filter(|portal| portal_id.is_none_or(|id| portal.id == id))
+        .filter_map(|portal| {
+            let (source, target) = portal.endpoints(room)?;
+            destination
+                .is_none_or(|room| target.space == room)
+                .then_some((portal, transform(source.pose)))
+        })
+        .min_by(|(a, _), (b, _)| portal::compare_portal_order(&scene.index, a, b))
+        .ok_or_else(|| format!("no portal from {room} to {destination:?} through {portal_id:?}"))?;
     let eye = Vec3::from_array(scene.pilot.pose.translation);
     let local = frame.rotation.inverse() * (eye - frame.translation);
     // Let ordinary crossing hold the camera at the frame until the destination is ready.
@@ -258,5 +291,5 @@ fn aim_through_portal(scene: &mut Scene, destination: Option<&str>) -> Result<()
     scene.motion.0 = Some(
         Transform::from_translation(frame.transform_point(direction)).with_rotation(frame.rotation),
     );
-    Ok(())
+    Ok(&portal.id)
 }
