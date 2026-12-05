@@ -106,10 +106,6 @@ function Get-PackageHashes {
     }
 }
 
-function Get-PortablePaths($Folders) {
-    $Folders | ForEach-Object { $_ -replace '\\', '/' }
-}
-
 Invoke-Logged 'install' $cook @('records-install', $install, $source)
 $game = Join-Path $install 'Game.exe'
 $installedCook = Join-Path $install 'Tools/mundus-cook.exe'
@@ -151,6 +147,50 @@ package "$id" version=1 release=1 next="0x1" {
 "@
     Invoke-Logged "compile-$name" $installedCook @('records-compile', $install, $folder, "Projects/EditorProfileProof/$name.kdl")
 }
+$invalidResourcePackages = @(
+    @{
+        Folder = 'Data/Mods/ChangedImagePath'
+        Id = 'proof.editor-public-path'
+        Error = 'public path changed between'
+        Kdl = @"
+package "proof.editor-public-path" version=1 release=1 next="0x1" {
+    requires "mundus.base" 1
+    requires "mundus.core" 1
+    put "mundus.base:0x9c" "mundus.native.image" version=1 {
+        field "payload" "textures/replacement-mosaic.png"
+        field "interpretation" "base_color_srgb"
+        field "prepared" #false
+    }
+}
+"@
+    },
+    @{
+        Folder = 'Data/Mods/MissingModel'
+        Id = 'proof.editor-missing-source'
+        Error = 'missing winning source "models/missing.glb"'
+        Kdl = @"
+package "proof.editor-missing-source" version=1 release=1 next="0x2" {
+    requires "mundus.core" 1
+    put "proof.editor-missing-source:0x1" "mundus.native.model" version=1 {
+        field "payload" "models/missing.glb"
+    }
+}
+"@
+    }
+)
+foreach ($package in $invalidResourcePackages) {
+    $packageDir = Join-Path $install $package.Folder
+    $sourceName = "$(Split-Path -Leaf $package.Folder).kdl"
+    New-Item -ItemType Directory -Path (Join-Path $packageDir 'Assets') -Force | Out-Null
+    Set-Json (Join-Path $packageDir 'Manifest.json') @{
+        version = 2; id = $package.Id; release = 1; records = 'Records.mrec'; assets = @('Assets')
+    }
+    Set-Utf8 (Join-Path $project $sourceName) $package.Kdl
+    Invoke-Logged "compile-$($package.Id)" $installedCook @(
+        'records-compile', $install, $package.Folder, "Projects/EditorProfileProof/$sourceName"
+    )
+}
+
 $assetDir = Join-Path $install $assetFolder
 New-Item -ItemType Directory -Path (Join-Path $assetDir 'Assets') -Force | Out-Null
 Set-Json (Join-Path $assetDir 'Manifest.json') @{
@@ -226,7 +266,7 @@ Invoke-EditorProof 'editor-save' @(
 $saved = Get-ProfileHash
 if ($saved -eq $baseline) { throw 'The profile hash did not change after Save' }
 $after = Get-Content -Raw -LiteralPath $profile | ConvertFrom-Json
-if (((Get-PortablePaths $after.packages) -join '|') -ne ("Data/Core|Data/Game|$folderB|$folderA") -or
+if (($after.packages -join '|') -cne ("Data/Core|Data/Game|$folderB|$folderA") -or
     $after.world -ne $worldKey -or $after.config -ne $initial.config -or $after.version -ne $initial.version) {
     throw 'Save did not preserve the profile fields and publish the selected order'
 }
@@ -261,6 +301,25 @@ Invoke-EditorProof 'editor-invalid-dependency' @(
 ) -Lookup
 Assert-Winner 'editor-invalid-dependency' 'proof.editor-b' 0.85
 if ((Get-ProfileHash) -ne $saved) { throw 'The invalid package set changed the profile' }
+
+foreach ($package in $invalidResourcePackages) {
+    $name = "editor-invalid-$($package.Id)"
+    Invoke-EditorProof $name @(
+        @{action='enable'; folder=$package.Folder},
+        @{action='open'},
+        @{expect_error=$package.Error},
+        @{action='save'},
+        @{expect_error=$package.Error},
+        @{action='disable'; folder=$package.Folder},
+        @{action='open'}
+    ) -Lookup
+    Assert-Winner $name 'proof.editor-a' 0.60
+    if ((Get-ProfileHash) -ne $saved) {
+        throw "$($package.Id) changed the profile despite failing resource preparation"
+    }
+}
+Invoke-Logged 'game-after-invalid-resources' $game @('--headless', '--lookup-object', $objectKey)
+Assert-Winner 'game-after-invalid-resources' 'proof.editor-a' 0.60
 
 $stalePlan = Write-Plan 'editor-stale-profile' @(
     @{action='move_up'; folder=$folderA},
@@ -300,7 +359,9 @@ Invoke-Logged 'editor-scripted-directory' $game @(
 )
 Assert-Winner 'editor-scripted-directory' 'proof.editor-a' 0.60
 $confirmed = Get-Content -Raw -LiteralPath $profile | ConvertFrom-Json
-if ((Get-PortablePaths $confirmed.packages) -contains $folderA) { throw 'Disable did not remove the package from the saved profile' }
+if (($confirmed.packages -join '|') -cne "Data/Core|Data/Game|$folderB") {
+    throw 'Disable did not publish the remaining packages with portable paths'
+}
 Copy-Item -LiteralPath $profile -Destination (Join-Path $outPath 'profile-disabled.json')
 
 $packagesAfter = @(Get-PackageHashes)

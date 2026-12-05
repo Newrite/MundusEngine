@@ -227,6 +227,60 @@ pub(super) struct Inputs<'a> {
     pub memory: crate::memory::Settings,
 }
 
+/// Check a selector draft through the installed Game's resource and native catalogue path.
+pub(super) fn validate_installed_selection(profile: &InstalledProfile) -> io::Result<()> {
+    let portable_cache = profile.root.checked_path(Path::new("Cache"))?;
+    let config_path = profile
+        .profile
+        .config
+        .as_deref()
+        .map(|path| profile.root.checked_path(path))
+        .transpose()?;
+    let settings = crate::config::Overrides::default()
+        .resolve(config_path.as_deref(), false, false)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let budget = crate::startup::host_budget(settings.memory);
+    let started = Instant::now();
+    let prepared = profile.open_with_budget(None, budget)?;
+    let catalog_open_us = started.elapsed().as_micros();
+    let assets = Arc::new(Vfs::new(prepared.asset_mounts));
+    let graph = mundus_cook::spatial_graph::project(
+        &assets,
+        &prepared.asset_owners,
+        &prepared.records,
+        &profile.profile.world,
+        &prepared.placements,
+        budget,
+    )
+    .map_err(io::Error::other)?;
+    let terrain_roots = crate::terrain::package_material_roots(&prepared.terrain, Some(&graph));
+
+    open(
+        Inputs {
+            installed: Some(profile),
+            installed_records: Some((prepared.records, catalog_open_us)),
+            installed_owners: Some(&prepared.asset_owners),
+            writable_predecessor: None,
+            placements: prepared.placements,
+            terrain_roots,
+            portable_cache: Some(&portable_cache),
+            assets: &assets,
+            base_mounts: &[],
+            overlay_paths: &[],
+            header: &graph.header,
+            authoring: false,
+            writable: None,
+            weapon_queries: &[],
+            input_paths: &[],
+            cache_override: None,
+            memory: settings.memory,
+        },
+        || true,
+    )
+    .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(())
+}
+
 pub(super) fn open(
     inputs: Inputs<'_>,
     current: impl Fn() -> bool,

@@ -336,13 +336,12 @@ impl Selector {
                 let save = matches!(action, Action::Save);
                 if !save || draft.changed() {
                     self.task = Some(AsyncComputeTaskPool::get().spawn(async move {
-                        let budget =
-                            crate::startup::host_budget(crate::memory::Settings::default());
+                        let validate = crate::records_host::validate_installed_selection;
                         if save {
-                            source.save(packages, budget).map(Accepted::Saved)
+                            source.save(packages, validate).map(Accepted::Saved)
                         } else {
                             let profile = source.select(packages)?;
-                            profile.validate_selection(budget)?;
+                            validate(&profile)?;
                             Ok(Accepted::Opened(profile))
                         }
                     }));
@@ -443,7 +442,7 @@ fn draw(mut contexts: EguiContexts, mut selector: ResMut<Selector>) -> bevy::pre
     });
     egui::Panel::bottom("profile-actions").show(&mut viewport, |ui| {
         ui.add_space(8.);
-        ui.weak(
+        ui.label(
             "Opening uses this draft in the Editor. Saving updates the selected profile for Game.",
         );
         if let Some(error) = selector

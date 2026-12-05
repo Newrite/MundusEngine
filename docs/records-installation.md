@@ -45,7 +45,7 @@ The executable directory is the default GameRoot, even when the working director
 
 Launch `Game.exe --editor-browse` to choose a profile before opening its World. The list includes Core, Game, installed mods, and asset-only packages. Check packages to enable them and use **Up** and **Down** to set their requested priority. Core and Game stay enabled. The effective order reflects package dependencies and ordering constraints, with higher-priority packages shown later.
 
-**Open session** uses the draft for this Editor session. **Save profile** publishes the package selection and order in the chosen `Profiles/<name>/Profile.json` while keeping the profile's World, config, and version. If the file changed on disk, **Reload from disk** takes a new baseline. **Cancel changes** restores the last accepted profile in the selector. Browsing and opening a session need no writable mod directory.
+**Open session** uses the draft for this Editor session. **Save profile** publishes the package selection and order in the chosen `Profiles/<name>/Profile.json` while keeping the profile's World, config, and version. Package paths use `/` separators. If the file changed on disk, **Reload from disk** takes a new baseline. **Cancel changes** restores the last accepted profile in the selector. Browsing and opening a session need no writable mod directory.
 
 `Game.exe` uses the saved profile. `--editor-browse --profile Name` and `--editor-browse --headless` open the specified or default saved profile directly. Scripts that already use `--editor Data/Mods/<name>` can still go directly to their writable package.
 

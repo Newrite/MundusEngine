@@ -1215,7 +1215,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         .transpose()?;
     let plugins = DefaultPlugins.set(WindowPlugin {
         primary_window: (!headless).then(|| Window {
-            title: if author.is_some() {
+            title: if editor_browse {
+                "Mundus · Editor"
+            } else if author.is_some() {
                 "Mundus · World editor"
             } else if user_dir.is_some() {
                 "Mundus · Records editor"
@@ -1673,7 +1675,9 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                 install_viewport_picking(&mut app);
             }
         }
-        if let Some(panel) = records.game {
+        if let Some(panel) = records.game
+            && !editor_browse
+        {
             app.insert_resource(panel)
                 .add_plugins(EguiPlugin::default())
                 .add_systems(Update, game_definitions::poll)

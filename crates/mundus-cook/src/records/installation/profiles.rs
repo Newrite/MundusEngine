@@ -8,7 +8,6 @@ use std::{
 };
 
 use mundus_records::{PackageId, PackageOrder, mrec};
-use mundus_vfs::Vfs;
 
 use super::{
     GameRoot, InstalledProfile, MANIFEST, PackageManifest, REQUIRED_PACKAGES, at, persist_write,
@@ -106,23 +105,6 @@ impl InstalledPackage {
     }
 }
 
-impl InstalledProfile {
-    /// Check the selected packages and World without preparing derived rendering products.
-    pub fn validate_selection(&self, host_budget: u64) -> io::Result<()> {
-        let prepared = self.open_with_budget(None, host_budget)?;
-        crate::spatial_graph::project(
-            &Vfs::new(prepared.asset_mounts),
-            &prepared.asset_owners,
-            &prepared.records,
-            &self.profile.world,
-            &prepared.placements,
-            host_budget,
-        )
-        .map_err(io::Error::other)?;
-        Ok(())
-    }
-}
-
 /// A selected profile and the exact predecessor used for an explicit publication.
 #[derive(Clone)]
 pub struct ProfileDraft {
@@ -173,11 +155,45 @@ impl ProfileDraft {
         )))
     }
 
+    fn portable_package_paths(installed: &InstalledProfile) -> io::Result<Vec<String>> {
+        installed
+            .profile
+            .packages
+            .iter()
+            .map(|folder| {
+                let resolved = installed.root.package_dir(folder)?;
+                let relative = resolved
+                    .strip_prefix(installed.root.path())
+                    .expect("checked installed package directory");
+                let components = relative
+                    .components()
+                    .map(|part| {
+                        part.as_os_str()
+                            .to_str()
+                            .filter(|name| !name.contains('\\'))
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| {
+                        at(
+                            folder,
+                            "package folder cannot be written as a portable profile path",
+                        )
+                    })?;
+                Ok(components.join("/"))
+            })
+            .collect()
+    }
+
     /// Publish only the package list. Validation runs before any profile files are written.
-    pub fn save(self, packages: Vec<PathBuf>, host_budget: u64) -> io::Result<Self> {
+    pub fn save(
+        self,
+        packages: Vec<PathBuf>,
+        validate: impl FnOnce(&InstalledProfile) -> io::Result<()>,
+    ) -> io::Result<Self> {
         self.check_current()?;
         let installed = self.select(packages)?;
-        installed.validate_selection(host_budget)?;
+        let packages = Self::portable_package_paths(&installed)?;
+        validate(&installed)?;
         let path = installed.root.profile_path(&installed.name)?;
         let lock_path = path.with_file_name(".Profile.lock");
         let lock_path = installed.root.checked_path(&lock_path)?;
@@ -189,7 +205,7 @@ impl ProfileDraft {
             .open(lock_path)?;
         lock.lock()?;
         let mut document: serde_json::Value = serde_json::from_slice(&self.predecessor)?;
-        document["packages"] = serde_json::to_value(&installed.profile.packages)?;
+        document["packages"] = serde_json::to_value(packages)?;
         let mut predecessor = serde_json::to_vec_pretty(&document)?;
         predecessor.push(b'\n');
         let parent = path.parent().expect("installed profile directory");
