@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use mundus_records::storage::{
     PackageDocument, StorageError, WritablePackage, WritablePublication,
 };
+use mundus_vfs::Vfs;
 
 use super::*;
 
@@ -522,24 +523,24 @@ impl ModTarget {
         }
         for (descriptor, expected) in &source.receipts {
             let path = confined(&self.directory, &manifest.assets[descriptor.mount])?;
-            let assets = mundus_vfs::Vfs::new(vec![crate::installed_assets::open(
+            let assets = mundus_vfs::Vfs::new(vec![crate::installed_assets::open_source(
                 &self.session.root,
                 &path,
             )?]);
-            if assets
-                .resource_fingerprint(&descriptor.key, u64::MAX)?
-                .fingerprint
-                != *expected
-            {
+            if terrain_predecessor(&assets, &descriptor.key)? != *expected {
                 return Err(invalid(format!(
                     "the target terrain section {} changed on disk; reopen the Editor before saving",
                     descriptor.key
                 )));
             }
         }
-        let current = self.session.open(Some(&self.directory))?;
-        if current
-            .records
+        // A save checks the accepted inputs. Folding spatial operations and
+        // materializing effective terrain again cannot strengthen these receipts.
+        let mut current = self
+            .session
+            .read_profile_files(None, Some(&self.directory))?;
+        let records = current.open_records()?;
+        if records
             .stamp_excluding_package_payload(&source.package)
             .map_err(io::Error::other)?
             != self.records_baseline
@@ -548,7 +549,8 @@ impl ModTarget {
                 "the opened Records baseline changed on disk; reopen the Editor before saving",
             ));
         }
-        if other_terrain(&current, &source.package) != self.terrain_baseline {
+        let terrain = self.current_terrain_receipts(&current, &records, &source.package)?;
+        if terrain != self.terrain_baseline {
             return Err(invalid(
                 "the opened Terrain baseline changed on disk; reopen the Editor before saving",
             ));
@@ -556,6 +558,60 @@ impl ModTarget {
         self.disk.check_current()?;
         Ok((manifest, previous))
     }
+
+    fn current_terrain_receipts(
+        &self,
+        files: &ProfileFiles,
+        records: &RecordStore,
+        target: &PackageId,
+    ) -> io::Result<Vec<TerrainPredecessor>> {
+        let snapshot = records.snapshot();
+        let mut receipts = Vec::new();
+        for provider in snapshot
+            .load_order()
+            .iter()
+            .filter_map(|&id| snapshot.package(id))
+        {
+            if provider == target {
+                continue;
+            }
+            let Some(terrain) = files.terrain.get(provider) else {
+                continue;
+            };
+            let mut mounts = BTreeMap::<_, Vfs>::new();
+            for section in &terrain.sections {
+                let mount = match mounts.entry(section.mount) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let path = files.assets[provider].get(section.mount).ok_or_else(|| {
+                            invalid(format!(
+                                "{provider}: undeclared terrain mount {}",
+                                section.mount
+                            ))
+                        })?;
+                        let mount = crate::installed_assets::open_source(&self.session.root, path)?;
+                        entry.insert(Vfs::new(vec![mount]))
+                    }
+                };
+                receipts.push(TerrainPredecessor {
+                    package: provider.clone(),
+                    mount: section.mount,
+                    key: section.key.clone(),
+                    fingerprint: terrain_predecessor(mount, &section.key)?,
+                });
+            }
+        }
+        Ok(receipts)
+    }
+}
+
+fn terrain_predecessor(assets: &Vfs, key: &str) -> io::Result<ResourceFingerprint> {
+    let receipt = assets.resource_fingerprint(key, u64::MAX)?.fingerprint;
+    if assets.is_packed_snapshot() {
+        // A catalog fingerprint alone does not detect missing or damaged shards.
+        assets.copy_exact_to(key, receipt.len, &mut io::sink())?;
+    }
+    Ok(receipt)
 }
 
 #[derive(PartialEq)]

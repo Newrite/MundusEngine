@@ -1,34 +1,41 @@
 # Records in the Editor
 
-Opening a record borrows its compact field and component views. The selected fields acquire owned editable values for the draft, including unknown game and mod components. Link navigation uses the accepted snapshot's numeric targets and their persistent keys.
+Open a definition by stable key, Editor ID, or the mounted catalogue in
+**Records**. Editor IDs can match more than one key. After Alt-click selects a
+placed object, **Inspect selected placement material** follows its base's LOD0
+binding.
 
-The **Records** panel opens a definition by its stable key or from the mounted
-catalogue. After Alt-click selects a placed object, **Inspect selected placement
-material** follows its base's LOD0 binding. The panel shows the origin in the
-key, the winning provider, and the contributing records in load order. Typed
-links can open the target in the same inspector. Descriptor fields drive the UI
-for native and game definitions and for mounted data-only types. **Inline
-components** shows their field values using the same schema metadata.
-**Resolved links** follows typed links in fields, nested values, lists, and
-components. Invalid or missing descriptors prevent profile publication.
+The inspector edits the active mod's own operation when it has one. If it has
+no operation, the inspector identifies the effective source and offers
+**Apply first override** after a field changes. **Compare** opens the selected
+record in a wide table below the viewport. It lists contributing packages in
+resolved load order and includes an empty active-mod column when applicable.
+Selecting a column changes the comparison view. The inspector retains its
+edit source and draft. **Differences only** compares authored Put values,
+including field and component presence. Operations and profile status stay
+visible. Remove has no body. A historical reference shows its stored key even
+when that target is now removed.
 
-**Apply preview** validates a complete replacement in the same resolver used
-by Game and cook. Inspecting an ordinary definition reads the accepted
-resident snapshot. Candidate resolution, validation and native surface
-preparation use the I/O pool. A rejected candidate keeps the prior snapshot.
-Undo and Redo resolve the previous or next complete record. An accepted
-Material change replaces the affected room bindings through ordinary render
-readiness. Weapon-only edits update the records view without preparing those
-bindings. Editing a normal field preserves the complete set of inline
-components, including those defined by other packages.
+The Records workspace reads version bodies for the selected key from the
+accepted editing snapshot. Each asynchronous selection owns its result, and
+changing selection or publishing a preview replaces it. The table opens in
+browse sessions without an active mod. Game keeps the resident effective
+values and releases the source layers after admission.
 
-**Save records** compares the current profile and writable predecessor under
-the save transaction and atomically publishes the writable package's
-`Records.mrec`. Save keeps value-edit history and closes history across a
-local key allocation that the published ledger now reserves.
-Reopening the same profile and writable package directory restores the saved
-records without an authoring project. Placement, portal and terrain still use
-the world user layer and its **Save edits** operation.
+**Apply preview** validates the complete edited operation against its
+descriptor and checks its references against the accepted graph, even when a
+later package hides it. Unchanged optional fields, components, and neighboring
+operations retain their authored presence. An accepted Material change
+replaces affected room bindings through ordinary render readiness. A weapon
+edit updates the Records snapshot without preparing geometry or surfaces.
+
+**Save mod** checks the profile and package predecessor and atomically
+publishes the Records file declared by the active mod. The installed writer
+checks terrain section receipts without resolving placements or rematerializing
+terrain for a Records edit. **Save records** uses the direct authoring layer
+for a detached world. Saving keeps value-edit history and closes history
+across a local key allocation now reserved by the published ledger. Game
+and Editor resolve the saved package in its original profile position.
 
 ## KDL import and export
 

@@ -287,16 +287,13 @@ fn do_step(
                     change.key, change.field
                 ));
             }
-            let winner = detail
-                .contributors
-                .last()
-                .ok_or("proof record has no provenance")?;
+            let winner = detail.source().ok_or("proof record has no provenance")?;
             proof.rows.push(RecordObservation {
                 key: change.key.clone(),
                 field: change.field.clone(),
                 value: actual.clone(),
-                provider: winner.package.clone(),
-                source: winner.source.clone(),
+                provider: winner.provider.to_string(),
+                source: winner.source.to_string(),
             });
         }
         Step::Absent(absent) => {
@@ -322,7 +319,9 @@ fn do_step(
             }
             .ok_or_else(|| format!("{} missing field {}", change.key, change.field))?;
             *field = change.value.clone();
-            workspace.preview_value(index, change.key.clone(), value)?;
+            let mut operation = detail.draft_operation()?;
+            operation.value = Some(value);
+            workspace.preview_operation(index, operation)?;
         }
         Step::Undo => workspace.prepare(index, Action::Undo)?,
         Step::Redo => workspace.prepare(index, Action::Redo)?,

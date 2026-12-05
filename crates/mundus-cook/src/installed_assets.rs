@@ -25,18 +25,31 @@ pub(crate) fn open(root: &GameRoot, path: &Path) -> io::Result<Mount> {
     Ok(mount)
 }
 
-fn open_with_stats(root: &GameRoot, path: &Path) -> io::Result<(Mount, Option<PublishStats>)> {
-    let path = root.checked_path(path)?;
+/// Open only the installed source. Receipt checks should read the named
+/// inputs without refreshing the private runtime mirror of a loose mount.
+pub(crate) fn open_source(root: &GameRoot, path: &Path) -> io::Result<Mount> {
+    source_mount(&root.checked_path(path)?)
+}
+
+fn source_mount(path: &Path) -> io::Result<Mount> {
     for key in ["active.idx", "catalog.lock", "publish.lock"] {
         match fs::symlink_metadata(path.join(key)) {
-            Ok(_) => return Ok((Mount::packed(&path)?, None)),
+            Ok(_) => return Mount::packed(path),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
     }
+    Mount::loose(path)
+}
+
+fn open_with_stats(root: &GameRoot, path: &Path) -> io::Result<(Mount, Option<PublishStats>)> {
+    let path = root.checked_path(path)?;
+    let source = source_mount(&path)?;
+    if source.catalog_digest().is_some() {
+        return Ok((source, None));
+    }
     let cache = mirror_path(root, &path)?;
-    let source = Vfs::new(vec![Mount::loose(&path)?]);
-    let stats = publish_private_mirror(&source, &cache)?;
+    let stats = publish_private_mirror(&Vfs::new(vec![source]), &cache)?;
     Ok((Mount::packed(&cache)?, Some(stats)))
 }
 

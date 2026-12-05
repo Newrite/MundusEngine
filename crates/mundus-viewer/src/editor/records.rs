@@ -24,6 +24,7 @@ use crate::{
     texture::TextureStream,
 };
 
+mod comparison;
 mod draft;
 pub(crate) mod proof;
 #[cfg(test)]
@@ -47,6 +48,10 @@ pub(crate) struct Workspace {
     transaction: Option<Task<Finished>>,
     selection: Option<Selection>,
     key_input: String,
+    search_matches: Vec<RecordKey>,
+    comparison_open: bool,
+    viewed_version: Option<PackageId>,
+    differences_only: bool,
     placement_input: String,
     placement_selection: Option<PlacementSelection>,
     type_input: String,
@@ -57,8 +62,10 @@ pub(crate) struct Workspace {
 
 struct Selection {
     key: RecordKey,
-    pending: Option<Task<Result<RecordDetail, String>>>,
+    pending: Option<Task<Result<(RecordDetail, comparison::Table), String>>>,
     detail: Option<RecordDetail>,
+    comparison: Option<comparison::Table>,
+    applied_draft: bool,
 }
 
 struct PlacementSelection {
@@ -166,6 +173,10 @@ impl Workspace {
             transaction: None,
             selection: None,
             key_input: String::new(),
+            search_matches: Vec::new(),
+            comparison_open: false,
+            viewed_version: None,
+            differences_only: false,
             placement_input: String::new(),
             placement_selection: None,
             type_input: String::new(),
@@ -199,13 +210,7 @@ impl Workspace {
         self.selection
             .as_ref()
             .and_then(|selection| selection.detail.as_ref())
-            .is_some_and(|detail| {
-                detail
-                    .fields
-                    .as_ref()
-                    .is_some_and(|fields| fields.iter().any(draft::FieldDraft::changed))
-                    || detail.components.iter().any(draft::ComponentDraft::changed)
-            })
+            .is_some_and(RecordDetail::changed)
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -241,36 +246,75 @@ impl Workspace {
     }
 
     pub(crate) fn select(&mut self, key: RecordKey) {
+        if self.selected_key().as_ref() != Some(&key) {
+            self.comparison_open = false;
+            self.viewed_version = None;
+        }
         self.key_input = key.to_string();
+        self.search_matches.clear();
         let store = self.visible.clone();
         let requested = key.clone();
-        let pending =
-            IoTaskPool::get().spawn(async move { RecordDetail::open(&store, &requested) });
+        let target = self.target_id();
+        let applied_draft = self.dirty
+            && self
+                .writable
+                .as_ref()
+                .zip(self.document.as_ref())
+                .is_some_and(|(saved, document)| {
+                    let operation = operation_for(document, &key);
+                    let before = operation_for(saved.document(), &key);
+                    operation != before
+                });
+        let pending = IoTaskPool::get().spawn(async move {
+            let detail = RecordDetail::open(&store, &requested, target.as_ref())?;
+            let comparison = comparison::Table::new(&store, &detail.versions, target.as_ref());
+            Ok((detail, comparison))
+        });
         self.selection = Some(Selection {
             key,
             pending: Some(pending),
             detail: None,
+            comparison: None,
+            applied_draft,
         });
     }
 
+    fn open_record(&mut self, query: &str) -> Result<(), String> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err("Enter a record key or Editor ID".into());
+        }
+        if let Ok(key) = query.parse::<RecordKey>() {
+            self.select(key);
+            return Ok(());
+        }
+        self.key_input = query.to_owned();
+        self.search_matches = self.visible.snapshot().records_named(query).collect();
+        match self.search_matches.as_slice() {
+            [] => Err(format!("No record named {query}")),
+            [key] => {
+                self.select(key.clone());
+                self.status.clear();
+                Ok(())
+            }
+            _ => {
+                self.status = format!("{} records named {query}", self.search_matches.len());
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn preview_value(
         &mut self,
         index: &SceneIndex,
         key: RecordKey,
         value: Value,
     ) -> Result<(), String> {
-        let Lookup::Found(winner) = self.visible.snapshot().outcome(&key) else {
-            return Err(format!("{key} has no editable definition"));
-        };
-        let after = OperationDocument {
-            key: key.clone(),
-            schema: winner.schema.clone(),
-            version: winner.version,
-            editor_id: winner.editor_id.clone(),
-            op: Operation::Put,
-            value: Some(value),
-        };
-        self.preview_operation(index, after)
+        let detail = RecordDetail::open(&self.visible, &key, self.target_id().as_ref())?;
+        let mut operation = detail.draft_operation()?;
+        operation.value = Some(value);
+        self.preview_operation(index, operation)
     }
 
     pub(super) fn preview_operation(
@@ -279,11 +323,7 @@ impl Workspace {
         after: OperationDocument,
     ) -> Result<(), String> {
         let document = self.document()?;
-        let before = document
-            .records
-            .iter()
-            .find(|row| row.key == after.key)
-            .cloned();
+        let before = operation_for(document, &after.key).cloned();
         match self.visible.snapshot().outcome(&after.key) {
             Lookup::Found(winner) | Lookup::Removed(winner) if winner.schema != after.schema => {
                 return Err(format!(
@@ -453,22 +493,15 @@ impl Workspace {
                         base.with_writable(&document, &registry)
                     }.map_err(|error| error.to_string())?,
                 );
-                let snapshot = visible.snapshot();
-                if let Some(operation) = operation {
-                    let winner = match (operation, snapshot.outcome(&key)) {
-                        (Operation::Put, Lookup::Found(winner))
-                        | (Operation::Remove, Lookup::Removed(winner)) => Some(winner),
-                        _ => None,
-                    };
-                    if !winner.is_some_and(|winner| {
-                        snapshot.package(winner.provider) == Some(&document.id)
-                    }) {
-                        return Err(format!("Writable package did not win record {key}"));
+                for entry in &document.records {
+                    if operation_for(writable.document(), &entry.key) != Some(entry) {
+                        visible.validate_version(&entry.key, &document.id).map_err(|error| error.to_string())?;
                     }
                 }
                 let resources = if resource_change
                     && let Some(inputs) = &resource_inputs
                 {
+                    trace!(target: "mundus_record_edit", %key, "prepare registered resources");
                     let resources = mundus_cook::resources::prepare_with_budget(
                         &inputs.assets, &inputs.owners, &visible, &inputs.cache,
                         crate::startup::host_budget(inputs.memory),
@@ -485,6 +518,7 @@ impl Workspace {
                     None
                 };
                 let surfaces = if surface_change {
+                    trace!(target: "mundus_record_edit", %key, "prepare record surfaces");
                     let default_bindings = ResourceBindings::default();
                     let bindings = resources.as_ref().map(|(_, bindings)| bindings.as_ref())
                         .or_else(|| resource_inputs.as_ref().map(|inputs| inputs.bindings.as_ref()))
@@ -551,6 +585,7 @@ impl Workspace {
         self.transaction = Some(IoTaskPool::get().spawn(async move {
             let result = (|| {
                 if let Some(target) = target {
+                    trace!(target: "mundus_record_edit", package = %document.id, "publish installed records");
                     let saved = target
                         .save_records(&writable, &document, &registry)
                         .map_err(|error| error.to_string())?;
@@ -596,7 +631,20 @@ impl Workspace {
         };
         selection.pending = None;
         match result {
-            Ok(detail) => selection.detail = Some(detail),
+            Ok((detail, comparison)) => {
+                if self.comparison_open
+                    && self.viewed_version.as_ref().is_none_or(|provider| {
+                        !comparison
+                            .columns
+                            .iter()
+                            .any(|column| &column.provider == provider)
+                    })
+                {
+                    self.viewed_version = comparison.default_view();
+                }
+                selection.detail = Some(detail);
+                selection.comparison = Some(comparison);
+            }
             Err(error) => self.status = error,
         }
     }
@@ -664,6 +712,9 @@ impl Workspace {
         self.document = Some(Arc::new(writable.document().clone()));
         self.writable = Some(writable);
         self.dirty = false;
+        if let Some(selection) = &mut self.selection {
+            selection.applied_draft = false;
+        }
         self.status = "Saved record edits".into();
     }
 }
@@ -731,7 +782,10 @@ fn packed_placement_material<'a>(
 
 pub(super) enum UiAction {
     Select(RecordKey),
-    Apply(RecordKey, Result<Value, String>),
+    OpenRecord(String),
+    Compare,
+    ViewVersion(PackageId),
+    Apply(Result<OperationDocument, String>),
     Export(Result<OperationDocument, String>),
     Template,
     Import,
@@ -779,6 +833,8 @@ pub(crate) fn panel(
         window = window.default_height((viewport.height() - 83.).clamp(150., 535.));
     }
     let mut action = None;
+    let active = workspace.target_id();
+    let installed_snapshot = workspace.visible.clone();
     window.show(context, |ui| {
         if installed {
             ui.spacing_mut().text_edit_width = (width - 105.).max(110.);
@@ -824,17 +880,29 @@ pub(crate) fn panel(
         ui.horizontal(|ui| {
             let query = ui.add(
                 egui::TextEdit::singleline(&mut workspace.key_input)
-                    .hint_text("package.name:0x800"),
+                    .hint_text("Record key or Editor ID"),
             );
             if ui.button("Open").clicked()
                 || (query.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
             {
-                match workspace.key_input.parse::<RecordKey>() {
-                    Ok(key) => action = Some(UiAction::Select(key)),
-                    Err(error) => workspace.status = error.to_string(),
-                }
+                action = Some(UiAction::OpenRecord(workspace.key_input.clone()));
+            }
+            if query.changed() {
+                workspace.search_matches.clear();
             }
         });
+        if !workspace.search_matches.is_empty() {
+            egui::ScrollArea::vertical()
+                .id_salt("records search matches")
+                .max_height(120.)
+                .show(ui, |ui| {
+                    for key in &workspace.search_matches {
+                        if ui.small_button(key.to_string()).clicked() {
+                            action = Some(UiAction::Select(key.clone()));
+                        }
+                    }
+                });
+        }
         ui.collapsing("Browse records", |ui| {
             let snapshot = workspace.visible.snapshot();
             let count = snapshot.entries().len();
@@ -897,7 +965,15 @@ pub(crate) fn panel(
                 }
             }
             if let Some(detail) = &mut selection.detail {
-                show_detail(ui, selection.key.clone(), detail, busy, &mut action);
+                show_detail(
+                    ui,
+                    detail,
+                    active.as_ref(),
+                    installed_snapshot.snapshot(),
+                    selection.applied_draft,
+                    busy,
+                    &mut action,
+                );
             } else if selection.pending.is_some() {
                 ui.spinner();
             }
@@ -941,6 +1017,34 @@ pub(crate) fn panel(
             ui.label(&workspace.status);
         }
     });
+    if workspace.comparison_open {
+        let Workspace {
+            selection,
+            viewed_version,
+            differences_only,
+            ..
+        } = &mut *workspace;
+        if let Some(selection) = selection
+            && let (Some(detail), Some(comparison)) = (&selection.detail, &selection.comparison)
+        {
+            let available = (viewport.width() - width - 49.).max(250.);
+            let (close, view) = comparison.show(
+                context,
+                &selection.key,
+                detail,
+                viewed_version.as_ref(),
+                differences_only,
+                available,
+                (viewport.height() * 0.30).clamp(95., 300.),
+                selection.applied_draft,
+            );
+            if close {
+                workspace.comparison_open = false;
+            } else if let Some(provider) = view {
+                action = Some(UiAction::ViewVersion(provider));
+            }
+        }
+    }
     if let Some(action) = action {
         let result = workspace.dispatch(action, &index, mod_mode.as_deref_mut());
         workspace.report(result);
@@ -961,19 +1065,53 @@ impl Workspace {
                 self.select(key);
                 Ok(())
             }
-            UiAction::Apply(key, value) => {
-                let value = value?;
+            UiAction::OpenRecord(query) => self.open_record(&query),
+            UiAction::Compare => {
+                let table = self
+                    .selection
+                    .as_ref()
+                    .and_then(|selection| selection.comparison.as_ref())
+                    .ok_or("Open a record before comparing versions")?;
+                self.viewed_version = table.default_view();
+                self.comparison_open = true;
+                Ok(())
+            }
+            UiAction::ViewVersion(provider) => {
+                let table = self
+                    .selection
+                    .as_ref()
+                    .and_then(|selection| selection.comparison.as_ref())
+                    .filter(|_| self.comparison_open)
+                    .ok_or("Open the record comparison first")?;
+                if !table
+                    .columns
+                    .iter()
+                    .any(|column| column.provider == provider)
+                {
+                    return Err(format!("{provider} is not in this comparison"));
+                }
+                self.viewed_version = Some(provider);
+                Ok(())
+            }
+            UiAction::Apply(operation) => {
+                let operation = operation?;
                 if !self.has_target()
                     && let Some(mode) = mod_mode
                 {
-                    let original = RecordDetail::open(&self.visible, &key)?.draft_value()?;
+                    let original = self
+                        .selection
+                        .as_ref()
+                        .and_then(|selection| selection.detail.as_ref())
+                        .and_then(|detail| detail.source())
+                        .and_then(|source| source.operation.value.clone())
+                        .ok_or("Record has no editable definition")?;
                     return mode.request(PendingEdit::Record {
-                        key,
+                        key: operation.key,
                         original,
-                        value,
+                        value: operation.value.ok_or("Record has no editable definition")?,
                     });
                 }
-                self.preview_value(index, key, value)
+                self.preview_operation(index, operation)
             }
             UiAction::Export(operation) => operation.map(|operation| {
                 self.kdl_input = authoring::render_record(&operation);
@@ -1018,9 +1156,14 @@ impl Workspace {
                 original,
                 value,
             } => {
-                let mut current = RecordDetail::open(&self.visible, &key)?.draft_value()?;
-                apply_field_changes(&mut current, &original, value);
-                self.preview_value(index, key, current)
+                let detail = RecordDetail::open(&self.visible, &key, self.target_id().as_ref())?;
+                let mut operation = detail.draft_operation()?;
+                let current = operation
+                    .value
+                    .as_mut()
+                    .ok_or("Record has no editable definition")?;
+                apply_field_changes(current, &original, value);
+                self.preview_operation(index, operation)
             }
             PendingEdit::Template { schema } => {
                 self.type_input = schema;
@@ -1041,13 +1184,8 @@ impl Workspace {
         let Some(detail) = &selection.detail else {
             return Ok(());
         };
-        if detail
-            .fields
-            .as_ref()
-            .is_some_and(|fields| fields.iter().any(draft::FieldDraft::changed))
-            || detail.components.iter().any(draft::ComponentDraft::changed)
-        {
-            self.preview_value(index, selection.key.clone(), detail.draft_value()?)?;
+        if detail.changed() {
+            self.dispatch(UiAction::Apply(detail.draft_operation()), index, None)?;
         }
         Ok(())
     }
@@ -1072,15 +1210,117 @@ impl Workspace {
             .detail
             .as_ref()
             .ok_or("The record could not be opened")?;
-        let source = detail
-            .contributors
-            .last()
-            .ok_or("The record has no provider")?;
+        let source = detail.effective().ok_or("The record has no provider")?;
+        let value = source
+            .operation
+            .value
+            .clone()
+            .ok_or("The effective version is removed")?;
         Ok(Some((
-            detail.draft_value()?,
-            &source.package,
-            &source.source,
+            value,
+            source.provider.as_str(),
+            source.source.as_ref(),
         )))
+    }
+
+    fn inspector(&self, key: &RecordKey) -> Result<Option<&RecordDetail>, String> {
+        let selection = self
+            .selection
+            .as_ref()
+            .filter(|selection| &selection.key == key)
+            .ok_or_else(|| format!("{key} is not selected"))?;
+        if selection.pending.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(
+            selection
+                .detail
+                .as_ref()
+                .ok_or("The record could not be opened")?,
+        ))
+    }
+
+    pub(super) fn selection_ready(&self, key: &RecordKey) -> Result<bool, String> {
+        Ok(self.inspector(key)?.is_some())
+    }
+
+    pub(super) fn observed_inspector(
+        &self,
+        key: &RecordKey,
+    ) -> Result<Option<(Value, &PackageId)>, String> {
+        let Some(detail) = self.inspector(key)? else {
+            return Ok(None);
+        };
+        let source = detail.source().ok_or("The record has no provider")?;
+        Ok(Some((detail.draft_value()?, &source.provider)))
+    }
+
+    pub(super) fn observed_versions(&self, key: &RecordKey) -> Result<Option<Value>, String> {
+        if self.comparison_view(key).is_none() {
+            return Err("The comparison for the selected record is closed".into());
+        }
+        let Some(detail) = self.inspector(key)? else {
+            return Ok(None);
+        };
+        let table = self
+            .selection
+            .as_ref()
+            .and_then(|selection| selection.comparison.as_ref())
+            .ok_or("The comparison has no columns")?;
+        let columns: Vec<_> = table.columns.iter().map(|column| {
+            let version = column.version.map(|index| &detail.versions[index]);
+            serde_json::json!({
+                "provider": column.provider,
+                "operation": version.map(|version| version.operation.op),
+                "schema_version": version.map(|version| version.operation.version),
+                "source": version.map(|version| version.source.as_ref()),
+                "fields": version.and_then(|version| version.operation.value.as_ref()),
+                "effective": detail.effective().is_some_and(|version| version.provider == column.provider),
+                "active": self.target_id().as_ref() == Some(&column.provider),
+            })
+        }).collect();
+        Ok(Some(serde_json::json!(columns)))
+    }
+
+    pub(super) fn apply_selected(
+        &mut self,
+        index: &SceneIndex,
+        mod_mode: Option<&mut super::mod_target::Mode>,
+    ) -> Result<(), String> {
+        let detail = self
+            .selection
+            .as_ref()
+            .and_then(|selection| selection.detail.as_ref())
+            .ok_or("Open a record before applying changes")?;
+        self.dispatch(UiAction::Apply(detail.draft_operation()), index, mod_mode)
+    }
+
+    pub(super) fn set_field_draft(
+        &mut self,
+        key: &RecordKey,
+        field: &str,
+        value: &Value,
+    ) -> Result<bool, String> {
+        let selection = self
+            .selection
+            .as_mut()
+            .filter(|selection| &selection.key == key)
+            .ok_or_else(|| format!("{key} is not selected"))?;
+        if selection.pending.is_some() {
+            return Ok(false);
+        }
+        selection
+            .detail
+            .as_mut()
+            .ok_or("The record could not be opened")?
+            .set_field(field, value)?;
+        Ok(true)
+    }
+
+    pub(super) fn comparison_view(&self, key: &RecordKey) -> Option<&PackageId> {
+        (self.comparison_open && self.selected_key().as_ref() == Some(key))
+            .then_some(self.viewed_version.as_ref())
+            .flatten()
     }
 
     pub(super) fn status(&self) -> &str {
@@ -1088,7 +1328,18 @@ impl Workspace {
     }
 }
 
-/// Apply changes made by the author to the winner in the newly opened session.
+fn operation_for<'a>(
+    document: &'a PackageDocument,
+    key: &RecordKey,
+) -> Option<&'a OperationDocument> {
+    let index = document
+        .records
+        .binary_search_by(|row| row.key.cmp(key))
+        .ok()?;
+    Some(&document.records[index])
+}
+
+/// Replay only the user's changed fields onto the new active package's edit source.
 fn apply_field_changes(current: &mut Value, original: &Value, edited: Value) {
     if *original == edited {
         return;
@@ -1128,9 +1379,7 @@ fn show_interchange(
                     && let Some(selection) = &workspace.selection
                     && let Some(detail) = &selection.detail
                 {
-                    *action = Some(UiAction::Export(
-                        detail.draft_operation(selection.key.clone()),
-                    ));
+                    *action = Some(UiAction::Export(detail.draft_operation()));
                 }
                 egui::ComboBox::from_id_salt("new-record-type")
                     .selected_text(if workspace.type_input.is_empty() {
@@ -1181,82 +1430,113 @@ fn show_interchange(
 
 fn show_detail(
     ui: &mut egui::Ui,
-    key: RecordKey,
     detail: &mut RecordDetail,
+    active: Option<&PackageId>,
+    snapshot: &mundus_records::Snapshot,
+    applied_draft: bool,
     busy: bool,
     action: &mut Option<UiAction>,
 ) {
-    if let Some(editor_id) = &detail.editor_id {
+    let Some(source) = detail.source() else {
+        ui.label("Missing record");
+        return;
+    };
+    let effective = detail
+        .effective()
+        .expect("selected source has a profile outcome");
+    let operation = source.operation.op;
+    let first_override = active.is_some_and(|active| active != &source.provider);
+    if let Some(editor_id) = &source.operation.editor_id {
         ui.label(editor_id);
     }
-    if let Some(schema) = &detail.schema {
-        ui.label(format!("{schema} v{}", detail.version));
-    }
-    if let Some(winner) = detail.contributors.last() {
+    ui.label(format!(
+        "{} v{}",
+        source.operation.schema, source.operation.version
+    ));
+    ui.horizontal_wrapped(|ui| {
         ui.label(format!(
-            "Winner · {} · {:?}",
-            winner.package, winner.operation
+            "Version {} · in profile {}",
+            source.provider, effective.provider
         ));
-        ui.collapsing("Provenance", |ui| {
-            for source in &detail.contributors {
-                ui.label(format!(
-                    "{} · release {} · {:?} · {}",
-                    source.package,
-                    source
-                        .release
-                        .map_or("?".into(), |release| release.to_string()),
-                    source.operation,
-                    source.source
-                ));
-            }
-        });
+        let count = detail.versions.len() + usize::from(first_override);
+        if ui.button(format!("Compare ({count})")).clicked() {
+            *action = Some(UiAction::Compare);
+        }
+    });
+    if let Some(active) = active.filter(|_| first_override) {
+        ui.label(format!("No operation in {active}"));
+        if operation == Operation::Put {
+            ui.label(format!(
+                "The first override uses {} as its source.",
+                source.provider
+            ));
+        }
     }
-    match (detail.op, &mut detail.fields) {
-        (None, _) => {
-            ui.label("Missing record");
+    if effective.operation.op == Operation::Remove && operation != Operation::Remove {
+        ui.label("Removed in profile");
+    }
+    ui.collapsing("Provenance", |ui| {
+        for version in &detail.versions {
+            ui.label(format!(
+                "{} · release {} · {:?} · {}",
+                version.provider, version.release, version.operation.op, version.source
+            ));
         }
-        (Some(Operation::Remove), _) => {
-            ui.label("Removed record");
+    });
+    if operation == Operation::Remove {
+        ui.label("Remove · no record body");
+        return;
+    }
+    let edited = detail.changed();
+    ui.add_enabled_ui(!busy, |ui| {
+        if let Some(fields) = &mut detail.fields {
+            for field in fields {
+                field.show(ui);
+            }
         }
-        (_, Some(fields)) => {
-            ui.add_enabled_ui(!busy, |ui| {
-                for field in fields.iter_mut() {
-                    field.show(ui);
-                }
-                if !detail.components.is_empty() {
-                    ui.collapsing("Inline components", |ui| {
-                        for component in &mut detail.components {
-                            component.show(ui);
-                        }
-                    });
-                }
-                if !detail.references.is_empty() {
-                    ui.collapsing("Resolved links", |ui| {
-                        for link in &detail.references {
-                            if ui
-                                .small_button(format!(
-                                    "{} → {} ({})",
-                                    link.path, link.target, link.target_schema
-                                ))
-                                .clicked()
-                            {
-                                *action = Some(UiAction::Select(link.target.clone()));
-                            }
-                        }
-                    });
+        if !detail.components.is_empty() {
+            ui.collapsing("Inline components", |ui| {
+                for component in &mut detail.components {
+                    component.show(ui);
                 }
             });
-            let edited = fields.iter().any(draft::FieldDraft::changed)
-                || detail.components.iter().any(draft::ComponentDraft::changed);
-            if ui
-                .add_enabled(edited && !busy, egui::Button::new("Apply preview"))
-                .clicked()
-            {
-                *action = Some(UiAction::Apply(key, detail.draft_value()));
-            }
         }
-        _ => {
-            ui.label("Schema unavailable");
+        if !detail.references.is_empty() {
+            ui.collapsing("Record links", |ui| {
+                for link in &detail.references {
+                    let availability = match snapshot.outcome(&link.target) {
+                        Lookup::Found(_) => "",
+                        Lookup::Removed(_) => " · target removed",
+                        Lookup::Missing => " · target missing",
+                    };
+                    if ui
+                        .small_button(format!(
+                            "{} → {} ({}){availability}",
+                            link.path, link.target, link.target_schema
+                        ))
+                        .clicked()
+                    {
+                        *action = Some(UiAction::Select(link.target.clone()));
+                    }
+                }
+            });
         }
+    });
+    let edited = edited || detail.changed();
+    if edited {
+        ui.label("Draft · unapplied field edits");
+    } else if applied_draft {
+        ui.label("Draft · unsaved mod changes");
+    }
+    let label = if first_override {
+        "Apply first override"
+    } else {
+        "Apply preview"
+    };
+    if ui
+        .add_enabled(edited && !busy, egui::Button::new(label))
+        .clicked()
+    {
+        *action = Some(UiAction::Apply(detail.draft_operation()));
     }
 }

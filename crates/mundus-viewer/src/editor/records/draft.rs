@@ -1,88 +1,99 @@
 use bevy_egui::egui;
 use mundus_records::{
-    COMPONENTS_FIELD, DeclaredReference, Field, FieldKind, Lookup, Operation, RecordKey, Registry,
-    Schema, SchemaId, SchemaKind,
-    resident::StructView,
-    storage::{OperationDocument, RecordStore, parse_field_value},
+    COMPONENTS_FIELD, DeclaredReference, Field, FieldKind, Operation, PackageId, RecordKey,
+    Registry, Schema, SchemaId, SchemaKind,
+    storage::{OperationDocument, RecordStore, RecordVersion, parse_field_value},
 };
 use serde_json::{Map, Value};
 
-pub(super) struct Contributor {
-    pub(super) package: String,
-    pub(super) release: Option<u32>,
-    pub(super) source: String,
-    pub(super) operation: Operation,
-}
-
 pub(super) struct RecordDetail {
-    pub(super) contributors: Vec<Contributor>,
-    pub(super) op: Option<Operation>,
-    pub(super) schema: Option<SchemaId>,
-    pub(super) version: u32,
-    pub(super) editor_id: Option<String>,
+    pub(super) versions: Vec<RecordVersion>,
+    source: Option<usize>,
     pub(super) fields: Option<Vec<FieldDraft>>,
     pub(super) components: Vec<ComponentDraft>,
     pub(super) references: Vec<DeclaredReference>,
 }
 
 impl RecordDetail {
-    pub(super) fn open(store: &RecordStore, key: &RecordKey) -> Result<Self, String> {
-        let snapshot = store.snapshot();
+    pub(super) fn open(
+        store: &RecordStore,
+        key: &RecordKey,
+        target: Option<&PackageId>,
+    ) -> Result<Self, String> {
+        let versions = store
+            .record_versions(key)
+            .map_err(|error| error.to_string())?;
+        let source = target
+            .and_then(|target| {
+                versions
+                    .iter()
+                    .position(|version| &version.provider == target)
+            })
+            .or_else(|| versions.len().checked_sub(1));
         let mut detail = Self {
-            contributors: Vec::new(),
-            op: None,
-            schema: None,
-            version: 0,
-            editor_id: None,
+            versions,
+            source,
             fields: None,
             components: Vec::new(),
             references: Vec::new(),
         };
-        let winner = match snapshot.outcome(key) {
-            Lookup::Found(winner) | Lookup::Removed(winner) => winner,
-            Lookup::Missing => return Ok(detail),
+        let Some(version) = source.map(|source| &detail.versions[source]) else {
+            return Ok(detail);
         };
-        if let Some(chain) = snapshot.chain(winner.key) {
-            detail.contributors.extend(chain.iter().map(|candidate| {
-                Contributor {
-                    package: snapshot
-                        .package(candidate.provider)
-                        .map(ToString::to_string)
-                        .unwrap_or_default(),
-                    release: snapshot.package_release(candidate.provider),
-                    source: candidate.source.to_string(),
-                    operation: candidate.op,
-                }
-            }));
-        }
-        detail.op = Some(winner.op);
-        detail.schema = Some(winner.schema.clone());
-        detail.version = winner.version;
-        detail.editor_id = winner.editor_id.clone();
-        if winner.op == Operation::Put {
-            let record = store
-                .view_winner(winner)
-                .map_err(|error| error.to_string())?;
-            detail.fields = Some(drafts(record.fields()));
-            for (schema, component) in record.components() {
+        let operation = &version.operation;
+        let Some(body) = &operation.value else {
+            return Ok(detail);
+        };
+        let registry = store.registry();
+        let (_, schema) = registry
+            .require(operation.schema.as_str(), operation.version)
+            .map_err(|error| error.to_string())?;
+        detail.fields = Some(drafts(&schema.fields, body));
+        if let Some(components) = body.get(COMPONENTS_FIELD).and_then(Value::as_object) {
+            for (id, body) in components {
+                let schema = registry.get(id).expect("accepted component");
                 detail.components.push(ComponentDraft {
                     id: schema.id.clone(),
                     version: schema.version,
-                    fields: drafts(component),
-                });
-            }
-            for link in &winner.references {
-                detail.references.push(DeclaredReference {
-                    field: link.field,
-                    target: snapshot
-                        .key(link.target)
-                        .expect("accepted reference origin"),
-                    target_schema: link.target_schema.clone(),
-                    path: link.path.clone(),
+                    fields: drafts(&schema.fields, body),
                 });
             }
         }
+        let snapshot = store.snapshot();
+        if let Some(candidate) = snapshot
+            .packed_key(key)
+            .and_then(|packed| snapshot.chain(packed))
+            .and_then(|chain| source.and_then(|source| chain.get(source)))
+        {
+            detail
+                .references
+                .extend(candidate.references.iter().map(|link| {
+                    DeclaredReference {
+                        field: link.field,
+                        target: snapshot
+                            .key(link.target)
+                            .expect("accepted reference origin"),
+                        target_schema: link.target_schema.clone(),
+                        path: link.path.clone(),
+                    }
+                }));
+        }
         Ok(detail)
+    }
+
+    pub(super) fn source(&self) -> Option<&RecordVersion> {
+        self.source.map(|index| &self.versions[index])
+    }
+
+    pub(super) fn effective(&self) -> Option<&RecordVersion> {
+        self.versions.last()
+    }
+
+    pub(super) fn changed(&self) -> bool {
+        self.fields
+            .as_ref()
+            .is_some_and(|fields| fields.iter().any(FieldDraft::changed))
+            || self.components.iter().any(ComponentDraft::changed)
     }
 
     pub(super) fn draft_value(&self) -> Result<Value, String> {
@@ -104,21 +115,27 @@ impl RecordDetail {
         Ok(Value::Object(object))
     }
 
-    pub(super) fn draft_operation(&self, key: RecordKey) -> Result<OperationDocument, String> {
-        let op = self.op.ok_or("Record missing")?;
-        let value = if op == Operation::Put {
-            Some(self.draft_value()?)
-        } else {
-            None
-        };
-        Ok(OperationDocument {
-            key,
-            schema: self.schema.clone().ok_or("Record has no schema")?,
-            version: self.version,
-            editor_id: self.editor_id.clone(),
-            op,
-            value,
-        })
+    pub(super) fn draft_operation(&self) -> Result<OperationDocument, String> {
+        let mut operation = self.source().ok_or("Record missing")?.operation.clone();
+        if operation.op == Operation::Put {
+            operation.value = Some(self.draft_value()?);
+        }
+        Ok(operation)
+    }
+
+    pub(super) fn set_field(&mut self, name: &str, value: &Value) -> Result<(), String> {
+        let field = self
+            .fields
+            .as_mut()
+            .and_then(|fields| {
+                fields
+                    .iter_mut()
+                    .find(|field| field.field.name.as_ref() == name)
+            })
+            .ok_or_else(|| format!("Record has no field {name}"))?;
+        field.included = true;
+        field.text = field_text(&field.field.kind, value);
+        Ok(())
     }
 }
 
@@ -142,16 +159,10 @@ impl ComponentDraft {
     }
 }
 
-fn drafts(fields: StructView<'_>) -> Vec<FieldDraft> {
+fn drafts(fields: &[Field], body: &Value) -> Vec<FieldDraft> {
     fields
-        .descriptors()
         .iter()
-        .map(|field| {
-            let value = fields
-                .field_by_id(field.id)
-                .map(|value| value.to_document());
-            FieldDraft::new(field.clone(), value)
-        })
+        .map(|field| FieldDraft::new(field.clone(), body.get(field.name.as_ref()).cloned()))
         .collect()
 }
 
@@ -174,11 +185,10 @@ pub(super) struct FieldDraft {
 
 impl FieldDraft {
     fn new(field: Field, current: Option<Value>) -> Self {
-        let text = match current.as_ref().or(field.default.as_ref()) {
-            Some(Value::String(value)) if field_is_text(&field.kind) => value.clone(),
-            Some(value) => value.to_string(),
-            None => String::new(),
-        };
+        let text = current
+            .as_ref()
+            .or(field.default.as_ref())
+            .map_or_else(String::new, |value| field_text(&field.kind, value));
         let included = current.is_some() || !field.optional;
         Self {
             field,
@@ -249,6 +259,15 @@ impl FieldDraft {
             }
         });
     }
+}
+
+fn field_text(kind: &FieldKind, value: &Value) -> String {
+    if field_is_text(kind)
+        && let Some(text) = value.as_str()
+    {
+        return text.to_owned();
+    }
+    value.to_string()
 }
 
 fn field_is_text(kind: &FieldKind) -> bool {

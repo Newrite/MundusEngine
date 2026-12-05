@@ -435,6 +435,36 @@ struct ProfileFiles {
     writable_predecessor: Option<ResourceFingerprint>,
 }
 
+impl ProfileFiles {
+    fn open_records(&mut self) -> io::Result<RecordStore> {
+        RecordStore::from_installed_checked(
+            std::mem::take(&mut self.inputs),
+            true,
+            |name, metadata| {
+                self.manifests[name]
+                    .validate_packed(metadata)
+                    .map_err(|error| {
+                        mundus_records::storage::StorageError::Invalid(format!("{name}: {error}"))
+                    })?;
+                if let Some(package) = self.placements.get_mut(&metadata.id) {
+                    package.ledger = Some(metadata.ledger.clone());
+                    package.requires = metadata.requires.clone();
+                }
+                if let Some(package) = self.terrain.get_mut(&metadata.id) {
+                    package.requires = metadata.requires.clone();
+                }
+                if let Some(editor) = self.terrain_editor.as_mut()
+                    && editor.package == metadata.id
+                {
+                    editor.requires = metadata.requires.clone();
+                }
+                Ok(())
+            },
+        )
+        .map_err(io::Error::other)
+    }
+}
+
 impl InstalledProfile {
     fn prepare_terrain_save(
         &self,
@@ -639,34 +669,16 @@ impl InstalledProfile {
         asset_override: Option<(&Path, Mount)>,
         host_budget: u64,
     ) -> io::Result<PreparedProfile> {
+        let mut files = self.read_profile_files(None, writable)?;
+        let records = files.open_records()?;
         let ProfileFiles {
-            inputs,
-            manifests,
             mut assets,
-            mut placements,
-            mut terrain,
+            placements,
+            terrain,
             mut terrain_editor,
             writable_predecessor,
-        } = self.read_profile_files(None, writable)?;
-        let records = RecordStore::from_installed_checked(inputs, true, |name, metadata| {
-            manifests[name].validate_packed(metadata).map_err(|error| {
-                mundus_records::storage::StorageError::Invalid(format!("{name}: {error}"))
-            })?;
-            if let Some(package) = placements.get_mut(&metadata.id) {
-                package.ledger = Some(metadata.ledger.clone());
-                package.requires = metadata.requires.clone();
-            }
-            if let Some(package) = terrain.get_mut(&metadata.id) {
-                package.requires = metadata.requires.clone();
-            }
-            if let Some(editor) = terrain_editor.as_mut()
-                && editor.package == metadata.id
-            {
-                editor.requires = metadata.requires.clone();
-            }
-            Ok(())
-        })
-        .map_err(io::Error::other)?;
+            ..
+        } = files;
         let snapshot = records.snapshot();
         let mut asset_paths = Vec::new();
         let mut asset_owners = BTreeMap::new();

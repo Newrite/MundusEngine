@@ -314,6 +314,78 @@ fn tombstone_rejects_live_inbound_reference_and_later_put_restores() {
 }
 
 #[test]
+fn selected_history_reads_authored_values_and_links_behind_tombstones() {
+    let registry = registry();
+    let (mut original, target, link) = base();
+    let factor = original.allocate_key().unwrap();
+    original
+        .records
+        .push(put(factor.clone(), "test.factor", json!({})));
+    original.records[0].editor_id = Some("OriginalLink".into());
+
+    let mut later = PackageDocument::empty("test.later".parse().unwrap());
+    later.requires.insert(original.id.clone(), original.release);
+    later
+        .records
+        .push(put(factor.clone(), "test.factor", json!({"factor": 0.1})));
+    for (key, schema) in [(target.clone(), TARGET), (link.clone(), REF)] {
+        later.records.push(OperationDocument {
+            key,
+            schema: schema.parse().unwrap(),
+            version: 1,
+            editor_id: None,
+            op: Operation::Remove,
+            value: None,
+        });
+    }
+    let mut store = RecordStore::from_packed_for_editing(
+        [&original, &later]
+            .into_iter()
+            .map(|doc| {
+                (
+                    doc.id.to_string(),
+                    format::encode_document(doc, &registry).unwrap(),
+                )
+            })
+            .collect(),
+    )
+    .unwrap();
+
+    let versions = store.record_versions(&link).unwrap();
+    assert_eq!(versions[0].provider, original.id);
+    assert_eq!(
+        versions[0].operation.editor_id.as_deref(),
+        Some("OriginalLink")
+    );
+    assert_eq!(versions[0].operation.version, 1);
+    assert_eq!(versions[0].operation.value, Some(json!({"target": target})));
+    assert_eq!(versions[1].provider, later.id);
+    assert_eq!(versions[1].operation.op, Operation::Remove);
+    assert_eq!(versions[1].operation.value, None);
+    assert!(matches!(
+        store.snapshot().outcome(&target),
+        Lookup::Removed(_)
+    ));
+    assert!(
+        store
+            .validate_version(&link, &original.id)
+            .unwrap_err()
+            .to_string()
+            .contains("targets removed")
+    );
+    let factors = store.record_versions(&factor).unwrap();
+    assert_eq!(factors[0].operation.value, Some(json!({})));
+    assert!(
+        factors[1].operation.value.as_ref().unwrap()["factor"]
+            .as_f64()
+            .is_some()
+    );
+    store.release_sources();
+    assert!(store.record_versions(&link).is_err());
+    assert!(store.view(&factor).is_some());
+}
+
+#[test]
 fn obsolete_json_authoring_is_rejected() {
     let source = tempdir().unwrap();
     let registry = registry();

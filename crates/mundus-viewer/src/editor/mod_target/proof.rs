@@ -8,7 +8,7 @@ use std::{
 };
 
 use bevy::{app::AppExit, prelude::*, render::view::screenshot::ScreenshotCaptured};
-use mundus_records::{PackageId, RecordKey, TerrainLayerKey};
+use mundus_records::{Lookup, PackageId, RecordKey, TerrainLayerKey};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -16,7 +16,10 @@ use super::{
     Action, BrushEdit, Destination, Mode, PackageTerrainEditor, Pilot, SceneIndex, Stream,
     Workspace,
 };
-use crate::editor::{records::UiAction, terrain::dispatch_brush};
+use crate::{
+    editor::{records::UiAction, terrain::dispatch_brush},
+    records_host::SessionRecords,
+};
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -25,6 +28,38 @@ enum Step {
     Cancel,
     Select {
         key: RecordKey,
+    },
+    OpenRecord {
+        query: String,
+    },
+    Compare {
+        key: RecordKey,
+    },
+    ViewVersion {
+        provider: PackageId,
+    },
+    Versions {
+        key: RecordKey,
+        viewed: PackageId,
+        columns: Vec<Value>,
+    },
+    SetField {
+        key: RecordKey,
+        field: String,
+        value: Value,
+    },
+    ApplyDraft,
+    Inspector {
+        key: RecordKey,
+        provider: PackageId,
+        fields: Value,
+        draft: bool,
+    },
+    EffectiveWeapon {
+        key: RecordKey,
+        provider: PackageId,
+        damage: u16,
+        mass_grams: u32,
     },
     Apply {
         key: RecordKey,
@@ -79,7 +114,10 @@ enum Step {
     Pause {
         name: String,
     },
-    Capture,
+    Capture {
+        #[serde(default)]
+        name: Option<String>,
+    },
 }
 
 #[derive(Resource)]
@@ -128,6 +166,7 @@ fn run(
     mut terrain: Option<ResMut<PackageTerrainEditor>>,
     mut stream: ResMut<Stream>,
     index: Res<SceneIndex>,
+    records: Res<SessionRecords>,
     pilot: Res<Pilot>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -165,6 +204,7 @@ fn run(
         &mut stream,
         &pilot,
         &index,
+        &records,
         &mut commands,
         &mut captured,
         &mut requested,
@@ -191,6 +231,7 @@ fn execute(
     stream: &mut Stream,
     pilot: &Pilot,
     index: &SceneIndex,
+    records: &SessionRecords,
     commands: &mut Commands,
     captured: &mut Option<Result<(), String>>,
     requested: &mut bool,
@@ -218,14 +259,110 @@ fn execute(
         Step::Select { key } => {
             workspace.dispatch(UiAction::Select(key.clone()), index, Some(mode))?
         }
+        Step::OpenRecord { query } => {
+            workspace.dispatch(UiAction::OpenRecord(query.clone()), index, Some(mode))?;
+        }
+        Step::Compare { key } => {
+            if !workspace.selection_ready(key)? {
+                return Ok(false);
+            }
+            workspace.dispatch(UiAction::Compare, index, Some(mode))?;
+        }
+        Step::ViewVersion { provider } => {
+            workspace.dispatch(UiAction::ViewVersion(provider.clone()), index, Some(mode))?;
+        }
+        Step::Versions {
+            key,
+            viewed,
+            columns,
+        } => {
+            if !workspace.selection_ready(key)? {
+                return Ok(false);
+            }
+            let found = workspace
+                .observed_versions(key)?
+                .ok_or("Comparison is loading")?;
+            if workspace.comparison_view(key) != Some(viewed)
+                || found.as_array().is_none_or(|found| {
+                    found.len() != columns.len()
+                        || columns
+                            .iter()
+                            .zip(found)
+                            .any(|(expected, found)| !contains(found, expected))
+                })
+            {
+                return Err(format!(
+                    "Expected {viewed} {columns:?}; got {:?} {found}",
+                    workspace.comparison_view(key)
+                ));
+            }
+            append(
+                dir,
+                json!({"comparison": key, "viewed": viewed, "columns": found}),
+            )?;
+        }
+        Step::SetField { key, field, value } => {
+            return workspace.set_field_draft(key, field, value);
+        }
+        Step::ApplyDraft => workspace.apply_selected(index, Some(mode))?,
         Step::Apply { key, field, value } => {
-            let Some((mut fields, _, _)) = workspace.observed_record(key)? else {
+            if !workspace.set_field_draft(key, field, value)? {
+                return Ok(false);
+            }
+            workspace.apply_selected(index, Some(mode))?;
+        }
+        Step::Inspector {
+            key,
+            provider,
+            fields,
+            draft,
+        } => {
+            let Some((found, source)) = workspace.observed_inspector(key)? else {
                 return Ok(false);
             };
-            *fields
-                .get_mut(field)
-                .ok_or_else(|| format!("{key} has no field {field}"))? = value.clone();
-            workspace.dispatch(UiAction::Apply(key.clone(), Ok(fields)), index, Some(mode))?;
+            let has_draft = workspace.has_field_draft();
+            if source != provider || *draft != has_draft || !contains(&found, fields) {
+                return Err(format!(
+                    "Expected inspector {provider} {fields} draft {draft}; got {source} {found} draft {has_draft}"
+                ));
+            }
+            append(
+                dir,
+                json!({"inspector": key, "provider": source, "fields": found, "unapplied_draft": has_draft}),
+            )?;
+        }
+        Step::EffectiveWeapon {
+            key,
+            provider,
+            damage,
+            mass_grams,
+        } => {
+            let records = records.current();
+            let snapshot = records.snapshot();
+            let Lookup::Found(winner) = snapshot.outcome(key) else {
+                return Err(format!("{key} has no effective Put"));
+            };
+            let actual_provider = snapshot
+                .package(winner.provider)
+                .ok_or("Effective provider missing")?;
+            let mundus_game::WeaponLookup::Found(weapon, _) =
+                mundus_game::read_weapon(&records, key)?
+            else {
+                return Err(format!("{key} has no effective weapon"));
+            };
+            if (actual_provider, weapon.damage, weapon.mass_grams)
+                != (provider, *damage, *mass_grams)
+            {
+                return Err(format!(
+                    "Expected {provider} weapon {damage}/{mass_grams}; got {actual_provider} {}/{}",
+                    weapon.damage, weapon.mass_grams
+                ));
+            }
+            append(
+                dir,
+                json!({"effective_weapon": key, "provider": actual_provider,
+                "damage": weapon.damage, "mass_grams": weapon.mass_grams, "visual_base": weapon.visual_base}),
+            )?;
         }
         Step::SaveMod => workspace.dispatch(UiAction::Save, index, Some(mode))?,
         Step::SaveTerrain => terrain.as_deref_mut().ok_or("No terrain editor")?.save()?,
@@ -257,13 +394,7 @@ fn execute(
             let Some((found, source_provider, source)) = workspace.observed_record(key)? else {
                 return Ok(false);
             };
-            if source_provider != provider.as_str()
-                || fields.as_object().is_none_or(|fields| {
-                    fields
-                        .iter()
-                        .any(|(name, value)| found.get(name) != Some(value))
-                })
-            {
+            if source_provider != provider.as_str() || !contains(&found, fields) {
                 return Err(format!(
                     "{key} expected {provider} {fields}; got {source_provider} {found}"
                 ));
@@ -356,14 +487,22 @@ fn execute(
                 .map_err(|error| error.to_string())?;
             return Ok(dir.join(format!("{name}.resume")).exists());
         }
-        Step::Capture => {
+        Step::Capture { name } => {
             if let Some(result) = captured.take() {
                 result?;
                 *requested = false;
             } else {
                 if !*requested {
                     *requested = true;
-                    let path = dir.join("active-mod.png");
+                    let name = name.as_deref().unwrap_or("active-mod");
+                    if name.is_empty()
+                        || !name
+                            .bytes()
+                            .all(|value| value.is_ascii_alphanumeric() || value == b'-')
+                    {
+                        return Err("Capture name must be alphanumeric.".into());
+                    }
+                    let path = dir.join(format!("{name}.png"));
                     crate::main_view::screenshot(commands).observe(
                         move |event: On<ScreenshotCaptured>, mut proof: ResMut<Proof>| {
                             let save = || -> Result<(), Box<dyn Error>> {
@@ -384,4 +523,13 @@ fn execute(
         _ => unreachable!(),
     }
     Ok(true)
+}
+
+fn contains(found: &Value, expected: &Value) -> bool {
+    match expected {
+        Value::Object(expected) => expected
+            .iter()
+            .all(|(name, value)| found.get(name).is_some_and(|found| contains(found, value))),
+        _ => found == expected,
+    }
 }

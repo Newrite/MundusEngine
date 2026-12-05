@@ -194,6 +194,39 @@ impl Snapshot {
         Some(&self.0.candidates[self.0.chains[index].candidates.clone()])
     }
 
+    /// Look up an authored name in the catalog, including shadowed and removed versions.
+    pub fn records_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = RecordKey> + 'a {
+        self.0.chains.iter().filter_map(move |chain| {
+            self.0.candidates[chain.candidates.clone()]
+                .iter()
+                .any(|candidate| {
+                    candidate
+                        .editor_id
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(name))
+                })
+                .then(|| self.key(chain.key).expect("accepted record key"))
+        })
+    }
+
+    pub(crate) fn validate_candidate(
+        &self,
+        key: &RecordKey,
+        provider: &PackageId,
+    ) -> Result<(), Error> {
+        let candidate = self
+            .packed_key(key)
+            .and_then(|key| self.chain(key))
+            .and_then(|chain| {
+                let provider = self.package_symbol(provider)?;
+                chain
+                    .iter()
+                    .find(|candidate| candidate.provider == provider)
+            })
+            .ok_or_else(|| Error::new(format!("{provider} has no operation for {key}")))?;
+        self.0.validate_candidate_targets(candidate)
+    }
+
     pub fn package(&self, symbol: SymbolId) -> Option<&PackageId> {
         self.0.packages.package(symbol)
     }
@@ -465,35 +498,40 @@ impl SnapshotData {
 
     fn validate_targets(&self) -> Result<(), Error> {
         for entry in self.entries() {
-            for edge in &entry.references {
-                let target_key = || {
-                    self.packages
-                        .unpack(edge.target)
-                        .expect("reference package was checked")
-                };
-                let target = self.winner(edge.target).ok_or_else(|| {
-                    self.winner_error(
-                        entry,
-                        format!("field {} targets missing {}", edge.path, target_key()),
-                    )
-                })?;
-                if target.op != Operation::Put {
-                    return Err(self.winner_error(
-                        entry,
-                        format!("field {} targets removed {}", edge.path, target_key()),
-                    ));
-                }
-                if edge.target_schema != target.schema {
-                    return Err(self.winner_error(
-                        entry,
-                        format!(
-                            "field {} targets {} with incompatible schema {}",
-                            edge.path,
-                            target_key(),
-                            target.schema
-                        ),
-                    ));
-                }
+            self.validate_candidate_targets(entry)?;
+        }
+        Ok(())
+    }
+
+    fn validate_candidate_targets(&self, entry: &Candidate) -> Result<(), Error> {
+        for edge in &entry.references {
+            let target_key = || {
+                self.packages
+                    .unpack(edge.target)
+                    .expect("reference package was checked")
+            };
+            let target = self.winner(edge.target).ok_or_else(|| {
+                self.winner_error(
+                    entry,
+                    format!("field {} targets missing {}", edge.path, target_key()),
+                )
+            })?;
+            if target.op != Operation::Put {
+                return Err(self.winner_error(
+                    entry,
+                    format!("field {} targets removed {}", edge.path, target_key()),
+                ));
+            }
+            if edge.target_schema != target.schema {
+                return Err(self.winner_error(
+                    entry,
+                    format!(
+                        "field {} targets {} with incompatible schema {}",
+                        edge.path,
+                        target_key(),
+                        target.schema
+                    ),
+                ));
             }
         }
         Ok(())

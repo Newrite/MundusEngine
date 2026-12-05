@@ -127,6 +127,15 @@ pub struct OperationDocument {
     pub value: Option<Value>,
 }
 
+/// A selected operation and its provenance in one accepted editing snapshot.
+#[derive(Clone, Debug)]
+pub struct RecordVersion {
+    pub provider: PackageId,
+    pub release: u32,
+    pub source: Arc<str>,
+    pub operation: OperationDocument,
+}
+
 impl PackageDocument {
     pub fn empty(id: PackageId) -> Self {
         Self {
@@ -787,6 +796,91 @@ impl RecordStore {
     /// Once domain-specific admission is complete, Game only needs the resident winners.
     pub fn release_sources(&mut self) {
         self.source_layers = None;
+    }
+
+    /// Read the authored versions of one key in resolved application order.
+    /// Historical references retain their saved keys, even when their targets
+    /// are no longer live. No losing body enters the resident value table.
+    pub fn record_versions(&self, key: &RecordKey) -> Result<Vec<RecordVersion>, StorageError> {
+        let Some(chain) = self
+            .snapshot
+            .packed_key(key)
+            .and_then(|key| self.snapshot.chain(key))
+        else {
+            return Ok(Vec::new());
+        };
+        let layers = self
+            .source_layers
+            .as_ref()
+            .ok_or_else(|| invalid("open the profile for editing to read record versions"))?;
+        let providers = layers
+            .iter()
+            .map(|layer| (&layer.package.id, layer))
+            .collect::<BTreeMap<_, _>>();
+        chain
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| {
+                let provider = self
+                    .snapshot
+                    .package(candidate.provider)
+                    .expect("accepted provider");
+                let value = match candidate.op {
+                    Operation::Remove => None,
+                    Operation::Put if index == chain.len() - 1 => {
+                        Some(self.view_winner(candidate)?.to_document())
+                    }
+                    Operation::Put => {
+                        let layer = providers[provider];
+                        let row = layer
+                            .package
+                            .records
+                            .binary_search_by(|row| row.key.cmp(key))
+                            .expect("candidate metadata came from this layer");
+                        let reader = layer
+                            .records
+                            .as_ref()
+                            .expect("Put source")
+                            .reader(&self.snapshot)?;
+                        let mut builder = ArenaBuilder::default();
+                        let root = reader.record(row, &mut builder)?;
+                        let arena = Arc::new(builder.finish());
+                        Some(
+                            RecordView::new(&arena, &self.snapshot, candidate.key, &root)
+                                .to_document(),
+                        )
+                    }
+                };
+                Ok(RecordVersion {
+                    provider: provider.clone(),
+                    release: self
+                        .snapshot
+                        .package_release(candidate.provider)
+                        .expect("accepted release"),
+                    source: Arc::clone(&candidate.source),
+                    operation: OperationDocument {
+                        key: key.clone(),
+                        schema: candidate.schema.clone(),
+                        version: candidate.version,
+                        editor_id: candidate.editor_id.clone(),
+                        op: candidate.op,
+                        value,
+                    },
+                })
+            })
+            .collect()
+    }
+
+    /// Check the links of a changed operation using the same live target rules
+    /// as the effective graph. History and ordinary profile resolution do not
+    /// impose these checks on unchanged shadowed operations.
+    pub fn validate_version(
+        &self,
+        key: &RecordKey,
+        provider: &PackageId,
+    ) -> Result<(), StorageError> {
+        self.snapshot.validate_candidate(key, provider)?;
+        Ok(())
     }
 
     /// Inspect shadowed Put bodies of selected types during profile admission.
