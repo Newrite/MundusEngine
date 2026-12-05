@@ -1,0 +1,645 @@
+//! Installed Editor profile selection before world preparation.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    ffi::OsString,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use bevy::{
+    app::ScheduleRunnerPlugin,
+    prelude::*,
+    tasks::{AsyncComputeTaskPool, Task, futures_lite::future},
+    window::ExitCondition,
+    winit::WinitPlugin,
+};
+use bevy_egui::{
+    EguiContexts, EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext, egui,
+};
+use mundus_cook::records::installation::{
+    DEFAULT_PROFILE, GameRoot, InstalledPackage, InstalledProfile, Profile, ProfileDraft,
+    REQUIRED_PACKAGES,
+};
+use mundus_records::{PackageId, order_packages};
+use serde::{Deserialize, Serialize};
+
+use crate::main_view::MainViewOutput;
+
+mod proof;
+
+pub(crate) const SELECTOR_PROCESS: &str = "--internal-editor-profile-selector";
+const SELECTION_MESSAGE: &str = "MUNDUS_EDITOR_PROFILE ";
+const SIZE: UVec2 = UVec2::new(1080, 720);
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Selection {
+    pub name: String,
+    pub profile: Profile,
+}
+
+pub(crate) fn choose(
+    root: &GameRoot,
+    proof: Option<&Path>,
+) -> Result<Option<Selection>, Box<dyn Error>> {
+    // Winit allows only one event loop per process. Let the selector own its event loop
+    // and return the chosen profile on a pipe. The world host never needs a draft file.
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .arg(SELECTOR_PROCESS)
+        .arg(root.path())
+        .stderr(Stdio::inherit());
+    if let Some(path) = proof {
+        command.arg(root.checked_path(path)?);
+    }
+    let output = command.output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        return Err(format!(
+            "Editor profile selector exited with {}. {}",
+            output.status,
+            stdout.trim_end()
+        )
+        .into());
+    }
+    let response = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(SELECTION_MESSAGE))
+        .ok_or("Editor profile selector closed without returning a selection")?;
+    Ok(serde_json::from_str(response)?)
+}
+
+pub(crate) fn run_selector_process(
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<AppExit, Box<dyn Error>> {
+    let path = PathBuf::from(args.next().ok_or("profile selector requires GameRoot")?);
+    let root = GameRoot::resolve(Some(&path))?;
+    let proof = args.next().map(PathBuf::from);
+    if args.next().is_some() {
+        return Err("unexpected profile selector argument".into());
+    }
+    let plan = proof
+        .map(|path| proof::Plan::read(&root, &path))
+        .transpose()?;
+    let headless = plan.is_some();
+    let result = Outcome::default();
+    let mut app = App::new();
+    let plugins = DefaultPlugins.set(WindowPlugin {
+        primary_window: (!headless).then(|| Window {
+            title: "Mundus · Editor profiles".into(),
+            resolution: (SIZE.x, SIZE.y).into(),
+            ..default()
+        }),
+        exit_condition: if headless {
+            ExitCondition::DontExit
+        } else {
+            ExitCondition::OnAllClosed
+        },
+        ..default()
+    });
+    #[cfg(feature = "dlaa")]
+    let plugins = plugins.disable::<bevy::anti_alias::dlss::DlssInitPlugin>();
+    if headless {
+        app.add_plugins(plugins.disable::<WinitPlugin>())
+            .add_plugins(ScheduleRunnerPlugin::run_loop(Duration::from_millis(16)));
+    } else {
+        app.add_plugins(plugins);
+    }
+    app.add_plugins(EguiPlugin::default())
+        .insert_resource(Selector::new(root)?)
+        .insert_resource(result.clone())
+        .add_systems(Update, poll_selection)
+        .add_systems(EguiPrimaryContextPass, draw);
+    app.world_mut()
+        .resource_mut::<EguiGlobalSettings>()
+        .auto_create_primary_context = false;
+    if let Some(plan) = plan {
+        proof::install(&mut app, plan);
+    }
+    if headless {
+        app.finish();
+    }
+    let output = MainViewOutput::new(app.world_mut(), headless, SIZE)?;
+    app.world_mut()
+        .spawn((Camera2d, output.target(), PrimaryEguiContext));
+    app.insert_resource(output);
+    if headless {
+        app.cleanup();
+    }
+    let exit = app.run();
+    if exit == AppExit::Success {
+        let selection = result
+            .0
+            .lock()
+            .map_err(|_| "profile selector result could not be read")?
+            .take();
+        let mut stdout = io::stdout().lock();
+        write!(stdout, "{SELECTION_MESSAGE}")?;
+        serde_json::to_writer(&mut stdout, &selection)?;
+        writeln!(stdout)?;
+    }
+    Ok(exit)
+}
+
+#[derive(Resource, Clone, Default)]
+struct Outcome(Arc<Mutex<Option<Selection>>>);
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Action {
+    Select { name: String },
+    Enable { folder: PathBuf },
+    Disable { folder: PathBuf },
+    MoveUp { folder: PathBuf },
+    MoveDown { folder: PathBuf },
+    Cancel,
+    Reload,
+    Open,
+    Save,
+}
+
+struct Draft {
+    source: ProfileDraft,
+    packages: Vec<PathBuf>,
+    order: Result<Vec<PackageId>, String>,
+}
+
+impl Draft {
+    fn new(source: ProfileDraft) -> Self {
+        Self {
+            packages: source.installed().profile.packages.clone(),
+            source,
+            order: Ok(Vec::new()),
+        }
+    }
+
+    fn changed(&self) -> bool {
+        self.packages != self.source.installed().profile.packages
+    }
+
+    fn resolve(&mut self, catalogue: &BTreeMap<PathBuf, Result<InstalledPackage, String>>) {
+        self.order = (|| {
+            let inputs = self
+                .packages
+                .iter()
+                .map(|path| match catalogue.get(path) {
+                    Some(Ok(package)) => Ok(package.order()),
+                    Some(Err(error)) => Err(format!("{}: {error}", path.display())),
+                    None => Err(format!("{} is unavailable", path.display())),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            order_packages(&inputs)
+                .map(|order| {
+                    order
+                        .into_iter()
+                        .map(|index| inputs[index].id.clone())
+                        .collect()
+                })
+                .map_err(|error| error.to_string())
+        })();
+    }
+
+    fn move_by(&mut self, folder: &Path, amount: isize) {
+        if let Some(current) = self.packages.iter().position(|path| path == folder)
+            && let Some(next) = current.checked_add_signed(amount)
+            && next < self.packages.len()
+        {
+            self.packages.swap(current, next);
+        }
+    }
+}
+
+enum Accepted {
+    Opened(InstalledProfile),
+    Saved(ProfileDraft),
+}
+
+#[derive(Resource)]
+struct Selector {
+    root: GameRoot,
+    names: Vec<String>,
+    catalogue: BTreeMap<PathBuf, Result<InstalledPackage, String>>,
+    draft: Option<Draft>,
+    task: Option<Task<io::Result<Accepted>>>,
+    error: Option<String>,
+    saved: bool,
+}
+
+impl Selector {
+    fn new(root: GameRoot) -> io::Result<Self> {
+        let mut selector = Self {
+            names: root.profile_names()?,
+            catalogue: Self::catalogue(&root)?,
+            root,
+            draft: None,
+            task: None,
+            error: None,
+            saved: false,
+        };
+        let initial = selector
+            .names
+            .iter()
+            .find(|name| *name == DEFAULT_PROFILE)
+            .or_else(|| selector.names.first())
+            .cloned();
+        if let Some(name) = initial {
+            selector.apply(Action::Select { name });
+        }
+        Ok(selector)
+    }
+
+    fn catalogue(
+        root: &GameRoot,
+    ) -> io::Result<BTreeMap<PathBuf, Result<InstalledPackage, String>>> {
+        Ok(root
+            .installed_package_folders()?
+            .into_iter()
+            .map(|path| {
+                let metadata =
+                    InstalledPackage::read(root, &path).map_err(|error| error.to_string());
+                (path, metadata)
+            })
+            .collect())
+    }
+
+    fn select(&mut self, name: &str) -> io::Result<()> {
+        let mut draft = Draft::new(ProfileDraft::open(&self.root, name)?);
+        for path in &draft.packages {
+            if !self.catalogue.contains_key(path) {
+                let metadata =
+                    InstalledPackage::read(&self.root, path).map_err(|error| error.to_string());
+                self.catalogue.insert(path.clone(), metadata);
+            }
+        }
+        draft.resolve(&self.catalogue);
+        self.draft = Some(draft);
+        Ok(())
+    }
+
+    fn apply(&mut self, action: Action) {
+        if self.task.is_some() {
+            return;
+        }
+        self.error = self.handle(action).err().map(|error| error.to_string());
+    }
+
+    fn handle(&mut self, action: Action) -> io::Result<()> {
+        self.saved = false;
+        match action {
+            Action::Select { name } => return self.select(&name),
+            Action::Reload => {
+                self.names = self.root.profile_names()?;
+                self.catalogue = Self::catalogue(&self.root)?;
+                if let Some(name) = self
+                    .draft
+                    .as_ref()
+                    .map(|draft| draft.source.installed().name.clone())
+                    .or_else(|| self.names.first().cloned())
+                {
+                    return self.select(&name);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        let draft = self
+            .draft
+            .as_mut()
+            .ok_or_else(|| io::Error::other("Choose a profile first"))?;
+        match action {
+            Action::Enable { folder } => {
+                if !draft.packages.contains(&folder) && self.catalogue.contains_key(&folder) {
+                    draft.packages.push(folder);
+                }
+            }
+            Action::Disable { folder } => {
+                if !required(&folder) {
+                    draft.packages.retain(|path| *path != folder);
+                }
+            }
+            Action::MoveUp { folder } => draft.move_by(&folder, -1),
+            Action::MoveDown { folder } => draft.move_by(&folder, 1),
+            Action::Cancel => draft
+                .packages
+                .clone_from(&draft.source.installed().profile.packages),
+            Action::Open | Action::Save => {
+                draft
+                    .order
+                    .as_ref()
+                    .map_err(|error| io::Error::other(error.clone()))?;
+                let source = draft.source.clone();
+                let packages = draft.packages.clone();
+                let save = matches!(action, Action::Save);
+                if !save || draft.changed() {
+                    self.task = Some(AsyncComputeTaskPool::get().spawn(async move {
+                        let budget =
+                            crate::startup::host_budget(crate::memory::Settings::default());
+                        if save {
+                            source.save(packages, budget).map(Accepted::Saved)
+                        } else {
+                            let profile = source.select(packages)?;
+                            profile.validate_selection(budget)?;
+                            Ok(Accepted::Opened(profile))
+                        }
+                    }));
+                }
+            }
+            Action::Select { .. } | Action::Reload => {
+                unreachable!("profile selection handled above")
+            }
+        }
+        draft.resolve(&self.catalogue);
+        Ok(())
+    }
+}
+
+fn required(path: &Path) -> bool {
+    REQUIRED_PACKAGES
+        .iter()
+        .any(|folder| Path::new(folder) == path)
+}
+
+fn poll_selection(
+    mut selector: ResMut<Selector>,
+    outcome: Res<Outcome>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let Some(result) = selector
+        .task
+        .as_mut()
+        .and_then(|task| future::block_on(future::poll_once(task)))
+    else {
+        return;
+    };
+    selector.task = None;
+    match result {
+        Ok(Accepted::Opened(installed)) => {
+            if let Ok(mut selection) = outcome.0.lock() {
+                *selection = Some(Selection {
+                    name: installed.name,
+                    profile: installed.profile,
+                });
+                exit.write(AppExit::Success);
+            } else {
+                exit.write(AppExit::error());
+            }
+        }
+        Ok(Accepted::Saved(source)) => {
+            if let Some(draft) = &mut selector.draft {
+                draft.source = source;
+            }
+            selector.saved = true;
+        }
+        Err(error) => selector.error = Some(error.to_string()),
+    }
+}
+
+fn draw(mut contexts: EguiContexts, mut selector: ResMut<Selector>) -> bevy::prelude::Result {
+    let context = contexts.ctx_mut()?;
+    let mut viewport = egui::Ui::new(
+        context.clone(),
+        egui::Id::new("editor-profiles"),
+        egui::UiBuilder::new()
+            .layer_id(egui::LayerId::background())
+            .max_rect(context.viewport_rect()),
+    );
+    let mut action = None;
+    let busy = selector.task.is_some();
+    let draft = selector.draft.as_ref();
+    egui::Panel::top("profile-picker").show(&mut viewport, |ui| {
+        ui.add_space(8.);
+        ui.heading("Open an Editor session");
+        ui.add_space(4.);
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Profile");
+                let name = draft.map_or("Choose a profile", |draft| {
+                    draft.source.installed().name.as_str()
+                });
+                egui::ComboBox::from_id_salt("installed-profile")
+                    .selected_text(name)
+                    .show_ui(ui, |ui| {
+                        for candidate in &selector.names {
+                            if ui.selectable_label(candidate == name, candidate).clicked() {
+                                action = Some(Action::Select {
+                                    name: candidate.clone(),
+                                });
+                            }
+                        }
+                    });
+                if ui.button("Reload from disk").clicked() {
+                    action = Some(Action::Reload);
+                }
+                if let Some(draft) = draft {
+                    ui.label(format!("World {}", draft.source.installed().profile.world));
+                }
+            });
+        });
+        ui.add_space(8.);
+    });
+    egui::Panel::bottom("profile-actions").show(&mut viewport, |ui| {
+        ui.add_space(8.);
+        ui.weak(
+            "Opening uses this draft in the Editor. Saving updates the selected profile for Game.",
+        );
+        if let Some(error) = selector
+            .error
+            .as_ref()
+            .or_else(|| draft.and_then(|draft| draft.order.as_ref().err()))
+        {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+            ui.add_space(4.);
+        }
+        ui.horizontal(|ui| {
+            let changed = draft.is_some_and(Draft::changed);
+            if ui
+                .add_enabled(!busy && draft.is_some(), egui::Button::new("Open session"))
+                .clicked()
+            {
+                action = Some(Action::Open);
+            }
+            if ui
+                .add_enabled(!busy && changed, egui::Button::new("Save profile"))
+                .clicked()
+            {
+                action = Some(Action::Save);
+            }
+            if ui
+                .add_enabled(!busy && changed, egui::Button::new("Cancel changes"))
+                .clicked()
+            {
+                action = Some(Action::Cancel);
+            }
+            if busy {
+                ui.spinner();
+                ui.label("Validating selected packages…");
+            } else if selector.saved {
+                ui.label("Profile saved");
+            } else if changed {
+                ui.label("Unsaved package changes");
+            }
+        });
+        ui.add_space(8.);
+    });
+    egui::CentralPanel::default().show(&mut viewport, |ui| {
+        let Some(draft) = draft else {
+            ui.label("Choose an installed profile to view its packages.");
+            return;
+        };
+        ui.columns(2, |columns| {
+            columns[0].heading("Requested order");
+            columns[0].label("Later packages have higher priority.");
+            columns[0].add_space(6.);
+            egui::ScrollArea::vertical()
+                .id_salt("requested-order")
+                .show(&mut columns[0], |ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        for (index, folder) in draft.packages.iter().enumerate() {
+                            package_row(
+                                ui,
+                                folder,
+                                &selector,
+                                Some((index, draft.packages.len())),
+                                &mut action,
+                            );
+                        }
+                        ui.add_space(12.);
+                        ui.heading("Disabled packages");
+                        let enabled: BTreeSet<_> = draft.packages.iter().collect();
+                        for folder in selector
+                            .catalogue
+                            .keys()
+                            .filter(|folder| !enabled.contains(folder))
+                        {
+                            package_row(ui, folder, &selector, None, &mut action);
+                        }
+                    });
+                });
+            columns[1].heading("Effective order");
+            columns[1].label("Dependencies and package constraints determine the final order.");
+            columns[1].add_space(6.);
+            egui::ScrollArea::vertical()
+                .id_salt("effective-order")
+                .show(&mut columns[1], |ui| {
+                    if let Ok(order) = &draft.order {
+                        for (index, id) in order.iter().enumerate() {
+                            ui.label(format!("{}. {id}", index + 1));
+                        }
+                    }
+                });
+        });
+    });
+    if let Some(action) = action {
+        selector.apply(action);
+    }
+    Ok(())
+}
+
+fn package_row(
+    ui: &mut egui::Ui,
+    folder: &Path,
+    selector: &Selector,
+    position: Option<(usize, usize)>,
+    action: &mut Option<Action>,
+) {
+    ui.push_id(folder, |ui| {
+        let metadata = selector.catalogue.get(folder);
+        ui.horizontal(|ui| {
+            let mut enabled = position.is_some();
+            if ui
+                .add_enabled(
+                    !required(folder),
+                    egui::Checkbox::without_text(&mut enabled),
+                )
+                .changed()
+            {
+                let folder = folder.to_path_buf();
+                *action = Some(if enabled {
+                    Action::Enable { folder }
+                } else {
+                    Action::Disable { folder }
+                });
+            }
+            ui.strong(
+                folder
+                    .file_name()
+                    .unwrap_or(folder.as_os_str())
+                    .to_string_lossy(),
+            );
+            if required(folder) {
+                ui.weak("Required");
+            }
+            if let Some((index, count)) = position {
+                if ui.add_enabled(index > 0, egui::Button::new("Up")).clicked() {
+                    *action = Some(Action::MoveUp {
+                        folder: folder.to_path_buf(),
+                    });
+                }
+                if ui
+                    .add_enabled(index + 1 < count, egui::Button::new("Down"))
+                    .clicked()
+                {
+                    *action = Some(Action::MoveDown {
+                        folder: folder.to_path_buf(),
+                    });
+                }
+            }
+        });
+        match metadata {
+            Some(Ok(package)) => {
+                ui.weak(format!(
+                    "{} · release {}{}",
+                    package.id,
+                    package.release,
+                    if package.assets_only {
+                        " · Assets only"
+                    } else {
+                        ""
+                    }
+                ));
+                if !package.requires.is_empty() {
+                    let requires = package
+                        .requires
+                        .iter()
+                        .map(|(id, release)| format!("{id} ({release})"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    ui.label(format!("Requires {requires}"));
+                }
+                if !package.before.is_empty() {
+                    ui.label(format!(
+                        "Before {}",
+                        package
+                            .before
+                            .iter()
+                            .map(PackageId::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                if !package.after.is_empty() {
+                    ui.label(format!(
+                        "After {}",
+                        package
+                            .after
+                            .iter()
+                            .map(PackageId::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+            }
+            Some(Err(error)) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            None => {
+                ui.colored_label(ui.visuals().error_fg_color, "Package unavailable");
+            }
+        }
+        ui.separator();
+    });
+}

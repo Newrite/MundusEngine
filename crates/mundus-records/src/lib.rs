@@ -17,8 +17,8 @@ pub use resident::{
     ValueView,
 };
 pub use resolution::{
-    Candidate, Declaration, Lookup, Operation, Package, PackedReference, RecordHandle, Snapshot,
-    Winner,
+    Candidate, Declaration, Lookup, Operation, Package, PackageOrder, PackedReference,
+    RecordHandle, Snapshot, Winner, order_packages,
 };
 pub use schema::{
     COMPONENTS_FIELD, DeclaredReference, Field, FieldKind, RecordRef, RecordType, Registry, Schema,

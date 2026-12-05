@@ -9,6 +9,7 @@ $mod = (Resolve-Path data/portal-lab-records-mod).Path
 $root = Join-Path (Get-Location) 'local-data/portal-records'
 target/release/mundus-cook records-install $root $source $mod
 & "$root/Game.exe" --lookup-weapon mundus.base:0x2
+& "$root/Game.exe" --editor-browse
 & "$root/Game.exe" --editor Data/Mods/Editor
 ```
 
@@ -39,6 +40,14 @@ The example mod overrides Core and Game types. Mods that export their own types 
 `Profiles/Default/Profile.json` version 2 selects the World by its stable key in `world` and lists `Data/Core`, `Data/Game` and enabled mod folders in `packages`. Portal Lab uses `"world": "mundus.base:0xa0"`. The same dependency-adjusted order resolves Records and mounts each package's assets. For a live Model or Image, the winning Put supplies its source in that package's asset mounts. A later package may replace it at the registered public path. Missing or invalid winning sources fail profile preparation. A file cannot restore a removed definition. Unbound relative GLB images resolve inside the actual model provider's mount.
 
 The executable directory is the default GameRoot, even when the working directory is somewhere else. Use `--game-root C:\path\to\install` to select an installation explicitly and `--profile Name` to select `Profiles/Name/Profile.json`. Its optional config is a GameRoot-relative path. Cache products are derived under `Cache/`. Explicit output paths in installed mode, including captures under `Screenshots/` and receipts under `Logs/`, are resolved inside GameRoot. Tools take a GameRoot argument. Authoring inputs can live under `Projects/<Project>/`. Saves will be owned by the save subsystem when it is implemented.
+
+## Choose packages in the installed Editor
+
+Launch `Game.exe --editor-browse` to choose a profile before opening its World. The list includes Core, Game, installed mods, and asset-only packages. Check packages to enable them and use **Up** and **Down** to set their requested priority. Core and Game stay enabled. The effective order reflects package dependencies and ordering constraints, with higher-priority packages shown later.
+
+**Open session** uses the draft for this Editor session. **Save profile** publishes the package selection and order in the chosen `Profiles/<name>/Profile.json` while keeping the profile's World, config, and version. If the file changed on disk, **Reload from disk** takes a new baseline. **Cancel changes** restores the last accepted profile in the selector. Browsing and opening a session need no writable mod directory.
+
+`Game.exe` uses the saved profile. `--editor-browse --profile Name` and `--editor-browse --headless` open the specified or default saved profile directly. Scripts that already use `--editor Data/Mods/<name>` can still go directly to their writable package.
 
 ## Publish and inspect a mod
 

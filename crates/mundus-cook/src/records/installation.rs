@@ -7,7 +7,7 @@ use std::{
 };
 
 use mundus_records::{
-    PackageId, Registry, SchemaImport, WorldKey, mrec,
+    PackageId, PackageOrder, Registry, SchemaImport, WorldKey, mrec,
     storage::{AssetPackage, InstalledInput, RecordStore},
 };
 use mundus_vfs::{Mount, ResourceFingerprint};
@@ -24,6 +24,10 @@ use crate::terrain_input::{
 
 pub const PROFILE_VERSION: u32 = 2;
 pub const DEFAULT_PROFILE: &str = "Default";
+pub const REQUIRED_PACKAGES: [&str; 2] = ["Data/Core", "Data/Game"];
+
+mod profiles;
+pub use profiles::{InstalledPackage, ProfileDraft};
 pub const MANIFEST: &str = "Manifest.json";
 pub const MANIFEST_VERSION: u32 = 2;
 pub const WRITABLE_RECORDS: &str = "Records.mrec";
@@ -157,13 +161,21 @@ impl GameRoot {
         confined(&self.0, &relative)
     }
 
-    pub fn read_profile(&self, name: &str) -> io::Result<InstalledProfile> {
+    fn profile_path(&self, name: &str) -> io::Result<PathBuf> {
         let name = Path::new(name);
         relative_path(name)?;
         if name.components().count() != 1 {
             return Err(invalid("profile name must be one path component"));
         }
-        let path = self.checked_path(&Path::new("Profiles").join(name).join("Profile.json"))?;
+        self.checked_path(&Path::new("Profiles").join(name).join("Profile.json"))
+    }
+
+    pub fn read_profile(&self, name: &str) -> io::Result<InstalledProfile> {
+        self.read_profile_snapshot(name).map(|(profile, _)| profile)
+    }
+
+    fn read_profile_snapshot(&self, name: &str) -> io::Result<(InstalledProfile, Vec<u8>)> {
+        let path = self.profile_path(name)?;
         let bytes = read(&path)?;
         #[derive(Deserialize)]
         struct Header {
@@ -180,6 +192,19 @@ impl GameRoot {
             ));
         }
         let profile: Profile = serde_json::from_slice(&bytes).map_err(|error| at(&path, error))?;
+        let installed = self.select_profile(name.to_owned(), profile)?;
+        Ok((installed, bytes))
+    }
+
+    /// Check one complete in-memory profile using the same installed paths as the file reader.
+    pub fn select_profile(&self, name: String, profile: Profile) -> io::Result<InstalledProfile> {
+        let path = self.profile_path(&name)?;
+        if profile.version != PROFILE_VERSION {
+            return Err(at(
+                &path,
+                format!("unsupported profile version {}", profile.version),
+            ));
+        }
         let mut dirs = BTreeSet::new();
         for folder in &profile.packages {
             if !dirs.insert(self.package_dir(folder)?) {
@@ -189,14 +214,14 @@ impl GameRoot {
                 )));
             }
         }
-        for required in ["Data/Core", "Data/Game"] {
+        for required in REQUIRED_PACKAGES {
             if !dirs.contains(&self.package_dir(Path::new(required))?) {
                 return Err(invalid(format!("profile is missing {required}")));
             }
         }
         Ok(InstalledProfile {
             root: self.clone(),
-            name: name.to_string_lossy().into_owned(),
+            name,
             profile,
         })
     }
@@ -348,19 +373,36 @@ impl PackageManifest {
     }
 
     pub fn validate_packed(&self, data: &mrec::Metadata<'_>) -> io::Result<()> {
-        if self.id != data.id
+        self.validate_order(PackageOrder {
+            id: &data.id,
+            release: data.release,
+            requires: &data.requires,
+            before: &data.before,
+            after: &data.after,
+        })?;
+        if self
+            .imports
+            .as_ref()
+            .is_some_and(|imports| *imports != data.imports)
+        {
+            return Err(invalid(format!(
+                "{}: manifest disagrees with packed package imports",
+                self.id
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_order(&self, data: PackageOrder<'_>) -> io::Result<()> {
+        if &self.id != data.id
             || self.release != data.release
             || self
                 .requires
                 .as_ref()
-                .is_some_and(|requires| *requires != data.requires)
-            || self
-                .imports
-                .as_ref()
-                .is_some_and(|imports| *imports != data.imports)
+                .is_some_and(|requires| requires != data.requires)
         {
             return Err(invalid(format!(
-                "{}: manifest disagrees with packed package identity, release or imports",
+                "{}: manifest disagrees with packed package identity, release or dependencies",
                 self.id
             )));
         }
@@ -773,10 +815,19 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .parent()
         .ok_or_else(|| invalid("output requires a parent directory"))?;
     fs::create_dir_all(parent)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(bytes)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|error| {
+    let tmp = stage_write(parent, bytes)?;
+    persist_write(tmp, path)
+}
+
+fn stage_write(parent: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    Ok(staged)
+}
+
+fn persist_write(staged: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+    staged.persist(path).map_err(|error| {
         io::Error::new(
             error.error.kind(),
             format!("cannot publish {}: {}", path.display(), error.error),

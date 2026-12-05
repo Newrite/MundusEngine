@@ -6,6 +6,13 @@ options and opens VFS mounts or the editor baseline. [config.rs](config.rs)
 validates JSON and resolves launch settings before the world opens.
 [config profiles](config/README.md)
 
+[Installed Editor profiles](editor/profiles.rs) lists installed profile and
+package metadata before world preparation. It resolves draft ordering with
+Records and uses the installed package and spatial-graph readers to validate
+Open and Save. The selector process hands off the in-memory profile to the
+world host, so each Bevy app owns its own native event loop. Save publishes
+the selected profile's package list. [Installed launch workflow](../../../docs/records-installation.md#choose-packages-in-the-installed-editor)
+
 Packed Game startup uses [startup.rs](startup.rs) to sequence effective content,
 far geometry preparation, placement preparation, cache validation, CPU
 generation, catalogue publication, world initialization, and initial streaming.

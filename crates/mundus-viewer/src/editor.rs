@@ -19,6 +19,7 @@ use mundus_world::{
 mod hlod;
 pub(crate) use hlod::RegionalCanopySource;
 pub(crate) mod lighting;
+pub(super) mod profiles;
 pub(crate) mod records;
 pub(crate) mod terrain;
 pub(crate) mod texture_retention;

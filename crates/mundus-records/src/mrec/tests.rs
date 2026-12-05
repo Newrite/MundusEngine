@@ -37,6 +37,49 @@ fn fixture() -> (PackageDocument, Vec<Schema>, Registry) {
 }
 
 #[test]
+fn discovers_load_order_without_reading_records() {
+    struct MetadataRead<'a> {
+        cursor: io::Cursor<&'a [u8]>,
+        limit: usize,
+    }
+
+    impl Read for MetadataRead<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let end = self.cursor.position() as usize + out.len();
+            assert!(
+                end <= self.limit,
+                "discovery tried reading beyond package metadata"
+            );
+            self.cursor.read(out)
+        }
+    }
+
+    impl Seek for MetadataRead<'_> {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.cursor.seek(position)
+        }
+    }
+
+    let (mut base, schemas, registry) = fixture();
+    base.requires.insert("other.base".parse().unwrap(), 15);
+    base.before.push("other.later".parse().unwrap());
+    base.after.push("other.earlier".parse().unwrap());
+    let bytes = encode(&base, &schemas, &[], &registry).unwrap();
+    let limit = wire::directory(&bytes, bytes.len()).unwrap().ranges[1].end;
+    let metadata = read_package_metadata(MetadataRead {
+        cursor: io::Cursor::new(bytes.as_slice()),
+        limit,
+    })
+    .unwrap();
+    let accepted = inspect(&bytes).unwrap();
+    assert_eq!(metadata.id, accepted.id);
+    assert_eq!(metadata.release, accepted.release);
+    assert_eq!(metadata.requires, accepted.requires);
+    assert_eq!(metadata.before, accepted.before);
+    assert_eq!(metadata.after, accepted.after);
+}
+
+#[test]
 fn embeds_schemas_and_preserves_explicit_optional_values() {
     let (mut base, schemas, registry) = fixture();
     let key = base.allocate_key().unwrap();

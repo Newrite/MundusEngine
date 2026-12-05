@@ -161,16 +161,43 @@ fn pose(transform: Transform) -> Pose {
 }
 
 fn main() -> Result<AppExit, Box<dyn Error>> {
-    run(std::env::args_os().skip(1))
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args
+        .peek()
+        .is_some_and(|arg| arg == editor::profiles::SELECTOR_PROCESS)
+    {
+        args.next();
+        return editor::profiles::run_selector_process(args);
+    }
+    run(args)
 }
 
 fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> {
-    let started = Instant::now();
+    let launch_started = Instant::now();
     let Some(mut options) = launch::parse_args(args)? else {
         launch::print_usage();
         return Ok(AppExit::Success);
     };
-    let installed = options.installed()?;
+    let selected = if options.editor_profile_proof.is_some()
+        || (options.editor_browse && !options.headless && options.profile.is_none())
+    {
+        let root =
+            mundus_cook::records::installation::GameRoot::resolve(options.game_root.as_deref())?;
+        let Some(selected) =
+            editor::profiles::choose(&root, options.editor_profile_proof.as_deref())?
+        else {
+            return Ok(AppExit::Success);
+        };
+        Some(selected)
+    } else {
+        None
+    };
+    let started = if selected.is_some() {
+        Instant::now()
+    } else {
+        launch_started
+    };
+    let installed = options.installed(selected)?;
     let portable_cache = installed
         .as_ref()
         .map(|profile| profile.root.checked_path(Path::new("Cache")))
@@ -192,6 +219,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         records_editor_proof,
         records_cache,
         user_dir,
+        editor_browse,
+        editor_profile_proof: _,
         evidence,
         capture_spawn,
         capture_spawn_fixture,

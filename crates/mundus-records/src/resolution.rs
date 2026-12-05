@@ -44,6 +44,27 @@ pub struct Package {
     pub records: Vec<Declaration>,
 }
 
+/// Package metadata sufficient to compute the same order used by a Records snapshot.
+pub struct PackageOrder<'a> {
+    pub id: &'a PackageId,
+    pub release: u32,
+    pub requires: &'a BTreeMap<PackageId, u32>,
+    pub before: &'a [PackageId],
+    pub after: &'a [PackageId],
+}
+
+impl<'a> From<&'a Package> for PackageOrder<'a> {
+    fn from(package: &'a Package) -> Self {
+        Self {
+            id: &package.id,
+            release: package.release,
+            requires: &package.requires,
+            before: &package.before,
+            after: &package.after,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PackedReference {
     pub field: u16,
@@ -135,7 +156,13 @@ impl Snapshot {
                 .validate()
                 .map_err(|error| Error::new(format!("package {} ledger: {error}", package.id)))?;
         }
-        let order = order_packages(&packages)?;
+        let order = order_packages(
+            &packages
+                .iter()
+                .copied()
+                .map(PackageOrder::from)
+                .collect::<Vec<_>>(),
+        )?;
         let mut snapshot = SnapshotData {
             packages: table,
             schemas: registry.shared_descriptors().cloned().collect(),
@@ -499,12 +526,17 @@ fn require_visible(package: &Package, target: &PackageId) -> Result<(), Error> {
     }
 }
 
-fn order_packages(packages: &[&Package]) -> Result<Vec<usize>, Error> {
-    let indices: BTreeMap<_, _> = packages
-        .iter()
-        .enumerate()
-        .map(|(i, package)| (&package.id, i))
-        .collect();
+/// Resolve profile positions in application order, with the highest priority last.
+pub fn order_packages(packages: &[PackageOrder<'_>]) -> Result<Vec<usize>, Error> {
+    let mut indices = BTreeMap::new();
+    for (index, package) in packages.iter().enumerate() {
+        if indices.insert(package.id, index).is_some() {
+            return Err(Error::new(format!(
+                "duplicate package identity {}",
+                package.id
+            )));
+        }
+    }
     let mut exits = vec![BTreeSet::new(); packages.len()];
     let mut incoming = vec![0; packages.len()];
     let mut edge = |from: usize, to: usize| {
@@ -513,7 +545,7 @@ fn order_packages(packages: &[&Package]) -> Result<Vec<usize>, Error> {
         }
     };
     for (index, package) in packages.iter().enumerate() {
-        for (requirement, &release) in &package.requires {
+        for (requirement, &release) in package.requires {
             let &dependency = indices.get(requirement).ok_or_else(|| {
                 Error::new(format!(
                     "package {} requires missing package {requirement}",
@@ -528,12 +560,12 @@ fn order_packages(packages: &[&Package]) -> Result<Vec<usize>, Error> {
             }
             edge(dependency, index);
         }
-        for target in &package.before {
+        for target in package.before {
             if let Some(&next) = indices.get(target) {
                 edge(index, next);
             }
         }
-        for target in &package.after {
+        for target in package.after {
             if let Some(&previous) = indices.get(target) {
                 edge(previous, index);
             }
@@ -561,7 +593,11 @@ fn order_packages(packages: &[&Package]) -> Result<Vec<usize>, Error> {
     Err(dependency_cycle(packages, &exits, &incoming))
 }
 
-fn dependency_cycle(packages: &[&Package], exits: &[BTreeSet<usize>], incoming: &[usize]) -> Error {
+fn dependency_cycle(
+    packages: &[PackageOrder<'_>],
+    exits: &[BTreeSet<usize>],
+    incoming: &[usize],
+) -> Error {
     // Every remaining node has a remaining predecessor. Walk those predecessors
     // until a node repeats, isolating the cycle from its downstream consumers.
     let mut predecessor = vec![None; packages.len()];

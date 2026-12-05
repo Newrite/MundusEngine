@@ -8,6 +8,8 @@ mod values;
 mod wire;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
 
 pub(crate) use admission::PackedRecords;
 
@@ -15,8 +17,8 @@ use mundus_vfs::ResourceFingerprint;
 
 use crate::storage::{PackageDocument, VERSION as DOCUMENT_VERSION};
 use crate::{
-    Error, IdLedger, LocalId, Operation, PackageId, RecordKey, Registry, Schema, SchemaId,
-    SchemaImport, SchemaKind,
+    Error, IdLedger, LocalId, Operation, PackageId, PackageOrder, RecordKey, Registry, Schema,
+    SchemaId, SchemaImport, SchemaKind,
 };
 
 use descriptors::Descriptor;
@@ -155,6 +157,111 @@ pub fn encode(
     wire::assemble([strings.finish()?, packages, compiled, index, bodies])
 }
 
+/// The package identity and declared order constraints, for discovery before admission.
+pub struct PackageMetadata {
+    pub id: PackageId,
+    pub release: u32,
+    pub requires: BTreeMap<PackageId, u32>,
+    pub before: Vec<PackageId>,
+    pub after: Vec<PackageId>,
+}
+
+impl PackageMetadata {
+    pub fn order(&self) -> PackageOrder<'_> {
+        PackageOrder {
+            id: &self.id,
+            release: self.release,
+            requires: &self.requires,
+            before: &self.before,
+            after: &self.after,
+        }
+    }
+}
+
+/// Read the package directory and just the strings it uses. Full admission still
+/// validates the digest, descriptors, index, ledger and record bodies.
+pub fn read_package_metadata(mut file: impl Read + Seek) -> io::Result<PackageMetadata> {
+    let len = usize::try_from(file.seek(SeekFrom::End(0))?)
+        .map_err(|_| io::Error::other("MREC: file length exceeds the address space"))?;
+    file.rewind()?;
+    let mut header = [0; wire::PAYLOAD_START];
+    file.read_exact(&mut header)?;
+    let wire::Directory {
+        ranges: [strings, packages, ..],
+        ..
+    } = wire::directory(&header, len).map_err(io::Error::other)?;
+    file.seek(SeekFrom::Start(packages.start as u64))?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(packages.len() as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() != packages.len() {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
+    let (metadata, _) = read_package_order(&mut Reader::new(&bytes), |slots| {
+        read_package_id_strings(&mut file, strings, slots).map_err(|error| err(error))
+    })
+    .map_err(io::Error::other)?;
+    Ok(metadata)
+}
+
+fn read_package_id_strings(
+    file: &mut (impl Read + Seek),
+    strings: Range<usize>,
+    slots: &[u32],
+) -> io::Result<Vec<PackageId>> {
+    let mut wanted: Vec<_> = slots.iter().copied().enumerate().collect();
+    wanted.sort_unstable_by_key(|&(_, slot)| slot);
+    let mut ids = vec![None; wanted.len()];
+    fn read_u32(file: &mut impl Read) -> io::Result<u32> {
+        let mut bytes = [0; 4];
+        file.read_exact(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+    let mut cursor = strings
+        .start
+        .checked_add(4)
+        .filter(|&start| start <= strings.end)
+        .ok_or_else(|| io::Error::other("truncated string table"))?;
+    file.seek(SeekFrom::Start(strings.start as u64))?;
+    let count = read_u32(file)?;
+    let mut slot = 0;
+
+    for (index, target) in wanted {
+        if target >= count || target < slot {
+            return Err(io::Error::other("invalid or repeated package string slot"));
+        }
+        loop {
+            let start = cursor
+                .checked_add(4)
+                .filter(|&start| start <= strings.end)
+                .ok_or_else(|| io::Error::other("truncated string table"))?;
+            let len = read_u32(file)? as usize;
+            cursor = start
+                .checked_add(len)
+                .filter(|&end| end <= strings.end)
+                .ok_or_else(|| io::Error::other("package string lies outside the string table"))?;
+            if slot == target {
+                let mut bytes = Vec::new();
+                (&mut *file).take(len as u64).read_to_end(&mut bytes)?;
+                if bytes.len() != len {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                let id = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+                ids[index] = Some(id.parse().map_err(io::Error::other)?);
+                slot += 1;
+                break;
+            }
+            file.seek(SeekFrom::Start(cursor as u64))?;
+            slot += 1;
+        }
+    }
+    Ok(ids
+        .into_iter()
+        .map(|id| id.expect("filled package string slot"))
+        .collect())
+}
+
 /// Verify file integrity and structural metadata before publishing any decoded data.
 pub fn inspect(bytes: &[u8]) -> Result<Metadata<'_>, Error> {
     let checked = wire::sections(bytes)?;
@@ -163,12 +270,19 @@ pub fn inspect(bytes: &[u8]) -> Result<Metadata<'_>, Error> {
     let packages = read_packages(packages, &strings)?;
     let table = descriptors::read(compiled, &packages.slots, &strings)?;
     let rows = read_index(index, bodies, &packages.slots, table.slots.len(), &strings)?;
+    let PackageMetadata {
+        id,
+        release,
+        requires,
+        before,
+        after,
+    } = packages.metadata;
     Ok(Metadata {
-        id: packages.id,
-        release: packages.release,
-        requires: packages.requires,
-        before: packages.before,
-        after: packages.after,
+        id,
+        release,
+        requires,
+        before,
+        after,
         ledger: packages.ledger,
         package_slots: packages.slots,
         schemas: table.owned,
@@ -353,25 +467,22 @@ fn write_packages(
 }
 
 struct Packages {
-    id: PackageId,
-    release: u32,
-    requires: BTreeMap<PackageId, u32>,
-    before: Vec<PackageId>,
-    after: Vec<PackageId>,
+    metadata: PackageMetadata,
     ledger: IdLedger,
     slots: Vec<PackageId>,
 }
 
-fn read_packages(bytes: &[u8], strings: &Strings) -> Result<Packages, Error> {
-    let mut input = Reader::new(bytes);
+fn read_package_order(
+    input: &mut Reader<'_>,
+    read_slots: impl FnOnce(&[u32]) -> Result<Vec<PackageId>, Error>,
+) -> Result<(PackageMetadata, Vec<PackageId>), Error> {
     let count = input.count(4)?;
-    let mut slots = Vec::with_capacity(count);
-    for _ in 0..count {
-        let id: PackageId = strings.get(input.u32()?)?.parse()?;
-        if slots.last().is_some_and(|previous| &id <= previous) {
-            return Err(err("duplicate or noncanonical package slot order"));
-        }
-        slots.push(id);
+    let string_slots = (0..count)
+        .map(|_| input.u32())
+        .collect::<Result<Vec<_>, _>>()?;
+    let slots = read_slots(&string_slots)?;
+    if slots.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(err("duplicate or noncanonical package slot order"));
     }
     let package_id = |slot: u32| {
         slots
@@ -405,6 +516,26 @@ fn read_packages(bytes: &[u8], strings: &Strings) -> Result<Packages, Error> {
     };
     let before = order()?;
     let after = order()?;
+    Ok((
+        PackageMetadata {
+            id,
+            release,
+            requires,
+            before,
+            after,
+        },
+        slots,
+    ))
+}
+
+fn read_packages(bytes: &[u8], strings: &Strings) -> Result<Packages, Error> {
+    let mut input = Reader::new(bytes);
+    let (metadata, slots) = read_package_order(&mut input, |slots| {
+        slots
+            .iter()
+            .map(|&slot| strings.get(slot)?.parse())
+            .collect()
+    })?;
     let next = LocalId::new(input.u32()?).ok_or_else(|| err("zero ledger high-water mark"))?;
     let exhausted = input.bool()?;
     let count = input.count(4)?;
@@ -419,11 +550,7 @@ fn read_packages(bytes: &[u8], strings: &Strings) -> Result<Packages, Error> {
     input.finish()?;
     let ledger = IdLedger::from_parts(next, exhausted, retired)?;
     Ok(Packages {
-        id,
-        release,
-        requires,
-        before,
-        after,
+        metadata,
         ledger,
         slots,
     })

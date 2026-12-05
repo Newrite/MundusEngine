@@ -57,6 +57,13 @@ The [installed terrain mod verifier](verify_installed_terrain_mods.py) saves ind
 python -B tools/verify_installed_terrain_mods.py artifacts/installed-terrain-mods
 ```
 
+The [installed Editor profile verifier](verify_installed_editor_profiles.ps1) installs Portal Lab with two independent overrides and an asset-only dependent package. It drives the profile selector's action handlers, captures the headless egui screen, and compares actual Records winners across temporary, canceled, saved, and reopened sessions. It checks dependency rejection, a concurrent profile file change, and the published profile bytes.
+
+\`\`\`powershell
+cargo build --locked --release -j 2 -p mundus-viewer -p mundus-cook
+./tools/verify_installed_editor_profiles.ps1 -Checkout . -Binaries target/release -Output artifacts/installed-editor-profiles
+\`\`\`
+
 | Work | Entry points |
 | --- | --- |
 | Records | [Portal Lab](verify_records_slice.py) captures Game frames with material, GPU, alpha-mode and schema-access receipts, plus the Editor save/reopen transaction. [Extension packages](verify_records_extensions.py) exercise new data types and components using fixed release binaries. [Independent reader](read_mrec.py) interprets MREC in Python. [Definition measurements](bench/measure_records.py) use identical MREC inputs and allocator boundaries on Portal Lab and a synthetic workload. |

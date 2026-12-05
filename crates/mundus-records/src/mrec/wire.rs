@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::Error;
@@ -8,7 +9,7 @@ pub(super) const VERSION: u32 = 1;
 pub(super) const HEADER_BYTES: usize = 48;
 const ENTRY_BYTES: usize = 24;
 pub(super) const SECTIONS: usize = 5;
-const PAYLOAD_START: usize = HEADER_BYTES + ENTRY_BYTES * SECTIONS;
+pub(super) const PAYLOAD_START: usize = HEADER_BYTES + ENTRY_BYTES * SECTIONS;
 pub(super) const MISSING: u32 = u32::MAX;
 pub(super) const MAX_DEPTH: usize = 64;
 
@@ -63,7 +64,12 @@ pub(super) struct CheckedSections<'a> {
     pub digest: [u8; 32],
 }
 
-pub(super) fn sections(bytes: &[u8]) -> Result<CheckedSections<'_>, Error> {
+pub(super) struct Directory {
+    pub ranges: [Range<usize>; SECTIONS],
+    digest: [u8; 32],
+}
+
+pub(super) fn directory(bytes: &[u8], file_len: usize) -> Result<Directory, Error> {
     let mut header = Reader::new(bytes);
     if header.take(8)? != MAGIC {
         return Err(err("invalid package magic"));
@@ -77,32 +83,50 @@ pub(super) fn sections(bytes: &[u8]) -> Result<CheckedSections<'_>, Error> {
     if header.u32()? != SECTIONS as u32 {
         return Err(err("invalid directory count"));
     }
-    let digest: [u8; 32] = header.array()?;
-    let mut output = [&bytes[..0]; SECTIONS];
+    let digest = header.array()?;
+    let mut ranges = std::array::from_fn(|_| 0..0);
     let mut previous_end = PAYLOAD_START;
-    for (index, output) in output.iter_mut().enumerate() {
+    for (index, range) in ranges.iter_mut().enumerate() {
         if header.u32()? != index as u32 + 1 || header.u32()? != 0 {
             return Err(err("invalid section kind or reserved field"));
         }
         let offset = header.u64()?;
         let len = header.u64()?;
-        let section = checked_slice(bytes, offset, len)?;
+        let end = offset
+            .checked_add(len)
+            .and_then(|end| usize::try_from(end).ok())
+            .filter(|&end| end <= file_len)
+            .ok_or_else(|| err("file range lies outside its section"))?;
         let expected = align(previous_end)?;
-        if offset != expected as u64 || bytes[previous_end..expected].iter().any(|byte| *byte != 0)
-        {
-            return Err(err("invalid section alignment, order, or padding"));
+        if offset != expected as u64 {
+            return Err(err("invalid section alignment or order"));
         }
-        previous_end = expected + section.len();
-        *output = section;
+        *range = expected..end;
+        previous_end = end;
     }
-    if previous_end != bytes.len() {
+    if previous_end != file_len {
         return Err(err("invalid package extent"));
+    }
+    Ok(Directory { ranges, digest })
+}
+
+pub(super) fn sections(bytes: &[u8]) -> Result<CheckedSections<'_>, Error> {
+    let Directory { ranges, digest } = directory(bytes, bytes.len())?;
+    let mut previous_end = PAYLOAD_START;
+    for range in &ranges {
+        if bytes[previous_end..range.start]
+            .iter()
+            .any(|byte| *byte != 0)
+        {
+            return Err(err("invalid section padding"));
+        }
+        previous_end = range.end;
     }
     if *blake3::hash(&bytes[HEADER_BYTES..]).as_bytes() != digest {
         return Err(err("package integrity digest mismatch"));
     }
     Ok(CheckedSections {
-        contents: output,
+        contents: ranges.map(|range| &bytes[range]),
         digest,
     })
 }

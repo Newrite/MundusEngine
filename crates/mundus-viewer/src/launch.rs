@@ -1,3 +1,4 @@
+use crate::editor::profiles::Selection;
 use crate::{config, editor, route, spawn_capture};
 use mundus_cook::records::installation::{DEFAULT_PROFILE, GameRoot, InstalledProfile};
 use mundus_vfs::{Mount, Vfs};
@@ -15,6 +16,7 @@ use std::{
 pub(super) const DEFAULT_PACK: &str = "local-data/portal-lab";
 
 const USAGE: &str = r#"mundus-viewer --game-root DIR [--profile Default] [--editor Data/Mods/Editor]
+mundus-viewer --editor-browse [--game-root DIR]
 mundus-viewer [--loose DIR | --pack DIR]... [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR]
 mundus-viewer --loose AUTHORING_DIR --editor USER_DIR [--route OUTPUT_DIR | --terrain-flight-route OUTPUT_DIR | --terrain-edit-route OUTPUT_DIR | --ray-editor-route OUTPUT_DIR]
 Use --ray-sun-cost-route OUTPUT_DIR to measure held packed RT sun and reference arms.
@@ -240,6 +242,8 @@ pub(super) struct LaunchOptions {
     pub(super) records_editor_proof: Option<PathBuf>,
     pub(super) records_cache: Option<PathBuf>,
     pub(super) user_dir: Option<PathBuf>,
+    pub(super) editor_browse: bool,
+    pub(super) editor_profile_proof: Option<PathBuf>,
     pub(super) evidence: Option<PathBuf>,
     pub(super) capture_spawn: Option<PathBuf>,
     pub(super) capture_spawn_fixture: Option<PathBuf>,
@@ -287,8 +291,11 @@ pub(super) struct LaunchOptions {
 impl LaunchOptions {
     /// Installed launches resolve everything relative to the executable or an explicit GameRoot.
     /// The detached world-development CLI still accepts explicit --pack/--loose inputs.
-    pub(super) fn installed(&mut self) -> io::Result<Option<InstalledProfile>> {
-        let explicit = self.game_root.is_some() || self.profile.is_some();
+    pub(super) fn installed(
+        &mut self,
+        selected: Option<Selection>,
+    ) -> io::Result<Option<InstalledProfile>> {
+        let explicit = self.game_root.is_some() || self.profile.is_some() || self.editor_browse;
         let executable_root = GameRoot::resolve(self.game_root.as_deref())?;
         let installed_binary =
             std::env::current_exe()?.file_stem() == Some(std::ffi::OsStr::new("Game"));
@@ -299,7 +306,11 @@ impl LaunchOptions {
             return Ok(None);
         }
         let profile_name = self.profile.as_deref().unwrap_or(DEFAULT_PROFILE);
-        let installed = match executable_root.read_profile(profile_name) {
+        let chosen = match selected {
+            Some(selection) => executable_root.select_profile(selection.name, selection.profile),
+            None => executable_root.read_profile(profile_name),
+        };
+        let installed = match chosen {
             Ok(profile) => profile,
             Err(error)
                 if !explicit && error.kind() == io::ErrorKind::NotFound && !installed_binary =>
@@ -357,6 +368,10 @@ pub(super) fn parse_args(
     while let Some(flag) = args.next() {
         let flag = flag.to_str().ok_or(USAGE)?;
         match flag {
+            "--editor-browse" => {
+                options.editor_browse = true;
+                continue;
+            }
             "--headless" => {
                 options.headless = true;
                 continue;
@@ -422,6 +437,7 @@ pub(super) fn parse_args(
             "--loose" => options.sources.push(Source::Loose(PathBuf::from(value))),
             "--pack" => options.sources.push(Source::Packed(PathBuf::from(value))),
             "--editor" => options.user_dir = Some(PathBuf::from(value)),
+            "--editor-profile-proof" => options.editor_profile_proof = Some(PathBuf::from(value)),
             "--records-overlay" => options.records_overlays.push(PathBuf::from(value)),
             "--records-cache" => options.records_cache = Some(PathBuf::from(value)),
             "--lookup-object" => options.object_lookups.push(text()?.parse()?),
@@ -529,6 +545,21 @@ pub(super) fn parse_args(
             "--load-delay-ms" => options.overrides.load_delay_ms = Some(text()?.parse()?),
             _ => return Err(USAGE.into()),
         }
+    }
+    if options.editor_browse
+        && (options.user_dir.is_some()
+            || !options.sources.is_empty()
+            || !options.records_overlays.is_empty())
+    {
+        return Err("--editor-browse requires installed packages and no --editor directory".into());
+    }
+    if options.editor_profile_proof.is_some()
+        && (!options.editor_browse || !options.headless || options.profile.is_some())
+    {
+        return Err(
+            "--editor-profile-proof requires --editor-browse and --headless without --profile"
+                .into(),
+        );
     }
     if !options.pick_pixels.is_empty()
         && (!options.headless
@@ -725,6 +756,32 @@ Set MUNDUS_MEMORY_PRESSURE_SCRIPT to apply staged memory limits during ordinary 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_browse_is_explicit_and_keeps_script_entry_points() {
+        let parse = |args: &[&str]| parse_args(args.iter().copied().map(OsString::from));
+        assert!(parse(&["--editor-browse"]).unwrap().unwrap().editor_browse);
+        let direct = parse(&["--editor-browse", "--headless", "--profile", "Example"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(direct.profile.as_deref(), Some("Example"));
+        assert!(direct.editor_profile_proof.is_none());
+        let legacy = parse(&[
+            "--editor",
+            "Data/Mods/Editor",
+            "--headless",
+            "--profile",
+            "Default",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(!legacy.editor_browse);
+        assert!(legacy.user_dir.is_some());
+        assert!(parse(&["--editor-browse", "--editor", "Data/Mods/Editor"]).is_err());
+        assert!(parse(&["--editor-browse", "--pack", "Pack"]).is_err());
+        assert!(parse(&["--editor-browse", "--editor-profile-proof", "Plan.json"]).is_err());
+        assert!(parse(&["--headless", "--editor-profile-proof", "Plan.json"]).is_err());
+    }
 
     #[test]
     fn headless_is_explicit_and_accepts_repeated_editor_pixels() {
