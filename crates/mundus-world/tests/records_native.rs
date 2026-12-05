@@ -219,11 +219,12 @@ fn origin_reserves_public_resource_path_across_puts_and_tombstones() {
     }"#;
     assert!(test(replacement).is_ok());
     let changed = replacement.replace("models/original.glb", "models/renamed.glb");
+    let error = test(&changed).err().unwrap();
     assert!(
-        test(&changed)
-            .err()
-            .unwrap()
-            .contains("public path changed")
+        error.contains(
+            r#"public path changed between "models/renamed.glb" and "models/original.glb" (provided by overlay and origin, respectively)"#
+        ),
+        "{error}"
     );
     let conflicting = r#"remove "origin:0x1" "mundus.native.model" version=1
         put "overlay:0x1" "mundus.native.model" version=1 {

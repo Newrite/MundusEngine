@@ -146,6 +146,7 @@ fn check_paths(payload: &str, public_path: &str, extension: &str) -> Result<(), 
 pub fn resource_definitions(store: &RecordStore) -> Result<ResourceDefinitions, String> {
     let snapshot = store.snapshot();
     let mut definitions = ResourceDefinitions::default();
+    let mut public_paths = BTreeMap::new();
     for winner in snapshot.entries() {
         if !matches!(winner.schema.as_str(), MODEL_SCHEMA | IMAGE_SCHEMA)
             || winner.op != Operation::Put
@@ -177,7 +178,7 @@ pub fn resource_definitions(store: &RecordStore) -> Result<ResourceDefinitions, 
             );
             image.public_path
         };
-        definitions.public_paths.insert(key, public_path.to_owned());
+        public_paths.insert(key, (public_path.to_owned(), package.clone()));
     }
     // Include hidden origins and all intervening Puts. A Remove only suppresses
     // use of the export, it cannot free the public name for a different key.
@@ -191,25 +192,29 @@ pub fn resource_definitions(store: &RecordStore) -> Result<ResourceDefinitions, 
                 .map_err(invalid)?
                 .unwrap_or(payload);
             mundus_vfs::validate_key(path).map_err(|error| invalid(error.to_string()))?;
-            let assigned = definitions
-                .public_paths
+            let (assigned, assigned_package) = public_paths
                 .entry(key.clone())
-                .or_insert_with(|| path.to_owned());
+                .or_insert_with(|| (path.to_owned(), package.clone()));
             if assigned != path {
                 return Err(invalid(format!(
-                    "public path changed between {assigned:?} and {path:?}"
+                    "public path changed between {assigned:?} and {path:?} \
+                     (provided by {assigned_package} and {package}, respectively)"
                 )));
             }
             Ok(())
         })
         .map_err(|error| error.to_string())?;
     let mut owners = BTreeMap::new();
-    for (key, path) in &definitions.public_paths {
+    for (key, (path, _)) in &public_paths {
         if let Some(other) = owners.insert(path, key) {
             return Err(format!(
                 "public path {path} is registered by both {other} and {key}"
             ));
         }
     }
+    definitions.public_paths = public_paths
+        .into_iter()
+        .map(|(key, (path, _))| (key, path))
+        .collect();
     Ok(definitions)
 }

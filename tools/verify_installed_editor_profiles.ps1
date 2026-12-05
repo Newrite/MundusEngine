@@ -151,7 +151,7 @@ $invalidResourcePackages = @(
     @{
         Folder = 'Data/Mods/ChangedImagePath'
         Id = 'proof.editor-public-path'
-        Error = 'public path changed between'
+        Error = 'public path changed between "textures/replacement-mosaic.png" and "world/portal-lab/textures/mosaic.rgba8" (provided by proof.editor-public-path and mundus.base, respectively)'
         Kdl = @"
 package "proof.editor-public-path" version=1 release=1 next="0x1" {
     requires "mundus.base" 1
