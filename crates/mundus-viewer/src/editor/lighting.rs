@@ -528,7 +528,7 @@ mod tests {
             let mounts = mounts
                 .iter()
                 .flat_map(|(flag, path)| [OsString::from(*flag), path.as_os_str().to_owned()]);
-            crate::run(args.into_iter().chain(mounts)).unwrap_err()
+            crate::run(args.into_iter().chain(mounts).collect(), None).unwrap_err()
         };
         // Accepted settings reach the missing-world diagnostic before building
         // an app. Desktop startup forwards that diagnostic from its worker.

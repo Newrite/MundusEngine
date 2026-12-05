@@ -47,10 +47,10 @@ fn invalid_native_preview_keeps_the_accepted_workspace() {
     let writable = tempfile::tempdir().unwrap();
     let mut prepared = records_host::open(
         records_host::Inputs {
-            installed: None,
             installed_records: None,
             installed_owners: None,
-            writable_predecessor: None,
+            mod_target: None,
+            browse: false,
             placements: Default::default(),
             terrain_roots: Default::default(),
             portable_cache: None,
