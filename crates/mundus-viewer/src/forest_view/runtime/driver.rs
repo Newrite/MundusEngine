@@ -11,7 +11,7 @@ use std::{
 
 use bevy::{
     camera::{
-        CameraUpdateSystems, RenderTarget,
+        CameraUpdateSystems,
         primitives::{Aabb, Frustum},
         visibility::{
             CpuVisibilityScopes, CpuVisibilitySelection, ManagedVisibilityCandidate,
@@ -40,7 +40,6 @@ use bevy::{
         texture::GpuImage,
         view::{ExtractedView, NoIndirectDrawing},
     },
-    window::WindowRef,
 };
 use mundus_world::Bounds;
 use mundus_world::hlod::{
@@ -90,7 +89,6 @@ type MainCutQuery<'w, 's> = Query<
     (
         Entity,
         &'static Camera,
-        &'static RenderTarget,
         &'static GlobalTransform,
         &'static Frustum,
         &'static Projection,
@@ -627,7 +625,7 @@ fn update(
             driver.editor_roots.roster = Some(stamp);
             driver.editor_roots.nodes = stock.authored_roots().into_iter().collect();
         }
-        let (_, camera, _, pose, frustum, projection, _, _) = input.eye.single_mut().ok()?;
+        let (_, camera, pose, frustum, projection, _, _) = input.eye.single_mut().ok()?;
         if !camera.is_active {
             return None;
         }
@@ -694,20 +692,19 @@ fn update(
         materials: &input.materials,
     };
     let main = input.eye.single_mut().ok().and_then(
-        |(camera, view, target, pose, frustum, projection, cut, selections)| {
-            (view.is_active && matches!(target, RenderTarget::Window(WindowRef::Primary)))
-                .then_some(CameraView {
-                    camera,
-                    optics: None,
-                    position: pose.translation(),
-                    frustum: *frustum,
-                    reach: crate::forest_discovery::dispatch::camera_reach(projection),
-                    raster: grazing::CameraStamp::current(view, pose.to_matrix()),
-                    stationary: false,
-                    stock_floor_required: false,
-                    cut,
-                    selections,
-                })
+        |(camera, view, pose, frustum, projection, cut, selections)| {
+            view.is_active.then_some(CameraView {
+                camera,
+                optics: None,
+                position: pose.translation(),
+                frustum: *frustum,
+                reach: crate::forest_discovery::dispatch::camera_reach(projection),
+                raster: grazing::CameraStamp::current(view, pose.to_matrix()),
+                stationary: false,
+                stock_floor_required: false,
+                cut,
+                selections,
+            })
         },
     );
     let reflected = match (main.as_ref(), game_scope) {
@@ -1432,7 +1429,8 @@ fn selected_startup_regional_targets(
                 if !view.frustum.intersects_obb_identity(&aabb(bounds)) {
                     return None;
                 }
-                if let Some(page) = super::source::startup_outside_page(plan, tiers, stream, packed) {
+                if let Some(page) = super::source::startup_outside_page(plan, tiers, stream, packed)
+                {
                     targets.outside_pages.insert(node, page);
                     return None;
                 }
@@ -2017,7 +2015,11 @@ fn select_eye(
                                 .is_some()
                             }) && model_current(model, None, bindings)
                         } else {
-                            model_current(model, (!allow_grazing).then_some(&view.frustum), bindings)
+                            model_current(
+                                model,
+                                (!allow_grazing).then_some(&view.frustum),
+                                bindings,
+                            )
                         }
                     })
             }

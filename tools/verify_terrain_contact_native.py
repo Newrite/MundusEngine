@@ -219,6 +219,11 @@ def verify(out):
                 "config_sha256": pins["sha256"][arm_config],
                 "binary_pin_sha256": sha(binary_path), "fixture_sha256": sha(input_path),
             }
+            target = receipt.get("render_target", "window")
+            if target == "image":
+                command.insert(0, "--headless")
+            elif target != "window":
+                raise ValueError(f"Unknown capture target {target}: {image}")
             normalized = lambda args: [arg.replace("\\", "/") for arg in args]
             if (any(receipt[key] != wanted for key, wanted in expected.items())
                     or normalized(receipt["command_arguments"]) != normalized(command)):

@@ -36,7 +36,7 @@ impl WindowState<'_, '_> {
                 .settings
                 .as_ref()
                 .map(|settings| settings.update_mode(app_focused)),
-            foreground_pid: foreground_pid(),
+            foreground_pid: primary_focused.and_then(|_| foreground_pid()),
         }
     }
 }

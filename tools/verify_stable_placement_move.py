@@ -4,26 +4,22 @@ The test copies Portal Lab, then adds a few canonical neighbor keys to its
 placement section. Scene, WorldIndex and asset payloads are kept intact.
 Independent packages A and B publish complete Put or Remove operations at the
 same VFS name. For both loose and packed inputs, the verifier uses the native
-lookup, portal motion, streaming diagnostics and an actual Editor Alt-click.
-Run after a locked release build with a Vulkan-capable Windows display.
+lookup, portal motion, streaming diagnostics and a programmatic Editor viewport pixel.
+Run after a locked release build with a Vulkan-capable Windows host.
 """
 
 import argparse
-import ctypes
 import hashlib
 import json
 import math
-import os
 import re
 import shutil
 import struct
-import subprocess
-import time
-from ctypes import wintypes
 from pathlib import Path
 
-from capture_editor_picking import Desktop, HEIGHT, WIDTH, wait_for_window
-from verify_editor_picking import native_requests
+from capture_editor_picking import HEIGHT, WIDTH
+from gpu_capture import PICK_LOGGING, run_cli
+from verify_editor_picking import match_pixel_requests
 from verify_records_object_spatial import hash_pack
 from verify_records_slice import Check, ROOT, SOURCE, WORLD, dump, read, receipts
 from verify_resource_registration import read_witness, startup_counters, surface_witness
@@ -453,7 +449,12 @@ def capture_args(installation, name, editor=False, interior=False, placement=Non
 
 def visual_receipts(log, directory, photo, placement, space):
     text = log.read_text(encoding="utf-8")
+    from PIL import Image
+
     assert "Vulkan" in text and photo.is_file(), log
+    with Image.open(photo) as image:
+        assert image.size == (WIDTH, HEIGHT), image.size
+        image.verify()
     frame, = re.findall(r"spawn capture receipt mesh_frame=(\d+)", text)
     draw, = [row for row in receipts(text, "RECORDS_MATERIAL_RECEIPT") if row["mesh_frame"] == int(frame)]
     assert draw["space"] == space and draw["generic_schema_lookups"] == 0, draw
@@ -478,89 +479,8 @@ def capture_target(check, installation, form, phase, placement, interior=False,
     print(f"Capture {name}", flush=True)
     args, directory, photo = capture_args(installation, name, interior=interior, placement=placement,
                                           approach=approach)
-    log = run_autonomous_capture(check, name, args)
+    log = check.run(name, args, gpu=True)
     return visual_receipts(log, directory, photo, placement, space or (OBSERVATORY if interior else COURTYARD))
-
-
-def run_autonomous_capture(check, name, args):
-    log = check.out / (name + ".log")
-    environment = dict(WGPU_BACKEND="vulkan", NO_COLOR="1", RUST_LOG="info,wgpu_core=warn,wgpu_hal=error")
-    command = list(map(str, args))
-    with log.open("wb") as stream:
-        result = subprocess.run(command, cwd=check.out, env={**os.environ, **environment},
-                                stdout=stream, stderr=subprocess.STDOUT, timeout=180, check=False)
-    dump(check.out / (name + ".json"), {"argv": command, "render_environment": environment, "exit": result.returncode})
-    assert result.returncode == 0, log
-    return log
-
-
-def click_in_editor(desktop, process, window, pixel):
-    cursor_position = desktop.user.GetCursorPos
-    cursor_position.argtypes = [ctypes.POINTER(wintypes.POINT)]
-    cursor_position.restype = wintypes.BOOL
-    window_at_cursor = desktop.user.WindowFromPoint
-    window_at_cursor.argtypes = [wintypes.POINT]
-    window_at_cursor.restype = wintypes.HWND
-    pointer = wintypes.POINT()
-    pointed_window = None
-    deadline = time.monotonic() + 3
-    while time.monotonic() < deadline:
-        if process.poll() is not None or desktop.primary(process.pid) != window:
-            raise RuntimeError("Editor client window exited or changed before Alt-click")
-        try:
-            desktop.focus(window)
-        except RuntimeError as error:
-            if str(error) != "could not focus the measured viewer":
-                raise
-        if desktop.user.GetForegroundWindow() == window:
-            x, y = desktop.origin(window)
-            # A newly focused window may not have a recorded cursor position
-            # when the physical pointer was already at the requested pixel.
-            if not desktop.user.SetCursorPos(x + pixel[0] + 20, y + pixel[1] + 20):
-                raise RuntimeError("could not move the cursor into Editor's viewport")
-            time.sleep(0.10)
-            if desktop.user.GetForegroundWindow() != window:
-                continue
-            if not desktop.user.SetCursorPos(x + pixel[0], y + pixel[1]):
-                raise RuntimeError("could not move the cursor into Editor's viewport")
-            time.sleep(0.10)
-            if not cursor_position(ctypes.byref(pointer)):
-                raise RuntimeError("could not read the physical Windows cursor position")
-            pointed_window = window_at_cursor(pointer)
-            if desktop.user.GetForegroundWindow() != window or pointed_window != window:
-                continue
-            desktop.user.keybd_event(0xA4, 0, 0, 0)  # VK_LMENU
-            try:
-                time.sleep(0.14)
-                if desktop.user.GetForegroundWindow() != window:
-                    continue
-                desktop.user.mouse_event(0x0002, 0, 0, 0, 0)  # left button down
-                try:
-                    time.sleep(0.12)
-                    release = {"release_utc_ns": time.time_ns(), "release_qpc_ns": time.perf_counter_ns(),
-                               "screen_pixel": [pointer.x, pointer.y]}
-                finally:
-                    desktop.user.mouse_event(0x0004, 0, 0, 0, 0)  # left button up
-                time.sleep(0.13)
-                return release
-            finally:
-                desktop.user.keybd_event(0xA4, 0, 2, 0)  # VK_LMENU, KEYEVENTF_KEYUP
-        time.sleep(0.08)
-    raise RuntimeError(f"could not secure Editor foreground for Alt-click at "
-                       f"{pointer.x},{pointer.y}: expected HWND {window}, observed {pointed_window}")
-
-
-def wait_for_editor_pick(desktop, process, window, pixel, log):
-    attempts = []
-    for dx, dy in ((0, 0), (-20, -8), (20, 9)):
-        at = [pixel[0] + dx, pixel[1] + dy]
-        attempts.append({"requested_pixel": at, **click_in_editor(desktop, process, window, at)})
-        deadline = time.monotonic() + 0.7
-        while process.poll() is None and time.monotonic() < deadline:
-            if "viewport depth submitted" in log.read_text(encoding="utf-8"):
-                return attempts[-1], attempts
-            time.sleep(0.04)
-    raise RuntimeError(f"Editor never submitted a viewport pick after {len(attempts)} physical Alt-clicks: {log}")
 
 
 def capture_editor_pick(check, installation, form, placement, *, space=OBSERVATORY,
@@ -568,61 +488,25 @@ def capture_editor_pick(check, installation, form, placement, *, space=OBSERVATO
     name = f"{form}-b-editor-pick"
     print(f"Pick {name}", flush=True)
     args, directory, photo = capture_args(installation, name, True, True, placement=placement, approach=approach)
-    destination = check.out / (name + ".log")
-    environment = dict(
-        os.environ, WGPU_BACKEND="vulkan", NO_COLOR="1",
-        RUST_LOG="info,wgpu_core=warn,wgpu_hal=error,mundus_viewer::editor::viewport_pick=debug,"
-                 "mundus_viewer::render::viewport_depth=debug",
-    )
     pixel = [WIDTH // 2, HEIGHT // 2]
-    desktop = Desktop()
-    with destination.open("wb") as stream:
-        process = subprocess.Popen([str(arg) for arg in args], cwd=check.out, env=environment,
-                                   stdout=stream, stderr=subprocess.STDOUT)
-        try:
-            window = wait_for_window(desktop, process, 90)
-            desktop.place_on_primary(window)
-            deadline = time.monotonic() + 55
-            while process.poll() is None and time.monotonic() < deadline:
-                text = destination.read_text(encoding="utf-8")
-                if f"cross {COURTYARD} -> {space}" in text and "leg=1 target=" in text:
-                    break
-                time.sleep(0.04)
-            else:
-                raise RuntimeError(f"Editor never crossed to {space}: {destination}")
-            time.sleep(1.7)
-            try:
-                click, attempts = wait_for_editor_pick(desktop, process, window, pixel, destination)
-            except RuntimeError:
-                # Preserve the frame and log for diagnosing rejected input.
-                process.wait(timeout=55)
-                raise
-            assert process.wait(timeout=55) == 0, destination
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait()
-    result = editor_pick_receipt(destination, directory, photo, placement, pixel, space=space, provider=provider)
-    result["pick"].update(click, input_attempts=attempts)
+    args.extend(("--pick-pixel", f"{pixel[0]},{pixel[1]}"))
+    log = check.run(name, args, gpu=True, logging=PICK_LOGGING)
+    result = editor_pick_receipt(log, directory, photo, placement, pixel, space=space, provider=provider)
     return result
 
 
 def editor_pick_receipt(destination, directory, photo, placement, requested_pixel,
                         *, space=OBSERVATORY, provider=PACKAGE_B):
     text = destination.read_text(encoding="utf-8")
-    submitted, resolved = native_requests(text)
-    request, (_, at, _) = list(submitted)[0]
-    hit = resolved[request]
+    hit, = match_pixel_requests(text, [{"command_id": 1, "pixel": requested_pixel}])
     assert hit["outcome"] == "accepted" and hit["placement"] == placement, hit
-    assert hit["raw_tag"] == hit["placement_tag"] and hit["main_depth"] == hit["prepass_depth"], hit
-    resolution, = [line for line in text.splitlines() if f"resolved request_id={request} " in line]
-    identity, winner = re.search(
-        r'\bplacement_key=Some\("([^"]+)"\) placement_provider=Some\("([^"]+)"\)', resolution
-    ).groups()
-    assert (identity, winner) == (KEY, provider), resolution
+    assert hit["raw_tag"] and hit["raw_tag"] == hit["placement_tag"], hit
+    assert hit["main_depth"] == hit["prepass_depth"] and hit["render_frame"], hit
+    identity, winner = hit["placement_key"], hit["placement_provider"]
+    assert (identity, winner, hit["space"]) == (KEY, provider, space), hit
     result = visual_receipts(destination, directory, photo, placement, space)
-    result["pick"] = {"pixel": at, "requested_pixel": requested_pixel, "key": identity, "provider": winner,
-                      "accepted": hit, "log": resolution}
+    result["pick"] = {"pixel": hit["pixel"], "requested_pixel": requested_pixel, "key": identity,
+                      "provider": winner, "accepted": hit, "input": hit["input"]}
     return result
 
 
@@ -632,7 +516,7 @@ def capture_lifecycle(check, installation, form, editor, **expected):
     args = [installation / "Game.exe", "--resolution", f"{WIDTH}x{HEIGHT}", "--placement-lifecycle", KEY]
     if editor:
         args += ["--editor", "Data/Mods/Editor"]
-    log = run_autonomous_capture(check, name, args)
+    log = check.run(name, args, gpu=True)
     return placement_lifecycle_receipt(log, **expected)
 
 
@@ -850,4 +734,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_cli(main)

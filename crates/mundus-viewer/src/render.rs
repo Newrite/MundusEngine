@@ -28,13 +28,13 @@ use bevy::{
         view::{DebandDither, NoIndirectDrawing, Tonemapping},
     },
     shader::ShaderRef,
-    window::PrimaryWindow,
 };
 use bevy_egui::{EguiGlobalSettings, PrimaryEguiContext};
 
 use crate::{
     Pilot, SceneIndex,
     config::ExteriorView,
+    main_view::MainViewport,
     portal::{self, MAIN_NEAR},
     stream::{self, Stream},
     transform,
@@ -187,7 +187,7 @@ fn setup(
     mut commands: Commands,
     pilot: Res<Pilot>,
     stream: Res<Stream>,
-    window: Single<&Window, With<PrimaryWindow>>,
+    viewport: MainViewport,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<Aperture>>,
@@ -199,7 +199,11 @@ fn setup(
     adapter: Option<Res<RenderAdapter>>,
     mut scattering: ResMut<Assets<ScatteringMedium>>,
 ) {
-    let size = window.physical_size().max(UVec2::ONE);
+    let Some(size) = viewport.size() else {
+        return;
+    };
+    let size = size.max(UVec2::ONE);
+    let output = viewport.target();
     let image = images.add(target(size));
     let material = materials.add(Aperture {
         image: image.clone(),
@@ -237,6 +241,7 @@ fn setup(
         MainEye,
         bevy::pbr::MainViewMeshLodCamera,
         main_camera,
+        output,
         DepthPrepass,
         Camera {
             clear_color: color.into(),
@@ -358,7 +363,7 @@ pub fn update_views(
     terrain: Res<crate::terrain::TerrainStream>,
     lights: Query<&DirectionalLight>,
     mut commands: Commands,
-    window: Single<&Window, With<PrimaryWindow>>,
+    viewport: MainViewport,
     mut surface: ResMut<Surface>,
     mut materials: ResMut<Assets<Aperture>>,
     mut images: ResMut<Assets<Image>>,
@@ -375,6 +380,10 @@ pub fn update_views(
     >,
     mut visibility: Query<&mut Visibility>,
 ) {
+    let Some(size) = viewport.size() else {
+        return;
+    };
+    let size = size.max(UVec2::ONE);
     let (main_transform, main_layers) = &mut *main;
     main_transform.set_if_neq(transform(pilot.pose));
     main_layers.set_if_neq(
@@ -382,7 +391,7 @@ pub fn update_views(
             .main_display_layers(&pilot.space, &terrain, &mut commands)
             .with(0),
     );
-    let aspect = portal::aspect(&window);
+    let aspect = portal::aspect(size);
     let (camera, rtt_transform, projection, rtt_layers, render_target) = &mut *rtt;
     let candidate = portal::candidate(&index, &pilot, aspect, stream.crossing_portal.as_deref());
     stream.prepare_view(
@@ -422,7 +431,6 @@ pub fn update_views(
             Visibility::Hidden
         });
     }
-    let size = window.physical_size().max(UVec2::ONE);
     if size != surface.size {
         let image = images.add(target(size));
         **render_target = RenderTarget::Image(image.clone().into());
@@ -592,7 +600,7 @@ mod tests {
             );
             stream.static_mesh_batch_deferred = scenic;
             world.insert_resource(stream);
-            world.spawn((Window::default(), PrimaryWindow));
+            world.spawn((Window::default(), bevy::window::PrimaryWindow));
             world.insert_resource(Pilot {
                 space: "yard".into(),
                 pose: crate::pose(Transform::IDENTITY),

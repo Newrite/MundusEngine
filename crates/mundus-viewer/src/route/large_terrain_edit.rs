@@ -12,7 +12,7 @@ use bevy::{
     camera::visibility::VisibleEntities,
     ecs::system::SystemParam,
     prelude::*,
-    render::view::screenshot::{Screenshot, ScreenshotCaptured},
+    render::view::screenshot::ScreenshotCaptured,
     tasks::{AsyncComputeTaskPool, Task, block_on, poll_once},
 };
 use mundus_world::{NativeWorld, Pose, TerrainBrush, TerrainEdit, TerrainLod, TerrainTile};
@@ -333,7 +333,7 @@ impl LargeTerrainEditRoute {
     fn request_capture(&mut self, commands: &mut Commands, name: &'static str) {
         let path = self.directory.join(name);
         self.readback = Readback::Waiting;
-        commands.spawn(Screenshot::primary_window()).observe(
+        crate::main_view::screenshot(commands).observe(
             move |mut capture: On<ScreenshotCaptured>, mut route: ResMut<Self>| {
                 let image = std::mem::take(&mut capture.event_mut().image);
                 let path = path.clone();

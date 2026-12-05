@@ -7,7 +7,7 @@ use std::{
 
 use bevy::{
     camera::visibility::VisibleEntities, ecs::system::SystemParam, material::OpaqueRendererMethod,
-    pbr::StaticMeshInstances, prelude::*, window::PrimaryWindow,
+    pbr::StaticMeshInstances, prelude::*,
 };
 use mundus_world::{BaseGeometry, NativeWorld, PlacementMarker, Pose};
 
@@ -92,7 +92,7 @@ pub(crate) struct Geometry<'w, 's> {
     surface: Option<Res<'w, Surface>>,
     batch: Option<Res<'w, BatchProbe>>,
     materials: Option<Res<'w, Assets<StandardMaterial>>>,
-    primary_window: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    viewport: crate::main_view::MainViewport<'w, 's>,
     visibility: Query<'w, 's, &'static VisibleEntities>,
     placements: Placements<'w, 's>,
     entities: Query<'w, 's, Entity>,
@@ -268,10 +268,11 @@ impl MeshView {
             .mesh_bounds(WEST.space, WEST.id)
             .ok_or("cannot position the geometry camera without the west sculpture bounds")?
             .center;
-        let window = geometry.primary_window.single().map_err(|error| {
-            format!("could not read the primary window for mesh capture ({error})")
-        })?;
-        Ok(self.camera_at(center, window.physical_size().y))
+        let size = geometry
+            .viewport
+            .size()
+            .ok_or("no main viewport for mesh capture")?;
+        Ok(self.camera_at(center, size.y))
     }
 
     fn camera_at(self, center: Vec3, viewport_height: u32) -> Transform {

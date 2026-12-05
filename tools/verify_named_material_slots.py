@@ -4,26 +4,24 @@ The original Portal Lab spatial source is used in each installation. The same
 source GLB feeds two existing bases. A file-only package reorders the GLB and
 repaints one RGBA texel, and an independent Records package changes a slot's
 Texture reference. Run after a locked release build with a Vulkan-capable
-display and Pillow. Use a fresh output directory.
+GPU and Pillow. Use a fresh output directory.
 """
 
 import argparse
 import hashlib
 import json
 import math
-import os
 import re
 import shutil
 import statistics
 import struct
-import subprocess
-import time
 from pathlib import Path
 
 from PIL import Image
 
-from capture_editor_picking import Desktop, HEIGHT, WIDTH, wait_for_window
-from verify_editor_picking import native_requests
+from capture_editor_picking import HEIGHT, WIDTH
+from gpu_capture import PICK_LOGGING, run_cli
+from verify_editor_picking import match_pixel_requests
 from verify_records_object_spatial import OBELISK, SCULPTURE, hash_pack
 from verify_records_slice import Check, ROOT, SOURCE, WORLD, dump, read, receipts
 from verify_resource_registration import (
@@ -395,7 +393,7 @@ def capture(check, installation, form, phase, editor=False):
     name = f"{form}-{phase}-{'editor' if editor else 'game'}"
     print(f"Capture {name}", flush=True)
     args, directory, photo = screenshot_args(installation, name, editor, settle_ms=1400)
-    log = check.run(name, args, window=True, logging=LOGGING)
+    log = check.run(name, args, gpu=True, logging=LOGGING)
     text = log.read_text(encoding="utf-8")
     assert "Vulkan" in text, log
     draw = draw_witness(text)
@@ -418,50 +416,25 @@ def capture(check, installation, form, phase, editor=False):
 
 
 def capture_picks(check, installation, form):
-    name = f"{form}-alt-pick"
+    name = f"{form}-pixel-pick"
     print(f"Pick {name}", flush=True)
-    args, directory, _ = screenshot_args(installation, name, True, settle_ms=7000)
-    log = check.out / (name + ".log")
-    environment = dict(
-        os.environ, WGPU_BACKEND="vulkan", NO_COLOR="1",
-        RUST_LOG="info,wgpu_core=warn,wgpu_hal=error,mundus_viewer::editor::viewport_pick=debug,"
-                 "mundus_viewer::render::viewport_depth=debug",
-    )
+    args, directory, photo = screenshot_args(installation, name, True, settle_ms=7000)
     targets = [
         ("bark", pixel_for("obelisk", "bark", (0.5, 0.5)), "obelisk"),
         ("leaves", pixel_for("obelisk", "leaves", (0.3125, 0.5625)), "obelisk"),
         ("hole", pixel_for("obelisk", "leaves", (0.79, 0.61)), "courtyard-column-west"),
     ]
-    desktop = Desktop()
-    clicked = []
-    with log.open("wb") as stream:
-        process = subprocess.Popen([str(arg) for arg in args], cwd=check.out, env=environment,
-                                   stdout=stream, stderr=subprocess.STDOUT)
-        try:
-            handle = wait_for_window(desktop, process, 90)
-            desktop.place_on_primary(handle)
-            desktop.focus(handle)
-            deadline = time.monotonic() + 55
-            while process.poll() is None and time.monotonic() < deadline:
-                if "GPU ready courtyard view=main" in log.read_text(encoding="utf-8"):
-                    break
-                time.sleep(0.04)
-            else:
-                raise RuntimeError(f"Editor never reached courtyard view readiness: {log}")
-            time.sleep(0.8)
-            for surface, pixel, expected in targets:
-                clicked.append({"surface": surface, "pixel": pixel, "expected": expected,
-                                **desktop.click(handle, pixel)})
-                time.sleep(0.45)
-            assert process.wait(timeout=45) == 0, log
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait()
-    submissions, resolutions = native_requests(log.read_text(encoding="utf-8"))
-    observed = {tuple(pixel): resolutions[request] for request, (_, pixel, _) in submissions}
-    for click in clicked:
-        hit = observed[tuple(click["pixel"])]
+    clicked = [{"surface": surface, "pixel": pixel, "expected": expected,
+                "input": "programmatic_pixel", "command_id": request}
+               for request, (surface, pixel, expected) in enumerate(targets, 1)]
+    for _, (x, y), _ in targets:
+        args.extend(("--pick-pixel", f"{x},{y}"))
+    log = check.run(name, args, gpu=True, logging=PICK_LOGGING)
+    with Image.open(photo) as image:
+        assert image.size == (WIDTH, HEIGHT), image.size
+        image.verify()
+    results = match_pixel_requests(log.read_text(encoding="utf-8"), clicked)
+    for click, hit in zip(clicked, results, strict=True):
         assert hit["outcome"] == "accepted" and hit["placement"] == click["expected"], hit
         assert hit["raw_tag"] == hit["placement_tag"] and hit["raw_tag"], hit
         assert hit["main_depth"] == hit["prepass_depth"] and hit["render_frame"], hit
@@ -469,7 +442,7 @@ def capture_picks(check, installation, form):
     bark, leaves, hole = [click["result"] for click in clicked]
     assert bark["placement_tag"] == leaves["placement_tag"] != hole["placement_tag"], clicked
     assert hole["sampled_depth"] < min(bark["sampled_depth"], leaves["sampled_depth"]), clicked
-    dump(directory / "physical-clicks.json", clicked)
+    dump(directory / "pixel-picks.json", clicked)
     return clicked
 
 
@@ -615,4 +588,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_cli(main)

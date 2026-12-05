@@ -6,6 +6,7 @@ use crate::stream::forest_projection::{
     ForestViewCut,
 };
 use crate::{render::water, stream::PlacementDemand};
+use bevy::camera::RenderTarget;
 use bevy::{
     camera::Hdr,
     core_pipeline::prepass::DepthPrepass,
@@ -49,7 +50,7 @@ fn select_main(
     pilot: Res<Pilot>,
     frame: Res<FrameCount>,
     eyes: Query<
-        (Entity, &Camera, &RenderTarget, &Transform),
+        (Entity, &Camera, &Transform),
         (
             With<MainEye>,
             With<DeferredPrepass>,
@@ -69,11 +70,8 @@ fn select_main(
         let Partition::Ready { proof, .. } = &node.source else {
             return None;
         };
-        let (eye, camera, target, position) = eyes.single().ok()?;
-        if eye != node.eye
-            || !camera.is_active
-            || !matches!(target, RenderTarget::Window(WindowRef::Primary))
-        {
+        let (eye, camera, position) = eyes.single().ok()?;
+        if eye != node.eye || !camera.is_active {
             return None;
         }
         let previous = Coverage::load(&installed.applied);

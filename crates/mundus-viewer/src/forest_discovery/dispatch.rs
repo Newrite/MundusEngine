@@ -7,7 +7,7 @@ use std::{
 
 use bevy::{
     camera::{
-        CameraProjection, CameraUpdateSystems, NormalizedRenderTarget, RenderTarget,
+        CameraProjection, CameraUpdateSystems, RenderTarget,
         primitives::{Aabb, CascadesFrusta, Frustum},
         visibility::{ViewVisibility, VisibilitySystems},
     },
@@ -33,13 +33,13 @@ use crate::{
     Pilot,
     config::ExteriorView,
     environment::AuthoredShadows,
-    frame_budget::StreamingPhase,
     forest_tier_startup::{
         ForestTierIntent, ForestTierPublication, ForestTierRequest, ForestTierRequestScope,
         ForestTierStartup,
         visual::{DiscoveryProduct, VisualForestProducts},
     },
     forest_view::runtime::ForestRuntime,
+    frame_budget::StreamingPhase,
     render::{MainEye, water::Mirror},
     stream::{CookedShadowPages, Stream},
 };
@@ -556,7 +556,7 @@ enum Index {
 enum Eye {
     Main {
         camera: Entity,
-        window: Entity,
+        target: WaterEyeTarget,
     },
     Mirror(PlanarWaterLink),
     Directional {
@@ -855,11 +855,10 @@ pub(crate) struct Cameras<'w, 's> {
 
 impl Cameras<'_, '_> {
     fn current(&self, mirror: Option<&Mirror>, room: Entity, directional: bool) -> Option<Views> {
-        let window = self.window.single().ok()?;
         let (eye, (main_camera, target, pose, frustum), receiver, projection) =
             self.main.single().ok()?;
+        let target = crate::render::water::eye_target(target, self.window.single().ok())?;
         if !main_camera.is_active
-            || !matches!(target.normalize(Some(window)), Some(NormalizedRenderTarget::Window(target)) if target.entity() == window)
             || main_camera.physical_viewport_size()?.min_element() == 0
             || !pose.translation().is_finite()
         {
@@ -868,7 +867,7 @@ impl Cameras<'_, '_> {
         let mut main = View::new(
             Eye::Main {
                 camera: eye,
-                window,
+                target,
             },
             pose,
             frustum,
@@ -884,7 +883,7 @@ impl Cameras<'_, '_> {
             if link != receiver?.0
                 || link.eye != eye
                 || link.mirror == eye
-                || link.eye_target != WaterEyeTarget::Window(window)
+                || link.eye_target != target
                 || recipe.root != room
             {
                 return None;
@@ -950,10 +949,18 @@ impl Cameras<'_, '_> {
     fn shadow_sun(
         &self,
         room: Entity,
-    ) -> Option<(Entity, &bevy::light::CascadeShadowConfig, &Cascades, &CascadesFrusta)> {
-        let mut suns = self.suns.iter().filter(|(_, parent, light, _, visible, ..)| {
-            parent.parent() == room && light.shadow_maps_enabled && visible.get()
-        });
+    ) -> Option<(
+        Entity,
+        &bevy::light::CascadeShadowConfig,
+        &Cascades,
+        &CascadesFrusta,
+    )> {
+        let mut suns = self
+            .suns
+            .iter()
+            .filter(|(_, parent, light, _, visible, ..)| {
+                parent.parent() == room && light.shadow_maps_enabled && visible.get()
+            });
         let ((light, _, _, config, _, cascades, frusta), None) = (suns.next()?, suns.next()) else {
             return None;
         };
@@ -2579,7 +2586,7 @@ mod tests {
     fn turning_preserves_main_acquisition_reach() {
         let eye = Eye::Main {
             camera: Entity::PLACEHOLDER,
-            window: Entity::PLACEHOLDER,
+            target: WaterEyeTarget::Window(Entity::PLACEHOLDER),
         };
         let projection = Projection::Perspective(PerspectiveProjection {
             far: 1_000.0,
@@ -2608,7 +2615,7 @@ mod tests {
         let mut view = View::new(
             Eye::Main {
                 camera: Entity::PLACEHOLDER,
-                window: Entity::PLACEHOLDER,
+                target: WaterEyeTarget::Window(Entity::PLACEHOLDER),
             },
             &pose,
             &Frustum::default(),
@@ -3098,7 +3105,7 @@ mod tests {
         let color = View::new(
             Eye::Main {
                 camera,
-                window: Entity::from_raw_u32(2).unwrap(),
+                target: WaterEyeTarget::Window(Entity::from_raw_u32(2).unwrap()),
             },
             &light,
             &frustum,
@@ -3160,7 +3167,7 @@ mod tests {
         .unwrap();
         let eye = Eye::Main {
             camera: Entity::from_raw_u32(1).unwrap(),
-            window: Entity::from_raw_u32(2).unwrap(),
+            target: WaterEyeTarget::Window(Entity::from_raw_u32(2).unwrap()),
         };
         let view = |x| {
             let camera = GlobalTransform::from(Transform::from_xyz(x, 0., 0.));

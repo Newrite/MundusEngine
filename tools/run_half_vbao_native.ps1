@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory)] [string] $Fixture,
     [Parameter(Mandatory)] [string] $BinaryPin,
     [switch] $DepthNormals,
+    [switch] $Interactive,
     [switch] $CheckOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -57,7 +58,14 @@ try {
             $stderr = Join-Path $poseDir "$arm.stderr.log"
             $stdout = Join-Path $poseDir "$arm.stdout.log"
             $argv = @('--loose', $world, '--config', $config, '--capture-spawn-ao', $image, '--capture-spawn-wait-terrain')
-            & $viewer @argv 1> $stdout 2> $stderr
+            $target = 'window'
+            if ($Interactive) {
+                & $viewer @argv 1> $stdout 2> $stderr
+            } else {
+                $target = 'image'
+                $argv = @('--headless') + $argv
+                & python -B (Join-Path $PSScriptRoot 'gpu_capture.py') $stderr -- $viewer @argv
+            }
             if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $image -PathType Leaf)) {
                 throw "Viewer failed at $($pose.Name)/$arm, see $stderr"
             }
@@ -93,6 +101,7 @@ try {
                 arm = $arm
                 command_arguments = $argv
                 process_exit = 0
+                render_target = $target
                 config_sha256 = $inputs.sha256.$configName
                 image_sha256 = Read-Hash $image
                 log_sha256 = Read-Hash $stderr

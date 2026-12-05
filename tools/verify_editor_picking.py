@@ -1,4 +1,4 @@
-"""Join native Editor click receipts to depth/ID readback and authored witnesses."""
+"""Join Editor pixel and physical input receipts to GPU depth and authored witnesses."""
 
 import argparse
 from bisect import bisect_right
@@ -67,6 +67,39 @@ def authored_scene(run):
     return source, world, placements
 
 
+def match_pixel_requests(log, requests):
+    submitted, resolved = native_requests(log)
+    submitted = dict(submitted)
+    prefix = "VIEWPORT_PICK_RECEIPT "
+    receipts = [json.loads(line[len(prefix):]) for line in log.splitlines() if line.startswith(prefix)]
+    if len(receipts) != len(requests):
+        raise ValueError(f"expected {len(requests)} pixel requests, found {len(receipts)} receipts")
+    rows = []
+    for request, receipt in zip(requests, receipts, strict=True):
+        request_id = receipt["request_id"]
+        if (receipt["input"] != "programmatic_pixel" or receipt["command_id"] != request["command_id"]
+                or receipt["pixel"] != list(request["pixel"])
+                or request_id not in submitted or request_id not in resolved
+                or submitted[request_id][1] != receipt["pixel"]
+                or receipt["outcome"] != resolved[request_id]["outcome"]
+                or receipt["placement"] != resolved[request_id]["placement"]):
+            raise ValueError(f"pixel request {request} disagrees with GPU receipt {receipt}")
+        result = resolved[request_id]
+        for field, logged in (("render_frame", "render_frame"), ("gpu_tag", "raw_tag"),
+                              ("placement_tag", "placement_tag")):
+            value = result.get(logged)
+            if receipt[field] != (int(value) if value is not None else None):
+                raise ValueError(f"pixel request {request} disagrees with GPU {logged}: {receipt}")
+        start, _, ordinal = submitted.pop(request_id)
+        row = {**request, **receipt, **result, "ordinal": ordinal,
+               "request_to_result_ms": (result["resolved_ns"] - start) / 1e6}
+        rows.append(row)
+    cancelled = set(map(int, re.findall(r"viewport depth cancelled request_id=(\d+)", log)))
+    if unaccounted := submitted.keys() - cancelled:
+        raise ValueError(f"pixel capture has unresolved GPU submissions {sorted(unaccounted)}")
+    return rows
+
+
 def match_clicks(run, log, placements):
     submissions, resolutions = native_requests(log)
     rows = [dict(click, outcome="no_request") for click in run["clicks"]]
@@ -112,7 +145,7 @@ def verify_portal(directory, rows, baseline, log):
             elif same_depth or row["placement_tag"]:
                 raise ValueError(f"{row['case']}: aperture compositing did not reject the source ID")
         if row["repeat"] == 0:
-            with Image.open(directory / f"{row['case']}.png") as screenshot:
+            with Image.open(directory / row.get("screenshot", f"{row['case']}.png")) as screenshot:
                 if screenshot.size != (WIDTH, HEIGHT):
                     raise ValueError(f"{row['case']}: unexpected native capture size")
                 row["screen_rgb"] = screenshot.getpixel(tuple(row["pixel"]))
@@ -248,13 +281,14 @@ def check(directory, baseline, comparison=None):
     if run["viewer_exit"] != 0:
         raise ValueError(f"nonzero viewer exit: {run['viewer_exit']}")
     report = {}
-    if run["clicks"]:
-        for click in run["clicks"]:
+    inputs = run.get("pixel_requests", run.get("clicks", []))
+    if inputs:
+        for click in inputs:
             click["placement_expected"] = click.pop("placement", None)
         log = (directory / "viewer.log").read_text(encoding="utf-8")
         source, world, placements = authored_scene(run)
-        rows = match_clicks(run, log, placements)
-        if run["clicks"][0]["case"] == "overlap_front":
+        rows = match_pixel_requests(log, inputs) if "pixel_requests" in run else match_clicks(run, log, placements)
+        if inputs[0]["case"] == "overlap_front":
             verify_portal(directory, rows, baseline, log)
         else:
             selected = {row.get("placement") for row in rows}
@@ -269,6 +303,8 @@ def check(directory, baseline, comparison=None):
                     rows, source, world, by_id, viewer, effective,
                 )
             if comparison:
+                if "pixel_requests" in run:
+                    raise ValueError("physical click timings require an --interactive capture")
                 report["matched_coastal"] = compare_coastal(comparison, directory, rows, run)
         if run["settings"].get("MUNDUS_PLACEMENT_PAGE_RECEIPTS"):
             report["resident_page_draws"] = resident_page_draws(log)
@@ -277,7 +313,8 @@ def check(directory, baseline, comparison=None):
         report["release_to_request_ms"] = stats([r["release_to_request_ms"] for r in rows if "release_to_request_ms" in r])
         report["release_to_result_ms"] = stats([r["release_to_result_ms"] for r in rows if "release_to_result_ms" in r])
         report["engine_elapsed_ms"] = stats([r["elapsed_us"] / 1000 for r in rows if r.get("elapsed_us") is not None])
-        write_json(directory / "click-observations.json", rows)
+        observations = "pixel-observations.json" if "pixel_requests" in run else "click-observations.json"
+        write_json(directory / observations, rows)
     if run.get("presentmon_idle"):
         path = directory / "idle/presentmon.csv"
         report["presentmon_idle"] = summarize(path, 120.0)

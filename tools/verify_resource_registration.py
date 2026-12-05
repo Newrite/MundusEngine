@@ -20,6 +20,7 @@ from pathlib import Path
 from PIL import Image
 
 from verify_records_object_spatial import OBELISK, SCULPTURE, hash_pack
+from gpu_capture import run_cli
 from verify_records_slice import Check, ROOT, SOURCE, WORLD, dump, read, receipts
 
 
@@ -408,7 +409,7 @@ def capture(check, installation, form, label, changed, *, editor=False):
             "--capture-spawn-fixed-environment"]
     if editor:
         args += ["--editor", "Data/Mods/Editor"]
-    log = check.run(name, args, window=True, logging="mundus_viewer::render::shadow_lod::products=debug")
+    log = check.run(name, args, gpu=True, logging="mundus_viewer::render::shadow_lod::products=debug")
     text = log.read_text(encoding="utf-8")
     assert "Vulkan" in text, log
     draw = draw_witness(text)
@@ -563,4 +564,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_cli(main)

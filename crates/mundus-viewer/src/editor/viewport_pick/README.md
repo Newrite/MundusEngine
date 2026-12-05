@@ -12,7 +12,7 @@ triangle's owner, especially across a masked canopy or a substituted LOD.
 The Editor main eye keeps an integer attachment in its existing prepass.
 Changing this attachment for each click would invalidate the view's mesh
 pipeline specializations and requeue the visible meshes on each transition.
-Only a click dispatches a pixel readback.
+A pixel request dispatches one readback.
 
 Direct meshes, static batches and per-tree authoring packets write a placement
 tag after the active mesh LOD and material mask take effect. Every material
@@ -40,5 +40,19 @@ shows the persistent PlacementKey and winning package from the accepted
 placement projection. The visible ID serves material inspection in the
 selected room. A move can change that room and its GPU tag while preserving
 the PlacementKey.
+
+For automation, run Editor with `--headless --capture-spawn <png>` and repeat
+`--pick-pixel X,Y` for physical output coordinates measured from the upper-left.
+The capture waits for its world and optional fixture to settle before admitting
+requests in argument order. The picker shares the placement readback and Editor
+selection path with Alt-click. If view or scene validity changes during a
+readback, the capture waits and samples that request again.
+
+Each `VIEWPORT_PICK_RECEIPT` reports the command ID, GPU request ID, physical
+pixel, room, sampled render frame, raw and accepted placement tags, depth, and
+outcome. For a registered placement it includes the placement key and winning
+package. The capture saves a final PNG after the last result and returns a
+failure when the viewport or GPU sample is unavailable. Windowed Alt-click
+retains its native focus, DPI and UI ownership checks.
 
 [Gesture tests](tests.rs) cover input ownership and invalidation.

@@ -1,4 +1,5 @@
 pub mod composition;
+pub mod image_output;
 pub mod visibility;
 pub mod window;
 

@@ -1,3 +1,7 @@
+mod scripted;
+
+pub(crate) use scripted::{ScriptedPicks, parse_pixel};
+
 use bevy::{
     camera::RenderTarget,
     ecs::query::QueryData,
@@ -275,10 +279,12 @@ pub(crate) fn pick(
     forest: Option<Res<ForestRuntime>>,
     mut editor: Option<ResMut<Editor>>,
     mut records: Option<ResMut<super::records::Workspace>>,
+    mut scripted: Option<ResMut<ScriptedPicks>>,
     mut clicks: Local<ViewportClicks<PlacementPickContext>>,
     mut depth: ResMut<ViewportDepth>,
 ) {
-    let Ok((window_entity, window)) = primary.single() else {
+    let window = primary.single().ok();
+    if window.is_none() && scripted.is_none() {
         if let Some(pending) = clicks.pending.take() {
             cancel_pending(&mut depth, pending);
         }
@@ -289,12 +295,15 @@ pub(crate) fn pick(
 
     let mut main = main.single_mut().ok();
     let view = main.as_ref().and_then(|eye| {
-        let on_primary = match eye.target {
-            RenderTarget::Window(WindowRef::Primary) => true,
-            RenderTarget::Window(WindowRef::Entity(target)) => *target == window_entity,
+        let main_target = match (window, eye.target) {
+            (Some(_), RenderTarget::Window(WindowRef::Primary)) => true,
+            (Some((window, _)), RenderTarget::Window(WindowRef::Entity(target))) => {
+                *target == window
+            }
+            (None, RenderTarget::Image(_)) => scripted.is_some(),
             _ => false,
         };
-        if !on_primary || !eye.camera.is_active {
+        if !main_target || !eye.camera.is_active {
             return None;
         }
         let Projection::Perspective(projection) = eye.projection else {
@@ -304,7 +313,10 @@ pub(crate) fn pick(
         let physical = eye.camera.physical_viewport_rect()?;
         let target_size = eye.camera.physical_target_size()?;
         let scale_factor = eye.camera.target_scaling_factor()?;
-        if physical.max.cmpgt(target_size).any() || scale_factor != window.scale_factor() {
+        if physical.max.cmpgt(target_size).any()
+            || physical.size().min_element() == 0
+            || window.is_some_and(|(_, window)| scale_factor != window.scale_factor())
+        {
             return None;
         }
         Some(DepthView {
@@ -325,43 +337,50 @@ pub(crate) fn pick(
             target_size,
         })
     });
-    let main = main.as_mut().map(|eye| {
-        let context: &egui::Context = eye.gui.bypass_change_detection().get_mut();
-        (context, eye.zoom.zoom_factor)
-    });
+    let script_request = scripted.as_deref().and_then(ScriptedPicks::next);
     let mut click = None;
-    let superseded = clicks.frame(
-        Frame {
-            window: window_entity,
-            focused: window.focused,
-            cursor: window.cursor_position(),
-            view: view.map(|view| view.view),
-            space: &pilot.space,
-            gui: GuiPointer::from(gui.as_ref()),
-        },
-        events.read(),
-        |position| {
-            main.is_some_and(|(context, zoom)| {
-                let position = position / zoom;
-                context
-                    .layer_id_at(egui::pos2(position.x, position.y))
-                    .is_some_and(|layer| layer.order != egui::Order::Background)
-            })
-        },
-        |position, _| click = Some(position),
-    );
+    let superseded = if let Some((window_entity, window)) = window {
+        let main = main.as_mut().map(|eye| {
+            let context: &egui::Context = eye.gui.bypass_change_detection().get_mut();
+            (context, eye.zoom.zoom_factor)
+        });
+        clicks.frame(
+            Frame {
+                window: window_entity,
+                focused: window.focused,
+                cursor: window.cursor_position(),
+                view: view.map(|view| view.view),
+                space: &pilot.space,
+                gui: GuiPointer::from(gui.as_ref()),
+            },
+            events.read(),
+            |position| {
+                main.is_some_and(|(context, zoom)| {
+                    let position = position / zoom;
+                    context
+                        .layer_id_at(egui::pos2(position.x, position.y))
+                        .is_some_and(|layer| layer.order != egui::Order::Background)
+                })
+            },
+            |position, _| click = Some(position),
+        )
+    } else {
+        events.clear();
+        script_request.is_none()
+    };
 
-    let aperture = (click.is_some() || clicks.pending.is_some())
-        .then(|| {
+    let aperture = view
+        .filter(|_| click.is_some() || script_request.is_some() || clicks.pending.is_some())
+        .and_then(|view| {
+            let size = view.physical.size().as_vec2();
             portal::candidate(
                 &index,
                 &pilot,
-                portal::aspect(window),
+                size.x / size.y,
                 stream.crossing_portal.as_deref(),
             )
             .filter(|candidate| candidate.visible)
-        })
-        .flatten();
+        });
     let visible_portal = aperture
         .as_ref()
         .map(|candidate| candidate.portal.id.as_str());
@@ -377,80 +396,175 @@ pub(crate) fn pick(
         cancel_pending(&mut depth, pending);
     }
 
-    if let Some(position) = click
+    if clicks.pending.is_none()
         && let Some(view) = view
-        && let Some(pixel) = viewport_sample(view.physical, view.view.scale_factor, position)
     {
-        let started = std::time::Instant::now();
-        let request_id = depth.submit_placement(view.view.camera, pixel);
-        debug!(
-            request_id, space = %pilot.space, pixel_x = pixel.x, pixel_y = pixel.y,
-            "viewport depth submitted"
-        );
-        clicks.pending = Some(DepthPick {
-            request_id,
-            space: pilot.space.clone(),
-            view,
-            started,
-            portal: visible_portal.map(str::to_owned),
-            forest: forest.as_ref().map(|forest| {
-                forest.placement_cut_snapshot(view.view.scene.root, view.view.camera)
-            }),
-        });
-    }
-
-    if let Some(result) = depth.take_result() {
-        if let Some(pending) = take_matching_pick(&mut clicks.pending, result.id) {
-            let placement = result.placement_tag.and_then(|tag| {
-                let point = result.world?;
-                if let Some(aperture) = aperture.as_ref()
-                    && aperture_covers_surface(
-                        crate::transform(aperture.source.pose),
-                        aperture.portal.frame_half_size,
-                        pending.view.view.transform.translation(),
-                        point,
-                    )
-                {
-                    return None;
+        let pixel = if let Some(request) = script_request {
+            if request.pixel.cmpge(view.physical.min).all()
+                && request.pixel.cmplt(view.physical.max).all()
+            {
+                Some((request.pixel, Some(request.id)))
+            } else {
+                if let Some(picks) = &mut scripted {
+                    let pixel = request.pixel;
+                    print_scripted_result(
+                        request.id,
+                        None,
+                        pixel,
+                        &pilot.space,
+                        None,
+                        "outside_viewport",
+                        None,
+                        None,
+                    );
+                    picks.fail(format!(
+                        "viewport pick {} at {},{} is outside the physical viewport {:?}",
+                        request.id, pixel.x, pixel.y, view.physical
+                    ));
                 }
-                let scene = pending.view.view.scene;
-                if let Some(editor) = &mut editor {
-                    let ordinal = stream.editor_pick_ordinal(&pending.space, scene, tag)?;
-                    return editor
-                        .select_placement(&pending.space, ordinal)
-                        .map(|id| (id.to_owned(), None));
-                }
-                let id = stream.editor_pick_id(&pending.space, scene, tag)?;
-                let identity = stream.keyed_placement_identity(&pending.space, id);
-                records
-                    .as_mut()?
-                    .select_placement(&pending.space, id, identity);
-                Some((id.to_owned(), identity))
-            });
-            let outcome = match (result.depth, placement.as_ref()) {
-                (None, _) => "unavailable",
-                (_, Some(_)) => "accepted",
-                _ => "no_placement",
-            };
-            let identity = placement.as_ref().and_then(|(_, identity)| *identity);
-            debug!(
-                request_id = result.id, space = %pending.space, sampled_depth = ?result.depth,
-                render_frame = ?result.submitted_render_frame, placement_tag = ?result.placement_tag,
-                placement = ?placement.as_ref().map(|(id, _)| id),
-                placement_key = ?identity.map(|(key, _)| key.to_string()),
-                placement_provider = ?identity.map(|(_, provider)| provider.as_str()),
-                elapsed_us = pending.started.elapsed().as_micros() as u64,
-                outcome,
-                "viewport depth resolved"
-            );
+                None
+            }
         } else {
+            click
+                .and_then(|position| {
+                    viewport_sample(view.physical, view.view.scale_factor, position)
+                })
+                .map(|pixel| (pixel, None))
+        };
+        if let Some((pixel, command_id)) = pixel {
+            let started = std::time::Instant::now();
+            let request_id = depth.submit_placement(view.view.camera, pixel);
             debug!(
-                request_id = result.id,
-                outcome = "stale",
-                "viewport depth resolved"
+                request_id, space = %pilot.space, pixel_x = pixel.x, pixel_y = pixel.y,
+                input = pick_input(command_id), ?command_id, "viewport depth submitted"
             );
+            clicks.pending = Some(DepthPick {
+                request_id,
+                pixel,
+                command_id,
+                space: pilot.space.clone(),
+                view,
+                started,
+                portal: visible_portal.map(str::to_owned),
+                forest: forest.as_ref().map(|forest| {
+                    forest.placement_cut_snapshot(view.view.scene.root, view.view.camera)
+                }),
+            });
         }
     }
+
+    if let Some(result) = depth.take_placement_result()
+        && let Some(pending) = take_matching_pick(&mut clicks.pending, result.id)
+    {
+        let placement = result.placement_tag.and_then(|tag| {
+            let point = result.world?;
+            if let Some(aperture) = aperture.as_ref()
+                && aperture_covers_surface(
+                    crate::transform(aperture.source.pose),
+                    aperture.portal.frame_half_size,
+                    pending.view.view.transform.translation(),
+                    point,
+                )
+            {
+                return None;
+            }
+            let scene = pending.view.view.scene;
+            if let Some(editor) = &mut editor {
+                let ordinal = stream.editor_pick_ordinal(&pending.space, scene, tag)?;
+                return editor
+                    .select_placement(&pending.space, ordinal)
+                    .map(|id| (id.to_owned(), None));
+            }
+            let id = stream.editor_pick_id(&pending.space, scene, tag)?;
+            let identity = stream.keyed_placement_identity(&pending.space, id);
+            records
+                .as_mut()?
+                .select_placement(&pending.space, id, identity);
+            Some((id.to_owned(), identity))
+        });
+        let outcome = match (result.depth, placement.as_ref()) {
+            (None, _) => "unavailable",
+            (_, Some(_)) => "accepted",
+            _ => "no_placement",
+        };
+        let identity = placement.as_ref().and_then(|(_, identity)| *identity);
+        debug!(
+            request_id = result.id, space = %pending.space, sampled_depth = ?result.depth,
+            render_frame = ?result.submitted_render_frame, placement_tag = ?result.placement_tag,
+            placement = ?placement.as_ref().map(|(id, _)| id),
+            placement_key = ?identity.map(|(key, _)| key.to_string()),
+            placement_provider = ?identity.map(|(_, provider)| provider.as_str()),
+            elapsed_us = pending.started.elapsed().as_micros() as u64,
+            pixel_x = pending.pixel.x, pixel_y = pending.pixel.y,
+            input = pick_input(pending.command_id), command_id = ?pending.command_id,
+            outcome,
+            "viewport depth resolved"
+        );
+        if let (Some(command_id), Some(picks)) = (pending.command_id, &mut scripted) {
+            let pixel = pending.pixel;
+            print_scripted_result(
+                command_id,
+                Some(result.id),
+                pixel,
+                &pending.space,
+                Some(result),
+                outcome,
+                placement.as_ref().map(|(id, _)| id.as_str()),
+                identity.map(|(key, provider)| (key.to_string(), provider.as_str())),
+            );
+            if result.depth.is_some() {
+                picks.finish();
+            } else {
+                picks.fail(format!(
+                    "viewport pick {command_id} at {},{} could not read the GPU prepass",
+                    pixel.x, pixel.y
+                ));
+            }
+        }
+    }
+}
+
+fn pick_input(command_id: Option<usize>) -> &'static str {
+    if command_id.is_some() {
+        "programmatic_pixel"
+    } else {
+        "physical_alt_click"
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The receipt describes a complete pixel request"
+)]
+fn print_scripted_result(
+    command_id: usize,
+    request_id: Option<u64>,
+    pixel: UVec2,
+    space: &str,
+    result: Option<crate::render::viewport_depth::DepthResult>,
+    outcome: &str,
+    placement: Option<&str>,
+    identity: Option<(String, &str)>,
+) {
+    println!(
+        "VIEWPORT_PICK_RECEIPT {}",
+        serde_json::json!({
+            "input": pick_input(Some(command_id)),
+            "command_id": command_id,
+            "request_id": request_id,
+            "pixel": pixel.to_array(),
+            "space": space,
+            "render_frame": result.and_then(|r| r.submitted_render_frame),
+            "sampled_depth": result.and_then(|r| r.depth),
+            "prepass_depth": result.and_then(|r| r.placement_prepass_depth),
+            "gpu_tag": result.and_then(|r| r.raw_placement_tag),
+            "placement_tag": result.and_then(|r| r.placement_tag),
+            "outcome": outcome,
+            "placement": placement,
+            "placement_key": identity.as_ref().map(|(key, _)| key),
+            "placement_provider": identity.as_ref().map(|(_, provider)| provider),
+        }),
+    );
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -462,6 +576,8 @@ struct DepthView<C> {
 
 struct DepthPick<C> {
     request_id: u64,
+    pixel: UVec2,
+    command_id: Option<usize>,
     space: String,
     view: DepthView<C>,
     started: std::time::Instant,
@@ -500,9 +616,11 @@ fn take_matching_pick<C>(pending: &mut Option<DepthPick<C>>, id: u64) -> Option<
 }
 
 fn cancel_pending<C>(depth: &mut ViewportDepth, pending: DepthPick<C>) {
-    depth.clear();
+    depth.clear_placement();
     debug!(
         request_id = pending.request_id,
+        pixel_x = pending.pixel.x, pixel_y = pending.pixel.y,
+        input = pick_input(pending.command_id), command_id = ?pending.command_id,
         outcome = "stale",
         "viewport depth cancelled"
     );
@@ -550,6 +668,46 @@ fn viewport_sample(viewport: URect, scale_factor: f32, logical_position: Vec2) -
         return None;
     }
     Some(physical.as_uvec2())
+}
+
+#[cfg(test)]
+mod scripted_tests {
+    use super::*;
+
+    #[test]
+    fn scripted_pixels_parse_as_two_unsigned_physical_coordinates() {
+        assert_eq!(parse_pixel("0,4294967295"), Ok(UVec2::new(0, u32::MAX)));
+        for invalid in ["", "0", "0,1,2", "-1,0", "0,1.5", "4294967296,0"] {
+            assert!(parse_pixel(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn scripted_queue_stays_closed_until_capture_is_ready_and_keeps_repeated_pixels() {
+        let pixel = UVec2::new(9, 17);
+        let mut picks = ScriptedPicks::new(vec![pixel, pixel]);
+        assert!(picks.next().is_none());
+        assert_eq!(picks.allow(), Ok(false));
+        assert_eq!(
+            picks.next().map(|request| (request.id, request.pixel)),
+            Some((1, pixel))
+        );
+        picks.pause();
+        assert!(picks.next().is_none());
+        assert_eq!(picks.allow(), Ok(false));
+        assert_eq!(
+            picks.next().map(|request| (request.id, request.pixel)),
+            Some((1, pixel))
+        );
+        picks.finish();
+        assert_eq!(
+            picks.next().map(|request| (request.id, request.pixel)),
+            Some((2, pixel))
+        );
+        picks.finish();
+        assert_eq!(picks.allow(), Ok(true));
+        assert!(picks.next().is_none());
+    }
 }
 
 #[cfg(test)]
@@ -657,6 +815,8 @@ mod depth_tests {
         let (_, view) = test_view();
         let current = DepthPick {
             request_id: 8,
+            pixel: UVec2::ZERO,
+            command_id: None,
             space: SPACE.into(),
             view,
             started: std::time::Instant::now(),

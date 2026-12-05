@@ -1,4 +1,4 @@
-"""Drive native Windows Alt-clicks and capture Editor picking evidence."""
+"""Capture Editor pixel picks on Vulkan, with opt-in physical Alt-clicks."""
 
 import argparse
 import ctypes
@@ -13,6 +13,7 @@ import struct
 import subprocess
 import time
 
+from gpu_capture import PICK_LOGGING, VULKAN_CAPTURE_ENV, run_gpu, run_cli
 from native_record_authoring import DEFAULT_COOKER, add_visual_records
 
 
@@ -240,6 +241,10 @@ def preserve_effective_meshes(out, previous):
 def capture(args, prepare=prepare_portal, drive=None):
     import psutil
 
+    interactive = getattr(args, "interactive", False)
+    if not interactive and (drive is not None or args.presentmon or getattr(args, "flight_camera", None)):
+        raise ValueError("the input driver, PresentMon, and the standing flight input fixture require --interactive")
+
     jobs = {"cargo.exe", "rustc.exe", "rust-lld.exe", "lld-link.exe", "link.exe", "clippy-driver.exe"}
     active = [p.info for p in psutil.process_iter(("pid", "name"))
               if (p.info["name"] or "").lower() in jobs]
@@ -264,7 +269,7 @@ def capture(args, prepare=prepare_portal, drive=None):
                 not (0 <= x < WIDTH and 0 <= y < HEIGHT) for x, y in (case["pixel"] for case in cases)
             ):
                 raise ValueError("Coastal cases need unique names and physical pixels inside the viewport")
-    config_file = out / "viewer.json"
+    config_file = out / "config.json"
     write_json(config_file, config)
     write_json(out / "cases.json", cases)
     argv = [str(args.exe.resolve(strict=True)), "--loose", str(source.resolve(strict=True)),
@@ -275,10 +280,8 @@ def capture(args, prepare=prepare_portal, drive=None):
     if args.cache:
         argv.extend(["--hlod-cache", str(args.cache.resolve())])
     settings = {
-        "WGPU_BACKEND": "vulkan", "NO_COLOR": "1",
-        "RUST_LOG": "info,wgpu_core=warn,wgpu_hal=error,"
-                    "mundus_viewer::editor::viewport_pick=debug,"
-                    "mundus_viewer::render::viewport_depth=debug",
+        **VULKAN_CAPTURE_ENV,
+        "RUST_LOG": VULKAN_CAPTURE_ENV["RUST_LOG"] + "," + PICK_LOGGING,
     }
     if args.mode == "portal" or getattr(args, "placement_receipts", False):
         settings["MUNDUS_PLACEMENT_PAGE_RECEIPTS"] = "1"
@@ -293,15 +296,43 @@ def capture(args, prepare=prepare_portal, drive=None):
     environment.update(settings)
     receipt = {"argv": argv, "revision": args.revision, "settings": settings,
                "binary_sha256": sha256(Path(argv[0])), "config_sha256": sha256(config_file),
-               "mode": args.mode, "settle_seconds": args.settle, "repeats": args.repeat, "clicks": []}
+               "mode": args.mode, "settle_seconds": args.settle, "repeats": args.repeat}
     if args.mode == "portal":
         receipt["cooker_sha256"] = sha256(args.cooker)
     if args.pack:
         receipt["pack_index_sha256"] = sha256(args.pack / "active.idx")
-    desktop = Desktop()
-    hwnd = None
     snapshot_meshes = getattr(args, "snapshot_effective_meshes", False)
     previous_products = effective_mesh_products() if snapshot_meshes else set()
+    if not interactive:
+        fixture = out / "capture.json"
+        write_json(fixture, {"version": 1, "settle_ms": max(1, round(args.settle * 1000))})
+        argv.insert(1, "--headless")
+        argv.extend(("--capture-spawn", str(out / "frame.png"),
+                     "--capture-spawn-fixture", str(fixture)))
+        requests = []
+        for repeat in range(args.repeat):
+            for case in cases:
+                x, y = case["pixel"]
+                argv.extend(("--pick-pixel", f"{x},{y}"))
+                requests.append({"repeat": repeat, **case, "command_id": len(requests) + 1,
+                                 "screenshot": "frame.png"})
+        receipt.update(render_target="image", input="programmatic_pixel", pixel_requests=requests)
+        try:
+            run_gpu(argv, out / "viewer.log", cwd=ROOT, timeout=args.deadline,
+                          settings=settings, clean_environment=True)
+            if snapshot_meshes:
+                receipt["effective_meshes"] = preserve_effective_meshes(out, previous_products)
+        finally:
+            capture_receipt = out / "viewer.json"
+            if capture_receipt.is_file():
+                run = json.loads(capture_receipt.read_bytes())
+                receipt.update(pid=run["pid"], viewer_exit=run["exit"], desktop=run.get("desktop"))
+            write_json(out / "run.json", receipt)
+        return
+
+    receipt.update(render_target="window", input="physical_alt_click", clicks=[])
+    desktop = Desktop()
+    hwnd = None
     with (out / "viewer.log").open("xb") as log:
         process = subprocess.Popen(argv, cwd=ROOT, env=environment, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -366,6 +397,7 @@ def main():
     parser.add_argument("--settle", type=float, default=12)
     parser.add_argument("--pause", type=float, default=0.25)
     parser.add_argument("--deadline", type=float, default=180)
+    parser.add_argument("--interactive", action="store_true", help="use a foreground Editor window and physical input")
     parser.add_argument("--presentmon", type=Path, help="collect a passive native capture before input")
     parser.add_argument("--idle-seconds", type=int, default=10)
     args = parser.parse_args()
@@ -373,6 +405,8 @@ def main():
         parser.error("deadline and idle-seconds must be positive, repeat, settle and pause must be nonnegative")
     if args.repeat == 0 and args.presentmon is None:
         parser.error("zero repetitions requires an idle PresentMon capture")
+    if (args.presentmon or args.flight_camera) and not args.interactive:
+        parser.error("--presentmon and --flight-camera require --interactive")
     if args.flight_camera and args.mode != "coastal":
         parser.error("flight-camera requires Coastal mode")
     if args.snapshot_effective_meshes and args.mode != "coastal":
@@ -381,4 +415,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_cli(main)

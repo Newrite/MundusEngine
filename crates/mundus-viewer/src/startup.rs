@@ -1,4 +1,4 @@
-//! Startup stage ownership shared by the CPU preparation and the first present.
+//! Startup stages from CPU preparation through delivery of the first world frame.
 
 use std::{
     error::Error,
@@ -10,9 +10,18 @@ use std::{
 mod native;
 
 use bevy::{
+    camera::{NormalizedRenderTarget, RenderTarget},
     diagnostic::FrameCount,
     prelude::*,
-    render::view::window::{WindowPresentDraws, WindowPresentPlugin, WindowPresentRequest},
+    render::{
+        RenderApp,
+        render_asset::RenderAssets,
+        texture::GpuImage,
+        view::{
+            image_output::{ImageOutputDraws, ImageOutputRequest},
+            window::{WindowPresentDraws, WindowPresentPlugin, WindowPresentRequest},
+        },
+    },
     window::PrimaryWindow,
 };
 
@@ -109,8 +118,12 @@ impl Timeline {
 /// pumped by the platform event thread, with no world or GPU scene installed.
 pub(crate) fn prepare<T: Send>(
     timeline: &Timeline,
+    headless: bool,
     work: impl FnOnce(&AtomicBool) -> Result<T, Box<dyn Error>> + Send,
 ) -> Result<T, Box<dyn Error>> {
+    if headless {
+        return work(&AtomicBool::new(true));
+    }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = timeline;
@@ -162,11 +175,7 @@ fn canceled() -> std::io::Error {
 }
 
 pub(crate) fn require_current(current: impl Fn() -> bool) -> std::io::Result<()> {
-    if current() {
-        Ok(())
-    } else {
-        Err(canceled())
-    }
+    if current() { Ok(()) } else { Err(canceled()) }
 }
 
 /// A cache writer can lose its predecessor while preparing immutable inputs.
@@ -176,7 +185,10 @@ pub(crate) fn retry_cache_publication<T>(
 ) -> Result<T, mundus_world::WorldError> {
     for _ in 0..3 {
         let result = prepare();
-        if !result.as_ref().is_err_and(|error| error.is_publication_conflict()) {
+        if !result
+            .as_ref()
+            .is_err_and(|error| error.is_publication_conflict())
+        {
             return result;
         }
     }
@@ -202,35 +214,83 @@ pub(crate) fn host_budget(settings: crate::memory::Settings) -> u64 {
 #[derive(Resource)]
 pub(crate) struct InitialLoad {
     timeline: Timeline,
-    present: Option<PendingPresent>,
+    output: Option<PendingOutput>,
     candidate_generation: Option<u64>,
     next_token: u64,
 }
 
-struct PendingPresent {
+struct PendingOutput {
     camera: Entity,
-    window: Entity,
     token: u64,
-    request: WindowPresentRequest,
-    window_title: String,
+    request: OutputRequest,
 }
 
-pub(crate) struct PresentCandidate {
-    camera: Entity,
+#[derive(Clone)]
+enum OutputRequest {
+    Window {
+        entity: Entity,
+        request: WindowPresentRequest,
+        title: Arc<str>,
+    },
+    Image {
+        image: AssetId<Image>,
+        request: ImageOutputRequest,
+    },
+}
+
+impl OutputRequest {
+    fn matches(&self, target: &NormalizedRenderTarget) -> bool {
+        match (self, target) {
+            (Self::Window { entity, .. }, NormalizedRenderTarget::Window(window)) => {
+                *entity == window.entity()
+            }
+            (Self::Image { image, .. }, NormalizedRenderTarget::Image(target)) => {
+                *image == target.handle.id()
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(crate) struct FrameCandidate {
+    pub(crate) camera: Entity,
     token: u64,
     pub(crate) generation: u64,
-    request: WindowPresentRequest,
+    request: OutputRequest,
     timeline: Timeline,
 }
 
-impl PresentCandidate {
-    pub(crate) fn approve(&self, frame: u32, draws: &mut WindowPresentDraws) -> bool {
-        draws.approve(self.camera, frame, &self.request);
-        if self.timeline.stage() != Stage::InitialStreaming {
-            return false;
+impl FrameCandidate {
+    pub(crate) fn approve(&self, frame: u32, world: &mut World) -> Option<bool> {
+        match &self.request {
+            OutputRequest::Window { request, .. } => {
+                world.get_resource_mut::<WindowPresentDraws>()?.approve(
+                    self.camera,
+                    frame,
+                    request,
+                );
+            }
+            OutputRequest::Image { image, request } => {
+                let view = world
+                    .resource::<RenderAssets<GpuImage>>()
+                    .get(*image)?
+                    .texture_view
+                    .id();
+                if !world.get_resource_mut::<ImageOutputDraws>()?.approve(
+                    request,
+                    frame,
+                    self.generation,
+                    view,
+                ) {
+                    return None;
+                }
+            }
         }
-        self.timeline.enter(Stage::FirstWorldFrame);
-        true
+        let first = self.timeline.stage() == Stage::InitialStreaming;
+        if first {
+            self.timeline.enter(Stage::FirstWorldFrame);
+        }
+        Some(first)
     }
 
     pub(crate) fn diagnostic_stamp(&self) -> Option<(u64, u128)> {
@@ -241,9 +301,9 @@ impl PresentCandidate {
 }
 
 impl InitialLoad {
-    pub(crate) fn present_candidate(&self) -> Option<PresentCandidate> {
-        let pending = self.present.as_ref()?;
-        Some(PresentCandidate {
+    pub(crate) fn frame_candidate(&self) -> Option<FrameCandidate> {
+        let pending = self.output.as_ref()?;
+        Some(FrameCandidate {
             camera: pending.camera,
             token: pending.token,
             generation: self.candidate_generation?,
@@ -253,28 +313,33 @@ impl InitialLoad {
     }
 }
 
-pub(crate) fn install(app: &mut App, timeline: Timeline) {
+pub(crate) fn install(app: &mut App, timeline: Timeline, headless: bool) {
     crate::startup_coverage::install_initial(app, timeline.origin);
+    if headless {
+        app.sub_app_mut(RenderApp)
+            .init_resource::<ImageOutputDraws>();
+    } else {
+        app.add_plugins(WindowPresentPlugin);
+    }
     app.insert_resource(StreamingPhase::InitialLoading)
         .insert_resource(InitialLoad {
             timeline,
-            present: None,
+            output: None,
             candidate_generation: None,
             next_token: 1,
         })
-        .add_plugins(WindowPresentPlugin)
         .add_systems(
             First,
             (
                 initial_streaming.run_if(run_once),
-                consume_present.run_if(initial_loading),
+                consume_frame.run_if(initial_loading),
             )
                 .chain()
                 .before(begin_publication_frame),
         )
         .add_systems(
             Last,
-            request_present
+            request_frame
                 .after(crate::startup_coverage::sample)
                 .run_if(initial_loading),
         );
@@ -292,60 +357,96 @@ fn initial_streaming(load: Res<InitialLoad>) {
     load.timeline.enter(Stage::InitialStreaming);
 }
 
-fn request_present(
+fn request_frame(
     mut commands: Commands,
     mut load: ResMut<InitialLoad>,
     frame: Res<FrameCount>,
     coverage: Res<StartupCoverage>,
-    main: Query<Entity, With<MainEye>>,
+    main: Query<(Entity, &RenderTarget), With<MainEye>>,
     mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
 ) {
-    let (Ok(camera), Ok((window, mut window_state))) = (main.single(), windows.single_mut()) else {
+    let primary = windows.single_mut().ok();
+    let target = main.single().ok().and_then(|(camera, target)| {
+        let window = primary.as_ref().map(|(entity, _)| *entity);
+        Some((camera, target.normalize(window)?))
+    });
+    let mut primary = primary;
+    if load.output.as_ref().is_some_and(|pending| {
+        !target.as_ref().is_some_and(|(camera, target)| {
+            pending.camera == *camera && pending.request.matches(target)
+        })
+    }) {
+        let pending = load.output.take().expect("checked pending output");
+        if let OutputRequest::Window {
+            entity,
+            request,
+            title,
+        } = pending.request
+        {
+            request.cancel();
+            commands
+                .entity(pending.camera)
+                .try_remove::<WindowPresentRequest>();
+            if let Some((window, state)) = &mut primary
+                && entity == *window
+            {
+                state.title = title.to_string();
+            }
+        }
+    }
+    let Some((camera, target)) = target else {
         load.candidate_generation = None;
         return;
     };
-    if load
-        .present
-        .as_ref()
-        .is_some_and(|pending| pending.camera != camera || pending.window != window)
-        && let Some(pending) = load.present.take()
-    {
-        pending.request.cancel();
-        commands
-            .entity(pending.camera)
-            .remove::<WindowPresentRequest>();
-    }
-    if load.present.is_none() {
+    if load.output.is_none() {
         let token = load.next_token;
-        let request = WindowPresentRequest::new(window, token).pace_covered_frames();
+        let request = match (target, primary) {
+            (NormalizedRenderTarget::Window(target), Some((entity, mut window)))
+                if target.entity() == entity =>
+            {
+                let request = WindowPresentRequest::new(entity, token).pace_covered_frames();
+                commands.entity(camera).insert(request.clone());
+                let title =
+                    std::mem::replace(&mut window.title, "Mundus · Loading world".into()).into();
+                if load.timeline.detailed {
+                    eprintln!(
+                        "mundus_startup event=loading_cover_requested elapsed_us={} app_frame={} token={token} camera={} window={} client_width={} client_height={} requested_present_mode={:?}",
+                        load.timeline.elapsed_us(Instant::now()),
+                        frame.0,
+                        camera.to_bits(),
+                        entity.to_bits(),
+                        window.physical_width(),
+                        window.physical_height(),
+                        window.present_mode,
+                    );
+                }
+                OutputRequest::Window {
+                    entity,
+                    request,
+                    title,
+                }
+            }
+            (NormalizedRenderTarget::Image(target), _) => {
+                let image = target.handle.id();
+                OutputRequest::Image {
+                    image,
+                    request: ImageOutputRequest::new(camera, image),
+                }
+            }
+            _ => return,
+        };
         load.next_token += 1;
-        commands.entity(camera).insert(request.clone());
-        let title = std::mem::replace(&mut window_state.title, "Mundus · Loading world".into());
-        load.present = Some(PendingPresent {
+        load.output = Some(PendingOutput {
             camera,
-            window,
             token,
             request,
-            window_title: title,
         });
-        if load.timeline.detailed {
-            eprintln!(
-                "mundus_startup event=loading_cover_requested elapsed_us={} app_frame={} token={token} camera={} window={} client_width={} client_height={} requested_present_mode={:?}",
-                load.timeline.elapsed_us(Instant::now()),
-                frame.0,
-                camera.to_bits(),
-                window.to_bits(),
-                window_state.physical_width(),
-                window_state.physical_height(),
-                window_state.present_mode,
-            );
-        }
     }
-    let generation = coverage.present_candidate_generation();
+    let generation = coverage.frame_candidate_generation();
     if load.timeline.detailed
         && generation != load.candidate_generation
         && let Some(generation) = generation
-        && let Some(pending) = &load.present
+        && let Some(pending) = &load.output
     {
         eprintln!(
             "mundus_startup event=initial_world_ready elapsed_us={} app_frame={} token={} generation={generation}",
@@ -357,46 +458,81 @@ fn request_present(
     load.candidate_generation = generation;
 }
 
-fn consume_present(
+fn consume_frame(
     mut commands: Commands,
     mut load: ResMut<InitialLoad>,
     frame: Res<FrameCount>,
     mut phase: ResMut<StreamingPhase>,
+    main: Query<(Entity, &RenderTarget), With<MainEye>>,
     mut windows: Query<&mut Window>,
 ) {
-    let Some(pending) = &load.present else {
+    let Some(pending) = &load.output else {
         return;
     };
-    let Some(receipt) = pending.request.take() else {
-        return;
-    };
-    if receipt.camera != pending.camera || receipt.window != pending.window {
-        return;
+    match &pending.request {
+        OutputRequest::Window {
+            entity,
+            request,
+            title,
+        } => {
+            let Some(receipt) = request.take() else {
+                return;
+            };
+            if receipt.camera != pending.camera || receipt.window != *entity {
+                return;
+            }
+            if let Ok(mut window) = windows.get_mut(*entity) {
+                window.title = title.to_string();
+            }
+            let before_us = load.timeline.elapsed_us(receipt.before);
+            let after_us = load.timeline.elapsed_us(receipt.after);
+            if load.timeline.detailed {
+                eprintln!(
+                    "mundus_startup event=loaded_frame_handoff render_frame={} token={} before_us={before_us} after_us={after_us} consumed_app_frame={} camera={} window={}",
+                    receipt.render_frame,
+                    receipt.token,
+                    frame.0,
+                    receipt.camera.to_bits(),
+                    receipt.window.to_bits(),
+                );
+            } else {
+                eprintln!(
+                    "mundus_startup event=loaded_frame_handoff render_frame={} token={} before_us={before_us} after_us={after_us}",
+                    receipt.render_frame, receipt.token,
+                );
+            }
+            commands
+                .entity(pending.camera)
+                .try_remove::<WindowPresentRequest>();
+        }
+        OutputRequest::Image { image, request } => {
+            let Some(receipt) = request.take() else {
+                return;
+            };
+            let current = main.single().is_ok_and(|(camera, target)| {
+                camera == receipt.camera
+                    && matches!(target, RenderTarget::Image(target) if target.handle.id() == *image)
+            });
+            if !current
+                || receipt.image != *image
+                || load.candidate_generation != Some(receipt.generation)
+            {
+                load.output = None;
+                return;
+            }
+            let encoded_us = load.timeline.elapsed_us(receipt.encoded);
+            let completed_us = load.timeline.elapsed_us(receipt.completed);
+            eprintln!(
+                "mundus_startup event=loaded_offscreen_frame render_frame={} token={} generation={} encoded_us={encoded_us} completed_us={completed_us} consumed_app_frame={} camera={} image={image:?}",
+                receipt.render_frame,
+                pending.token,
+                receipt.generation,
+                frame.0,
+                receipt.camera.to_bits(),
+            );
+        }
     }
-    if let Ok(mut window) = windows.get_mut(pending.window) {
-        window.title.clone_from(&pending.window_title);
-    }
-    let before_us = load.timeline.elapsed_us(receipt.before);
-    let after_us = load.timeline.elapsed_us(receipt.after);
-    if load.timeline.detailed {
-        eprintln!(
-            "mundus_startup event=loaded_frame_handoff render_frame={} token={} before_us={before_us} after_us={after_us} consumed_app_frame={} camera={} window={}",
-            receipt.render_frame,
-            receipt.token,
-            frame.0,
-            receipt.camera.to_bits(),
-            receipt.window.to_bits(),
-        );
-    } else {
-        eprintln!(
-            "mundus_startup event=loaded_frame_handoff render_frame={} token={} before_us={before_us} after_us={after_us}",
-            receipt.render_frame, receipt.token,
-        );
-    }
-    commands
-        .entity(pending.camera)
-        .remove::<WindowPresentRequest>();
-    load.present = None;
+    load.output = None;
     *phase = StreamingPhase::Gameplay;
     load.timeline.enter(Stage::Gameplay);
 }
@@ -404,6 +540,65 @@ fn consume_present(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headless_gameplay_waits_for_current_camera_image_and_generation() {
+        use bevy::{ecs::system::RunSystemOnce, render::render_resource::TextureViewId};
+
+        let mut world = World::new();
+        let mut images = Assets::<Image>::default();
+        let image = images.add(Image::default());
+        let next_image = images.add(Image::default());
+        let camera = world
+            .spawn((MainEye, RenderTarget::Image(image.clone().into())))
+            .id();
+        let now = Instant::now();
+        let timeline = Timeline {
+            origin: now,
+            state: Arc::new(Mutex::new((Stage::FirstWorldFrame, now))),
+            detailed: false,
+        };
+        world.insert_resource(FrameCount(5));
+        world.insert_resource(StreamingPhase::InitialLoading);
+        let candidate_generation = Some(3);
+        for (generation, current_image, ready) in [
+            (2, &image, false),
+            (3, &next_image, false),
+            (3, &image, true),
+        ] {
+            world
+                .entity_mut(camera)
+                .insert(RenderTarget::Image(current_image.clone().into()));
+            let request = ImageOutputRequest::new(camera, image.id());
+            let mut draws = ImageOutputDraws::default();
+            let view = TextureViewId::new();
+            assert!(draws.approve(&request, 4, generation, view));
+            let complete = draws.record(camera, image.id(), 4, view).unwrap();
+            world.insert_resource(InitialLoad {
+                timeline: timeline.clone(),
+                output: Some(PendingOutput {
+                    camera,
+                    token: 1,
+                    request: OutputRequest::Image {
+                        image: image.id(),
+                        request,
+                    },
+                }),
+                candidate_generation,
+                next_token: 2,
+            });
+            world.run_system_once(consume_frame).unwrap();
+            assert!(world.resource::<StreamingPhase>().is_initial_loading());
+            complete();
+            world.run_system_once(consume_frame).unwrap();
+            assert_eq!(
+                world.resource::<StreamingPhase>().is_initial_loading(),
+                !ready
+            );
+            assert!(world.resource::<InitialLoad>().output.is_none());
+        }
+        assert_eq!(timeline.stage(), Stage::Gameplay);
+    }
 
     #[test]
     fn gameplay_follows_the_loaded_frame_handoff_stage() {

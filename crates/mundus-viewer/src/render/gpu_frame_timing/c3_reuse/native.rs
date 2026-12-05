@@ -1,7 +1,7 @@
 //! Current native eye and allocator evidence consumed before light visibility.
 use super::*;
 use bevy::{
-    camera::{MainPassResolutionOverride, NormalizedRenderTarget, RenderTarget},
+    camera::MainPassResolutionOverride,
     diagnostic::FrameCount,
     light::{
         directional_shadow_candidates::DirectionalShadowView,
@@ -9,7 +9,6 @@ use bevy::{
     },
     pbr::{StockShadowTargets, prepare_lights},
     render::{RenderStartup, camera::TemporalJitter},
-    window::PrimaryWindow,
 };
 use std::sync::{Arc, Mutex};
 
@@ -123,11 +122,9 @@ fn prepare(
     stream: Res<Stream>,
     map: Res<DirectionalLightShadowMap>,
     lighting: Option<Res<crate::config::lighting::LightingSettings>>,
-    windows: Query<Entity, With<PrimaryWindow>>,
     cameras: Query<
         (
             &Camera,
-            &RenderTarget,
             &Projection,
             Option<&ShadowFilteringMethod>,
             Option<&TemporalJitter>,
@@ -153,7 +150,7 @@ fn prepare(
     state.geometry = (|| {
         let camera = surface?.main_camera;
         let sun = stream.exterior_sun(&pilot.space)?;
-        let (view, target, projection, filter, jitter, resolution) = cameras.get(camera).ok()?;
+        let (view, projection, filter, jitter, resolution) = cameras.get(camera).ok()?;
         let (light, sun_transform, config, mut cascades) = lights.get_mut(sun).ok()?;
         if cascades.is_shared(camera, 3) {
             return None;
@@ -179,9 +176,7 @@ fn prepare(
             &cascades,
             &map,
         )?;
-        let window = windows.single().ok()?;
-        let native_eye = matches!(target.normalize(Some(window)), Some(NormalizedRenderTarget::Window(w)) if w.entity() == window)
-            && view.viewport.is_none()
+        let native_eye = view.viewport.is_none()
             && geometry.owner.viewport.min_element() != 0
             && resolution.is_none();
         // Locked dlss_wgpu 6.0 enforces identical min/optimal/max DLAA and

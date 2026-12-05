@@ -26,6 +26,8 @@ use crate::{
     render::Surface,
     transform,
 };
+#[cfg(test)]
+use bevy::window::PrimaryWindow;
 use bevy::{
     app::AppExit,
     asset::{StrongHandle, UntypedAssetId},
@@ -60,7 +62,6 @@ use bevy::{
     },
     shader::ShaderCacheError,
     tasks::{IoTaskPool, Task, block_on, poll_once},
-    window::PrimaryWindow,
 };
 use bevy_water::water::material::StandardWaterMaterial;
 pub(crate) use demand::{PlacementDemand, ViewPixels, update_placement_demand};
@@ -4711,7 +4712,7 @@ pub fn stream_spaces(
     index: Res<SceneIndex>,
     pilot: Res<Pilot>,
     cameras: (
-        Single<&Window, With<PrimaryWindow>>,
+        crate::main_view::MainViewport,
         Option<Res<crate::forest_view::runtime::ForestRuntime>>,
         Option<Res<Surface>>,
     ),
@@ -4734,11 +4735,14 @@ pub fn stream_spaces(
 ) {
     #[cfg(feature = "tracy")]
     let _zone = info_span!("streaming.update.room").entered();
-    let (window, forest, surface) = cameras;
+    let (viewport, forest, surface) = cameras;
+    let Some(size) = viewport.size() else {
+        return;
+    };
     let (device, phase) = acquisition;
     let phase = phase.as_deref().copied().unwrap_or_default();
     stream.packed_page_admission = None;
-    let aspect = portal::aspect(&window);
+    let aspect = portal::aspect(size);
     let candidate = portal::candidate(&index, &pilot, aspect, stream.crossing_portal.as_deref())
         .filter(|c| c.demand);
     let target = candidate.as_ref().map(|c| c.target.space.as_str());
@@ -6865,7 +6869,6 @@ mod tests {
             camera::Exposure,
             light::DirectionalLightShadowMap,
             pbr::{OpaqueSnapshot, PlanarWaterCapture, PlanarWaterReceiver},
-            window::PrimaryWindow,
         };
 
         let mut app = App::new();
@@ -6904,7 +6907,7 @@ mod tests {
         crate::memory::install(&mut app, default());
         water::install(&mut app, settings);
         let world = app.world_mut();
-        world.spawn((Window::default(), PrimaryWindow));
+        world.spawn((Window::default(), bevy::window::PrimaryWindow));
         let eye = world
             .spawn((
                 MainEye,

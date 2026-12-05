@@ -24,14 +24,13 @@ use bevy::{
     pbr::{ScreenSpaceAmbientOcclusionImage, ScreenSpaceAmbientOcclusionReadback},
     prelude::*,
     render::{
-        RenderApp,
-        diagnostic::RenderDiagnosticsPlugin,
-        view::screenshot::{Screenshot, ScreenshotCaptured},
+        RenderApp, diagnostic::RenderDiagnosticsPlugin, view::screenshot::ScreenshotCaptured,
     },
 };
 
 use crate::{
-    Pilot, environment::EnvironmentControls, geometry::MeshStream, render::MainEye,
+    Pilot, editor::viewport_pick::ScriptedPicks, environment::EnvironmentControls,
+    frame_budget::StreamingPhase, geometry::MeshStream, main_view::MainViewOutput, render::MainEye,
     route::contains_pixel_variation, stream::Stream, terrain, texture::TextureStream,
 };
 
@@ -136,6 +135,9 @@ struct CaptureStreams<'w, 's> {
     fixture: Option<ResMut<'w, fixture::Run>>,
     viewport: Option<ResMut<'w, crate::render::viewport_depth::ViewportDepth>>,
     material_witness: material_witness::Sources<'w, 's>,
+    scripted_picks: Option<ResMut<'w, ScriptedPicks>>,
+    output: Res<'w, MainViewOutput>,
+    phase: Option<Res<'w, StreamingPhase>>,
 }
 
 fn request_capture(
@@ -143,7 +145,7 @@ fn request_capture(
     mut capture: ResMut<SpawnCapture>,
     pilot: Res<Pilot>,
     camera: Single<(Entity, &Camera, &GlobalTransform, &Exposure), With<MainEye>>,
-    streams: CaptureStreams,
+    mut streams: CaptureStreams,
     mut ready_schema_sample: Local<Option<(u64, u64)>>,
     #[cfg(feature = "dlaa")] dlaa: Query<(), With<bevy::anti_alias::dlss::Dlss>>,
     mut exit: MessageWriter<AppExit>,
@@ -151,6 +153,14 @@ fn request_capture(
     if matches!(capture.progress, Progress::Finished) {
         return;
     }
+    if let Some(picks) = &mut streams.scripted_picks {
+        picks.pause();
+    }
+    let awaiting_first_image = matches!(*streams.output, MainViewOutput::Image { .. })
+        && streams
+            .phase
+            .as_deref()
+            .is_some_and(|phase| phase.is_initial_loading());
     if capture.started.elapsed() >= TIMEOUT {
         let space = &pilot.space;
         let eye = Vec3::from_array(pilot.pose.translation);
@@ -161,6 +171,8 @@ fn request_capture(
             %space,
             ?eye,
             requested_frame = ?capture.requested_frame(),
+            awaiting_first_image,
+            waiting_for_pick = ?streams.scripted_picks.as_deref().and_then(ScriptedPicks::waiting_for),
             room_ready = streams.stream.ready(space),
             textures_settled = streams.textures.settled(),
             meshes_settled = streams.meshes.settled(),
@@ -190,6 +202,11 @@ fn request_capture(
         }
         return;
     }
+    // A screenshot temporarily redirects the final pass. Let held Game startup
+    // certify its own image before asking that pass to write a capture.
+    if awaiting_first_image {
+        return;
+    }
     let CaptureStreams {
         environment,
         stream,
@@ -203,6 +220,8 @@ fn request_capture(
         mut fixture,
         mut viewport,
         material_witness,
+        mut scripted_picks,
+        ..
     } = streams;
     let wait_for_terrain = capture.wait_for_terrain;
     let ray_ready = capture.ray_ready(ray.as_deref())
@@ -279,7 +298,7 @@ fn request_capture(
     }
     let frame = meshes.frame();
     let (eye, camera, pose, exposure) = *camera;
-    if let Some(fixture) = &mut fixture {
+    let fixture_witness = if let Some(fixture) = &mut fixture {
         let Some(settled) = fixture.settled(&pilot) else {
             return;
         };
@@ -293,7 +312,9 @@ fn request_capture(
             }
         }
         let requested = fixture.material_placements();
-        if !requested.is_empty() {
+        let bindings = if requested.is_empty() {
+            None
+        } else {
             let Some(bindings) = material_witness::bindings(
                 requested,
                 &pilot.space,
@@ -303,6 +324,26 @@ fn request_capture(
             ) else {
                 return;
             };
+            Some(bindings)
+        };
+        Some((settled, bindings))
+    } else {
+        None
+    };
+    if let Some(picks) = &mut scripted_picks {
+        match picks.allow() {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                error!("spawn capture viewport picking failed: {error}");
+                capture.progress = Progress::Finished;
+                exit.write(AppExit::error());
+                return;
+            }
+        }
+    }
+    if let Some((settled, bindings)) = fixture_witness {
+        if let Some(bindings) = bindings {
             let (start_frame, start_count) = ready_schema_sample.expect("material fixture settled");
             let (texture_bytes, mesh_bytes) = material_witness.confirmed_resource_bytes();
             println!(
@@ -336,7 +377,7 @@ fn request_capture(
         }
         return;
     }
-    commands.spawn(Screenshot::primary_window()).observe(
+    crate::main_view::screenshot(&mut commands).observe(
         move |mut screenshot: On<ScreenshotCaptured>,
               mut capture: ResMut<SpawnCapture>,
               mut exit: MessageWriter<AppExit>| {

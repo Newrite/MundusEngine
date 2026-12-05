@@ -46,6 +46,9 @@ pub(crate) struct DepthResult {
     /// Receiver pipeline key captured with the submitted depth sample.
     pub raster_shadow_filter: Option<RasterShadowFilter>,
     pub depth: Option<f32>,
+    /// Source depth and raw tag before rejecting an occluded placement sample.
+    pub placement_prepass_depth: Option<f32>,
+    pub raw_placement_tag: Option<u32>,
     /// Canonical authored row tag from the opaque or masked fragment at this pixel.
     pub placement_tag: Option<u32>,
     /// Reconstructed from the projection, jitter and pose of the sampled frame.
@@ -56,11 +59,17 @@ fn receiver_depth(main: Option<f32>, geometry: Option<f32>) -> Option<f32> {
     main.filter(|&z| z > 0. && geometry == Some(z))
 }
 
+#[derive(Default)]
+struct Readback {
+    latest: Option<Request>,
+    result: Option<DepthResult>,
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct ViewportDepth {
     sequence: u64,
-    latest: Option<Request>,
-    result: Option<DepthResult>,
+    diagnostic: Readback,
+    placement: Readback,
 }
 
 impl ViewportDepth {
@@ -117,29 +126,54 @@ impl ViewportDepth {
     fn request(&mut self, camera: Entity, location: Location) -> u64 {
         self.sequence = self.sequence.wrapping_add(1);
         let id = self.sequence;
-        self.latest = Some(Request {
+        let lane = if matches!(location, Location::Placement(_)) {
+            &mut self.placement
+        } else {
+            &mut self.diagnostic
+        };
+        lane.latest = Some(Request {
             id,
             camera,
             location,
         });
-        self.result = None;
+        lane.result = None;
         id
     }
 
     pub(crate) fn clear(&mut self) {
-        self.latest = None;
-        self.result = None;
+        self.diagnostic = Readback::default();
+    }
+
+    pub(crate) fn clear_placement(&mut self) {
+        self.placement = Readback::default();
     }
 
     pub(crate) fn take_result(&mut self) -> Option<DepthResult> {
-        self.result.take()
+        self.diagnostic.result.take()
+    }
+
+    pub(crate) fn take_placement_result(&mut self) -> Option<DepthResult> {
+        self.placement.result.take()
     }
 
     fn finish(&mut self, result: DepthResult) {
-        if self.latest.is_some_and(|request| request.id == result.id) {
-            self.latest = None;
-            self.result = Some(result);
-        }
+        let lane = if self
+            .placement
+            .latest
+            .is_some_and(|request| request.id == result.id)
+        {
+            &mut self.placement
+        } else if self
+            .diagnostic
+            .latest
+            .is_some_and(|request| request.id == result.id)
+        {
+            &mut self.diagnostic
+        } else {
+            return;
+        };
+        lane.latest = None;
+        lane.result = Some(result);
     }
 }
 
@@ -162,6 +196,13 @@ pub(crate) fn install_placement(app: &mut App) {
 }
 
 pub(crate) fn install(app: &mut App) {
+    if app
+        .sub_app(RenderApp)
+        .world()
+        .contains_resource::<RenderRequests>()
+    {
+        return;
+    }
     app.init_resource::<ViewportDepth>();
     app.sub_app_mut(RenderApp)
         .init_resource::<RenderRequests>()
@@ -178,8 +219,12 @@ fn exchange(mut main: ResMut<MainWorld>, mut requests: ResMut<RenderRequests>) {
     // A duplicate phase deliberately held this one receiver request. Keep it
     // across render frames only while main still owns exactly the same request.
     if std::mem::take(&mut requests.defer_for_phase) {
-        let latest = main.resource::<ViewportDepth>().latest.map(|r| r.id);
-        if latest.is_some() && requests.pending.map(|r| r.id) == latest {
+        let depth = main.resource::<ViewportDepth>();
+        let latest = depth.diagnostic.latest.map(|r| r.id);
+        if depth.placement.latest.is_none()
+            && latest.is_some()
+            && requests.pending.map(|r| r.id) == latest
+        {
             return;
         }
         requests.pending = None;
@@ -213,6 +258,8 @@ fn exchange(mut main: ResMut<MainWorld>, mut requests: ResMut<RenderRequests>) {
             raster_shadow_filter: None,
             placement_tag: None,
             depth: None,
+            placement_prepass_depth: None,
+            raw_placement_tag: None,
             world: None,
         });
     }
@@ -223,7 +270,8 @@ fn exchange(mut main: ResMut<MainWorld>, mut requests: ResMut<RenderRequests>) {
         requests.in_flight = None;
         main.resource_mut::<ViewportDepth>().finish(result);
     }
-    if let Some(request) = main.resource::<ViewportDepth>().latest {
+    let depth = main.resource::<ViewportDepth>();
+    if let Some(request) = depth.placement.latest.or(depth.diagnostic.latest) {
         if main.get::<MainEye>(request.camera).is_some() {
             requests.pending = Some(request);
         } else {
@@ -233,6 +281,8 @@ fn exchange(mut main: ResMut<MainWorld>, mut requests: ResMut<RenderRequests>) {
                 raster_shadow_filter: None,
                 placement_tag: None,
                 depth: None,
+                placement_prepass_depth: None,
+                raw_placement_tag: None,
                 world: None,
             });
         }
@@ -627,6 +677,8 @@ fn sample(
             submitted_render_frame: depth.map(|_| render_frame),
             raster_shadow_filter: depth.and(raster_shadow_filter),
             depth,
+            placement_prepass_depth: if picking { depths.and_then(|(_, z)| z) } else { None },
+            raw_placement_tag: tag,
             placement_tag: accepted.and(tag).filter(|&id| id != 0),
             world: accepted.and_then(|z| opaque_world(world_from_clip, viewport_min, size, pixel, z)),
         });
@@ -690,6 +742,8 @@ mod tests {
         depth.finish(DepthResult {
             id: first,
             submitted_render_frame: Some(10),
+            placement_prepass_depth: Some(0.5),
+            raw_placement_tag: Some(1),
             placement_tag: Some(1),
             raster_shadow_filter: None,
             depth: Some(0.5),
@@ -700,6 +754,8 @@ mod tests {
         depth.finish(DepthResult {
             id: second,
             submitted_render_frame: Some(11),
+            placement_prepass_depth: Some(0.5),
+            raw_placement_tag: Some(2),
             placement_tag: Some(2),
             raster_shadow_filter: None,
             depth: Some(0.25),
@@ -710,6 +766,8 @@ mod tests {
         depth.finish(DepthResult {
             id: last,
             submitted_render_frame: None,
+            placement_prepass_depth: None,
+            raw_placement_tag: None,
             placement_tag: None,
             raster_shadow_filter: None,
             depth: None,
@@ -719,6 +777,28 @@ mod tests {
         assert_eq!(unavailable.id, last);
         assert_eq!(unavailable.depth, None);
         assert!(depth.take_result().is_none());
+    }
+
+    #[test]
+    fn diagnostic_depth_requests_leave_the_pending_placement_and_its_result_alone() {
+        let mut depth = ViewportDepth::default();
+        let placement = depth.submit_placement(Entity::PLACEHOLDER, UVec2::ZERO);
+        depth.submit(Entity::PLACEHOLDER, UVec2::ONE);
+        depth.clear();
+        depth.finish(DepthResult {
+            id: placement,
+            submitted_render_frame: Some(11),
+            placement_prepass_depth: Some(0.5),
+            raw_placement_tag: Some(2),
+            placement_tag: Some(2),
+            raster_shadow_filter: None,
+            depth: Some(0.5),
+            world: None,
+        });
+        assert!(depth.take_result().is_none());
+        let chosen = depth.take_placement_result().unwrap();
+        assert_eq!(chosen.id, placement);
+        assert_eq!(chosen.placement_tag, Some(2));
     }
 
     #[test]

@@ -408,6 +408,7 @@ def main():
     parser.add_argument("--revision", required=True)
     parser.add_argument("--config", type=Path, default=ROOT / "config/viewer.json")
     parser.add_argument("--settle", type=float, default=8)
+    parser.add_argument("--interactive", action="store_true", required=True, help="drive the foreground Editor with physical input")
     parser.add_argument("--calibrate", action="store_true", help="stop after capturing the initial panel")
     parser.add_argument("--x-control", type=point, default=(47, 188))
     parser.add_argument("--apply", type=point, default=(65, 210))

@@ -15,7 +15,8 @@ from verify_records_object_spatial import (
     COURTYARD, OBSERVATORY, OBELISK, OBELISK_MESH, SCENE, SCULPTURE, SCULPTURE_MESH,
     hash_pack,
 )
-from verify_records_slice import Check, WORLD, assert_color, dump, focused_samples, read, receipts
+from gpu_capture import run_cli
+from verify_records_slice import Check, WORLD, assert_color, dump, render_evidence, read, receipts
 
 
 PLACEMENTS = {
@@ -120,7 +121,7 @@ def capture(check, installation, profile, space, placements):
     (installation / picture).parent.mkdir(exist_ok=True)
     log = check.run(label, [installation / "Game.exe", "--profile", profile, "--resolution",
                     "3440x1440", "--capture-spawn", picture, "--capture-spawn-fixture",
-                    fixture_path, "--capture-spawn-fixed-environment"], window=True,
+                    fixture_path, "--capture-spawn-fixed-environment"], gpu=True,
                     logging="mundus_viewer::render::viewport_depth=debug")
     shutil.copyfile(installation / picture, check.out / picture.name)
     text = log.read_text(encoding="utf-8", errors="replace")
@@ -154,7 +155,7 @@ def capture(check, installation, profile, space, placements):
         else:
             assert obelisk["mesh_handle"] not in (west["mesh_handle"], east["mesh_handle"]), draw
     return {"draw": draw, "hdr": hdr_witness(text), "startup": startup_witness(text, profile, space),
-            "focus": focused_samples(read(check.out / (label + ".json")))}
+            "render": render_evidence(read(check.out / (label + ".json")))}
 
 
 def check_depths(source, meshes, space, placements, profile, frame):
@@ -226,9 +227,13 @@ def verify(accepted, output):
     dump(output / "proof.json", {"pack_sha256": expected_hash, "profiles": definitions, "frames": witness})
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("accepted", type=Path, help="first-slice acceptance directory with the Geometry profile")
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     verify(args.accepted.resolve(strict=True), args.output.resolve())
+
+
+if __name__ == "__main__":
+    run_cli(main)

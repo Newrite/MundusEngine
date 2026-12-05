@@ -9,8 +9,8 @@ The [native Editor picking controls](../tools/README.md#native-editor-picking) a
 
 ```powershell
 cargo run --locked --release -p mundus-cook -- data/portal-lab local-data/portal-lab
-cargo run --locked --release -p mundus-viewer -- --pack local-data/portal-lab --route artifacts/portal-route --load-delay-ms 60
-cargo run --locked --release -p mundus-viewer -- --loose data/portal-lab --editor local-data/portal-edits --terrain-edit-route artifacts/portal-edit
+cargo run --locked --release -p mundus-viewer -- --headless --pack local-data/portal-lab --route artifacts/portal-route --load-delay-ms 60
+cargo run --locked --release -p mundus-viewer -- --headless --loose data/portal-lab --editor local-data/portal-edits --terrain-edit-route artifacts/portal-edit
 cargo run --locked --release -p mundus-cook -- data/portal-lab local-data/portal-lab local-data/portal-edits
 ```
 
@@ -57,12 +57,12 @@ $expanded = 'local-data/coastal-expanded'
 & "$bin/examples/coastal_streaming_corpus.exe" verify "$expanded/authoring" "$expanded/pack"
 ```
 
-The `straight` route follows the terrain axis. The `sweep` variant varies heading, pitch and altitude. Both start on the first update and traverse at the requested real-time speed. `snap-turn` alternates views at the eastern endpoint and begins each observation interval as soon as the camera applies the turn. Use the same routes for both worlds in the game and editor. These commands run a game sweep and an Expanded editor snap-turn.
+The `straight` route follows the terrain axis. The `sweep` variant varies heading, pitch and altitude. Both start on the first update and traverse at the requested real-time speed. `snap-turn` alternates views at the eastern endpoint and begins each observation interval as soon as the camera applies the turn. Use the same routes for both worlds in the game and editor. These commands run a game sweep and an Expanded editor snap-turn with GPU image output.
 
 ```powershell
 $config = 'config/viewer-coastal-continental.json'
-& "$bin/mundus-viewer.exe" --pack "$scene/pack" --config $config --terrain-flight-route "$scene/sweep" --flight-profile sweep --flight-laps 3 --flight-speed 150 --flight-pitch -4 --flight-altitude 250 --flight-sweep-rise 180
-& "$bin/mundus-viewer.exe" --loose "$expanded/authoring" --config $config --editor "$expanded/edits" --hlod-editor-base "$expanded/pack" --hlod-cache "$expanded/hlod-cache" --terrain-flight-route "$expanded/editor-snap-turn" --flight-profile snap-turn --flight-altitude 250 --flight-pitch -4
+& "$bin/mundus-viewer.exe" --headless --pack "$scene/pack" --config $config --terrain-flight-route "$scene/sweep" --flight-profile sweep --flight-laps 3 --flight-speed 150 --flight-pitch -4 --flight-altitude 250 --flight-sweep-rise 180
+& "$bin/mundus-viewer.exe" --headless --loose "$expanded/authoring" --config $config --editor "$expanded/edits" --hlod-editor-base "$expanded/pack" --hlod-cache "$expanded/hlod-cache" --terrain-flight-route "$expanded/editor-snap-turn" --flight-profile snap-turn --flight-altitude 250 --flight-pitch -4
 ```
 
 Use a separate launch for the `profiling.startup_coverage` control. It holds the initial pose, records prepared geometry coverage and first base-color binding coverage at any resident mip, then confirms requested mesh and texture detail and captures the result. `profiling.gpu_frame_timing` records submission-correlated GPU and CPU sidecars during any flight. Validate those sidecars with `python -B tools/verify_frame_timeline.py <route>`.

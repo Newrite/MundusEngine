@@ -139,6 +139,7 @@ fn guard_cadence_cascades(
             Option<&ShadowFilteringMethod>,
             Option<&PlanarWaterCapture>,
             Option<&RenderLayers>,
+            Has<crate::MainViewMeshLodCamera>,
         ),
         (
             With<Camera3d>,
@@ -176,8 +177,8 @@ fn guard_cadence_cascades(
                     .unwrap_or_default()
                     .intersects(layers.unwrap_or_default())
         };
-        for (eye, camera, projection, target, filter, capture, layers) in &cameras {
-            if !matches!(target, RenderTarget::Window(_))
+        for (eye, camera, projection, _, filter, capture, layers, main) in &cameras {
+            if !main
                 || capture.is_some()
                 || !supported(camera, projection, filter, layers)
                 || !maps.cascades.get(&eye).is_some_and(|maps| maps.len() == 4)
@@ -201,6 +202,7 @@ fn guard_cadence_cascades(
                         filter,
                         Some(capture),
                         layers,
+                        _,
                     )) = cameras.get(peer)
                     else {
                         continue;
@@ -266,7 +268,9 @@ fn cadence_guard_preserves_near_maps_and_requires_both_shared_eyes() {
         max_deferred_static_span_texels: 0.,
         guard_texels: 16.,
     });
-    let eye = world.spawn((Camera3d::default(), NoIndirectDrawing)).id();
+    let eye = world
+        .spawn((Camera3d::default(), NoIndirectDrawing, crate::MainViewMeshLodCamera))
+        .id();
     let image = Handle::<Image>::default();
     let mirror = world
         .spawn((
@@ -332,6 +336,22 @@ fn cadence_guard_preserves_near_maps_and_requires_both_shared_eyes() {
     );
     assert_eq!(a.clip_from_world, b.clip_from_world);
     assert_ne!(a.receiver_corners, b.receiver_corners);
+    let mut images = bevy_asset::Assets::<Image>::default();
+    let main_image = images.add(Image::default());
+    let link = PlanarWaterLink {
+        eye_target: WaterEyeTarget::Image(main_image.id()),
+        ..link
+    };
+    world.entity_mut(eye).insert((
+        RenderTarget::Image(main_image.into()),
+        PlanarWaterReceiver(link),
+    ));
+    world.entity_mut(mirror).insert(PlanarWaterCapture(link));
+    world.entity_mut(sun).insert(maps(true));
+    world.run_system_once(guard_cadence_cascades).unwrap();
+    let current = &world.get::<Cascades>(sun).unwrap().cascades;
+    assert_eq!(current[&eye][3].receiver_guard_texels, 16.);
+    assert_eq!(current[&mirror][3].receiver_guard_texels, 16.);
     world.entity_mut(sun).insert(maps(true));
     world
         .entity_mut(mirror)

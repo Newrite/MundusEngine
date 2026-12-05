@@ -17,4 +17,6 @@ the held eye's color choice.
 Game startup waits for the resident prerequisites before building the physical
 draw and material proof. The renderer checks the current extracted requirements
 after its binding and G-buffer preparation and approves the primary output for
-that render frame. Diagnostic readbacks retain their generation acknowledgement.
+that render frame. The windowed Game confirms swapchain handoff. The
+headless Game confirms GPU completion of the final draw to the main Image for
+that camera, frame, and readiness generation. Diagnostic readbacks retain their generation acknowledgement.

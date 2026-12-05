@@ -14,6 +14,7 @@ mod geometry;
 mod grass;
 mod launch;
 mod local_shadow_motion;
+mod main_view;
 mod memory;
 mod placement_startup;
 mod portal;
@@ -32,7 +33,14 @@ mod terrain;
 mod test_content;
 mod texture;
 
-use bevy::{app::AppExit, camera::CameraUpdateSystems, prelude::*, transform::TransformSystems};
+use bevy::{
+    app::{AppExit, ScheduleRunnerPlugin},
+    camera::CameraUpdateSystems,
+    prelude::*,
+    transform::TransformSystems,
+    window::ExitCondition,
+    winit::WinitPlugin,
+};
 use bevy_egui::{EguiPlugin, EguiPostUpdateSet, EguiPrimaryContextPass};
 use launch::{DEFAULT_PACK, LaunchOptions, Source};
 use mundus_world::{NativeWorld, Portal, Pose, Space, WorldIndex};
@@ -168,6 +176,8 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         .map(|profile| profile.root.checked_path(Path::new("Cache")))
         .transpose()?;
     let LaunchOptions {
+        headless,
+        pick_pixels,
         game_root: _,
         profile: _,
         mut sources,
@@ -311,6 +321,10 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     if capture_spawn_wait_ray.is_some() && settings.ray_irradiance.is_none() {
         return Err("--capture-spawn-wait-ray requires ray_irradiance in the viewer config".into());
     }
+    let size = settings.resolution.physical_size();
+    if let Some(pixel) = pick_pixels.iter().find(|pixel| !pixel.cmplt(size).all()) {
+        return Err(format!("--pick-pixel {pixel} is outside the {size} viewport").into());
+    }
     let fixture = capture_spawn_fixture
         .as_deref()
         .map(spawn_capture::Fixture::read)
@@ -334,7 +348,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         {
             open_profile(&std::sync::atomic::AtomicBool::new(true))?
         } else {
-            startup::prepare(&timeline, open_profile)?
+            startup::prepare(&timeline, headless, open_profile)?
         };
         sources = prepared
             .asset_paths
@@ -427,7 +441,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         Some(if lookup_only || !object_lookups.is_empty() {
             project(&std::sync::atomic::AtomicBool::new(true))?
         } else {
-            startup::prepare(&timeline, project)?
+            startup::prepare(&timeline, headless, project)?
         })
     } else {
         None
@@ -482,7 +496,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             || mundus_records::storage::advertised(&vfs)?
             || !records_overlays.is_empty())
     {
-        startup::prepare(&timeline, prepare_records)?
+        startup::prepare(&timeline, headless, prepare_records)?
     } else {
         prepare_records(&std::sync::atomic::AtomicBool::new(true))?
     };
@@ -644,7 +658,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     let registered_casters = if lookup_only || !has_registered_meshes {
         None
     } else {
-        startup::prepare(&timeline, prepare_registered_casters)?
+        startup::prepare(&timeline, headless, prepare_registered_casters)?
     };
     let (index, placements, donor, forest, forest_tiers, prepared_forest_casters) =
         if let Some(editor) = &mut author {
@@ -967,7 +981,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             if lookup_only {
                 prepare(&std::sync::atomic::AtomicBool::new(true))?
             } else {
-                startup::prepare(&timeline, prepare)?
+                startup::prepare(&timeline, headless, prepare)?
             }
         };
     if lookup_only {
@@ -1114,7 +1128,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         })
         .transpose()?;
     let plugins = DefaultPlugins.set(WindowPlugin {
-        primary_window: Some(Window {
+        primary_window: (!headless).then(|| Window {
             title: if author.is_some() {
                 "Mundus · World editor"
             } else if user_dir.is_some() {
@@ -1131,8 +1145,18 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             present_mode: settings.present_mode,
             ..default()
         }),
+        exit_condition: if headless {
+            ExitCondition::DontExit
+        } else {
+            ExitCondition::OnAllClosed
+        },
         ..default()
     });
+    let plugins = if headless {
+        plugins.disable::<WinitPlugin>()
+    } else {
+        plugins
+    };
     let plugins = if settings.ray_irradiance.is_some() {
         plugins.set(rtgi::render_plugin())
     } else {
@@ -1282,8 +1306,18 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
     .insert_resource(lighting)
     .insert_resource(scene_index)
     .insert_resource(stream)
-    .add_plugins(plugins)
-    .insert_resource(environment::EnvironmentControls {
+    .add_plugins(plugins);
+    if headless {
+        if app.get_sub_app(bevy::render::RenderApp).is_none() {
+            return Err("could not initialize a GPU renderer for --headless".into());
+        }
+        app.add_plugins(ScheduleRunnerPlugin::run_loop(std::time::Duration::ZERO));
+    }
+    let pick_after_capture_ready = !pick_pixels.is_empty();
+    if pick_after_capture_ready {
+        app.insert_resource(editor::viewport_pick::ScriptedPicks::new(pick_pixels));
+    }
+    app.insert_resource(environment::EnvironmentControls {
         scripted_seconds: (output.is_some()
             || lighting_profile_evidence.is_some()
             || capture_spawn_fixed_environment)
@@ -1571,7 +1605,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
                     .chain(),
             );
             if (output.is_none() || flight_evidence.is_some())
-                && capture_spawn.is_none()
+                && (capture_spawn.is_none() || pick_after_capture_ready)
                 && local_shadow_motion_evidence.is_none()
             {
                 install_viewport_picking(&mut app);
@@ -1761,7 +1795,7 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
         )
     });
     if user_dir.is_none() && !settings.startup_coverage {
-        startup::install(&mut app, timeline);
+        startup::install(&mut app, timeline, headless);
     }
     if let Some(key) = placement_lifecycle {
         stream::placement_lookup::lifecycle::install(
@@ -1769,6 +1803,16 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<AppExit, Box<dyn Error>> 
             key,
             settings.placement_page_read_bytes.get(),
         )?;
+    }
+    if headless {
+        // Native RenderPlugin makes the adapter/device ready during plugin build.
+        // Finalize it before validating the offscreen allocation and running any schedules.
+        app.finish();
+    }
+    let output = main_view::MainViewOutput::new(app.world_mut(), headless, size)?;
+    app.insert_resource(output);
+    if headless {
+        app.cleanup();
     }
     let exit = app.run();
     if exit == AppExit::Success

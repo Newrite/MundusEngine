@@ -348,17 +348,21 @@ fn screen(
     stream: Res<Stream>,
     terrain: Res<crate::terrain::TerrainStream>,
     surfaces: Query<(&WaterBounds, &RenderLayers)>,
-    window: Single<&Window, With<PrimaryWindow>>,
+    viewport: crate::main_view::MainViewport,
     pilot: Res<Pilot>,
     exterior: Res<crate::config::ExteriorView>,
     mut ownership: Local<ScreenOwner>,
 ) {
     let (entity, transform, projection, camera, old) = *main;
     let layers = stream.layers(&pilot.space);
-    let size = camera
+    let Some(size) = camera
         .viewport
         .as_ref()
-        .map_or(window.physical_size(), |v| v.physical_size);
+        .map(|v| v.physical_size)
+        .or_else(|| viewport.size())
+    else {
+        return;
+    };
     let frustum = projection.compute_frustum(&GlobalTransform::from(*transform));
     let room = stream.reflection_room(&pilot.space);
     if room.is_none()
@@ -432,7 +436,7 @@ fn update_demand(
     mut state: ResMut<Mirror>,
     stream: Res<Stream>,
     pilot: Res<Pilot>,
-    window: Single<&Window, With<PrimaryWindow>>,
+    viewport: crate::main_view::MainViewport,
     main: Single<(&Transform, &Projection, &Camera), With<MainEye>>,
     patches: Query<(&WaterBounds, &RenderLayers, &ChildOf)>,
     exterior: Res<crate::config::ExteriorView>,
@@ -445,7 +449,8 @@ fn update_demand(
         let viewport = camera
             .viewport
             .as_ref()
-            .map_or(window.physical_size(), |v| v.physical_size);
+            .map(|v| v.physical_size)
+            .or_else(|| viewport.size())?;
         let size = UVec2::new(viewport.x.div_ceil(2), viewport.y.div_ceil(2));
         if !camera.is_active || size.min_element() == 0 {
             return None;
@@ -484,12 +489,13 @@ fn update_capture(
     stream: Res<Stream>,
     terrain: Res<crate::terrain::TerrainStream>,
     pilot: Res<Pilot>,
-    window: Single<Entity, With<PrimaryWindow>>,
+    windows: Query<Entity, With<PrimaryWindow>>,
     main: Single<
         (
             Entity,
             Ref<Transform>,
             Ref<Projection>,
+            &RenderTarget,
             Ref<Exposure>,
             Option<Ref<EnvironmentMapLight>>,
             Option<&PlanarWaterReceiver>,
@@ -499,7 +505,11 @@ fn update_capture(
     exterior: Res<crate::config::ExteriorView>,
     mut images: ResMut<Assets<Image>>,
 ) {
-    let (eye, transform, projection, exposure, environment, old) = main.into_inner();
+    let (eye, transform, projection, target, exposure, environment, old) = main.into_inner();
+    let Some(eye_target) = eye_target(target, windows.single().ok()) else {
+        state.suspend(eye, old.is_some(), &mut commands);
+        return;
+    };
     if state.producer.is_some() && state.memory.pressure() != 0 {
         state.budget_denied = true;
         state.suspend(eye, old.is_some(), &mut commands);
@@ -522,7 +532,6 @@ fn update_capture(
         request.size,
         request.height,
     );
-    let eye_target = WaterEyeTarget::Window(*window);
     let owner = MirrorOwner {
         room,
         eye,
@@ -913,5 +922,18 @@ mod tests {
         );
         assert_eq!(reflected.pixels(&below), None);
         assert!(bevy_water::horizontal_mirror(eye, &projection, 2.1).is_none());
+    }
+}
+
+pub(crate) fn eye_target(target: &RenderTarget, primary: Option<Entity>) -> Option<WaterEyeTarget> {
+    normalized_eye_target(&target.normalize(primary)?)
+}
+
+fn normalized_eye_target(target: &bevy::camera::NormalizedRenderTarget) -> Option<WaterEyeTarget> {
+    use bevy::camera::NormalizedRenderTarget;
+    match target {
+        NormalizedRenderTarget::Image(image) => Some(WaterEyeTarget::Image(image.handle.id())),
+        NormalizedRenderTarget::Window(window) => Some(WaterEyeTarget::Window(window.entity())),
+        _ => None,
     }
 }

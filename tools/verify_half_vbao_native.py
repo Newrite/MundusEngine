@@ -27,7 +27,7 @@ RESOLUTIONS = {"960x720": (960, 720), "3440x1440": (3440, 1440)}
 HEADER = struct.Struct("<8sIIIIQ")
 TOOL_DIR = Path(__file__).resolve().parent
 TOOLS = ("verify_half_vbao_native.py", "verify_terrain_contact_native.py", "run_half_vbao_native.ps1",
-         "replay_vbao_guides.py", "native_record_authoring.py")
+         "replay_vbao_guides.py", "native_record_authoring.py", "gpu_capture.py")
 
 
 def configure_extent(resolution):
@@ -234,6 +234,11 @@ def verify(out):
             array, header = payload(path)
             expected = {**common, **header, "pose": pose, "arm": arm, "image_sha256": sha(path),
                         "log_sha256": sha(path.with_suffix(".stderr.log")), "config_sha256": inputs["sha256"][config]}
+            target = receipt.get("render_target", "window")
+            if target == "image":
+                args.insert(0, "--headless")
+            elif target != "window":
+                raise ValueError(f"Unknown capture target {target}: {path}")
             normalized = lambda values: [value.replace("\\", "/") for value in values]
             if (any(receipt.get(key) != value for key, value in expected.items())
                     or normalized(receipt["command_arguments"]) != normalized(args)):

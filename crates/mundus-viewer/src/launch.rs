@@ -43,6 +43,7 @@ Use --lookup-object PACKAGE:0xID to inspect the accepted visual definition and i
 Use --lookup-resource PACKAGE:0xID to inspect the accepted Model or Image source without opening a world.
 Use --lookup-weapon PACKAGE:0xID to print a RECORDS_RECEIPT before loading a room, then continue normal startup.
 Press F10 in Game to open the weapon definitions panel when a records profile is active.
+Use --headless for GPU rendering to an offscreen image. With --editor and --capture-spawn, repeat --pick-pixel X,Y to select physical pixels.
 All modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-read-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.
 CLI settings override individual fields in the JSON config.
 WASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal."#;
@@ -223,6 +224,8 @@ fn vegetation_publication_matches(private: &Vfs, world: &NativeWorld) -> io::Res
 
 #[derive(Default)]
 pub(super) struct LaunchOptions {
+    pub(super) headless: bool,
+    pub(super) pick_pixels: Vec<bevy::math::UVec2>,
     pub(super) game_root: Option<PathBuf>,
     pub(super) profile: Option<String>,
     pub(super) sources: Vec<Source>,
@@ -354,6 +357,10 @@ pub(super) fn parse_args(
     while let Some(flag) = args.next() {
         let flag = flag.to_str().ok_or(USAGE)?;
         match flag {
+            "--headless" => {
+                options.headless = true;
+                continue;
+            }
             "--lookup-world" => {
                 options.world_lookup = true;
                 continue;
@@ -503,6 +510,9 @@ pub(super) fn parse_args(
             "--hlod-cache" => options.hlod_cache = Some(PathBuf::from(value)),
             "--hlod-editor-base" => options.hlod_editor_base = Some(PathBuf::from(value)),
             "--hlod-recipe-root" => options.hlod_recipe_root = Some(PathBuf::from(value)),
+            "--pick-pixel" => options
+                .pick_pixels
+                .push(editor::viewport_pick::parse_pixel(text()?)?),
             "--resolution" => {
                 options.overrides.window.resolution = Some(config::parse_resolution(text()?)?)
             }
@@ -519,6 +529,14 @@ pub(super) fn parse_args(
             "--load-delay-ms" => options.overrides.load_delay_ms = Some(text()?.parse()?),
             _ => return Err(USAGE.into()),
         }
+    }
+    if !options.pick_pixels.is_empty()
+        && (!options.headless
+            || options.user_dir.is_none()
+            || options.capture_spawn.is_none()
+            || options.capture_spawn_ao)
+    {
+        return Err("--pick-pixel requires --headless, --editor and a PNG --capture-spawn".into());
     }
     if options.flight_pitch.is_some() && options.flight_evidence.is_none() {
         return Err("--flight-pitch requires --terrain-flight-route".into());
@@ -618,6 +636,7 @@ pub(super) fn parse_args(
         );
     }
     let routes = [
+        &options.records_editor_proof,
         &options.evidence,
         &options.edit_evidence,
         &options.flight_evidence,
@@ -641,7 +660,7 @@ pub(super) fn parse_args(
             || !options.resource_lookups.is_empty()
             || options.shadow_atlas_export.is_some())
     {
-        return Err("--placement-lifecycle needs its own interactive session".into());
+        return Err("--placement-lifecycle needs its own session".into());
     }
     if (options.world_lookup || !options.placement_key_lookups.is_empty())
         && (routes != 0
@@ -706,6 +725,39 @@ Set MUNDUS_MEMORY_PRESSURE_SCRIPT to apply staged memory limits during ordinary 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headless_is_explicit_and_accepts_repeated_editor_pixels() {
+        let parse = |args: &[&str]| parse_args(args.iter().map(OsString::from));
+        assert!(!parse(&[]).unwrap().unwrap().headless);
+        let args = [
+            "--headless",
+            "--editor",
+            "edits",
+            "--capture-spawn",
+            "image.png",
+            "--pick-pixel",
+            "10,20",
+            "--pick-pixel",
+            "30,40",
+        ];
+        let options = parse(&args).unwrap().unwrap();
+        assert!(options.headless);
+        assert_eq!(
+            options.pick_pixels,
+            [
+                bevy::math::UVec2::new(10, 20),
+                bevy::math::UVec2::new(30, 40)
+            ]
+        );
+        assert!(parse(&args[1..]).is_err());
+        assert!(
+            parse(&["--headless", "--lookup-world"])
+                .unwrap()
+                .unwrap()
+                .world_lookup
+        );
+    }
 
     #[test]
     fn world_lookup_keeps_editor_and_placement_queries_in_one_headless_profile() {

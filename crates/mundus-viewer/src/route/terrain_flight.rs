@@ -16,7 +16,7 @@ use bevy::{
     prelude::*,
     render::{
         render_resource::TextureFormat,
-        view::screenshot::{Capturing, Screenshot, ScreenshotCaptured},
+        view::screenshot::{Capturing, ScreenshotCaptured},
     },
     tasks::{AsyncComputeTaskPool, Task, block_on, poll_once},
     time::Real,
@@ -917,7 +917,7 @@ impl TerrainFlightRoute {
         );
         let path = self.directory.join(name);
         self.capture_pending = true;
-        let mut entity = commands.spawn(Screenshot::primary_window());
+        let mut entity = crate::main_view::screenshot(commands);
         let ticket = if let Some(probe) = target {
             let ticket = probe.request_target(
                 entity.id(),
@@ -957,8 +957,9 @@ impl TerrainFlightRoute {
         coverage: Option<&mut crate::startup_coverage::StartupCoverage>,
     ) -> Result<(), Box<dyn Error>> {
         let elapsed = self.started.elapsed();
-        // A prepared draw can reach the render world a frame before the window shows it.
-        if !window_pixel_variation(image)? {
+        let coverage = coverage.filter(|probe| probe.is_diagnostic());
+        // The capture can arrive before a prepared draw reaches the final output.
+        if !capture_pixel_variation(image)? {
             if target.is_some()
                 && let Some(probe) = coverage
             {
@@ -1166,6 +1167,10 @@ impl TerrainFlightRoute {
         startup_timeout: Duration,
     ) -> Result<bool, Box<dyn Error>> {
         let sample = self.sample.take().ok_or("missing flight motion sample")?;
+        // Ordinary Game holds the route until the initial render is acknowledged.
+        if self.recorded_rows == 0 {
+            self.last_progress = Instant::now();
+        }
         let actual = pose(camera);
         let (coverage, outcome) = self.record_frame(&sample, actual, room_ready, terrain)?;
         if self.first_return_row.is_none()
@@ -1411,7 +1416,7 @@ impl TerrainFlightRoute {
     }
 }
 
-fn window_pixel_variation(image: &Image) -> Result<bool, Box<dyn Error>> {
+fn capture_pixel_variation(image: &Image) -> Result<bool, Box<dyn Error>> {
     let format = image.texture_descriptor.format;
     if !matches!(
         format,

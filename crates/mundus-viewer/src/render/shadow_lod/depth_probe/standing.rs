@@ -17,7 +17,7 @@ use bevy::{
     prelude::*,
     render::{
         Extract, ExtractSchedule, MainWorld, RenderApp,
-        view::screenshot::{Capturing, Screenshot, ScreenshotCaptured},
+        view::screenshot::{Capturing, ScreenshotCaptured},
     },
     tasks::AsyncComputeTaskPool,
 };
@@ -190,8 +190,7 @@ fn request(
         "c3_still_request flight_row={row} app_frame={} actual_translation={:?} actual_rotation={:?}",
         frame.0, pose.translation, pose.rotation
     );
-    commands
-        .spawn(Screenshot::primary_window())
+    crate::main_view::screenshot(&mut commands)
         .observe(move |_: On<Add<Capturing>>, frame: Res<FrameCount>| {
             info!(
                 "c3_still_png_extract flight_row={row} app_frame={}",

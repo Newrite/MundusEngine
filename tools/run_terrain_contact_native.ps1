@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)] [string] $Fixture,
     [Parameter(Mandatory)] [string] $BinaryPin,
+    [switch] $Interactive,
     [switch] $CheckOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -52,7 +53,14 @@ try {
             $stderr = Join-Path $caseDir "$arm.stderr.log"
             $stdout = Join-Path $caseDir "$arm.stdout.log"
             $argv = @('--loose', $world, '--config', $config, '--capture-spawn', $image, '--capture-spawn-wait-terrain')
-            & $viewer @argv 1> $stdout 2> $stderr
+            $target = 'window'
+            if ($Interactive) {
+                & $viewer @argv 1> $stdout 2> $stderr
+            } else {
+                $target = 'image'
+                $argv = @('--headless') + $argv
+                & python -B (Join-Path $PSScriptRoot 'gpu_capture.py') $stderr -- $viewer @argv
+            }
             if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $image -PathType Leaf)) {
                 throw "Viewer failed to capture $case/$arm; see $stderr"
             }
@@ -75,6 +83,7 @@ try {
                 arm = $arm
                 command_arguments = $argv
                 process_exit = 0
+                render_target = $target
                 config_sha256 = $inputs.sha256.$configName
                 image_sha256 = (Get-FileHash -LiteralPath $image).Hash.ToLowerInvariant()
             } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $caseDir "$arm.json") -Encoding utf8NoBOM

@@ -11,7 +11,7 @@ use crate::{
 };
 use bevy::{
     camera::{
-        CameraProjection, CameraUpdateSystems, Exposure, Hdr, NormalizedRenderTarget, RenderTarget,
+        CameraProjection, CameraUpdateSystems, Exposure, Hdr, RenderTarget,
         visibility::RenderLayers,
     },
     diagnostic::FrameCount,
@@ -164,14 +164,6 @@ pub(super) fn install(app: &mut App, policy: CompactPlanarPolicy) {
     }
 }
 
-fn target_id(target: &NormalizedRenderTarget) -> Option<WaterEyeTarget> {
-    match target {
-        NormalizedRenderTarget::Image(image) => Some(WaterEyeTarget::Image(image.handle.id())),
-        NormalizedRenderTarget::Window(window) => Some(WaterEyeTarget::Window(window.entity())),
-        _ => None,
-    }
-}
-
 fn target_size(viewport: UVec2, policy: CompactPlanarPolicy) -> Option<UVec2> {
     if viewport.min_element() == 0 {
         return None;
@@ -240,7 +232,7 @@ fn request(
         let rect = camera.physical_viewport_rect()?;
         let viewport_size = rect.size();
         let size = target_size(viewport_size, policy.0)?;
-        let target = target_id(&target.normalize(windows.single().ok())?)?;
+        let target = super::eye_target(target, windows.single().ok())?;
         let pose = transform.compute_transform();
         if !pose.scale.abs_diff_eq(Vec3::ONE, 1e-4) {
             return None;
@@ -392,7 +384,11 @@ pub(crate) fn publish_ready(
             || view.retained_view_entity.main_entity.id() != receiver.eye
             || view.retained_view_entity.auxiliary_entity.is_some()
             || view.retained_view_entity.subview_index != 0
-            || camera.target.as_ref().and_then(target_id) != Some(receiver.eye_target)
+            || camera
+                .target
+                .as_ref()
+                .and_then(super::normalized_eye_target)
+                != Some(receiver.eye_target)
             || view.viewport != request.viewport
         {
             continue;

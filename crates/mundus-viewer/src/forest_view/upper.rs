@@ -11,14 +11,12 @@ use std::sync::{Arc, Weak};
 
 use bevy::{
     camera::{
-        RenderTarget,
         primitives::{Aabb, Frustum},
         visibility::VisibilitySystems,
     },
     core_pipeline::prepass::DeferredPrepass,
     prelude::*,
     render::view::NoIndirectDrawing,
-    window::WindowRef,
 };
 use mundus_vfs::ResourceFingerprint;
 use mundus_world::{
@@ -556,7 +554,7 @@ fn observe(
     index: Res<SceneIndex>,
     pilot: Res<Pilot>,
     eye: Query<
-        (Entity, &Camera, &RenderTarget, &GlobalTransform, &Frustum),
+        (Entity, &Camera, &GlobalTransform, &Frustum),
         (
             With<MainEye>,
             With<DeferredPrepass>,
@@ -570,11 +568,11 @@ fn observe(
         *prepared = None;
         return;
     };
-    let Ok((camera, view, target, transform, frustum)) = eye.single() else {
+    let Ok((camera, view, transform, frustum)) = eye.single() else {
         *prepared = None;
         return;
     };
-    if !view.is_active || !matches!(target, RenderTarget::Window(WindowRef::Primary)) {
+    if !view.is_active {
         *prepared = None;
         return;
     }

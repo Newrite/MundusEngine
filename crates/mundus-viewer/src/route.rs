@@ -40,7 +40,7 @@ use bevy::{
     camera::visibility::RenderLayers,
     diagnostic::{DiagnosticPath, DiagnosticsStore},
     prelude::*,
-    render::view::screenshot::{Screenshot, ScreenshotCaptured},
+    render::view::screenshot::ScreenshotCaptured,
 };
 use std::{
     collections::HashMap,
@@ -286,7 +286,7 @@ impl Route {
             _ => None,
         };
         self.pending += 1;
-        commands.spawn(Screenshot::primary_window()).observe(
+        crate::main_view::screenshot(commands).observe(
             move |image: On<ScreenshotCaptured>, mut route: ResMut<Route>| {
                 let elapsed = route.started.elapsed();
                 let result = image

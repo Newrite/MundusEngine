@@ -85,16 +85,22 @@ pub(super) fn sample(
     mut probe: ResMut<StartupCoverage>,
     pilot: Res<Pilot>,
     surface: Res<Surface>,
-    window: Single<&Window, With<PrimaryWindow>>,
+    main: Query<&Camera, With<crate::render::MainEye>>,
     sources: Sources,
 ) {
+    let Some(resolution) = main.single().ok().and_then(Camera::physical_target_size) else {
+        probe.query = None;
+        probe.ack = None;
+        probe.report.material_witness = None;
+        return;
+    };
     let witness = probe.witness.as_ref().expect("scoped startup coverage");
     let mut sample = Sample {
         placement: witness.placement.clone(),
         page: witness.page,
         space: pilot.space.clone(),
         pose: pilot.pose,
-        resolution: window.physical_size().to_array(),
+        resolution: resolution.to_array(),
         entity: None,
         material: None,
         mesh: None,
@@ -111,9 +117,8 @@ pub(super) fn sample(
         if !probe.query.as_ref().is_some_and(|request| {
             request.witness.as_ref() == Some(&draw) && request.bindings == bindings
         }) {
-            probe.witness_generation += 1;
             probe.query = Some(Arc::new(Request {
-                generation: probe.witness_generation,
+                generation: probe.next_generation(),
                 witness: Some(draw),
                 bindings,
                 groups: Arc::default(),

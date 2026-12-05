@@ -9,10 +9,8 @@ use std::{
 };
 
 use bevy::{
-    app::AppExit,
-    ecs::system::SystemParam,
-    prelude::*,
-    render::view::screenshot::{Screenshot, ScreenshotCaptured},
+    app::AppExit, ecs::system::SystemParam, prelude::*,
+    render::view::screenshot::ScreenshotCaptured,
 };
 use mundus_records::RecordKey;
 use serde::{Deserialize, Serialize};
@@ -470,12 +468,12 @@ fn capture(
     });
     let path = proof.dir.join(format!("{caption}.png"));
     proof.pending_frame = true;
-    commands.spawn(Screenshot::primary_window()).observe(
+    crate::main_view::screenshot(commands).observe(
         move |event: On<ScreenshotCaptured>, mut proof: ResMut<Proof>| {
             let result = (|| -> Result<(), Box<dyn Error>> {
                 let rgb = event.image.clone().try_into_dynamic()?.into_rgb8();
                 if !crate::route::contains_pixel_variation(rgb.as_raw()) {
-                    return Err("primary window capture is uniform".into());
+                    return Err("main view capture is uniform".into());
                 }
                 rgb.save(&path)?;
                 Ok(())

@@ -18,7 +18,6 @@ use std::{
 
 use bevy::{
     camera::{
-        RenderTarget,
         primitives::Aabb,
         visibility::{
             CpuVisibilitySelection, CpuVisibilitySelectionStats, ListedVisibilityCandidate,
@@ -32,9 +31,8 @@ use bevy::{
     pbr::{
         PrepareStaticMeshInstances, RequestStaticMeshPrimary, StaticMeshInstanceBuffers,
         StaticMeshInstanceRange, StaticMeshInstances, StaticMeshPacketPhases,
-        StaticMeshRowTags,
         StaticMeshPrimaryIntent, StaticMeshPrimaryPacket, StaticMeshPrimarySteady,
-        StaticMeshRangeFrontier, install_static_mesh_primary_steady,
+        StaticMeshRangeFrontier, StaticMeshRowTags, install_static_mesh_primary_steady,
     },
     prelude::*,
     render::{
@@ -46,7 +44,6 @@ use bevy::{
         texture::GpuImage,
         view::{ExtractedView, NoIndirectDrawing},
     },
-    window::WindowRef,
 };
 use mundus_world::{
     BaseAlpha, Bounds,
@@ -592,7 +589,7 @@ fn update(
     startup: Res<ForestStartup>,
     pilot: Res<Pilot>,
     eye: Query<
-        (Entity, &Camera, &RenderTarget, &Transform),
+        (Entity, &Camera, &Transform),
         (
             With<MainEye>,
             With<DeferredPrepass>,
@@ -617,10 +614,8 @@ fn update(
     let current = eye
         .single()
         .ok()
-        .filter(|(_, camera, target, _)| {
-            camera.is_active && matches!(target, RenderTarget::Window(WindowRef::Primary))
-        })
-        .and_then(|(eye, _, _, transform)| {
+        .filter(|(_, camera, _)| camera.is_active)
+        .and_then(|(eye, _, transform)| {
             startup.with_current_main_packet(&stream, |input| {
                 if input.space != pilot.space {
                     return false;
@@ -1024,7 +1019,9 @@ fn install_aliases(
     let mut storage_entities = Vec::with_capacity(bindings.len());
     let mut aliases = Vec::with_capacity(bindings.len());
     let mut ranges = Vec::with_capacity(bindings.len());
-    for ((bounds, instances, row_tags, children, count), binding) in prepared.into_iter().zip(&bindings) {
+    for ((bounds, instances, row_tags, children, count), binding) in
+        prepared.into_iter().zip(&bindings)
+    {
         let storage = commands.spawn_empty().id();
         storage_entities.push(storage);
         let Some(selection) = StaticMeshInstanceRange::new(

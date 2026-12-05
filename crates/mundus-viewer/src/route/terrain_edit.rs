@@ -9,14 +9,9 @@ use std::{
 };
 
 use bevy::{
-    app::AppExit,
-    asset::UntypedAssetId,
-    camera::visibility::VisibleEntities,
-    ecs::system::SystemParam,
-    math::Affine3A,
-    pbr::StaticMeshInstances,
-    prelude::*,
-    render::view::screenshot::{Screenshot, ScreenshotCaptured},
+    app::AppExit, asset::UntypedAssetId, camera::visibility::VisibleEntities,
+    ecs::system::SystemParam, math::Affine3A, pbr::StaticMeshInstances, prelude::*,
+    render::view::screenshot::ScreenshotCaptured,
 };
 use mundus_world::{NativeWorld, Placement, Pose, TerrainBrush, TerrainEdit, TerrainLod};
 
@@ -269,7 +264,7 @@ impl TerrainEditRoute {
         }
         let path = self.directory.join(name);
         self.capture_pending = true;
-        commands.spawn(Screenshot::primary_window()).observe(
+        crate::main_view::screenshot(commands).observe(
             move |capture: On<ScreenshotCaptured>, mut route: ResMut<Self>| {
                 route.capture_pending = false;
                 let result = (|| -> Result<_, String> {

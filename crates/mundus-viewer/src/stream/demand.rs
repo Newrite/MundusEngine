@@ -11,7 +11,7 @@ use crate::{
     transform,
 };
 use bevy::diagnostic::FrameCount;
-use bevy::{prelude::*, window::PrimaryWindow};
+use bevy::prelude::*;
 use mundus_world::PlacementPageId;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
@@ -1159,7 +1159,7 @@ pub(crate) fn update_placement_demand(
     mut stream: ResMut<Stream>,
     pilot: Res<Pilot>,
     surface: Res<Surface>,
-    window: Single<&Window, With<PrimaryWindow>>,
+    viewport: crate::main_view::MainViewport,
     mirror: Option<Res<crate::render::water::Mirror>>,
     forest: Option<Res<ForestProjectionCache>>,
     textures: Option<Res<TextureStream>>,
@@ -1173,7 +1173,10 @@ pub(crate) fn update_placement_demand(
         bevy::log::Level::DEBUG
     )
     .then(std::time::Instant::now);
-    let main = TextureView::main(transform(pilot.pose), window.physical_size());
+    let Some(size) = viewport.size() else {
+        return;
+    };
+    let main = TextureView::main(transform(pilot.pose), size);
     // Keep the scene's immutable texture inputs available to later forest
     // reconciliation, which can resample an affected page in the same update.
     if demand.texture_refinement_sources.is_none() {

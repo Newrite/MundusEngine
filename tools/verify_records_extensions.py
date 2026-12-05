@@ -12,6 +12,8 @@ import subprocess
 import sys
 import time
 
+from gpu_capture import run_gpu, run_cli
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = (
@@ -45,48 +47,23 @@ class Proof:
         self.root = output / "Installation"
         self.cwd.mkdir()
 
-    def run(self, label, args, window=False, expect_failure=False):
+    def run(self, label, args, gpu=False, expect_failure=False):
         args = [str(arg) for arg in args]
         log = self.output / f"{label}.log"
         start = time.monotonic()
-        focus = []
+        if gpu:
+            run_gpu(args, log, cwd=self.cwd, success=not expect_failure)
+            return log.read_text(encoding="utf-8")
         with log.open("wb") as stream:
-            env = dict(os.environ)
-            if window:
-                from capture_editor_picking import Desktop
-
-                desktop = Desktop()
-                env.update(WGPU_BACKEND="vulkan", RUST_LOG="info,wgpu_core=warn,wgpu_hal=error",
-                           NO_COLOR="1")
-            process = subprocess.Popen(args, cwd=self.cwd, env=env, stdout=stream,
-                                       stderr=subprocess.STDOUT)
-            try:
-                if window:
-                    pinned = False
-                    while process.poll() is None and time.monotonic() - start < 180:
-                        handle = desktop.primary(process.pid)
-                        if handle is not None:
-                            if not pinned:
-                                desktop.place_on_primary(handle)
-                                pinned = True
-                            if desktop.user.GetForegroundWindow() != handle:
-                                desktop.focus(handle)
-                            focus.append([round(time.monotonic() - start, 3),
-                                          desktop.user.GetForegroundWindow() == handle])
-                        time.sleep(0.2)
-                process.wait(timeout=max(1, 180 - (time.monotonic() - start)))
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait()
-                dump(self.output / f"{label}.json", {
-                    "argv": args,
-                    "cwd": str(self.cwd),
-                    "exit": process.returncode,
-                    "seconds": time.monotonic() - start,
-                    "binary_sha256": sha256(Path(args[0])),
-                    "focus": focus,
-                })
+            process = subprocess.run(args, cwd=self.cwd, stdout=stream, stderr=subprocess.STDOUT,
+                                     timeout=180, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        dump(self.output / f"{label}.json", {
+            "argv": args,
+            "cwd": str(self.cwd),
+            "exit": process.returncode,
+            "seconds": time.monotonic() - start,
+            "binary_sha256": sha256(Path(args[0])),
+        })
         if (process.returncode != 0) != expect_failure:
             raise RuntimeError(f"{label} exited with {process.returncode}; see {log}")
         return log.read_text(encoding="utf-8")
@@ -181,7 +158,7 @@ class Proof:
         capture = self.root / "Screenshots/packed.png"
         capture.parent.mkdir(parents=True, exist_ok=True)
         launch = self.run("packed-game", [game, "--capture-spawn", capture, "--lookup-weapon",
-                                          "mundus.base:0x2"], window=True)
+                                          "mundus.base:0x2"], gpu=True)
         assert capture.stat().st_size > 0 and "mundus.base:0x2" in launch
 
         edit = [{
@@ -199,7 +176,7 @@ class Proof:
         for directory in (preview, reopen):
             dump(directory / "recipe.json", {**observations, "reopen": directory == reopen})
             self.run(directory.name, [game, "--editor", workspace, "--records-editor-proof",
-                                      directory], window=True)
+                                      directory], gpu=True)
         first = read(preview / "proof.json")
         second = read(reopen / "proof.json")
         assert first["error"] is None and second["error"] is None
@@ -241,4 +218,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_cli(main)

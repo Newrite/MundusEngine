@@ -7,6 +7,7 @@ import shutil
 from pathlib import Path
 
 import verify_stable_placement_move as placement
+from gpu_capture import run_cli
 from verify_records_object_spatial import hash_pack
 from verify_records_slice import Check, ROOT, WORLD, dump, read
 
@@ -312,4 +313,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_cli(main)

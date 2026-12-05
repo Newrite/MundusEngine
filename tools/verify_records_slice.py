@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import time
 
+from gpu_capture import VULKAN_CAPTURE_ENV, run_gpu, run_cli
+
 ROOT = Path(__file__).resolve().parents[1]
 WORLD = "world/portal-lab/index.json"
 SOURCE = ROOT / "data/portal-lab"
@@ -44,10 +46,16 @@ def assert_color(actual, expected):
     ), (actual, expected)
 
 
-def focused_samples(report):
+def render_evidence(report):
+    if report["render_target"] == "image":
+        desktop = report.get("desktop")
+        if desktop is not None:
+            assert desktop["samples"] and not desktop["windows"] and not desktop["foreground"], desktop
+        return {"render_target": "image", "desktop": desktop}
     samples = report["focus"]
     assert samples and samples[-1][1] and any(active for _, active in samples), samples
     return {
+        "render_target": "window",
         "samples": len(samples),
         "focused": sum(active for _, active in samples),
         "last_sample_seconds": samples[-1][0],
@@ -114,7 +122,7 @@ def game_witness(log, run, variant):
                 "found", damage, 800, "mundus.base:0x10"), weapon
     assert weapon["catalog_bytes"] > 0 and weapon["result"]["payload_bytes_read"] == 0, weapon
     assert text.index("RECORDS_RECEIPT ") < text.index("stage=world_initialization"), log
-    return {"focus": focused_samples(run), "capture": capture[0], "weapon": weapon}
+    return {"render": render_evidence(run), "capture": capture[0], "weapon": weapon}
 
 
 def compare_native_frames(out):
@@ -196,7 +204,7 @@ def check_editor_receipt(directory, reopen):
 
 def check_object_picks(out, viewer, cooker):
     from capture_editor_picking import capture, project_ray
-    from verify_editor_picking import match_clicks, mesh_hit_depths
+    from verify_editor_picking import match_pixel_requests, mesh_hit_depths
 
     def prepare(destination, _cooker):
         shutil.copytree(SOURCE, destination)
@@ -227,11 +235,8 @@ def check_object_picks(out, viewer, cooker):
                                  revision=revision, settle=8.0, repeat=1, pause=1.0, deadline=90)
     capture(options, prepare=prepare)
     run = read(directory / "run.json")
-    world = read(directory / "authoring" / WORLD)
-    space = next(space for space in world["spaces"] if space["id"] == world["spawn"]["space"])
-    placements = read(directory / "authoring" / space["scene"])["placements"]
     log = (directory / "viewer.log").read_text(encoding="utf-8", errors="replace")
-    picked = match_clicks(run, log, placements)
+    picked = match_pixel_requests(log, run["pixel_requests"])
     assert len(picked) == 2, picked
     for row in picked:
         assert row["outcome"] == "accepted" and row["placement"] == row["expected"], row
@@ -249,10 +254,19 @@ class Check:
         self.cook = binaries / "mundus-cook.exe"
         self.viewer = binaries / "mundus-viewer.exe"
 
-    def run(self, name, args, *, window=False, success=True, open_weapon_card=False, cwd=None,
+    def run(self, name, args, *, gpu=False, success=True, open_weapon_card=False, cwd=None,
             logging=None):
         args = list(map(str, args))
         log = self.out / (name + ".log")
+        settings = dict(VULKAN_CAPTURE_ENV)
+        if logging:
+            settings["RUST_LOG"] += "," + logging
+        if gpu and not open_weapon_card:
+            report = run_gpu(args, log, cwd=cwd or self.out, settings=settings, success=success)
+            with Path(args[0]).open("rb") as stream:
+                report["executable_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+            dump(log.with_suffix(".json"), report)
+            return log
         focus = []
         window_origin = None
         card_opened_at = None
@@ -260,14 +274,13 @@ class Check:
         start = time.monotonic()
         with log.open("wb") as stream:
             env = dict(os.environ)
-            if window:
-                env.update(WGPU_BACKEND="vulkan", RUST_LOG="info,wgpu_core=warn,wgpu_hal=error", NO_COLOR="1")
-                if logging:
-                    env["RUST_LOG"] += "," + logging
+            if open_weapon_card:
+                env.update(settings)
             proc = subprocess.Popen(args, cwd=cwd or self.out, env=env, stdout=stream,
-                                    stderr=subprocess.STDOUT)
+                                    stderr=subprocess.STDOUT,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             try:
-                if window:
+                if open_weapon_card:
                     from capture_editor_picking import Desktop
                     desktop = Desktop()
                     while proc.poll() is None and time.monotonic() - start < 180:
@@ -281,7 +294,7 @@ class Check:
                                 desktop.focus(handle)
                             focus.append([round(time.monotonic() - start, 3),
                                           desktop.user.GetForegroundWindow() == handle])
-                            if (open_weapon_card and card_opened_at is None and focus[-1][1]
+                            if (card_opened_at is None and focus[-1][1]
                                     and b"stage=gameplay" in log.read_bytes()):
                                 desktop.user.keybd_event(0x79, 0, 0, 0)  # VK_F10
                                 time.sleep(0.08)
@@ -299,7 +312,9 @@ class Check:
             "argv": args, "cwd": str(cwd or self.out), "exit": proc.returncode,
             "seconds": time.monotonic() - start,
             "focus": focus, "window_origin": window_origin, "f10_seconds": card_opened_at,
-            "render_environment": {key: env[key] for key in ("WGPU_BACKEND", "RUST_LOG", "NO_COLOR")} if window else {},
+            "render_target": "window" if open_weapon_card else None,
+            "input": "physical_f10" if open_weapon_card else "none",
+            "render_environment": settings if open_weapon_card else {},
             "failure": str(failure) if failure else None,
             "executable_sha256": hashlib.sha256(Path(args[0]).read_bytes()).hexdigest(),
         })
@@ -386,7 +401,7 @@ class Check:
 
         verify(self)
 
-    def native(self):
+    def native(self, interactive_f10=False):
         root = self.out / "install"
         packed = self.out / "packed-only"
 
@@ -399,7 +414,7 @@ class Check:
             args = [installation / "Game.exe", "--profile", profile, "--resolution", "3440x1440",
                     "--lookup-weapon", WEAPON, "--capture-spawn", file,
                     "--capture-spawn-fixture", fixture, "--capture-spawn-fixed-environment"]
-            log = self.run(label + "-game", args, window=True, open_weapon_card=card)
+            log = self.run(label + "-game", args, gpu=True, open_weapon_card=card)
             shutil.copyfile(installation / file, self.out / (label + ".png"))
             return game_witness(log, read(self.out / (label + "-game.json")), expected)
 
@@ -423,9 +438,9 @@ class Check:
             dump(packed / route / "recipe.json", dict(recipe, reopen=reopen))
             self.run(label + "-editor", [packed / "Game.exe", "--profile", "Base",
                      "--resolution", "3440x1440", "--editor", "Data/Mods/Editor",
-                     "--records-editor-proof", route], window=True)
+                     "--records-editor-proof", route], gpu=True)
             editor[label] = {
-                "focus": focused_samples(read(self.out / (label + "-editor.json"))),
+                "render": render_evidence(read(self.out / (label + "-editor.json"))),
                 "proof": check_editor_receipt(packed / route, reopen),
             }
         dump(self.out / "editor-acceptance.json", editor)
@@ -433,16 +448,26 @@ class Check:
         base = read(root / "Profiles/Base/Profile.json")
         dump(root / "Profiles/Default/Profile.json", dict(base, packages=[*base["packages"], "Data/Mods/Editor"]))
         self.run("editor-cook", [self.cook, "records-cook", root, self.out / "source", "Data/Mods/Editor"])
-        game["edited"] = capture("edited", root, "Default", "edited", card=True)
+        game["edited"] = capture("edited", root, "Default", "edited", card=interactive_f10)
         dump(self.out / "game-materials.json", game)
         check_object_picks(self.out, self.viewer, self.cook)
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=["prepare", "spatial", "native"])
     parser.add_argument("output", type=Path)
     parser.add_argument("--binaries", type=Path, default=ROOT / "target/release")
+    parser.add_argument("--interactive-f10", action="store_true", help="use a foreground Game window and send physical F10 for the edited capture")
     options = parser.parse_args()
+    if options.interactive_f10 and options.phase != "native":
+        parser.error("--interactive-f10 requires the native phase")
     check = Check(options.output.resolve(), options.binaries.resolve())
-    getattr(check, options.phase)()
+    if options.phase == "native":
+        check.native(interactive_f10=options.interactive_f10)
+    else:
+        getattr(check, options.phase)()
+
+
+if __name__ == "__main__":
+    run_cli(main)

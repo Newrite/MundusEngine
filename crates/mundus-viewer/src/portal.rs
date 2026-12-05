@@ -121,8 +121,8 @@ pub fn candidate<'a>(
         .map(|(_, _, c)| c)
 }
 
-pub fn aspect(window: &Window) -> f32 {
-    window.physical_width().max(1) as f32 / window.physical_height().max(1) as f32
+pub fn aspect(size: UVec2) -> f32 {
+    size.x.max(1) as f32 / size.y.max(1) as f32
 }
 
 #[cfg(test)]

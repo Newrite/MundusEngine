@@ -1,8 +1,8 @@
 //! Select the normal main eye's Update residuals from renderer-validated cuts.
 
 use bevy::{
-    camera::RenderTarget, core_pipeline::prepass::DeferredPrepass, diagnostic::FrameCount,
-    ecs::system::SystemParam, prelude::*, render::view::NoIndirectDrawing, window::WindowRef,
+    core_pipeline::prepass::DeferredPrepass, diagnostic::FrameCount, ecs::system::SystemParam,
+    prelude::*, render::view::NoIndirectDrawing,
 };
 
 use crate::{
@@ -42,7 +42,7 @@ pub(super) fn install(app: &mut App) {
 type MainView<'w, 's> = Query<
     'w,
     's,
-    (Entity, &'static Camera, &'static RenderTarget),
+    (Entity, &'static Camera),
     (
         With<MainEye>,
         With<DeferredPrepass>,
@@ -69,10 +69,9 @@ fn select_main(input: Selection, mut cache: ResMut<ForestProjectionCache>) {
     let pass = ForestProjectionPass::Main;
     let space = input.pilot.space.as_str();
     let current = (|| {
-        let (eye, camera, target) = input.eye.single().ok()?;
+        let (eye, camera) = input.eye.single().ok()?;
         if eye != input.surface.main_camera
             || !camera.is_active
-            || !matches!(target, RenderTarget::Window(WindowRef::Primary))
             || camera.physical_viewport_size()?.min_element() == 0
         {
             return None;

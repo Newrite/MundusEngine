@@ -10,6 +10,7 @@ use bevy_render::{
     sync_world::MainEntity,
     view::{
         ViewTarget,
+        image_output::ImageOutputDraws,
         window::{WindowPresentDraws, WindowPresentRequest},
     },
 };
@@ -33,10 +34,12 @@ pub fn upscaling(
     mut cache: Local<UpscalingBindGroupCache>,
     frame: Res<FrameCount>,
     present_draws: Option<ResMut<WindowPresentDraws>>,
+    image_draws: Option<ResMut<ImageOutputDraws>>,
     mut ctx: RenderContext,
 ) {
     let (target, upscaling_target, camera, main_entity, present_request) = view.into_inner();
-    let window = match camera.and_then(|camera| camera.target.as_ref()) {
+    let camera_target = camera.and_then(|camera| camera.target.as_ref());
+    let window = match camera_target {
         Some(NormalizedRenderTarget::Window(window)) => Some(window.entity()),
         _ => None,
     };
@@ -127,10 +130,19 @@ pub fn upscaling(
     }
 
     time_span.end(ctx.command_encoder());
+    let Some(output) = target.out_texture() else {
+        return;
+    };
     if let Some(mut draws) = present_draws
         && let Some(window) = window
-        && let Some(output) = target.out_texture()
     {
         draws.record(window, main_entity, frame.0, output.id(), present_request);
+    }
+    if let Some(mut draws) = image_draws
+        && let Some(camera) = main_entity
+        && let Some(NormalizedRenderTarget::Image(image)) = camera_target
+        && let Some(completed) = draws.record(camera, image.handle.id(), frame.0, output.id())
+    {
+        ctx.command_encoder().on_submitted_work_done(completed);
     }
 }

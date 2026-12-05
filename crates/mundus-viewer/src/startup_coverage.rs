@@ -32,10 +32,10 @@ use bevy::{
         material_bind_groups::MaterialBindGroupAllocators,
         render_asset::RenderAssets,
         render_resource::TextureId,
-        sync_world::RenderEntity,
+        sync_world::{MainEntity, RenderEntity},
         texture::GpuImage,
+        view::image_output::ImageOutputDraws,
     },
-    window::PrimaryWindow,
 };
 use mundus_world::{Pose, TextureFormat};
 use serde::Serialize;
@@ -243,16 +243,21 @@ pub(crate) struct StartupCoverage {
     done: bool,
     shot: Option<Arc<ShotTicket>>,
     witness: Option<MaterialWitness>,
-    witness_generation: u64,
+    generation: u64,
     initial_origin: Option<Instant>,
     last_status: Option<Instant>,
     reported_geometry: bool,
-    present_candidate: Option<u64>,
+    frame_candidate: Option<u64>,
 }
 
 impl StartupCoverage {
-    pub(crate) fn present_candidate_generation(&self) -> Option<u64> {
-        self.present_candidate
+    pub(crate) fn frame_candidate_generation(&self) -> Option<u64> {
+        self.frame_candidate
+    }
+
+    fn next_generation(&mut self) -> u64 {
+        self.generation += 1;
+        self.generation
     }
 
     pub(crate) fn is_diagnostic(&self) -> bool {
@@ -390,11 +395,11 @@ fn install_probe(
         done: false,
         shot: None,
         witness,
-        witness_generation: 0,
+        generation: 0,
         initial_origin,
         last_status: None,
         reported_geometry: false,
-        present_candidate: None,
+        frame_candidate: None,
     });
     let pending = |p: Res<StartupCoverage>,
                    phase: Option<Res<crate::frame_budget::StreamingPhase>>| {
@@ -461,10 +466,9 @@ pub(crate) fn sample(
     textures: Res<TextureStream>,
     materials: Res<Assets<StandardMaterial>>,
     frame: Res<FrameCount>,
-    window: Single<&Window, With<PrimaryWindow>>,
     route: Option<Res<crate::route::TerrainFlightRoute>>,
     physical_meshes: Query<&Mesh3d>,
-    camera: Query<(Entity, &RenderEntity), With<crate::render::MainEye>>,
+    camera: Query<(Entity, &Camera, &RenderEntity), With<crate::render::MainEye>>,
     forest: Option<Res<crate::forest_view::runtime::ForestRuntime>>,
     canopies: Option<Res<crate::forest_tier_startup::regional::RegionalCanopies>>,
     mut exit: MessageWriter<AppExit>,
@@ -475,19 +479,27 @@ pub(crate) fn sample(
     let evaluated = projected.evaluated_for(&stream, space);
     let terrain =
         stream.initial_terrain_coverage(space, Vec3::from_array(pilot.pose.translation), &terrain);
-    let eye = camera.single().ok();
-    let camera = eye.map(|(_, render)| render.id());
+    probe.frame_candidate = None;
+    let Some((eye, resolution, render_camera)) = camera
+        .single()
+        .ok()
+        .and_then(|(eye, camera, render)| Some((eye, camera.physical_target_size()?, render)))
+    else {
+        probe.query = None;
+        probe.ack = None;
+        probe.report.current = None;
+        return;
+    };
+    let resolution = resolution.to_array();
+    let camera = Some(render_camera.id());
     let color_pages_published = evaluated && stream.startup_color_pages_published(space);
-    let forest_ready = eye.is_some_and(|(camera, _)| {
-        let room = stream.ready_forest_room(space, camera);
-        forest
+    let room = stream.ready_forest_room(space, eye);
+    let forest_ready = forest
+        .as_ref()
+        .is_none_or(|forest| room.is_some_and(|room| forest.startup_ready(eye, room)))
+        && canopies
             .as_ref()
-            .is_none_or(|forest| room.is_some_and(|room| forest.startup_ready(camera, room)))
-            && canopies.as_ref().is_none_or(|canopies| {
-                room.is_some_and(|room| canopies.startup_ready(room, camera))
-            })
-    });
-    probe.present_candidate = None;
+            .is_none_or(|canopies| room.is_some_and(|room| canopies.startup_ready(room, eye)));
     if let Some(origin) = probe.initial_origin {
         // The full physical draw and binding proof cannot succeed until these
         // resident inputs exist. Keep it off the acquisition path until then.
@@ -584,7 +596,6 @@ pub(crate) fn sample(
     let groups = || stream.startup_static_groups(space);
     let previous = probe.query.as_deref();
     let same_groups = previous.is_some_and(|p| groups().eq(p.groups.iter().copied()));
-    let resolution = window.physical_size().to_array();
     let same_sample = probe.report.current.as_ref().is_some_and(|s| {
         s.evaluated == evaluated
             && s.pose == pilot.pose
@@ -601,14 +612,13 @@ pub(crate) fn sample(
     let same_eye = previous.is_some_and(|p| p.camera == camera);
     let same_colors = previous.is_some_and(|p| p.color_lods == color_lods);
     if !(same_sample && same_groups && same_bindings && same_eye && same_colors) {
-        let generation = previous.map_or(1, |p| p.generation + 1);
         let groups = if same_groups {
             Arc::clone(&previous.unwrap().groups)
         } else {
             groups().collect()
         };
         probe.query = Some(Arc::new(Request {
-            generation,
+            generation: probe.next_generation(),
             groups,
             bindings,
             camera,
@@ -658,7 +668,7 @@ pub(crate) fn sample(
     let color_lods_required = query.color_lods.len();
     let color_lods = ack.map_or_else(StaticColorCoverage::default, |a| a.color_lods);
     let color_lods_confirmed = color_lods.confirmed();
-    let present_candidate = (probe.initial_origin.is_some()
+    let frame_candidate = (probe.initial_origin.is_some()
         && color_pages_published
         && terrain.ready
         && meshes.ready
@@ -761,7 +771,7 @@ pub(crate) fn sample(
         }
     }
     probe.report.current = Some(sample);
-    probe.present_candidate = present_candidate;
+    probe.frame_candidate = frame_candidate;
 
     let Some(route) = route.filter(|_| probe.path.is_some()) else {
         return;
@@ -792,10 +802,10 @@ struct RenderProof {
     ack: Option<Acknowledgement>,
     finished: bool,
     shot: Option<Arc<ShotTicket>>,
-    startup: Option<crate::startup::PresentCandidate>,
+    startup: Option<crate::startup::FrameCandidate>,
 }
 
-fn transfer(mut main: ResMut<MainWorld>, mut proof: ResMut<RenderProof>) {
+fn transfer(mut commands: Commands, mut main: ResMut<MainWorld>, mut proof: ResMut<RenderProof>) {
     if proof.finished {
         return;
     }
@@ -804,7 +814,7 @@ fn transfer(mut main: ResMut<MainWorld>, mut proof: ResMut<RenderProof>) {
         .is_some_and(|phase| !phase.is_initial_loading());
     proof.startup = main
         .get_resource::<crate::startup::InitialLoad>()
-        .and_then(crate::startup::InitialLoad::present_candidate);
+        .and_then(crate::startup::InitialLoad::frame_candidate);
     let mut probe = main.resource_mut::<StartupCoverage>();
     probe.ack = proof.ack.take();
     proof.query = probe.query.clone();
@@ -814,6 +824,7 @@ fn transfer(mut main: ResMut<MainWorld>, mut proof: ResMut<RenderProof>) {
         proof.query = None;
         proof.startup = None;
         proof.finished = true;
+        commands.remove_resource::<ImageOutputDraws>();
     }
 }
 
@@ -852,15 +863,18 @@ fn confirm(world: &mut World) {
         let Some((query, ack)) = proof.query.as_ref().zip(proof.ack.as_ref()) else {
             return;
         };
-        if query.generation != candidate.generation || !ack.proves(query) {
+        if query.generation != candidate.generation
+            || ack.render_frame != world.resource::<FrameCount>().0
+            || !query.camera.is_some_and(|entity| {
+                world.get::<MainEntity>(entity).map(MainEntity::id) == Some(candidate.camera)
+            })
+            || !ack.proves(query)
+        {
             return;
         }
-        let Some(mut draws) =
-            world.get_resource_mut::<bevy::render::view::window::WindowPresentDraws>()
-        else {
+        let Some(first) = candidate.approve(ack.render_frame, world) else {
             return;
         };
-        let first = candidate.approve(ack.render_frame, &mut draws);
         if let Some((token, elapsed)) = candidate.diagnostic_stamp() {
             let camera = query
                 .camera

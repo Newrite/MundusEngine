@@ -2,13 +2,13 @@
 
 use bevy::{
     camera::visibility::CpuVisibilityScopes,
-    camera::{CameraProjection, Hdr, NormalizedRenderTarget, RenderTarget, primitives::Frustum},
+    camera::{CameraProjection, Hdr, RenderTarget, primitives::Frustum},
     core_pipeline::prepass::{DeferredPrepass, DepthPrepass},
     ecs::system::SystemParam,
     pbr::{
         PlanarBinding, PlanarWaterCapture, PlanarWaterLink, PlanarWaterReceiver,
         StaticMeshPrimaryCut, StaticMeshPrimaryIntent, StaticMeshPrimaryPacket,
-        StaticMeshRangeFrontier, WaterEyeTarget,
+        StaticMeshRangeFrontier,
     },
     prelude::*,
     render::view::{ExtractedView, NoIndirectDrawing},
@@ -71,12 +71,7 @@ impl Cameras<'_, '_> {
         // ordinary water producer (rather than the compact producer) owns it.
         let capture = self.mirror.as_ref()?.forest_capture()?;
         let link = capture.link;
-        let window = self.window.single().ok()?;
-        if capture.root != room
-            || link.eye != receiver
-            || link.mirror == receiver
-            || link.eye_target != WaterEyeTarget::Window(window)
-        {
+        if capture.root != room || link.eye != receiver || link.mirror == receiver {
             return None;
         }
         let (eye, receiver_target, receiver_marker) = self.receivers.get(receiver).ok()?;
@@ -96,7 +91,8 @@ impl Cameras<'_, '_> {
             || capture.size != UVec2::new(extent.x.div_ceil(2), extent.y.div_ceil(2))
             || receiver_marker.0 != link
             || marker.0 != link
-            || !matches!(receiver_target.normalize(Some(window)), Some(NormalizedRenderTarget::Window(target)) if target.entity() == window)
+            || crate::render::water::eye_target(receiver_target, self.window.single().ok())
+                != Some(link.eye_target)
             || target.as_image()?.id() != link.mirror_target
             || !world_from_view.is_finite()
             || !clip_from_view.is_finite()

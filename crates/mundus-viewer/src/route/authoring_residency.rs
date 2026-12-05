@@ -7,10 +7,8 @@ use crate::{
     terrain::TerrainStream,
 };
 use bevy::{
-    app::AppExit,
-    ecs::system::SystemParam,
-    prelude::*,
-    render::view::screenshot::{Screenshot, ScreenshotCaptured},
+    app::AppExit, ecs::system::SystemParam, prelude::*,
+    render::view::screenshot::ScreenshotCaptured,
 };
 use mundus_world::{NativeWorld, Pose, TerrainBrush, TerrainEdit, TerrainSample};
 use std::{
@@ -155,7 +153,7 @@ impl AuthoringResidencyRoute {
             Readback::Idle => {
                 let path = self.directory.join(format!("{name}.png"));
                 self.readback = Readback::Waiting;
-                commands.spawn(Screenshot::primary_window()).observe(
+                crate::main_view::screenshot(commands).observe(
                     move |capture: On<ScreenshotCaptured>, mut route: ResMut<Self>| {
                         let result = (|| -> Result<bool, Box<dyn Error>> {
                             let rgb = capture.image.clone().try_into_dynamic()?.into_rgb8();

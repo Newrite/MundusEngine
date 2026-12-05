@@ -5,6 +5,7 @@ use crate::{
     render::water::{ForestCapture, Mirror},
     stream::forest_projection::ForestViewCut,
 };
+use bevy::camera::RenderTarget;
 use bevy::{
     camera::{CameraProjection, CameraUpdateSystems, Hdr},
     core_pipeline::prepass::DepthPrepass,
@@ -173,7 +174,13 @@ impl View {
             return Err("desired mirror camera changed");
         }
         if !matches!(target, RenderTarget::Image(image) if image.handle.id() == request.link.mirror_target)
-            || !matches!(receiver_target, RenderTarget::Window(WindowRef::Primary))
+            || crate::render::water::eye_target(
+                receiver_target,
+                match request.link.eye_target {
+                    bevy::pbr::WaterEyeTarget::Window(window) => Some(window),
+                    bevy::pbr::WaterEyeTarget::Image(_) => None,
+                },
+            ) != Some(request.link.eye_target)
             || !request.camera_matches(camera, transform, marker, receiver_camera, receiver)
         {
             return Err("live reciprocal camera or target does not match");

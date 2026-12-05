@@ -2,6 +2,13 @@
 
 Run Python tools from the repository root. Use Python 3.11 or later. Install Pillow for image checks and NumPy for atmosphere and VBAO checks. Use the Python bundled with Blender for asset generation. The PowerShell capture launchers use Windows native viewer binaries and their declared fixture inputs. Keep raw captures and locally cooked data under the ignored `artifacts/` and `local-data/` directories.
 
+GPU frame, terrain route and pixel-picking checks use the headless Vulkan renderer by default. The shared launcher adds `--headless`, enforces a timeout and records the child exit status. Windows runs include a passive audit for top-level HWND creation and foreground events from process start through exit. The audit combines event hooks with live window enumeration. Windows events whose HWND and previously unseen event thread are already gone cannot be attributed. An Image-target capture has GPU frame data. Display intervals require an explicit windowed PresentMon session.
+
+```powershell
+python -B tools/gpu_capture.py artifacts/headless-terrain.log -- target/release/mundus-viewer.exe --loose data/portal-lab --editor local-data/headless-edits --terrain-edit-route artifacts/headless-terrain
+python -B tools/verify_portal_lab_terrain_edit.py artifacts/headless-terrain
+```
+
 For the Portal Lab Records proof, build the release hosts and the VFS pack publisher. Use a fresh output directory and complete the three phases in order. The spatial phase uses a separate packed fixture with a control room and preserves per-room startup receipts. The native phase captures installed Game, Editor records transactions and individual viewport picks. Build the allocation probe separately when running the cost comparison. The placement replay consumes the previously accepted Coastal fixture. [Placement fixture inputs](../crates/mundus-world/examples/README.md)
 
 ```powershell
@@ -19,26 +26,26 @@ Run the Records cost probe outside builds and native captures. For comparison, p
 
 To replay inputs of the same schema generation, use `--inputs` to select the original measurement directory and `--probe` to select the executable. That directory contains `portal` and `synthetic` subdirectories. Both have Core and Game MREC and the synthetic input with additional definitions includes `Data/Mods/RecordsBenchmark/Records.mrec`. Keep the original installation asset pack for native catalogue preparation.
 
-The [Model and Image verifier](verify_resource_registration.py) installs an unchanged Portal Lab world with two registered GLBs and an asset-only replacer. On a Vulkan-capable Windows display, it captures Game and Editor before and after a one-pixel RGB edit, then checks warm reuse, a file-only Model replacement and removal of the replacer. The proof records matching loose and packed screenshots, shared texture binding, measured read and GPU-ready telemetry, and startup receipts for resource preparation, pages and compact casters.
+The [Model and Image verifier](verify_resource_registration.py) installs an unchanged Portal Lab world with two registered GLBs and an asset-only replacer. On a Vulkan-capable Windows host, it captures Game and Editor before and after a one-pixel RGB edit, then checks warm reuse, a file-only Model replacement and removal of the replacer. The proof records matching loose and packed screenshots, shared texture binding, measured read and GPU-ready telemetry, and startup receipts for resource preparation, pages and compact casters.
 
 ```powershell
 cargo build --locked --release -j 2 -p mundus-viewer -p mundus-cook -p mundus-vfs
 python -B tools/verify_resource_registration.py artifacts/resource-registration
 ```
 
-The [named material slot verifier](verify_named_material_slots.py) gives two Portal Lab bases one GLB with opaque bark and cutout leaves. A slot-specific override changes the leaves of just one base. The verifier checks the same named binding after the GLB reorders primitives and materials, separates a one-pixel repaint from a structural Texture link change, and verifies real Alt-click picks on the trunk, crown and cutout in installed Editor. Game and Editor run on the loose and packed variants with the same base world and capture settings.
+The [named material slot verifier](verify_named_material_slots.py) gives two Portal Lab bases one GLB with opaque bark and cutout leaves. A slot-specific override changes the leaves of just one base. The verifier checks the same named binding after the GLB reorders primitives and materials, separates a one-pixel repaint from a structural Texture link change, and verifies GPU pixel picks on the trunk, crown and cutout in installed Editor. Game and Editor run on the loose and packed variants with the same base world and capture settings.
 
 ```powershell
 python -B tools/verify_named_material_slots.py artifacts/named-material-slots
 ```
 
-The [stable placement move verifier](verify_stable_placement_move.py) applies independent placement sections to the Portal Lab obelisk. It checks both package orders, removal, disablement and missing keys in Game and Editor with loose and packed inputs. It matches the actual locator bucket rows to the effective page bodies, follows the object through room admission and eviction, and Alt-clicks the moved placement in installed Editor.
+The [stable placement move verifier](verify_stable_placement_move.py) applies independent placement sections to the Portal Lab obelisk. It checks both package orders, removal, disablement and missing keys in Game and Editor with loose and packed inputs. It matches the actual locator bucket rows to the effective page bodies, follows the object through room admission and eviction, and submits a pixel at the moved placement in installed Editor.
 
 ```powershell
 python -B tools/verify_stable_placement_move.py artifacts/stable-placement-move
 ```
 
-The [installed portal graph verifier](verify_installed_portal_graph.py) installs the [Gallery Annex package](../data/portal-lab-interior-mod/records/package.kdl) alongside an independent pose override. It checks the package's new Space, environment and Portal, then crosses the new edge in both directions in Game and Editor and uses the Editor viewport to select the original obelisk key. The proof compares physical page and locator changes against the stock observatory, checks that disabling the package restores the pose override, and selects the package's second World and header through the installed profile. Both installed hosts exercise fully loose and packed inputs on a Vulkan-capable Windows display.
+The [installed portal graph verifier](verify_installed_portal_graph.py) installs the [Gallery Annex package](../data/portal-lab-interior-mod/records/package.kdl) alongside an independent pose override. It checks the package's new Space, environment and Portal, then crosses the new edge in both directions in Game and Editor and uses the Editor viewport to select the original obelisk key. The proof compares physical page and locator changes against the stock observatory, checks that disabling the package restores the pose override, and selects the package's second World and header through the installed profile. Both installed hosts exercise fully loose and packed inputs on a Vulkan-capable Windows host.
 
 ```powershell
 python -B tools/verify_installed_portal_graph.py artifacts/installed-portal-graph
@@ -46,11 +53,11 @@ python -B tools/verify_installed_portal_graph.py artifacts/installed-portal-grap
 
 | Work | Entry points |
 | --- | --- |
-| Records | [Portal Lab](verify_records_slice.py) captures focused Game frames with material, GPU, alpha-mode and schema-access receipts, plus the Editor save/reopen transaction. [Extension packages](verify_records_extensions.py) exercise new data types and components using fixed release binaries. [Independent reader](read_mrec.py) interprets MREC in Python. [Definition measurements](bench/measure_records.py) use identical MREC inputs and allocator boundaries on Portal Lab and a synthetic workload. |
+| Records | [Portal Lab](verify_records_slice.py) captures Game frames with material, GPU, alpha-mode and schema-access receipts, plus the Editor save/reopen transaction. [Extension packages](verify_records_extensions.py) exercise new data types and components using fixed release binaries. [Independent reader](read_mrec.py) interprets MREC in Python. [Definition measurements](bench/measure_records.py) use identical MREC inputs and allocator boundaries on Portal Lab and a synthetic workload. |
 | Reproducible scene assets | [Coastal props generator](build_coastal_highlands_assets.py) writes original props, textures and DCC metadata. |
 | Traversal and residency | [Terrain flight](verify_terrain_flight.py) checks motion and coverage under the explicit terrain coverage control. [Frame timeline](verify_frame_timeline.py) joins CPU and GPU observations to original flight rows. [Terrain holds](analyze_terrain_holds.py) replays observed coverage and control holds against coarse publication. [Mesh pipeline](summarize_mesh_pipeline.py) summarizes worker concurrency and publication. |
 | Terrain and editor | [Terrain overview](verify_terrain_overview.py) compares bounded overview against its disabled control. [Large terrain edit](verify_large_terrain_edit.py) checks projected edits, GPU lifecycle and atomic coverage changes. [Authoring residency](verify_authoring_residency.py) checks live, reopened and cooked editor content. |
-| Editor viewport picking | [Native click capture](capture_editor_picking.py) drives focused Vulkan Editor input and preserves screenshots, input timestamps and renderer receipts. [Picking verifier](verify_editor_picking.py) checks the Portal Lab packed overlap against analytically known depths and intersects selected Coastal tree IDs against their authored mesh levels. |
+| Editor viewport picking | [Editor capture](capture_editor_picking.py) records programmatic pixel picks, final PNGs and GPU receipts. The interactive mode records physical input and timing. [Picking verifier](verify_editor_picking.py) checks the Portal Lab packed overlap against analytically known depths and intersects selected Coastal tree IDs against their authored mesh levels. |
 | Portal Lab | Run the `verify_portal_lab_*.py` checks on the corresponding viewer route. The [texture verifier](verify_portal_lab_textures.py) takes the generated `textures.csv` and checks mip ranges, shared GPU reservations, and exact image bindings. Pass `--limited` for the constrained texture route. |
 | Memory pressure | [Adaptive memory](verify_adaptive_memory.py) checks matched game and editor pressure or standalone spawn captures. [Lighting memory](lighting_memory_ledger.py) joins post-submit allocator snapshots to route rows. Collect memory snapshots separately from timing runs. |
 | Confirmed GPU work | [Lighting pass rows](verify_lighting_gpu_rows.py) checks RTGI and environment unions against one confirmed submit. [Lighting package ledger](lighting_package_ledger.py) joins route, timeline and view telemetry and reports observed per-component lower bounds. Its SQLite scan unions ordered intervals without holding the full trace in memory. [Shadow atlas attribution](verify_shadow_atlas_attribution.py) and [atomic overlay](verify_atomic_shadow_overlay.py) check physical command, camera and generation receipts on these captures. |
@@ -66,7 +73,7 @@ Python fixture writers use `mundus-cook records-allocate <authoring-dir> <origin
 
 ## Native Editor picking
 
-Build the viewer and cooker with `cargo build --locked --release -j 2 -p mundus-viewer -p mundus-cook` and finish compilation before capturing. Use a display that fits the 3440×1440 client and keep the viewer in the foreground. The Portal capture copies the checked-in authoring data into its output directory and inserts a two-instance overlap with known geometry. The Portal verifier checks both identities, direct opaque geometry and the source-plane portal depth. Use `--baseline` with the original bounds picker to verify the reproduced false selection.
+Build the viewer and cooker with `cargo build --locked --release -j 2 -p mundus-viewer -p mundus-cook` and finish compilation before capturing. The default 3440×1440 Image capture submits physical viewport coordinates directly to the GPU picker. The Portal capture copies the checked-in authoring data into its output directory and inserts a two-instance overlap with known geometry. The Portal verifier checks both identities, direct opaque geometry and the source-plane portal depth. Use `--interactive` for a foreground Editor and physical Alt-click. This mode requires a display that fits the client. The verifier can read saved results from the original bounds picker with `--baseline`.
 
 ```powershell
 $viewer = 'target/release/mundus-viewer.exe'
@@ -76,15 +83,17 @@ python -B tools/capture_editor_picking.py portal artifacts/picking-portal --exe 
 python -B tools/verify_editor_picking.py artifacts/picking-portal
 ```
 
-For Coastal Highlands, use the authored mount and corresponding cooked Editor base with the Continental profile. Match quality settings, spawn, cache state and click schedule in both arms. Use `--presentmon` with PresentMon 2.6.0 to record a stationary interval before the first click. Use `--repeat 0` with PresentMon to capture only that interval. The verifier reads accepted object bindings through the captured viewer's `--lookup-object` command and independently intersects mesh triangles for resolved forest IDs. Pass `--snapshot-effective-meshes` to preserve the vegetation catalogue and generated meshes. Use `--compare` with a verified baseline to report timings for clicks that resolved in both arms. The Windows capture requires `psutil` and Pillow. Coastal geometry checks also use NumPy.
+For Coastal Highlands, use the authored mount and corresponding cooked Editor base with the Continental profile. Match quality settings, spawn, cache state and pixel schedule in both arms. Use `--interactive --presentmon` with PresentMon 2.6.0 to record a stationary display interval before the first click. Use `--repeat 0` with PresentMon to capture only that interval. The verifier reads accepted object bindings through the captured viewer's `--lookup-object` command and independently intersects mesh triangles for resolved forest IDs. Pass `--snapshot-effective-meshes` to preserve the vegetation catalogue and generated meshes. Use `--compare` with a verified baseline to report timings for clicks that resolved in both arms. The Windows capture requires `psutil` and Pillow. Coastal geometry checks also use NumPy.
 
 ```powershell
 python -B tools/capture_editor_picking.py coastal artifacts/picking-coastal --exe $viewer --revision $revision --config config/viewer-coastal-continental.json --source local-data/fixtures/coastal/authoring --pack local-data/fixtures/coastal/world-pack --repeat 2 --settle 18
 python -B tools/verify_editor_picking.py artifacts/picking-coastal
 ```
 
-The [picking lifecycle fixture](capture_editor_pick_lifecycle.py) checks known depths for an alpha-masked batch at two mesh LODs. It moves the selected packed instance through the Editor panel, verifies the saved placement and Undo/Redo, then crosses the portal in both directions and checks the pick in the reloaded room. Each click joins the rendered pixel, frame, depth and tag to the expected authoring row. A separate portal toggle verifies cancellation before a submitted GPU sample returns. The UI coordinates default to the 3440×1440 Editor at 100% scaling. Use `--calibrate` to capture the panel if the layout moves.
+The interactive [picking lifecycle fixture](capture_editor_pick_lifecycle.py) checks known depths for an alpha-masked batch at two mesh LODs. It moves the selected packed instance through the Editor panel, verifies the saved placement and Undo/Redo, then crosses the portal in both directions and checks the pick in the reloaded room. Each click joins the rendered pixel, frame, depth and tag to the expected authoring row. A separate portal toggle verifies cancellation before a submitted GPU sample returns. The UI coordinates default to the 3440×1440 Editor at 100% scaling. Use `--calibrate` to capture the panel if the layout moves.
 
 ```powershell
-python -B tools/capture_editor_pick_lifecycle.py artifacts/picking-lifecycle --exe $viewer --cooker $cooker --revision $revision
+python -B tools/capture_editor_pick_lifecycle.py artifacts/picking-lifecycle --interactive --exe $viewer --cooker $cooker --revision $revision
 ```
+
+The Records proof accepts `native --interactive-f10` to send F10 in foreground Game for the edited capture. The pinned terrain contact and VBAO launchers accept `-Interactive` for their window target.
