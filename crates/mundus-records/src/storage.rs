@@ -495,7 +495,10 @@ impl Inputs {
                 .any(|schema| schema.owner == core)
         {
             let doc = PackageDocument::empty(core);
-            self.layers.insert(0, writable_layer(&doc, &self.registry)?);
+            self.layers.insert(
+                0,
+                writable_layer(&doc, &self.registry, Arc::from(WRITABLE_KEY))?,
+            );
         }
         Ok(self)
     }
@@ -914,6 +917,15 @@ impl RecordStore {
         document: &PackageDocument,
         _registry: &Registry,
     ) -> Result<Self, StorageError> {
+        self.with_writable_source(document, Arc::from(WRITABLE_KEY))
+    }
+
+    /// Preview the document with the same source label the publishing host uses on reopen.
+    pub fn with_writable_source(
+        &self,
+        document: &PackageDocument,
+        source: Arc<str>,
+    ) -> Result<Self, StorageError> {
         let mut layers = self
             .source_layers
             .as_ref()
@@ -924,7 +936,7 @@ impl RecordStore {
         let previous = self
             .writable
             .or_else(|| layers.iter().position(|old| old.package.id == document.id));
-        let mut layer = writable_layer(document, &self.registry)?;
+        let mut layer = writable_layer(document, &self.registry, source)?;
         let slot = if let Some(index) = previous {
             if layer.package.id != layers[index].package.id {
                 return Err(invalid(
@@ -1060,8 +1072,11 @@ fn profile_stamp(
     Ok(*stamp.finalize().as_bytes())
 }
 
-fn writable_layer(doc: &PackageDocument, registry: &Registry) -> Result<Arc<Layer>, StorageError> {
-    let source = Arc::from(WRITABLE_KEY);
+fn writable_layer(
+    doc: &PackageDocument,
+    registry: &Registry,
+    source: Arc<str>,
+) -> Result<Arc<Layer>, StorageError> {
     let bytes = Arc::new(format::encode_document(doc, registry)?);
     let metadata = mrec::inspect(&bytes)?;
     Ok(Arc::new(Layer::from_packed(

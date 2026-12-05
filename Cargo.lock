@@ -4045,10 +4045,12 @@ dependencies = [
  "mundus-records",
  "mundus-vfs",
  "mundus-world",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sysinfo",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

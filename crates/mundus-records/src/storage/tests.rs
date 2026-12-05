@@ -123,6 +123,29 @@ fn writable_round_trip_keeps_an_explicit_unused_schema_import() {
 }
 
 #[test]
+fn installed_preview_uses_the_manifest_relative_records_file_as_its_source() {
+    let registry = registry();
+    let (base, number, _) = base();
+    let bytes = format::encode_document(&base, &registry).unwrap();
+    let original = RecordStore::from_installed_checked(
+        vec![InstalledInput::Records("Base.mrec".into(), bytes)],
+        true,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    let mut patch = PackageDocument::empty("test.patch".parse().unwrap());
+    patch.requires.insert(base.id, 1);
+    patch
+        .records
+        .push(put(number.clone(), TARGET, json!({"number": 27})));
+    let path = "Data/Mods/Patch/Definitions/Custom.mrec";
+    let edited = original
+        .with_writable_source(&patch, Arc::from(path))
+        .unwrap();
+    assert_eq!(winner(&edited, &number).source.as_ref(), path);
+}
+
+#[test]
 fn repeated_reference_paths_share_their_allocation_in_the_resident_index() {
     let registry = registry();
     let (mut package, number, first) = base();

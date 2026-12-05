@@ -374,6 +374,10 @@ impl Workspace {
             .writable
             .clone()
             .expect("document has a writable package");
+        let installed_source = self
+            .installed
+            .as_ref()
+            .map(|_| Arc::<str>::from(writable.path().display().to_string()));
         let base = self.base.clone();
         let registry = self.registry.clone();
         let assets = self.assets.clone();
@@ -443,8 +447,11 @@ impl Workspace {
                 }
                 document.requires = requires;
                 let visible = Arc::new(
-                    base.with_writable(&document, &registry)
-                        .map_err(|error| error.to_string())?,
+                    if let Some(source) = installed_source {
+                        base.with_writable_source(&document, source)
+                    } else {
+                        base.with_writable(&document, &registry)
+                    }.map_err(|error| error.to_string())?,
                 );
                 let snapshot = visible.snapshot();
                 if let Some(operation) = operation {

@@ -9,6 +9,7 @@ use super::*;
 
 const MOD_LOCK: &str = ".terrain.lock";
 const RECORDS_TRANSACTION: &str = ".records-transaction.json";
+const MOD_STAGING: &str = "Data/.EditorModStaging";
 
 type Receipt = (u64, [u8; 32]);
 
@@ -127,37 +128,105 @@ impl GameRoot {
                 )));
             }
         }
-        let document = PackageDocument::empty(id.clone());
-        let bytes =
-            mrec::encode(&document, &[], &[], &Registry::new()).map_err(io::Error::other)?;
-        let manifest = PackageManifest {
-            version: MANIFEST_VERSION,
-            id,
-            release: document.release,
-            records: Some(WRITABLE_RECORDS.into()),
-            requires: None,
-            imports: None,
-            schemas: Vec::new(),
-            assets: Vec::new(),
-            placements: Vec::new(),
-            terrain: Vec::new(),
-        };
-        let manifest_bytes = json_bytes(&manifest)?;
-        fs::create_dir(&dir).map_err(|error| at(&dir, error))?;
-        let path = dir.join(WRITABLE_RECORDS);
-        let result = (|| {
-            let records = stage_write(&dir, &bytes)?;
-            let manifest = stage_write(&dir, &manifest_bytes)?;
-            publish_pair(records, &path, &bytes, None, || {
-                persist_new(manifest, &dir.join(MANIFEST))
-            })
-        })();
-        if result.is_err() {
-            // Only our freshly reserved empty directory can be removed here.
-            let _ = fs::remove_dir(&dir);
+        if fs::symlink_metadata(&dir).is_ok() {
+            return Err(invalid(format!(
+                "mod folder already exists: {}",
+                dir.display()
+            )));
         }
-        result.map(|()| dir)
+        let staging = self.checked_path(Path::new(MOD_STAGING))?;
+        fs::create_dir_all(&staging)?;
+        if staging.canonicalize()? != staging {
+            return Err(invalid(
+                "the mod staging folder must be a physical directory",
+            ));
+        }
+        let prepared = stage_new_mod(&staging, id)?;
+        publish_new_directory(prepared.path(), &dir).map_err(|error| at(&dir, error))?;
+        let _ = prepared.keep();
+        Ok(dir)
     }
+}
+
+fn stage_new_mod(parent: &Path, id: PackageId) -> io::Result<tempfile::TempDir> {
+    let staged = tempfile::Builder::new()
+        .prefix("package-")
+        .tempdir_in(parent)?;
+    let document = PackageDocument::empty(id.clone());
+    let bytes = mrec::encode(&document, &[], &[], &Registry::new()).map_err(io::Error::other)?;
+    let manifest = PackageManifest {
+        version: MANIFEST_VERSION,
+        id,
+        release: document.release,
+        records: Some(WRITABLE_RECORDS.into()),
+        requires: None,
+        imports: None,
+        schemas: Vec::new(),
+        assets: Vec::new(),
+        placements: Vec::new(),
+        terrain: Vec::new(),
+    };
+    atomic_write(&staged.path().join(WRITABLE_RECORDS), &bytes)?;
+    write_json(&staged.path().join(MANIFEST), &manifest)?;
+    Ok(staged)
+}
+
+/// A directory rename publishes the ready manifest and MREC together.
+#[cfg(windows)]
+fn publish_new_directory(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+
+    let wide = |path: &Path| -> io::Result<Vec<u16>> {
+        let mut path = path
+            .as_os_str()
+            .encode_wide()
+            .map(|code| {
+                if code == u16::from(b'/') {
+                    u16::from(b'\\')
+                } else {
+                    code
+                }
+            })
+            .collect::<Vec<_>>();
+        if path.contains(&0) {
+            return Err(invalid("package path contains a null character"));
+        }
+        path.push(0);
+        Ok(path)
+    };
+    let (from, to) = (wide(from)?, wide(to)?);
+    // Both pointers refer to nul-terminated buffers that remain live for the call.
+    let moved = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+    if moved == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "redox"
+))]
+fn publish_new_directory(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "redox"
+)))]
+fn publish_new_directory(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "atomic mod directory publication is unavailable",
+    ))
 }
 
 impl ModTarget {
@@ -584,17 +653,6 @@ fn publish_records(
 /// Keep the predecessor readable if the manifest cannot be retargeted.
 /// A new file is installed without replacement, even if an unlisted file
 /// appeared at that path after the Editor opened.
-fn publish_pair(
-    records: tempfile::NamedTempFile,
-    path: &Path,
-    next: &[u8],
-    previous: Option<&[u8]>,
-    publish_manifest: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
-    publish_records(records, path, previous)?;
-    finish_pair(path, next, previous, publish_manifest)
-}
-
 fn finish_pair(
     path: &Path,
     next: &[u8],
@@ -625,6 +683,54 @@ fn finish_pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_pair(
+        records: tempfile::NamedTempFile,
+        path: &Path,
+        next: &[u8],
+        previous: Option<&[u8]>,
+        publish_manifest: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        publish_records(records, path, previous)?;
+        finish_pair(path, next, previous, publish_manifest)
+    }
+
+    #[test]
+    fn interrupted_new_mod_preparation_leaves_the_name_available() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = GameRoot::resolve(Some(temp.path())).unwrap();
+        let data = root.path().join("Data");
+        let staging = root.path().join(MOD_STAGING);
+        fs::create_dir_all(&staging).unwrap();
+        for (folder, id) in [("Core", "mundus.core"), ("Game", "mundus.base")] {
+            let ready = stage_new_mod(&staging, id.parse().unwrap()).unwrap();
+            publish_new_directory(ready.path(), &data.join(folder)).unwrap();
+            let _ = ready.keep();
+        }
+        let id = "test.author".parse::<PackageId>().unwrap();
+        let abandoned = stage_new_mod(&staging, id.clone()).unwrap().keep();
+        let requested = Path::new("Data/Mods/Author");
+        assert!(!root.path().join(requested).exists());
+        assert_eq!(root.installed_package_folders().unwrap().len(), 2);
+
+        let occupied = root.path().join("Data/Mods/Occupied");
+        fs::create_dir_all(&occupied).unwrap();
+        assert!(publish_new_directory(&abandoned, &occupied).is_err());
+        assert!(occupied.read_dir().unwrap().next().is_none());
+        assert!(root.create_author_mod(&occupied, id.clone()).is_err());
+        let installed = root.create_author_mod(requested, id.clone()).unwrap();
+        let manifest = PackageManifest::read(&installed).unwrap();
+        let bytes = read(&manifest.records_path(&installed).unwrap()).unwrap();
+        manifest
+            .validate_packed(&mrec::inspect(&bytes).unwrap())
+            .unwrap();
+        assert_eq!(manifest.id, id);
+        assert!(
+            root.create_author_mod(Path::new("Data/Mods/Duplicate"), id)
+                .is_err()
+        );
+        assert!(!root.path().join("Data/Mods/Duplicate").exists());
+    }
 
     #[test]
     fn manifest_read_recovers_a_first_records_file_left_by_an_interrupted_save() {
@@ -681,7 +787,7 @@ mod tests {
         let path = directory.path().join(WRITABLE_RECORDS);
         let records = b"next records";
         assert!(
-            publish_pair(
+            test_pair(
                 stage_write(directory.path(), records).unwrap(),
                 &path,
                 records,
@@ -693,7 +799,7 @@ mod tests {
         assert!(!path.exists());
         fs::write(&path, b"unrelated file").unwrap();
         assert!(
-            publish_pair(
+            test_pair(
                 stage_write(directory.path(), records).unwrap(),
                 &path,
                 records,
@@ -704,7 +810,7 @@ mod tests {
         );
         assert_eq!(fs::read(&path).unwrap(), b"unrelated file");
         fs::remove_file(&path).unwrap();
-        publish_pair(
+        test_pair(
             stage_write(directory.path(), records).unwrap(),
             &path,
             records,
