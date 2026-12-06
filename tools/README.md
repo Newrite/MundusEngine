@@ -89,12 +89,18 @@ The [installed Records workspace verifier](verify_editor_records_workspace.py)
 uses ordinary egui click, text and wheel events in two independent Portal Lab
 installs. One mounts 60 packages with three versions of the selected weapon.
 The other follows a long Put/Remove/Put chain and checks pinned comparison
-geometry after scrolling both axes. It audits the headless GPU runs and
-checks the admitted World state across Records navigation.
+geometry after scrolling both axes. The sparse route also checks the Late
+editor cell and copy commands at 960×600 and 150% scaling. The verifier
+audits its headless GPU runs and checks the admitted World state across
+Records navigation.
 
 ```powershell
 python -B tools/verify_editor_records_workspace.py artifacts/editor-records-workspace --binaries target/release
 ```
+
+Pass `--case asset` for the installed asset-only replacer scenario. It compares
+the visible Image and Model file provider and path with the record winner.
+
 
 The [installed portal graph verifier](verify_installed_portal_graph.py) installs the [Gallery Annex package](../data/portal-lab-interior-mod/records/package.kdl) alongside an independent pose override. It checks the package's new Space, environment and Portal, then crosses the new edge in both directions in Game and Editor and uses the Editor viewport to select the original obelisk key. The proof compares physical page and locator changes against the stock observatory, checks that disabling the package restores the pose override, and selects the package's second World and header through the installed profile. Both installed hosts exercise fully loose and packed inputs on a Vulkan-capable Windows host.
 

@@ -133,6 +133,9 @@ impl Selection {
             "viewed": self.viewed,
             "winner": entry.versions.last()?.provider,
             "operation": operation(version),
+            "history": self.view.history,
+            "differences_only": self.view.differences_only,
+            "columns": self.displayed.iter().map(|&index| &self.columns[index].provider).collect::<Vec<_>>(),
             "world": place.map(|place| &place.world),
             "space": place.map(|place| &place.space),
         }))

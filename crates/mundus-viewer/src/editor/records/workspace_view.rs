@@ -119,6 +119,14 @@ impl Workspace {
                     if let Some(id) = &self.active {
                         ui.strong(format!("Editing {id}"));
                     }
+                    if let Some(selection) = &self.selection {
+                        show_selected_asset(
+                            ui,
+                            self.resource_inputs.as_ref(),
+                            &selection.key,
+                            widgets.as_deref_mut(),
+                        );
+                    }
                     if let Some(selection) = &mut self.selection
                         && let Some(detail) = &mut selection.detail
                     {
@@ -146,6 +154,7 @@ impl Workspace {
             records_view,
             packages,
             installed,
+            resource_inputs,
             ..
         } = self;
         let Some(selection) = selection else {
@@ -183,6 +192,12 @@ impl Workspace {
                 winner.operation.op,
             ))
             .truncate(),
+        );
+        show_selected_asset(
+            ui,
+            resource_inputs.as_ref(),
+            &selection.key,
+            widgets.as_deref_mut(),
         );
         let active_dirty = detail.changed();
         let drafts: BTreeSet<_> = field_drafts
@@ -274,24 +289,50 @@ impl Workspace {
     }
 
     pub(in crate::editor) fn records_observation(&self) -> serde_json::Value {
-        let selected = self
-            .records_view
-            .placement
-            .as_ref()
-            .map(|s| s.key.to_string())
-            .or_else(|| self.selected_key().map(|key| key.to_string()));
+        let catalogue = self.records_view.catalog.observation();
+        let world_placement_revision = self.placement_selection_revision();
+        if let Some(placement) = &self.records_view.placement {
+            return serde_json::json!({
+                "selected": placement.key,
+                "placement": true,
+                "placement_version": self.placement_browser.as_ref()
+                    .and_then(|browser| placement.observation(browser.history())),
+                "catalogue": catalogue,
+                "world_placement_revision": world_placement_revision,
+            });
+        }
+        let selection = self.selection.as_ref();
+        let asset = selection.and_then(|selection| {
+            let resources = self.resource_inputs.as_ref()?.resources.as_ref();
+            let source = selected_asset_source(Some(resources), &selection.key)?;
+            Some(serde_json::json!({"provider": source.provider, "path": source.path}))
+        });
         serde_json::json!({
-            "selected": selected,
-            "placement": self.records_view.placement.is_some(),
-            "placement_version": self.records_view.placement.as_ref().and_then(|placement| {
-                self.placement_browser.as_ref().and_then(|browser| placement.observation(browser.history()))
-            }),
+            "selected": selection.map(|selection| &selection.key),
+            "placement": false,
+            "asset": asset,
             "viewed": self.viewed_version,
             "history": self.records_view.history.history,
             "differences_only": self.records_view.history.differences_only,
-            "catalogue": self.records_view.catalog.observation(),
-            "shown": self.selection.as_ref().and_then(|selection| selection.comparison.as_ref()).map(|table| table.displayed()),
-            "world_placement_revision": self.placement_selection_revision(),
+            "catalogue": catalogue,
+            "shown": selection.and_then(|selection| selection.comparison.as_ref()).map(|table| table.displayed()),
+            "world_placement_revision": world_placement_revision,
         })
+    }
+}
+
+fn show_selected_asset(
+    ui: &mut egui::Ui,
+    resources: Option<&ResourceInputs>,
+    key: &RecordKey,
+    widgets: Option<&mut Widgets>,
+) {
+    if let Some(source) =
+        selected_asset_source(resources.map(|inputs| inputs.resources.as_ref()), key)
+    {
+        let response = show_asset_source(ui, source);
+        if let Some(widgets) = widgets {
+            widgets.note_named("asset_source", &key.to_string(), &response, ui.clip_rect());
+        }
     }
 }

@@ -291,6 +291,7 @@ pub(in crate::editor) enum Widget {
     RecordAllColumns,
     RecordDifferences,
     RecordApplyCell,
+    RecordVersionActions,
     RecordFields,
     World,
     RecordsTab,

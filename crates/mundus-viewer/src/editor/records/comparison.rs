@@ -223,7 +223,7 @@ impl HistoryView {
         ui.label("Profile order  /  Check versions to pin them in Fields");
         egui::ScrollArea::vertical()
             .id_salt("version history")
-            .max_height(height - 26.)
+            .max_height((height - 26.).max(0.))
             .auto_shrink(false)
             .show_rows(ui, 43., columns.len(), |ui, rows| {
                 for column in &columns[rows] {
@@ -416,6 +416,15 @@ impl Table {
             inputs.widgets.as_deref_mut(),
         );
         ui.separator();
+        let compact = ui.available_width() < 610. || ui.available_height() < 245.;
+        let compact_action = compact
+            .then(|| self.version_controls(ui, inputs, true))
+            .flatten();
+        let height = if compact {
+            ui.available_height().max(0.)
+        } else {
+            height
+        };
         let action = if view.history {
             view.show_history(
                 ui,
@@ -434,7 +443,11 @@ impl Table {
             self.update_columns(&view.columns, inputs.versions, view.differences_only);
             self.fields(ui, height, view.differences_only, inputs)
         };
-        self.version_controls(ui, inputs).or(action)
+        if compact {
+            compact_action.or(action)
+        } else {
+            self.version_controls(ui, inputs, false).or(action)
+        }
     }
 
     pub(super) fn show(
@@ -461,7 +474,7 @@ impl Table {
                     });
                     self.update_columns(&Columns::All, inputs.versions, *differences_only);
                     action = self.fields(ui, height, *differences_only, inputs);
-                    action = self.version_controls(ui, inputs).or(action.take());
+                    action = self.version_controls(ui, inputs, false).or(action.take());
                 });
             });
         (close, action)
@@ -572,7 +585,12 @@ impl Table {
         action
     }
 
-    fn version_controls(&self, ui: &mut egui::Ui, inputs: &mut Inputs<'_>) -> Option<UiAction> {
+    fn version_controls(
+        &self,
+        ui: &mut egui::Ui,
+        inputs: &mut Inputs<'_>,
+        menu: bool,
+    ) -> Option<UiAction> {
         let column = self
             .columns
             .iter()
@@ -594,7 +612,7 @@ impl Table {
         }
         let mut action = None;
         ui.add_enabled_ui(!inputs.busy, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            let show_commands = |ui: &mut egui::Ui| {
                 if let Some(cell) = inputs
                     .selected
                     .filter(|cell| cell.package == column.provider)
@@ -630,7 +648,18 @@ impl Table {
                 ) {
                     action = Some(UiAction::OpenCopy(CopyKind::NewRecord));
                 }
-            });
+                if menu && action.is_some() {
+                    ui.close();
+                }
+            };
+            if menu {
+                let response = ui.menu_button("Version actions", show_commands).response;
+                if let Some(widgets) = &mut inputs.widgets {
+                    widgets.note(Widget::RecordVersionActions, &response, ui.clip_rect());
+                }
+            } else {
+                ui.horizontal_wrapped(show_commands);
+            }
         });
         action
     }
@@ -670,6 +699,7 @@ fn action_button(
     let button = ui.button(label);
     if let Some(widgets) = widgets {
         widgets.note(widget, &button, ui.clip_rect());
+        widgets.note_named("record_action", label, &button, ui.clip_rect());
     }
     button.clicked()
 }

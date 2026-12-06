@@ -13,7 +13,7 @@ use mundus_cook::{
     records::installation::{
         InstalledProfile, ModTarget, ProfileDraft, RecordTarget, RecordsReceipts,
     },
-    resources::PreparedResources,
+    resources::{AcceptedSource, PreparedResources},
 };
 use mundus_records::{
     COMPONENTS_FIELD, Lookup, Operation, PackageId, PlacementKey, RecordKey, Registry, SchemaKind,
@@ -1223,6 +1223,26 @@ pub(crate) fn poll(
     }
 }
 
+fn selected_asset_source<'a>(
+    resources: Option<&'a PreparedResources>,
+    key: &RecordKey,
+) -> Option<&'a AcceptedSource> {
+    resources?
+        .selections()
+        .get(key)
+        .map(|selection| &selection.source)
+}
+
+fn show_asset_source(ui: &mut egui::Ui, source: &AcceptedSource) -> egui::Response {
+    let path = &source.path;
+    let label = match &source.provider {
+        Some(provider) => format!("Profile asset file  /  {provider}  /  {path}"),
+        None => format!("Profile asset file  /  {path}"),
+    };
+    ui.add(egui::Label::new(&label).truncate())
+        .on_hover_text(label)
+}
+
 fn selected_material<'a>(
     editor: &Editor,
     space: &str,
@@ -1456,16 +1476,8 @@ pub(crate) fn panel(
         if let Some(selection) = workspace.selection.as_mut() {
             ui.separator();
             ui.heading(selection.key.to_string());
-            if let Some(source) = prepared
-                .as_ref()
-                .and_then(|resources| resources.selections().get(&selection.key))
-                .map(|selection| &selection.source)
-            {
-                if let Some(provider) = &source.provider {
-                    ui.label(format!("Asset · {provider} · {}", source.path));
-                } else {
-                    ui.label(format!("Asset · {}", source.path));
-                }
+            if let Some(source) = selected_asset_source(prepared.as_deref(), &selection.key) {
+                show_asset_source(ui, source);
             }
             if let Some(detail) = &mut selection.detail {
                 show_detail(

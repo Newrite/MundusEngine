@@ -7,6 +7,8 @@ from pathlib import Path
 
 from PIL import Image
 
+import verify_resource_registration as resources
+
 from gpu_capture import run_cli
 from verify_editor_placement_edit import phases, run_route
 from verify_editor_placement_history import fingerprint
@@ -163,8 +165,19 @@ def sparse(check):
         step("pause", name="late-cell-painted"),
         capture("late-cell-active-smith"),
         observe("late-edit"),
+        step("resize_workbench", size=COMPACT, zoom=1.5),
+        state("compact-definition"),
+        scroll("record_cell", f"{BASE}/damage", -600., 0.),
+        step("pause", name="compact-cell-painted"),
+        capture("compact-late-cell"),
+        observe("compact-edit"),
+        click("record_version_actions"),
+        step("pause", name="compact-menu-painted"),
+        capture("compact-late-actions"),
+        observe("compact-actions"),
         click("record_apply_cell"),
         step("effective_weapon", key=SWORD, provider=LATE, damage=75, mass_grams=920),
+        step("resize_workbench", size=SIZE, zoom=1.),
         step("undo"),
         step("effective_weapon", key=SWORD, provider=LATE, damage=73, mass_grams=920),
         click("record_package_filter"),
@@ -201,6 +214,16 @@ def sparse(check):
     edit = [widget["rect"] for widget in data["late-edit"]["widgets"]
             if widget["group"] == "record_input" and widget["id"] == f"{LATE}/damage"]
     assert len(edit) == 1 and edit[0][1][1] - edit[0][0][1] >= 18, edit
+    compact_edit = [widget["rect"] for widget in data["compact-edit"]["widgets"]
+                    if widget["group"] == "record_input" and widget["id"] == f"{LATE}/damage"]
+    assert len(compact_edit) == 1 and compact_edit[0][1][1] - compact_edit[0][0][1] >= 18, compact_edit
+    compact_actions = data["compact-actions"]
+    assert compact_actions["value"]["selected"] == SWORD and compact_actions["value"]["viewed"] == LATE
+    actions = {widget["id"]: widget["rect"] for widget in compact_actions["widgets"]
+               if widget["group"] == "record_action"}
+    for command in ("Copy as override...", "Copy as new record..."):
+        (left, top), (right, bottom) = actions[command]
+        assert 0 <= left < right <= COMPACT[0] / 1.5 and 0 <= top < bottom <= COMPACT[1] / 1.5, actions
     difference = data["differences"]["value"]
     assert difference["differences_only"] is True
     assert difference["shown"]["different"] == ["Editor ID", "damage  /  u16", "massGrams  /  u32"]
@@ -211,6 +234,11 @@ def sparse(check):
     origin = data["placement-origin"]["value"]
     assert origin["placement_version"]["viewed"] == BASE
     assert "courtyard" in origin["placement_version"]["space"], origin
+    for value, history in ((placement, False), (origin, True)):
+        assert {"viewed", "history", "differences_only", "shown", "asset"}.isdisjoint(value), value
+        shown = value["placement_version"]
+        assert shown["history"] is history and shown["differences_only"] is False, shown
+        assert shown["columns"] == [BASE, SMITH, moved], shown
     assert data["three"]["value"]["world_placement_revision"] == origin["world_placement_revision"]
     assert len(result["picks"]) == 1
     dump(check.out / "result.json", result)
@@ -286,17 +314,53 @@ def long_chain(check):
     dump(check.out / "result.json", result)
 
 
+def asset_provenance(check):
+    check.out.mkdir(parents=True)
+    stock, files, replacement, variant = resources.generate_assets(check.out / "assets")
+    root = resources.install(check, check.out, ["packed"], stock, files)["packed"]
+    authored = root / resources.CONTENT / "Records.mrec"
+    record_hash = hashlib.sha256(authored.read_bytes()).hexdigest()
+    replacer = check.out / "replacer-source"
+    replacer.mkdir()
+    resources.replace(check, root, "packed", "image", replacement / resources.PUBLIC_IMAGE,
+                      resources.PUBLIC_IMAGE, replacer)
+    resources.replace(check, root, "packed", "model", variant / resources.PUBLIC_SCULPTURE,
+                      resources.PUBLIC_SCULPTURE, replacer)
+    assert not (root / resources.REPLACER / "Records.mrec").exists()
+    definitions = [
+        ("image", f"{resources.PACKAGE}:0x1", resources.PUBLIC_IMAGE),
+        ("model", f"{resources.PACKAGE}:0x2", resources.PUBLIC_SCULPTURE),
+    ]
+    steps = [state("before"), click("records_tab")]
+    for name, key, _ in definitions:
+        steps.extend([*text(key), named("record_result", key), step("pause", name=f"{name}-painted"),
+                      capture(f"asset-{name}"), observe(name)])
+    result = route(check, root, [*steps, state("records"), click("world"), state("after")])
+    for name, key, path in definitions:
+        observation = result["records"][name]
+        value = observation["value"]
+        assert value["selected"] == key and value["viewed"] == resources.PACKAGE, value
+        assert value["shown"]["columns"] == [resources.PACKAGE], value
+        assert value["asset"] == {"provider": "acceptance.files", "path": path}, value
+        assert any(widget["group"] == "asset_source" and widget["id"] == key
+                   for widget in observation["widgets"]), observation
+    assert hashlib.sha256(authored.read_bytes()).hexdigest() == record_hash
+    dump(check.out / "result.json", result)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--binaries", type=Path, default=ROOT / "target/release")
-    parser.add_argument("--case", choices=["sparse", "long", "both"], default="both")
+    parser.add_argument("--case", choices=["sparse", "long", "asset", "both"], default="both")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     if args.case in ("sparse", "both"):
         sparse(Check(args.output.resolve() / "sparse", args.binaries.resolve()))
     if args.case in ("long", "both"):
         long_chain(Check(args.output.resolve() / "long", args.binaries.resolve()))
+    if args.case == "asset":
+        asset_provenance(Check(args.output.resolve() / "asset", args.binaries.resolve()))
 
 
 if __name__ == "__main__":

@@ -13,14 +13,18 @@ columns and select a provider to inspect its operation and provenance. Choose
 **All versions** for a horizontally scrollable comparison or **Suggested**
 to restore the initial columns. The field column and version headers stay
 visible during scrolling. **Differences only** compares the shown authored
-Put values, including component and field presence. A Remove has no body.
+Put values, including component and field presence. A Remove has no body. For
+Image and Model records, **Profile asset file** shows the resolved payload's provider
+and path. An asset-only mod can supply the payload while another package
+provides the winning definition.
 
 Click a field in a writable Put to edit the version's own package. **Apply
 draft** validates the edit and updates the comparison. **Active mod editor**
 opens the existing inspector and KDL tools. It edits the active mod's Put
 or offers **Apply first override** when that mod has no operation. Both views
 share drafts keyed by record and destination package. Switching Records rows,
-versions, or workbench tabs keeps unapplied drafts.
+versions, or workbench tabs keeps unapplied drafts. **Version actions** keeps
+the selected version's commands accessible in a compact pane.
 
 Select a cell and use **Copy field** to transfer its authored value or
 absence. An existing destination Put supplies the other fields and
