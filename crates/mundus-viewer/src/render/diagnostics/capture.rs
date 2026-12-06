@@ -55,11 +55,18 @@ pub(super) fn write(
             .map(|&pixel| {
                 let sample = frame.sample(plane, pixel);
                 let physical = checked_target_pixel(pixel, frame.camera.viewport_origin);
+                let placement = if mode.geometry().is_some_and(|mode| mode.selected()) {
+                    (sample.availability.status == Status::Ready)
+                        .then(|| plane.geometry.as_ref()?.placement_key().map(str::to_owned))
+                        .flatten()
+                } else {
+                    frame.placement_key(stream, pixel)
+                };
                 serde_json::json!({
                     "viewport_pixel": pixel.to_array(),
                     "target_pixel": physical.map(|pixel| pixel.to_array()),
                     "sample": sample,
-                    "placement_key": frame.placement_key(stream, pixel),
+                    "placement_key": placement,
                 })
             })
             .collect::<Vec<_>>();
@@ -78,6 +85,7 @@ pub(super) fn write(
             "range": range,
             "display_encoding": mode.display_encoding(),
             "irradiance_volume": plane.gi,
+            "geometry_replay": plane.geometry,
             "image": filename,
             "source_render_frame": plane.source_frame,
             "availability": plane.availability,
@@ -141,6 +149,7 @@ fn metadata(frame: &Frame, size: UVec2, modes: &[serde_json::Value]) -> serde_js
         "camera": frame.camera,
         "image_size": size.to_array(),
         "modes": modes,
+        "timing": frame.timing,
     })
 }
 
@@ -218,6 +227,9 @@ pub(super) fn visualize(frame: &Frame, plane: &Plane, depth_range: DepthRange) -
             Rgba([rgb[0], rgb[1], rgb[2], 255])
         });
     }
+    if plane.mode.geometry().is_some_and(|mode| mode.selected()) {
+        return selected_points(frame, plane);
+    }
     let gray = |value: f32| {
         let value = (value.clamp(0., 1.) * 255.).round() as u8;
         Rgba([value, value, value, 255])
@@ -231,6 +243,21 @@ pub(super) fn visualize(frame: &Frame, plane: &Plane, depth_range: DepthRange) -
             Mode::Id if plane.words[2 * index + 1] != 1 => uncovered(x, y),
             Mode::Id => Rgba(id_color(plane.words[2 * index])),
             Mode::Ao => gray(f32::from_bits(plane.words[index])),
+            mode if mode.geometry().is_some() => {
+                let start = index * mode.words() as usize;
+                match geometry::sample(plane, start).value {
+                    Some(Value::Scalar(value)) if mode == Mode::TriangleDensity => {
+                        gray((1. + 65536. * value).log2() / 12.)
+                    }
+                    Some(Value::Scalar(value)) => gray(value),
+                    Some(Value::Count(value)) => gray((1. + value as f32).log2() / 5.),
+                    Some(Value::Vector(value)) => vector_color(mode, value, frame.camera.exposure),
+                    Some(Value::VertexColor([r, g, b, _])) => {
+                        vector_color(mode, [r, g, b], frame.camera.exposure)
+                    }
+                    _ => uncovered(x, y),
+                }
+            }
             mode => {
                 let start = index * mode.words() as usize;
                 match deferred::sample(mode, &plane.words[start..][..mode.words() as usize]).value {
@@ -244,9 +271,43 @@ pub(super) fn visualize(frame: &Frame, plane: &Plane, depth_range: DepthRange) -
     })
 }
 
+fn selected_points(frame: &Frame, plane: &Plane) -> RgbaImage {
+    let size = frame.size();
+    let mut image = RgbaImage::from_fn(size.x, size.y, uncovered);
+    let radius = geometry::marker_radius(frame, plane);
+    for (index, words) in plane.words.chunks_exact(4).enumerate() {
+        if f32::from_bits(words[3]) != 1. {
+            continue;
+        }
+        let pixel = UVec2::new(index as u32 % size.x, index as u32 / size.x);
+        let Some(Value::Vector(value)) = geometry::sample(plane, index * 4).value else {
+            continue;
+        };
+        let color = if plane.mode == Mode::Vertices {
+            Rgba([255, 197, 89, 255])
+        } else {
+            vector_color(plane.mode, value, frame.camera.exposure)
+        };
+        for offset in geometry::marker_offsets(radius) {
+            let at = (pixel.as_ivec2() + offset).as_uvec2();
+            if !at.cmplt(size).all() {
+                continue;
+            }
+            let at_index = (at.y as usize * size.x as usize + at.x as usize) * 4;
+            if offset == IVec2::ZERO || f32::from_bits(plane.words[at_index + 3]) != 1. {
+                image.put_pixel(at.x, at.y, color);
+            }
+        }
+    }
+    image
+}
+
 fn vector_color(mode: Mode, vector: [f32; 3], exposure: f32) -> Rgba<u8> {
     let light = matches!(mode, Mode::Direct | Mode::Indirect);
-    let normal = matches!(mode, Mode::ShadingNormal | Mode::GeometricNormal);
+    let normal = matches!(
+        mode,
+        Mode::ShadingNormal | Mode::GeometricNormal | Mode::VertexNormals
+    );
     let rgb = vector.map(|component| {
         let v = component.max(0.);
         let intensity = if normal {
@@ -317,12 +378,14 @@ mod tests {
             },
             placement: None,
             planes: Vec::new(),
+            timing: None,
         };
         let mut plane = Plane {
             mode: Mode::Ao,
             availability: Availability::READY,
             source_frame: Some(frame.frame),
             gi: None,
+            geometry: None,
             words: vec![0],
         };
         let sample = frame.sample(&plane, UVec2::ZERO);

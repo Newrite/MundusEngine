@@ -386,6 +386,15 @@ pub(super) fn parse_args(
                 options.editor_browse = true;
                 continue;
             }
+            #[cfg(feature = "render-debug")]
+            "--render-debug-timing" => {
+                options.render_debug.timing = true;
+                continue;
+            }
+            #[cfg(not(feature = "render-debug"))]
+            "--render-debug-timing" => {
+                return Err("this executable was built without the render-debug feature".into());
+            }
             "--headless" => {
                 options.headless = true;
                 continue;
@@ -453,6 +462,12 @@ pub(super) fn parse_args(
             #[cfg(feature = "render-debug")]
             "--render-debug-modes" => options.render_debug.parse_modes(text()?)?,
             #[cfg(feature = "render-debug")]
+            "--render-debug-placement" => {
+                options.render_debug.placement = Some(text()?.parse().map_err(|error| {
+                    format!("--render-debug-placement expects a placement key: {error}")
+                })?);
+            }
+            #[cfg(feature = "render-debug")]
             "--render-debug-pixel" => options
                 .render_debug
                 .pixels
@@ -469,6 +484,7 @@ pub(super) fn parse_args(
             "--render-debug"
             | "--render-debug-runtime"
             | "--render-debug-modes"
+            | "--render-debug-placement"
             | "--render-debug-pixel"
             | "--render-debug-depth" => {
                 return Err("this executable was built without the render-debug feature".into());
@@ -589,7 +605,12 @@ pub(super) fn parse_args(
         }
     }
     #[cfg(feature = "render-debug")]
-    options.render_debug.validate()?;
+    {
+        options.render_debug.validate()?;
+        if options.render_debug.placement.is_some() && !options.editor_browse {
+            return Err("--render-debug-placement requires --editor-browse".into());
+        }
+    }
     if options.editor_browse
         && (options.user_dir.is_some()
             || !options.sources.is_empty()
@@ -810,7 +831,7 @@ pub(super) fn print_usage() {
     #[cfg(feature = "render-debug")]
     {
         println!(
-            "Use --render-debug DIR [--render-debug-modes MODE,...] [--render-debug-depth MIN,MAX] [--render-debug-pixel X,Y] to capture a settled main-eye frame. Pixels are relative to its physical viewport. Use --render-debug-runtime DIR to enable capture on F9 instead."
+            "Use --render-debug DIR [--render-debug-modes MODE,...] [--render-debug-depth MIN,MAX] [--render-debug-pixel X,Y] to capture a settled main-eye frame. Pixels are relative to its physical viewport. Use --render-debug-runtime DIR to enable capture on F9 instead. --render-debug-timing adds exact-frame GPU spans. In --editor-browse, --render-debug-placement PACKAGE:0xID selects a placement for vertices or vertex-normals."
         );
         let modes = crate::render::diagnostics::Mode::ALL.map(|mode| mode.code());
         println!("Frame modes: {}", modes.join(", "));

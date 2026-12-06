@@ -71,6 +71,8 @@ struct RunKey {
 struct Candidate<'w> {
     key: RunKey,
     job: CullJob,
+    #[cfg(feature = "render-debug")]
+    emitted: AssetId<Mesh>,
     page: &'w Buffer,
     model: &'w BindGroup,
 }
@@ -79,6 +81,8 @@ struct Candidate<'w> {
 struct JobSlot {
     run: RunKey,
     index: u32,
+    #[cfg(feature = "render-debug")]
+    emitted: AssetId<Mesh>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -234,6 +238,8 @@ impl<'w> Candidate<'w> {
                 ],
                 ..job
             },
+            #[cfg(feature = "render-debug")]
+            emitted: geometry.mesh,
             page: model.buffer,
             model: model.binding,
         })
@@ -339,6 +345,29 @@ fn supports_indirect(device: &RenderDevice, adapter: &RenderAdapter) -> bool {
         && limits.max_immediate_size >= 4
         && limits.max_vertex_attributes > ROW_LOCATION
         && limits.max_vertex_buffers >= 2
+}
+
+#[cfg(feature = "render-debug")]
+pub(in crate::render::mesh) fn diagnostic_route(world: &World, eye: Entity) -> &'static str {
+    let device = world.resource::<RenderDevice>();
+    let adapter = world.resource::<RenderAdapter>();
+    if !supports_indirect(device, adapter) {
+        return "device has no supported counted static scene path";
+    }
+    let Some(scene) = world.get_resource::<StaticGpuScene>() else {
+        return "static scene producer is not installed";
+    };
+    if scene.compute.is_none() {
+        return "pooled direct static scene requested";
+    }
+    let Some(view) = scene.views.get(&eye) else {
+        return "no static scene prepared for this eye";
+    };
+    if view.indirect_runs != 0 {
+        "counted static runs prepared for this eye"
+    } else {
+        "no counted static runs prepared for this eye"
+    }
 }
 
 /// A deferred camera may keep marked rigid candidates admitted for GPU culling.
@@ -1265,6 +1294,8 @@ impl PhaseScene {
             slot = Some(JobSlot {
                 run: candidate.key,
                 index,
+                #[cfg(feature = "render-debug")]
+                emitted: candidate.emitted,
             });
             self.fallback.remove(&entity);
         } else {
@@ -1718,6 +1749,8 @@ pub(in crate::render::mesh) struct SelectedColorDraw<'w> {
     job: CullJob,
     row: u32,
     direct: bool,
+    #[cfg(feature = "render-debug")]
+    pub(in crate::render::mesh) mesh_receipt: bevy_render::render_phase::MeshDrawReceipt,
 }
 
 impl<'w> SelectedColorDraw<'w> {
@@ -1768,9 +1801,10 @@ pub(in crate::render::mesh) fn selected_color_draw(
     if !view.active {
         return None;
     }
-    let (run, slot) = view.phases.iter().find_map(|phase| {
-        let slot = phase.members.get(&entity)?.slot?;
-        Some((phase.runs.get(&slot.run)?, slot))
+    let (run, slot, _member) = view.phases.iter().find_map(|phase| {
+        let member = phase.members.get(&entity)?;
+        let slot = member.slot?;
+        Some((phase.runs.get(&slot.run)?, slot, member))
     })?;
     let job = *run.jobs.get(slot.index as usize)?;
     if !(run.active || run.direct_ready) || job.bindings[0] == u32::MAX || local_row >= job.row_count {
@@ -1793,6 +1827,13 @@ pub(in crate::render::mesh) fn selected_color_draw(
         job,
         row: job.first_row.checked_add(local_row)?,
         direct,
+        #[cfg(feature = "render-debug")]
+        mesh_receipt: bevy_render::render_phase::MeshDrawReceipt {
+            entity,
+            source: _member.queued.source,
+            emitted: slot.emitted,
+            index_references: u64::from(job.index_count),
+        },
     })
 }
 
@@ -1826,8 +1867,8 @@ pub(super) fn draw<'w, P: StaticDeferredPhase>(
     let cache = world.resource::<PipelineCache>();
     let allocators = world.resource::<MaterialBindGroupAllocators>();
     let allocator = world.resource::<MeshAllocator>();
-    let statistics =
-        tracing::enabled!(target: "bevy_core_pipeline::gbuffer_work", tracing::Level::DEBUG);
+    let statistics = !pass.is_diagnostic_replay()
+        && tracing::enabled!(target: "bevy_core_pipeline::gbuffer_work", tracing::Level::DEBUG);
     let mut cross_phase_members = 0;
     for (owner_phase, scene) in view.phases.iter().enumerate() {
         for (key, run) in &scene.runs {

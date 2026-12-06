@@ -9,6 +9,7 @@ enum View {
     Tiles,
     SurfaceTiles,
     LightingTiles,
+    GeometryTiles,
 }
 
 impl View {
@@ -19,6 +20,7 @@ impl View {
             Self::Tiles => &Mode::DEFAULT,
             Self::SurfaceTiles => &Mode::SURFACE,
             Self::LightingTiles => &Mode::LIGHTING,
+            Self::GeometryTiles => &Mode::GEOMETRY,
         }
     }
 }
@@ -66,6 +68,11 @@ impl ViewMenu {
                 &mut self.view,
                 View::LightingTiles,
                 "Compare lighting tiles",
+            );
+            ui.selectable_value(
+                &mut self.view,
+                View::GeometryTiles,
+                "Compare geometry tiles",
             );
             if self.view != previous {
                 self.reset(diagnostics);
@@ -184,6 +191,13 @@ impl ViewMenu {
                     if plane.availability.status != Status::Ready {
                         lines.push(status_text(plane.availability));
                     }
+                    if let Some(key) = plane
+                        .geometry
+                        .as_ref()
+                        .and_then(|receipt| receipt.placement_key())
+                    {
+                        lines.push(format!("Placement {key}"));
+                    }
                     if let Some(generation) = plane.gi.and_then(|gi| gi.runtime_generation) {
                         lines.push(format!("Bound runtime GI generation {generation}"));
                     }
@@ -197,6 +211,7 @@ impl ViewMenu {
                         }
                         sample_pixel(tile, size, pointer)
                     }) {
+                        let pixel = geometry::marker_source(frame, plane, pixel);
                         self.last_pixel = Some(pixel);
                         let sample = frame.sample(plane, pixel);
                         let source = pixel + UVec2::from_array(frame.camera.viewport_origin);
@@ -206,7 +221,9 @@ impl ViewMenu {
                             source.y,
                             describe(mode, sample)
                         ));
-                        if let Some(key) = frame.placement_key(stream, pixel) {
+                        if !mode.geometry().is_some_and(|mode| mode.selected())
+                            && let Some(key) = frame.placement_key(stream, pixel)
+                        {
                             lines.push(key);
                         }
                     }
@@ -254,6 +271,10 @@ fn describe(mode: Mode, sample: Sample) -> String {
         Some(Value::Color([r, g, b, a])) => format!("sRGB {r}, {g}, {b}, {a}"),
         Some(Value::Scalar(value)) if mode == Mode::Depth => format!("{value:.4} m"),
         Some(Value::Scalar(value)) => format!("{value:.5} {}", mode.units()),
+        Some(Value::Count(value)) => format!("{value} {}", mode.units()),
+        Some(Value::VertexColor([r, g, b, a])) => {
+            format!("[{r:.5}, {g:.5}, {b:.5}, {a:.5}] {}", mode.units())
+        }
         Some(Value::Id(value)) => format!("ID {value}"),
         Some(Value::Vector([x, y, z])) => format!("[{x:.5}, {y:.5}, {z:.5}] {}", mode.units()),
         Some(Value::Shadow(shadow)) => {
@@ -279,7 +300,10 @@ fn describe(mode: Mode, sample: Sample) -> String {
         None => return status_text(sample.availability),
     };
     if sample.availability.status == Status::Ready {
-        value
+        sample
+            .availability
+            .reason
+            .map_or_else(|| value.clone(), |reason| format!("{value} · {reason}"))
     } else {
         format!("{} · {value}", sample.availability.status.label())
     }

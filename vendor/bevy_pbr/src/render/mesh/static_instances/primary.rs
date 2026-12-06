@@ -35,6 +35,8 @@ type Address = (Entity, Option<StaticMeshCutScope>);
 mod lease;
 mod source_watch;
 mod stock_support;
+#[cfg(feature = "render-debug")]
+pub(in crate::render::mesh) use lease::deferred_lease_draw_function;
 pub use lease::{
     RequestStaticMeshPrimary, StaticMeshPrimaryIntent, StaticMeshPrimarySteady,
     StaticMeshPrimaryWork, StaticMeshPromotionStatus, install_static_mesh_primary_steady,

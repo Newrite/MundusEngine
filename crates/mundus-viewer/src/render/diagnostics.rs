@@ -1,6 +1,8 @@
 //! Demand-driven diagnostic views of one submitted main-eye frame.
 mod capture;
 mod deferred;
+mod geometry;
+mod geometry_timing;
 mod gpu;
 mod id_source;
 pub(crate) mod ui;
@@ -39,6 +41,12 @@ pub(crate) enum Mode {
     Indirect,
     GiCoverage,
     Shadow,
+    Wireframe,
+    Vertices,
+    VertexNormals,
+    VertexColor,
+    TriangleDensity,
+    Overdraw,
 }
 
 impl Mode {
@@ -50,7 +58,13 @@ impl Mode {
         Self::ShadingNormal,
     ];
     const LIGHTING: [Self; 4] = [Self::Direct, Self::Indirect, Self::GiCoverage, Self::Shadow];
-    pub(crate) const ALL: [Self; 13] = [
+    const GEOMETRY: [Self; 4] = [
+        Self::Wireframe,
+        Self::VertexColor,
+        Self::TriangleDensity,
+        Self::Overdraw,
+    ];
+    pub(crate) const ALL: [Self; 19] = [
         Self::Final,
         Self::Depth,
         Self::Id,
@@ -64,6 +78,12 @@ impl Mode {
         Self::Indirect,
         Self::GiCoverage,
         Self::Shadow,
+        Self::Wireframe,
+        Self::Vertices,
+        Self::VertexNormals,
+        Self::VertexColor,
+        Self::TriangleDensity,
+        Self::Overdraw,
     ];
 
     pub(crate) fn code(self) -> &'static str {
@@ -81,6 +101,12 @@ impl Mode {
             Self::Indirect => "indirect",
             Self::GiCoverage => "gi-coverage",
             Self::Shadow => "shadow",
+            Self::Wireframe => "wireframe",
+            Self::Vertices => "vertices",
+            Self::VertexNormals => "vertex-normals",
+            Self::VertexColor => "vertex-color",
+            Self::TriangleDensity => "triangle-density",
+            Self::Overdraw => "overdraw",
         }
     }
 
@@ -99,6 +125,12 @@ impl Mode {
             Self::Indirect => "Indirect surface light",
             Self::GiCoverage => "Irradiance-volume coverage",
             Self::Shadow => "Directional shadow visibility",
+            Self::Wireframe => "Wireframe",
+            Self::Vertices => "Selected mesh vertices",
+            Self::VertexNormals => "Selected vertex normals",
+            Self::VertexColor => "Vertex color",
+            Self::TriangleDensity => "Triangle density",
+            Self::Overdraw => "Overdraw",
         }
     }
 
@@ -133,6 +165,24 @@ impl Mode {
             Self::Shadow => {
                 "visibility applied to the first directional light with shadow maps in the selected view's light order"
             }
+            Self::Wireframe => {
+                "polygon-line coverage from primary StandardMaterial triangle replay with private line depth"
+            }
+            Self::Vertices => {
+                "world positions of selected placement vertex references in the current submitted mesh as one-pixel points"
+            }
+            Self::VertexNormals => {
+                "world normals at the selected placement's one-pixel vertex points using the current mesh and transform"
+            }
+            Self::VertexColor => {
+                "interpolated raw vertex RGBA on the nearest replayed primary StandardMaterial triangle"
+            }
+            Self::TriangleDensity => {
+                "reciprocal projected area of the nearest primary replay triangle using affine barycentric gradients"
+            }
+            Self::Overdraw => {
+                "primary StandardMaterial triangle sample count after face cull, mask and dither, before depth"
+            }
         }
     }
 
@@ -147,6 +197,12 @@ impl Mode {
             Self::Roughness | Self::Metallic | Self::GiCoverage => "fraction",
             Self::GeometricNormal | Self::ShadingNormal => "world-space unit vector (X, Y, Z)",
             Self::Direct | Self::Indirect => "scene-linear RGB before exposure (renderer units)",
+            Self::Wireframe => "line covered",
+            Self::Vertices => "world-space position (m)",
+            Self::VertexNormals => "world-space unit vector (X, Y, Z)",
+            Self::VertexColor => "linear RGBA",
+            Self::TriangleDensity => "triangles per main-pass pixel squared",
+            Self::Overdraw => "covered primitive samples per main-pass pixel",
         }
     }
 
@@ -158,7 +214,11 @@ impl Mode {
             | Self::ShadingNormal
             | Self::GeometricNormal
             | Self::Direct
-            | Self::Indirect => 4,
+            | Self::Indirect
+            | Self::Vertices
+            | Self::VertexNormals => 4,
+            Self::VertexColor => 5,
+            Self::Wireframe | Self::TriangleDensity => 2,
             _ => 1,
         }
     }
@@ -192,6 +252,19 @@ impl Mode {
         }
     }
 
+    fn geometry(self) -> Option<bevy_pbr::GeometryDiagnostic> {
+        use bevy_pbr::GeometryDiagnostic as GpuMode;
+        Some(match self {
+            Self::Wireframe => GpuMode::Wireframe,
+            Self::Vertices => GpuMode::Vertices,
+            Self::VertexNormals => GpuMode::VertexNormals,
+            Self::VertexColor => GpuMode::VertexColor,
+            Self::TriangleDensity => GpuMode::TriangleDensity,
+            Self::Overdraw => GpuMode::Overdraw,
+            _ => return None,
+        })
+    }
+
     fn display_encoding(self) -> &'static str {
         match self {
             Self::Final | Self::BaseColor => "sRGB",
@@ -204,6 +277,12 @@ impl Mode {
             Self::Direct | Self::Indirect => {
                 "sRGB of x/(1+x), where x is raw RGB times camera exposure"
             }
+            Self::Wireframe => "white line coverage",
+            Self::Vertices => "amber vertex points",
+            Self::VertexNormals => "RGB = 0.5 + 0.5 * (X, Y, Z)",
+            Self::VertexColor => "sRGB of the RGB components, raw alpha in controls",
+            Self::TriangleDensity => "linear grayscale of clamped log2(1 + 65536 * density) / 12",
+            Self::Overdraw => "linear grayscale of clamped log2(1 + count) / 5",
         }
     }
 }
@@ -256,6 +335,8 @@ pub(crate) struct Launch {
     pub(crate) modes: Option<Vec<Mode>>,
     pub(crate) depth_range: DepthRange,
     pub(crate) pixels: Vec<UVec2>,
+    pub(crate) placement: Option<mundus_records::PlacementKey>,
+    pub(crate) timing: bool,
 }
 
 impl Launch {
@@ -285,11 +366,21 @@ impl Launch {
         if !self.requested()
             && (self.modes.is_some()
                 || self.depth_range != DepthRange::default()
-                || !self.pixels.is_empty())
+                || !self.pixels.is_empty()
+                || self.placement.is_some()
+                || self.timing)
         {
             return Err(
                 "render diagnostic options require --render-debug or --render-debug-runtime",
             );
+        }
+        if self.placement.is_some()
+            && !self
+                .modes()
+                .iter()
+                .any(|mode| mode.geometry().is_some_and(|mode| mode.selected()))
+        {
+            return Err("--render-debug-placement requires vertices or vertex-normals");
         }
         Ok(())
     }
@@ -365,6 +456,7 @@ struct Plane {
     availability: Availability,
     source_frame: Option<u32>,
     gi: Option<deferred::GiReceipt>,
+    geometry: Option<geometry::Receipt>,
     words: Vec<u32>,
 }
 
@@ -388,6 +480,7 @@ struct Frame {
     camera: CameraAtFrame,
     placement: Option<PlacementPickContext>,
     planes: Vec<Plane>,
+    timing: Option<serde_json::Value>,
 }
 
 impl Frame {
@@ -432,6 +525,7 @@ impl Frame {
                 value: Some(Value::Id(value)),
             },
             Mode::Id => Sample::new(Value::Id(value)),
+            mode if mode.geometry().is_some() => geometry::sample(plane, index as usize),
             mode => deferred::sample(
                 mode,
                 &plane.words[index as usize..][..mode.words() as usize],
@@ -463,6 +557,8 @@ enum Value {
     Id(u32),
     Vector([f32; 3]),
     Shadow(deferred::ShadowSample),
+    VertexColor([f32; 4]),
+    Count(u32),
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -498,6 +594,7 @@ pub(crate) struct Diagnostics {
     job: Option<CaptureJob>,
     runtime_ids: bool,
     completed: bool,
+    selecting_placement: bool,
 }
 
 struct CaptureJob {
@@ -551,6 +648,7 @@ pub(crate) fn install(app: &mut App, launch: Launch, editor_output: Option<PathB
     {
         bevy::pbr::install_static_mesh_row_tags(app);
     }
+    let timing = launch.timing;
     app.insert_resource(Diagnostics {
         request: None,
         latest: None,
@@ -560,8 +658,9 @@ pub(crate) fn install(app: &mut App, launch: Launch, editor_output: Option<PathB
         job: None,
         runtime_ids,
         completed: false,
+        selecting_placement: false,
     });
-    gpu::install(app);
+    gpu::install(app, timing);
     app.add_systems(
         PostUpdate,
         drive
@@ -593,6 +692,7 @@ fn drive(
     stream: Res<Stream>,
     keys: Res<ButtonInput<KeyCode>>,
     view_output: Res<crate::main_view::MainViewOutput>,
+    mut workspace: Option<ResMut<crate::editor::records::Workspace>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     if diagnostics.job.is_none() && !diagnostics.completed {
@@ -608,6 +708,13 @@ fn drive(
         if let Some((path, exit)) = capture
             && stream.ready(&pilot.space)
         {
+            if !diagnostics.selecting_placement
+                && let Some(key) = diagnostics.launch.placement.clone()
+                && let Some(workspace) = workspace.as_deref_mut()
+            {
+                workspace.select_diagnostic_placement(key);
+                diagnostics.selecting_placement = true;
+            }
             let modes = diagnostics.launch.modes().to_vec();
             let depth_range = diagnostics.launch.depth_range;
             let pixels = diagnostics.launch.pixels.clone();

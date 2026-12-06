@@ -188,6 +188,8 @@ impl Default for DrawCommandCensus {
 /// It is used to set the current [`RenderPipeline`], [`BindGroup`]s and [`Buffer`]s.
 /// After all requirements are specified, draw calls can be issued.
 pub struct TrackedRenderPass<'a> {
+    #[cfg(feature = "render-debug")]
+    diagnostic_replay: Option<DiagnosticReplay<'a>>,
     pass: RenderPass<'a>,
     state: DrawState,
     draw_census: Option<Box<DrawCommandCensus>>,
@@ -196,6 +198,16 @@ pub struct TrackedRenderPass<'a> {
     pipeline_binding: PipelineBinding<CachedRenderPipelineId, &'a RenderPipeline>,
     draw_replay: Option<DrawReplay<'a>>,
     pipeline_override: Option<(RenderPipelineId, &'a RenderPipeline)>,
+}
+
+#[cfg(feature = "render-debug")]
+type ReplayPipeline<'a> =
+    dyn Fn(CachedRenderPipelineId) -> Option<(CachedRenderPipelineId, &'a RenderPipeline)> + 'a;
+
+#[cfg(feature = "render-debug")]
+struct DiagnosticReplay<'a> {
+    pipeline: &'a ReplayPipeline<'a>,
+    omit_draw: bool,
 }
 
 /// Physical geometry selected for a source draw in a checked phase.
@@ -234,7 +246,33 @@ impl<'a> TrackedRenderPass<'a> {
             pipeline_binding: PipelineBinding::Immediate,
             draw_replay: None,
             pipeline_override: None,
+            #[cfg(feature = "render-debug")]
+            diagnostic_replay: None,
         }
+    }
+
+    /// Reuse prepared command recording in a private attachment pass. Draws without a
+    /// compatible substitute issue no commands, even when the previous item had one.
+    #[cfg(feature = "render-debug")]
+    pub fn filter_diagnostic_pipelines(&mut self, pipeline: &'a ReplayPipeline<'a>) {
+        self.diagnostic_replay = Some(DiagnosticReplay { pipeline, omit_draw: true });
+    }
+
+    /// The replay is an observer and must not publish ordinary draw receipts.
+    #[inline]
+    pub fn is_diagnostic_replay(&self) -> bool {
+        #[cfg(feature = "render-debug")]
+        return self.diagnostic_replay.is_some();
+        #[cfg(not(feature = "render-debug"))]
+        false
+    }
+
+    #[inline]
+    fn omit_diagnostic_draw(&self) -> bool {
+        #[cfg(feature = "render-debug")]
+        return self.diagnostic_replay.as_ref().is_some_and(|replay| replay.omit_draw);
+        #[cfg(not(feature = "render-debug"))]
+        false
     }
 
     /// Apply the substitutions to subsequent draws in this diagnostic pass.
@@ -399,6 +437,11 @@ impl<'a> TrackedRenderPass<'a> {
     ///
     /// Subsequent draw calls will exhibit the behavior defined by the `pipeline`.
     pub fn set_render_pipeline(&mut self, pipeline: &'a RenderPipeline) {
+        #[cfg(feature = "render-debug")]
+        if let Some(replay) = self.diagnostic_replay.as_mut() {
+            replay.omit_draw = true;
+            return;
+        }
         if let Some(census) = self.draw_census.as_mut() {
             census.replay_item = None;
         }
@@ -409,6 +452,15 @@ impl<'a> TrackedRenderPass<'a> {
     /// Bind a phase item's resolved stock pipeline, honoring tracked variants
     /// and the pass's pipeline deferral policy.
     pub fn set_item_pipeline(&mut self, id: CachedRenderPipelineId, pipeline: &'a RenderPipeline) {
+        #[cfg(feature = "render-debug")]
+        let (id, pipeline) = if let Some(replay) = self.diagnostic_replay.as_mut() {
+            let resolved = (replay.pipeline)(id);
+            replay.omit_draw = resolved.is_none();
+            let Some(resolved) = resolved else { return };
+            resolved
+        } else {
+            (id, pipeline)
+        };
         let pipeline = self
             .draw_replay
             .as_ref()
@@ -613,6 +665,7 @@ impl<'a> TrackedRenderPass<'a> {
     ///
     /// The active vertex buffer(s) can be set with [`TrackedRenderPass::set_vertex_buffer`].
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
+        if self.omit_diagnostic_draw() { return; }
         #[cfg(feature = "detailed_trace")]
         trace!("draw: {:?} {:?}", vertices, instances);
         self.observe_draw(Some([
@@ -634,6 +687,7 @@ impl<'a> TrackedRenderPass<'a> {
     ///
     /// If the mesh pipeline has *no* task shader, this runs the mesh shader with every workgroup specified
     pub fn draw_mesh_tasks(&mut self, group_count_x: u32, group_count_y: u32, group_count_z: u32) {
+        if self.omit_diagnostic_draw() { return; }
         #[cfg(feature = "detailed_trace")]
         trace!(
             "draw_mesh_tasks: x:{:?} y:{:?} z:{:?}",
@@ -661,6 +715,7 @@ impl<'a> TrackedRenderPass<'a> {
     /// }
     /// ```
     pub fn draw_mesh_tasks_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: u64) {
+        if self.omit_diagnostic_draw() { return; }
         #[cfg(feature = "detailed_trace")]
         trace!(
             "draw_mesh_tasks indirect: {:?} {}",
@@ -690,6 +745,7 @@ impl<'a> TrackedRenderPass<'a> {
         indirect_offset: u64,
         count: u32,
     ) {
+        if self.omit_diagnostic_draw() { return; }
         #[cfg(feature = "detailed_trace")]
         trace!(
             "multi draw mesh tasks indirect: {:?} {}, {}x",
@@ -724,6 +780,7 @@ impl<'a> TrackedRenderPass<'a> {
         count_offset: u64,
         max_count: u32,
     ) {
+        if self.omit_diagnostic_draw() { return; }
         #[cfg(feature = "detailed_trace")]
         trace!(
             "multi draw mesh tasks indirect count: {:?} {}, ({:?} {})x, max {}x",
@@ -748,6 +805,7 @@ impl<'a> TrackedRenderPass<'a> {
     /// The active index buffer can be set with [`TrackedRenderPass::set_index_buffer`], while the
     /// active vertex buffer(s) can be set with [`TrackedRenderPass::set_vertex_buffer`].
     pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
+        if self.omit_diagnostic_draw() { return; }
         #[cfg(feature = "detailed_trace")]
         trace!(
             "draw indexed: {:?} {} {:?}",
@@ -784,6 +842,7 @@ impl<'a> TrackedRenderPass<'a> {
     /// }
     /// ```
     pub fn draw_indirect(&mut self, indirect_buffer: &'a Buffer, indirect_offset: u64) {
+        if self.omit_diagnostic_draw() { return; }
         #[cfg(feature = "detailed_trace")]
         trace!("draw indirect: {:?} {}", indirect_buffer, indirect_offset);
         self.observe_draw(None);
@@ -810,6 +869,7 @@ impl<'a> TrackedRenderPass<'a> {
     /// }
     /// ```
     pub fn draw_indexed_indirect(&mut self, indirect_buffer: &'a Buffer, indirect_offset: u64) {
+        if self.omit_diagnostic_draw() { return; }
         #[cfg(feature = "detailed_trace")]
         trace!(
             "draw indexed indirect: {:?} {}",
@@ -851,6 +911,7 @@ impl<'a> TrackedRenderPass<'a> {
         indirect_offset: u64,
         count: u32,
     ) {
+        if self.omit_diagnostic_draw() { return; }
         #[cfg(feature = "detailed_trace")]
         trace!(
             "multi draw indirect: {:?} {}, {}x",
@@ -893,6 +954,7 @@ impl<'a> TrackedRenderPass<'a> {
         count_offset: u64,
         max_count: u32,
     ) {
+        if self.omit_diagnostic_draw() { return; }
         #[cfg(feature = "detailed_trace")]
         trace!(
             "multi draw indirect count: {:?} {}, ({:?} {})x, max {}x",
@@ -937,6 +999,7 @@ impl<'a> TrackedRenderPass<'a> {
         indirect_offset: u64,
         count: u32,
     ) {
+        if self.omit_diagnostic_draw() { return; }
         #[cfg(feature = "detailed_trace")]
         trace!(
             "multi draw indexed indirect: {:?} {}, {}x",
@@ -981,6 +1044,7 @@ impl<'a> TrackedRenderPass<'a> {
         count_offset: u64,
         max_count: u32,
     ) {
+        if self.omit_diagnostic_draw() { return; }
         #[cfg(feature = "detailed_trace")]
         trace!(
             "multi draw indexed indirect count: {:?} {}, ({:?} {})x, max {}x",
@@ -1024,6 +1088,7 @@ impl<'a> TrackedRenderPass<'a> {
     ///
     /// `Features::IMMEDIATES` must be enabled on the device in order to call these functions.
     pub fn set_immediates(&mut self, offset: u32, data: &[u8]) {
+        if self.omit_diagnostic_draw() { return; }
         #[cfg(feature = "detailed_trace")]
         trace!("set immediates offset: {} data.len: {}", offset, data.len());
         self.keep_pipeline_immediate();

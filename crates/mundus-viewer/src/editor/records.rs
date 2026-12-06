@@ -597,6 +597,23 @@ impl Workspace {
             })
     }
 
+    #[cfg(feature = "render-debug")]
+    pub(crate) fn select_diagnostic_placement(&mut self, key: PlacementKey) {
+        if let Some(browser) = &mut self.placement_browser {
+            browser.select(key);
+        }
+    }
+
+    #[cfg(feature = "render-debug")]
+    pub(crate) fn geometry_placement(&self) -> Option<&PlacementKey> {
+        if let Some(browser) = &self.placement_browser
+            && let Some(key) = browser.key()
+        {
+            return Some(key);
+        }
+        self.placement_selection.as_ref()?.identity.as_ref().map(|(key, _)| key)
+    }
+
     pub(crate) fn outline_lookup_pending(&self) -> bool {
         self.placement_browser.as_ref().is_some_and(|browser| {
             !browser.viewing_placement_edit(self.active.as_ref())

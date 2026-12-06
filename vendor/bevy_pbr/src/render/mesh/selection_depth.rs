@@ -229,9 +229,16 @@ fn prepare_color_lod<'w>(
     CachedRenderPipelineId,
     Option<usize>,
 )> {
+    let (selected, stream) = bind_selected_color_row(world, eye, part, pipelines)?;
+    let pipeline = selection_pipeline(world, &mut pipelines.variants, selected.pipeline());
+    Some((selected, pipeline, stream))
+}
+
+fn bind_selected_color_row<'w>(
+    world: &'w World, eye: Entity, part: SelectionDepthDraw, pipelines: &mut SelectionDepthPipelines,
+) -> Option<(deferred_static::gpu_scene::SelectedColorDraw<'w>, Option<usize>)> {
     let selected =
         deferred_static::gpu_scene::selected_color_draw(world, eye, part.entity.into(), part.row?)?;
-    let pipeline = selection_pipeline(world, &mut pipelines.variants, selected.pipeline());
     let stream = selected.row_stream().map(|row| {
         let index = pipelines.streams_used;
         pipelines.streams_used += 1;
@@ -256,18 +263,16 @@ fn prepare_color_lod<'w>(
         }
         index
     });
-    Some((selected, pipeline, stream))
+    Some((selected, stream))
 }
 
-fn replay<'w, P: PrepassItem>(
-    world: &'w World,
+fn prepared_prepass<P: PrepassItem>(
+    world: &World,
     eye: Entity,
     view: &ExtractedView,
     part: SelectionDepthDraw,
     render: Entity,
-    pipelines: &mut DepthVariants,
-    pass: &mut TrackedRenderPass<'w>,
-) -> Option<bool> {
+) -> Option<P> {
     let phase = world
         .resource::<ViewBinnedRenderPhases<P>>()
         .get(&view.retained_view_entity)?;
@@ -287,6 +292,19 @@ fn replay<'w, P: PrepassItem>(
         }
         *item.batch_range_mut() = row..row.checked_add(1)?;
     }
+    Some(item)
+}
+
+fn replay<'w, P: PrepassItem>(
+    world: &'w World,
+    eye: Entity,
+    view: &ExtractedView,
+    part: SelectionDepthDraw,
+    render: Entity,
+    pipelines: &mut DepthVariants,
+    pass: &mut TrackedRenderPass<'w>,
+) -> Option<bool> {
+    let mut item = prepared_prepass::<P>(world, eye, view, part, render)?;
     let cache = world.resource::<PipelineCache>();
     let stock = item.cached_pipeline();
     if cache.get_render_pipeline(stock).is_none() {
@@ -404,4 +422,117 @@ fn draw<'w, P: PhaseItem + CachedRenderPipelinePhaseItem>(
     {
         error!(?error, "selected placement depth draw failed");
     }
+}
+
+#[cfg(feature = "render-debug")]
+pub(super) type DrawSelectedForward = (
+    SetItemPipeline,
+    crate::SetMeshViewBindGroup<0>,
+    crate::SetMeshViewBindingArrayBindGroup<1>,
+    SetMeshBindGroup<2>,
+    SetMaterialBindGroup<3>,
+    DrawMesh<true>,
+);
+
+#[cfg(feature = "render-debug")]
+pub(super) fn prepare_diagnostic_rows<'w>(
+    world: &'w World,
+    eye: Entity,
+    selection: &[SelectionDepthDraw],
+    buffers: &mut SelectionDepthPipelines,
+) -> Vec<Option<(deferred_static::gpu_scene::SelectedColorDraw<'w>, Option<usize>)>> {
+    buffers.streams_used = 0;
+    buffers.uploads = 0;
+    selection.iter().map(|&part| bind_selected_color_row(world, eye, part, buffers)).collect()
+}
+
+#[cfg(feature = "render-debug")]
+pub(super) fn replay_diagnostic_rows<'w>(
+    world: &'w World,
+    eye: Entity,
+    view: &ExtractedView,
+    selection: &[SelectionDepthDraw],
+    packed: &[Option<(deferred_static::gpu_scene::SelectedColorDraw<'w>, Option<usize>)>],
+    buffers: &'w SelectionDepthPipelines,
+    pass: &mut TrackedRenderPass<'w>,
+) -> Result<usize, bevy_render::render_phase::DrawError> {
+    use bevy_core_pipeline::core_3d::{AlphaMask3d, Opaque3d};
+    use crate::{DrawMaterial, prepass::DrawPrepass};
+
+    fn forward<'w, P: BinnedPhaseItem>(
+        world: &'w World,
+        eye: Entity,
+        view: &ExtractedView,
+        part: SelectionDepthDraw,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> Option<Result<(), bevy_render::render_phase::DrawError>> {
+        let phase = world.resource::<ViewBinnedRenderPhases<P>>().get(&view.retained_view_entity)?;
+        let main = MainEntity::from(part.entity);
+        let mut item = phase.prepared_direct_member(main, Entity::PLACEHOLDER).or_else(|| {
+            part.row.and_then(|_| phase.prepared_model_alias(main, Entity::PLACEHOLDER))
+        })?;
+        if let Some(row) = part.row {
+            let mesh = world.resource::<RenderMeshInstances>().mesh_asset_id(main);
+            let models = world.resource::<StaticMeshInstanceBuffers>();
+            if !matches!(models.draw_in_view(&item, mesh, Some(eye)), static_instances::Draw::Ready(_, _)) {
+                return None;
+            }
+            *item.batch_range_mut() = row..row.checked_add(1)?;
+        }
+        let mut functions = world.resource::<DrawFunctions<P>>().write();
+        if functions.get_id::<DrawMaterial>() != Some(item.draw_function()) {
+            return None;
+        }
+        functions.prepare(world);
+        let id = functions.id::<DrawSelectedForward>();
+        Some(functions.get_mut(id)?.draw(world, pass, eye, &item))
+    }
+
+    fn deferred<'w, P: PrepassItem>(
+        world: &'w World,
+        eye: Entity,
+        view: &ExtractedView,
+        part: SelectionDepthDraw,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> Option<Result<(), bevy_render::render_phase::DrawError>> {
+        let item = prepared_prepass::<P>(world, eye, view, part, Entity::PLACEHOLDER)?;
+        let mut functions = world.resource::<DrawFunctions<P>>().write();
+        if functions.get_id::<DrawPrepass>() != Some(item.draw_function()) {
+            return None;
+        }
+        // The selected depth command binds one relative static row and shares the
+        // regular prepass vertex/material bind groups.
+        functions.prepare(world);
+        let id = functions.id::<DrawSelection>();
+        Some(functions.get_mut(id)?.draw(world, pass, eye, &item))
+    }
+
+    let cache = world.resource::<PipelineCache>();
+    let mut resolved = 0;
+    for (&part, packed) in selection.iter().zip(packed) {
+        if let Some((packed, stream)) = packed {
+            if let Some(pipeline) = cache.get_render_pipeline(packed.pipeline()) {
+                let before = pass.draw_census().expect("selected geometry census").draws;
+                packed.record(pass, packed.pipeline(), pipeline, stream.map(|index| &buffers.row_streams[index].0));
+                if pass.draw_census().expect("selected geometry census").draws > before {
+                    let receipt = &packed.mesh_receipt;
+                    pass.record_mesh_draw(bevy_render::render_phase::MeshDrawReceipt {
+                        entity: receipt.entity,
+                        source: receipt.source,
+                        emitted: receipt.emitted,
+                        index_references: receipt.index_references,
+                    });
+                }
+                resolved += 1;
+            }
+        } else if let Some(result) = deferred::<Opaque3dDeferred>(world, eye, view, part, pass)
+            .or_else(|| deferred::<AlphaMask3dDeferred>(world, eye, view, part, pass))
+            .or_else(|| forward::<Opaque3d>(world, eye, view, part, pass))
+            .or_else(|| forward::<AlphaMask3d>(world, eye, view, part, pass))
+        {
+            result?;
+            resolved += 1;
+        }
+    }
+    Ok(resolved)
 }

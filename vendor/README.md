@@ -12,6 +12,14 @@ PBR accumulator values through a temporary storage binding. The same draw
 still produces ordinary lit color. The uninstrumented pipeline keeps the
 stock bindings and outputs.
 
+The optional geometry diagnostic records a private replay through the
+prepared forward and deferred mesh command owners. Compatible pipelines
+reuse the ordinary vertex path, static GPU scene arguments and regional
+forest lease ranges. The replay draw filter suppresses commands without a compatible pipeline and leaves the
+ordinary coverage receipts to the primary passes.
+[Geometry channels](../crates/mundus-viewer/src/render/diagnostics/README.md#geometry-channels).
+
+
 The PBR `bevy_core_pipeline::gbuffer_work=debug` census compares the prepared
 stock and selected color draw ranges against the counted indirect run key.
 It reports observed selection events and known model rows without changing

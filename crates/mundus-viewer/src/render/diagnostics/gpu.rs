@@ -34,9 +34,12 @@ use wgpu::util::DeviceExt;
 use super::{id_source::IdSource, *};
 use crate::{config::lighting::AppliedAmbientOcclusion, render::lighting::EffectiveLighting};
 
-pub(super) fn install(app: &mut App) {
+pub(super) fn install(app: &mut App, timing: bool) {
+    bevy_pbr::install_geometry_diagnostics(app);
+    if timing { super::geometry_timing::install(app); }
     app.sub_app_mut(RenderApp)
         .init_resource::<Exchange>()
+        .init_resource::<geometry::Outputs>()
         .add_systems(ExtractSchedule, exchange)
         .add_systems(
             Render,
@@ -44,6 +47,14 @@ pub(super) fn install(app: &mut App) {
                 .in_set(RenderSystems::PrepareResources)
                 .before(prepare_mesh_view_bind_groups)
                 .run_if(has_request),
+        )
+        .add_systems(
+            Core3d,
+            geometry::raster
+                .after(Core3dSystems::PostProcess)
+                .after(deferred_lighting)
+                .before(read_frame)
+                .run_if(has_geometry_request),
         )
         .add_systems(
             Core3d,
@@ -83,9 +94,9 @@ pub(crate) fn install_unrelated_shader_probe(app: &mut App) {
 struct UnrelatedShaderProbe(bevy::render::render_resource::CachedComputePipelineId);
 
 #[derive(Resource, Default)]
-struct Exchange {
-    request: Option<ExtractedRequest>,
-    in_flight: Option<Readback>,
+pub(super) struct Exchange {
+    pub request: Option<ExtractedRequest>,
+    pub in_flight: Option<Readback>,
 }
 
 #[derive(Clone, Copy)]
@@ -96,9 +107,11 @@ enum AoSource {
     Enabled,
 }
 
-struct ExtractedRequest {
-    request: Request,
-    eye: Entity,
+pub(super) struct ExtractedRequest {
+    pub request: Request,
+    pub eye: Entity,
+    pub selection: Option<geometry::Selection>,
+    timing: bool,
     space: String,
     placement: Option<PlacementPickContext>,
     id_enabled: bool,
@@ -116,13 +129,20 @@ struct Aperture {
 
 type Mapping = Arc<Mutex<Option<Result<Vec<u32>, ()>>>>;
 
-struct Readback {
-    frame: Frame,
+pub(super) struct Readback {
+    pub frame: Frame,
+    pub timing: Option<super::geometry_timing::Pending>,
     maps: Vec<(usize, Mapping)>,
 }
 
 fn has_request(exchange: Res<Exchange>) -> bool {
     exchange.request.is_some()
+}
+
+fn has_geometry_request(exchange: Res<Exchange>) -> bool {
+    exchange.request.as_ref().is_some_and(|request| {
+        request.request.modes.iter().any(|mode| mode.geometry().is_some())
+    })
 }
 
 fn prepare_deferred(world: &mut World) {
@@ -143,6 +163,7 @@ fn exchange(world: &mut World) {
         exchange.request = None;
         let available = exchange.in_flight.as_ref().is_some_and(|readback| {
             readback.maps.iter().all(|(_, map)| map.lock().expect("GPU callback does not unwind").is_some())
+                && readback.timing.as_ref().is_none_or(|timing| timing.ready())
         });
         if available && let Some(mut readback) = exchange.in_flight.take() {
             for (index, map) in readback.maps {
@@ -150,10 +171,12 @@ fn exchange(world: &mut World) {
                 let result = map.lock().expect("GPU callback does not unwind").take().and_then(Result::ok);
                 if let Some(words) = result {
                     plane.words = words;
+                    geometry::qualify_output(plane);
                 } else {
                     plane.availability = Availability::new(Status::Failed, Some("GPU staging map failed"));
                 }
             }
+            readback.frame.timing = readback.timing.map(|timing| timing.finish());
             let mut diagnostics = main.resource_mut::<Diagnostics>();
             if diagnostics.request.as_ref().is_some_and(|request| request.id == readback.frame.request) {
                 diagnostics.latest = Some(readback.frame);
@@ -161,6 +184,7 @@ fn exchange(world: &mut World) {
             }
         }
         let diagnostics = main.resource::<Diagnostics>();
+        let timing = diagnostics.launch.timing;
         let request = exchange.in_flight.is_none().then_some(diagnostics.request.as_ref()).flatten().cloned();
         if let Some(request) = request {
             let mut cameras = main.query_filtered::<(Entity, Has<PlacementIdPrepass>, Option<&EffectiveLighting>), With<MainEye>>();
@@ -185,7 +209,18 @@ fn exchange(world: &mut World) {
                         up_extent: material.up_height,
                     })
                 });
-                exchange.request = Some(ExtractedRequest { request, eye, space, placement, id_enabled, ao, aperture });
+                let selection = request.modes.iter().any(|mode| mode.geometry().is_some_and(|mode| mode.selected()))
+                    .then(|| {
+                        let workspace = main.get_resource::<crate::editor::records::Workspace>();
+                        let key = workspace.and_then(|workspace| workspace.geometry_placement())
+                            .map(ToString::to_string);
+                        let outline = main.get_resource::<crate::render::selection_outline::SelectionOutline>()?;
+                        let (draws, pending) = outline.geometry_selection(eye);
+                        let pending = pending || workspace.is_some_and(|workspace| workspace.outline_lookup_pending());
+                        if key.is_none() && draws.is_empty() && !pending { return None; }
+                        Some(geometry::Selection { key, draws: draws.to_vec(), pending })
+                    }).flatten();
+                exchange.request = Some(ExtractedRequest { request, eye, space, placement, id_enabled, ao, aperture, selection, timing });
             }
         }
         let ao_view = exchange.request.as_ref().filter(|request| {
@@ -284,6 +319,18 @@ impl Pipelines {
                 ]);
             };
             let name = match mode {
+                mode if mode.geometry().is_some() => {
+                    entries.push(texture(2, wgpu::TextureSampleType::Float { filterable: false }));
+                    match mode {
+                        Mode::VertexColor => {
+                            entries.push(texture(8, wgpu::TextureSampleType::Float { filterable: false }));
+                            "geometry_color"
+                        }
+                        Mode::Overdraw => "geometry_scalar",
+                        Mode::Wireframe | Mode::TriangleDensity => "geometry_scalar_tag",
+                        _ => "geometry_vector",
+                    }
+                }
                 Mode::Final | Mode::Ao => {
                     entries.push(texture(
                         2,
@@ -583,6 +630,7 @@ fn read_frame(
     ao_receipt: Option<Res<AmbientOcclusionDiagnostic>>,
     deferred_receipt: Option<Res<DeferredFrameDiagnostic>>,
     publication: Option<Res<crate::rtgi::Published>>,
+    geometry_outputs: Res<geometry::Outputs>,
     mut ctx: RenderContext,
 ) {
     let Some(request) = exchange.request.as_ref() else {
@@ -697,13 +745,16 @@ fn read_frame(
             },
             placement: request.placement,
             planes: Vec::new(),
+            timing: None,
         },
         maps: Vec::new(),
+        timing: request.timing.then(|| super::geometry_timing::Pending::new(frame.0, request.eye)),
     };
     let mut modes = request.request.modes.clone();
     if request.id_enabled && !modes.contains(&Mode::Id) {
         modes.push(Mode::Id);
     }
+    let mut geometry = geometry_outputs.take();
     let mut uniform = None;
     for mode in modes {
         let index = out.frame.planes.len();
@@ -712,9 +763,30 @@ fn read_frame(
             availability: Availability::READY,
             source_frame: None,
             gi: None,
+            geometry: None,
             words: Vec::new(),
         };
-        match inputs.source(request, mode, frame.0) {
+        let mut raster = None;
+        let source = if mode.geometry().is_some() {
+            if let Some(index) = geometry.iter().position(|(source, _)| *source == mode) {
+                let (_, output) = geometry.swap_remove(index);
+                plane.geometry = Some(output.receipt);
+                raster = Some(output.result);
+                raster.as_ref().expect("geometry raster").as_ref().map(|raster| Source {
+                    textures: std::iter::once((2, &*raster.color))
+                        .chain(raster.color_coverage.as_ref().map(|coverage| (8, &**coverage)))
+                        .collect(),
+                    frame: frame.0,
+                    producer: None,
+                    gi: None,
+                }).map_err(|availability| *availability)
+            } else {
+                Err(Availability::pending("main eye geometry replay did not run"))
+            }
+        } else {
+            inputs.source(request, mode, frame.0)
+        };
+        match source {
             Ok(source) => match encode(
                 &mut ctx,
                 &mut pipelines,
@@ -732,6 +804,7 @@ fn read_frame(
             },
             Err(availability) => plane.availability = availability,
         }
+        drop(raster);
         if mode == Mode::Id
             && let Some(probe) = unrelated_probe.as_deref()
         {

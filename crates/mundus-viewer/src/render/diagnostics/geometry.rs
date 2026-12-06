@@ -1,0 +1,393 @@
+use std::sync::Mutex;
+
+use bevy::{
+    camera::MainPassResolutionOverride,
+    diagnostic::FrameCount,
+    render::{
+        camera::ExtractedCamera,
+        renderer::{RenderContext, ViewQuery},
+        view::{ExtractedView, ViewDepthStencilTexture},
+    },
+};
+use bevy_pbr::{GeometryDiagnosticRaster, GeometryDiagnosticReplay, SelectionDepthDraw};
+
+use super::*;
+
+pub(super) struct Selection {
+    pub key: Option<String>,
+    pub pending: bool,
+    pub draws: Vec<SelectionDepthDraw>,
+}
+
+#[derive(Resource, Default)]
+pub(super) struct Outputs(Mutex<Vec<(Mode, Output)>>);
+
+pub(super) struct Output {
+    pub result: Result<GeometryDiagnosticRaster, Availability>,
+    pub receipt: Receipt,
+}
+
+#[derive(Serialize)]
+pub(super) struct Receipt {
+    methodology: &'static str,
+    pass: &'static str,
+    selection: Option<SelectionReceipt>,
+    commands: Option<CommandsReceipt>,
+    static_scene_route: Option<&'static str>,
+    cpu_encode_us: Option<u64>,
+    pub maximum_exact_count: Option<u32>,
+    pub covered_output_pixels: Option<usize>,
+    pub missing_attribute_output_pixels: Option<usize>,
+}
+
+impl Receipt {
+    pub fn placement_key(&self) -> Option<&str> {
+        self.selection.as_ref()?.placement_key.as_deref()
+    }
+}
+
+#[derive(Serialize)]
+struct SelectionReceipt {
+    placement_key: Option<String>,
+    parts: Vec<SelectionPart>,
+    submitted_meshes: Vec<SelectionMesh>,
+}
+
+#[derive(Serialize)]
+struct SelectionMesh {
+    draw_owner: u64,
+    source_mesh: String,
+    submitted_mesh: String,
+    index_references: u64,
+}
+
+#[derive(Serialize)]
+struct SelectionPart {
+    draw_owner: u64,
+    relative_model_row: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct CommandsReceipt {
+    forward: u64,
+    deferred: u64,
+    direct: u64,
+    indirect_calls: u64,
+    selected_resolved_parts: usize,
+    excluded_material_calls: u64,
+    excluded_topology_calls: u64,
+    excluded_depth_layout_calls: u64,
+    failed_variant_calls: u64,
+    pending_variant_calls: u64,
+}
+
+impl Outputs {
+    pub fn take(&self) -> Vec<(Mode, Output)> {
+        std::mem::take(&mut *self.0.lock().expect("diagnostic render results"))
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "Bevy per-view render system")]
+pub(super) fn raster(
+    world: &World,
+    view: ViewQuery<(
+        Entity,
+        &ExtractedView,
+        &ExtractedCamera,
+        &ViewDepthStencilTexture,
+        Option<&MainPassResolutionOverride>,
+    )>,
+    request: Res<super::gpu::Exchange>,
+    outputs: Res<Outputs>,
+    frame: Res<FrameCount>,
+    mut replay: Local<GeometryDiagnosticReplay>,
+    mut ctx: RenderContext,
+) {
+    let Some(request) = &request.request else {
+        return;
+    };
+    let (eye, view, camera, depth, resolution) = view.into_inner();
+    if view.retained_view_entity.main_entity.id() != request.eye
+        || view.retained_view_entity.auxiliary_entity.is_some()
+    {
+        return;
+    }
+    let mut outputs = outputs.0.lock().expect("diagnostic render results");
+    outputs.clear();
+    for &mode in &request.request.modes {
+        let Some(gpu_mode) = mode.geometry() else {
+            continue;
+        };
+        let selection = gpu_mode
+            .selected()
+            .then_some(request.selection.as_ref())
+            .flatten();
+        let size = depth.texture().size();
+        let samples = depth.texture().sample_count();
+        let mut receipt = Receipt {
+            methodology: if gpu_mode.selected() {
+                "additional selected-row overlay replay"
+            } else {
+                "additional prepared primary geometry replay"
+            },
+            pass: gpu_mode.pass(),
+            selection: selection.map(|selection| SelectionReceipt {
+                placement_key: selection.key.clone(),
+                parts: selection
+                    .draws
+                    .iter()
+                    .map(|draw| SelectionPart {
+                        draw_owner: draw.entity.to_bits(),
+                        relative_model_row: draw.row,
+                    })
+                    .collect(),
+                submitted_meshes: Vec::new(),
+            }),
+            commands: None,
+            static_scene_route: None,
+            cpu_encode_us: None,
+            maximum_exact_count: None,
+            covered_output_pixels: None,
+            missing_attribute_output_pixels: None,
+        };
+        let result = (|| {
+            if gpu_mode.selected() {
+                let lookup = selection.ok_or(Availability::new(
+                    Status::Disabled,
+                    Some("select a placement in the Editor"),
+                ))?;
+                if lookup.pending {
+                    return Err(Availability::pending(
+                        "selected placement publication has not resolved",
+                    ));
+                }
+                if lookup.draws.is_empty() {
+                    return Err(Availability::new(
+                        Status::Uncovered,
+                        Some("selected placement has no resident draw parts in the current eye"),
+                    ));
+                }
+            }
+            let device = ctx.render_device();
+            let limits = device.limits();
+            let bytes = u64::from(view.viewport.z) * u64::from(view.viewport.w) * mode.words() * 4;
+            if bytes > limits.max_buffer_size
+                || bytes > u64::from(limits.max_storage_buffer_binding_size)
+            {
+                return Err(Availability::unsupported(
+                    "geometry diagnostic image exceeds this device's readback limits",
+                ));
+            }
+            let started = bevy_pbr::replay_geometry_diagnostic(
+                world,
+                eye,
+                view,
+                camera,
+                resolution,
+                size,
+                samples,
+                gpu_mode,
+                selection.map_or(&[] as &[SelectionDepthDraw], |selection| {
+                    selection.draws.as_slice()
+                }),
+                &mut replay,
+                &mut ctx,
+            )
+            .map_err(Availability::unsupported)?;
+            receipt.static_scene_route = Some(started.static_scene_route);
+            let commands = &started.commands;
+            receipt.commands = Some(CommandsReceipt {
+                forward: commands.forward_commands,
+                deferred: commands.deferred_commands,
+                direct: commands.direct_commands,
+                indirect_calls: commands.indirect_calls,
+                selected_resolved_parts: commands.selected_resolved_parts,
+                excluded_material_calls: commands.material_exclusions,
+                excluded_topology_calls: commands.topology_exclusions,
+                excluded_depth_layout_calls: commands.depth_exclusions,
+                failed_variant_calls: commands.pipeline_failures,
+                pending_variant_calls: commands.pipeline_pending,
+            });
+            if let Some(selection) = &mut receipt.selection {
+                selection.submitted_meshes = started
+                    .selected_meshes
+                    .iter()
+                    .map(|mesh| SelectionMesh {
+                        draw_owner: mesh.entity.id().to_bits(),
+                        source_mesh: format!("{:?}", mesh.source),
+                        submitted_mesh: format!("{:?}", mesh.emitted),
+                        index_references: mesh.index_references,
+                    })
+                    .collect();
+            }
+            receipt.maximum_exact_count = started.maximum_exact_count;
+            receipt.cpu_encode_us = Some(started.encode_us);
+            if commands.pipeline_pending != 0 {
+                return Err(Availability::pending(
+                    "a geometry replay pipeline is compiling",
+                ));
+            }
+            if commands.pipeline_failures != 0 {
+                return Err(Availability::new(
+                    Status::Failed,
+                    Some("a geometry replay pipeline failed to specialize"),
+                ));
+            }
+            if gpu_mode.selected() && commands.selected_resolved_parts == 0 {
+                return Err(Availability::unsupported(
+                    "selection has no current opaque or masked StandardMaterial mesh draw",
+                ));
+            }
+            if gpu_mode.selected() && commands.direct_commands == 0 {
+                return Err(Availability::unsupported(
+                    "selected draws use an unsupported material, topology, or raster depth layout",
+                ));
+            }
+            Ok(started)
+        })();
+        debug!(render_frame = frame.0, mode = mode.code(), cpu_encode_us = ?receipt.cpu_encode_us,
+            status = ?result.as_ref().map(|_| Status::Ready).unwrap_or_else(|a| a.status),
+            "geometry diagnostics replay recorded");
+        outputs.push((mode, Output { result, receipt }));
+    }
+}
+
+pub(super) fn sample(plane: &Plane, index: usize) -> Sample {
+    let uncovered = |reason| Sample::empty(Availability::new(Status::Uncovered, Some(reason)));
+    let value = |offset| f32::from_bits(plane.words[index + offset]);
+    let tag = if plane.mode == Mode::Overdraw {
+        0.
+    } else {
+        value(plane.mode.words() as usize - 1)
+    };
+    match plane.mode {
+        Mode::Overdraw => {
+            let count = value(0) as u32;
+            let availability = if plane
+                .geometry
+                .as_ref()
+                .and_then(|receipt| receipt.maximum_exact_count)
+                .is_some_and(|max| count >= max)
+            {
+                Availability::new(
+                    Status::Ready,
+                    Some(
+                        "additive target reached its integer precision limit, value is a lower bound",
+                    ),
+                )
+            } else {
+                Availability::READY
+            };
+            Sample {
+                availability,
+                value: Some(Value::Count(count)),
+            }
+        }
+        _ if tag == -2. => uncovered("no raster sample from the requested replay at this pixel"),
+        _ if tag == -1. => {
+            uncovered("sampled triangle or vertex lacks the requested vertex attribute")
+        }
+        Mode::TriangleDensity if !value(0).is_finite() || value(0) <= 0. => {
+            uncovered("raster barycentrics did not yield a finite positive triangle area")
+        }
+        Mode::Wireframe | Mode::TriangleDensity => Sample::new(Value::Scalar(value(0))),
+        Mode::Vertices | Mode::VertexNormals => {
+            let xyz = [value(0), value(1), value(2)];
+            if !xyz.iter().all(|component| component.is_finite())
+                || (plane.mode == Mode::VertexNormals
+                    && Vec3::from_array(xyz).length_squared() <= 0.)
+            {
+                uncovered(
+                    "vertex transform did not produce a finite nonzero normal or valid position",
+                )
+            } else {
+                Sample::new(Value::Vector(xyz))
+            }
+        }
+        Mode::VertexColor => {
+            Sample::new(Value::VertexColor([value(0), value(1), value(2), value(3)]))
+        }
+        _ => unreachable!("geometry sample"),
+    }
+}
+
+const POINT_RADIUS: i32 = 3;
+
+pub(super) fn marker_radius(frame: &Frame, plane: &Plane) -> i32 {
+    let count = plane
+        .geometry
+        .as_ref()
+        .and_then(|receipt| receipt.covered_output_pixels);
+    let [width, height] = frame.size().to_array();
+    let area = width as usize * height as usize;
+    let marker_width = (2 * POINT_RADIUS + 1) as usize;
+    if count.is_some_and(|count| count > area / (marker_width * marker_width)) {
+        0
+    } else {
+        POINT_RADIUS
+    }
+}
+
+pub(super) fn marker_offsets(radius: i32) -> impl Iterator<Item = IVec2> {
+    (-radius..=radius)
+        .flat_map(move |x| (-radius..=radius).map(move |y| IVec2::new(x, y)))
+        .filter(move |offset| offset.length_squared() <= radius * radius)
+}
+
+pub(super) fn marker_source(frame: &Frame, plane: &Plane, pixel: UVec2) -> UVec2 {
+    if !plane.mode.geometry().is_some_and(|mode| mode.selected()) {
+        return pixel;
+    }
+    marker_offsets(marker_radius(frame, plane))
+        .filter_map(|offset| {
+            let at = (pixel.as_ivec2() + offset).as_uvec2();
+            matches!(frame.sample(plane, at).value, Some(Value::Vector(_)))
+                .then_some((offset.length_squared(), at))
+        })
+        .min_by_key(|(distance, _)| *distance)
+        .map_or(pixel, |(_, at)| at)
+}
+
+pub(super) fn qualify_output(plane: &mut Plane) {
+    if let Some(receipt) = &mut plane.geometry {
+        let mut covered = 0;
+        let mut missing = 0;
+        for words in plane.words.chunks_exact(plane.mode.words() as usize) {
+            if plane.mode == Mode::Overdraw {
+                covered += usize::from(f32::from_bits(words[0]) > 0.);
+            } else {
+                let tag = f32::from_bits(*words.last().expect("geometry receipt word width"));
+                covered += usize::from(tag != -2.);
+                missing += usize::from(tag == -1.);
+            }
+        }
+        receipt.covered_output_pixels = Some(covered);
+        receipt.missing_attribute_output_pixels = Some(missing);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_alpha_black_is_a_covered_raw_vertex_color() {
+        let plane = Plane {
+            mode: Mode::VertexColor,
+            availability: Availability::READY,
+            source_frame: Some(1),
+            gi: None,
+            geometry: None,
+            words: [0.0_f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0]
+                .map(f32::to_bits)
+                .to_vec(),
+        };
+        let observed = sample(&plane, 0);
+        assert!(matches!(
+            observed.value,
+            Some(Value::VertexColor([0., 0., 0., 0.]))
+        ));
+        assert_eq!(observed.availability.status, Status::Ready);
+        assert_eq!(sample(&plane, 5).availability.status, Status::Uncovered);
+    }
+}

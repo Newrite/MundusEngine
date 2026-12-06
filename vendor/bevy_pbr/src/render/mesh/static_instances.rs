@@ -12,6 +12,8 @@ mod row_bindings;
 pub(super) use row_bindings::install_row_binding_updates;
 use row_bindings::RowBindingUpdates;
 pub use page_pool::StaticMeshPagePool;
+#[cfg(feature = "render-debug")]
+pub(super) use primary::deferred_lease_draw_function;
 pub use primary::{
     StaticMeshDeferredWork, StaticMeshStockMotionSupport, StaticMeshStockSupportBlock, StaticMeshStockSupportEpoch, StaticMeshStockWorkItem,
     StaticMeshPromotionStatus, RequestStaticMeshPrimary, StaticMeshPacketPhases, StaticMeshPrimaryIntent, StaticMeshPrimaryPacket,

@@ -52,6 +52,12 @@ impl SelectionOutline {
         }
     }
 
+    #[cfg(feature = "render-debug")]
+    pub(super) fn geometry_selection(&self, camera: Entity) -> (&[SelectionDepthDraw], bool) {
+        let draws = if self.camera == Some(camera) { &self.draws[..] } else { &[] };
+        (draws, self.lookup_pending)
+    }
+
     pub(crate) fn ready_for_capture(&self) -> bool {
         !self.lookup_pending
             && (self.draws.is_empty()

@@ -198,9 +198,22 @@ fn render<'w, P: StaticDeferredPhase>(
         return Some(Err(error));
     }
 
+    #[cfg(feature = "render-debug")]
+    let diagnostic_replay = pass.is_diagnostic_replay();
+    #[cfg(feature = "render-debug")]
+    let replay_lease_draw = diagnostic_replay
+        .then(|| static_instances::deferred_lease_draw_function::<P>(world))
+        .flatten();
     let mut pipeline = None;
     let mut resolved = 0_u64;
     let result = phase.render_stock_with_replacements(pass, world, view, |pass, item, kind| {
+        #[cfg(feature = "render-debug")]
+        if diagnostic_replay
+            && item.draw_function() != known_draw
+            && Some(item.draw_function()) != replay_lease_draw
+        {
+            return ControlFlow::Continue(false);
+        }
         let recorded = (|| {
             let entity = item.main_entity();
             if sources.models.primary_blocks::<P>(Some(view), entity) {
@@ -226,7 +239,7 @@ fn render<'w, P: StaticDeferredPhase>(
                 pass.set_bind_group(2, model.binding, &[]);
                 pass.set_bind_group(3, material, &[]);
             });
-            if issued {
+            if issued && !pass.is_diagnostic_replay() {
                 let (_, count, _) = geometry
                     .indexed_submission()
                     .expect("issued indexed geometry");
@@ -240,7 +253,40 @@ fn render<'w, P: StaticDeferredPhase>(
         resolved += u64::from(recorded);
         ControlFlow::Continue(!recorded)
     });
-    tracing::debug!(target: "bevy_core_pipeline::gbuffer_work", ?view,
-        phase = core::any::type_name::<P>(), resolved, "static G-buffer commands");
+    if !pass.is_diagnostic_replay() {
+        tracing::debug!(target: "bevy_core_pipeline::gbuffer_work", ?view,
+            phase = core::any::type_name::<P>(), resolved, "static G-buffer commands");
+    }
     Some(result.map(|_| ()))
+}
+
+#[cfg(feature = "render-debug")]
+pub(super) fn replay_primary<'w>(
+    world: &'w World,
+    eye: Entity,
+    view: &ExtractedView,
+    pass: &mut TrackedRenderPass<'w>,
+) -> Result<(), DrawError> {
+    fn record<'w, P: StaticDeferredPhase>(
+        world: &'w World,
+        eye: Entity,
+        view: &ExtractedView,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> Result<(), DrawError> {
+        if let Some(phase) = world.resource::<bevy_render::render_phase::ViewBinnedRenderPhases<P>>().get(&view.retained_view_entity) {
+            if let Some(result) = render(world, eye, phase, pass) {
+                result?;
+            } else {
+                let draw = world.resource::<DrawFunctions<P>>().read().id::<DrawPrepass>();
+                let lease = static_instances::deferred_lease_draw_function::<P>(world);
+                phase.render_filtered(pass, world, eye, |item, _| {
+                    ControlFlow::Continue(item.draw_function() == draw || Some(item.draw_function()) == lease)
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    record::<Opaque3dDeferred>(world, eye, view, pass)?;
+    record::<AlphaMask3dDeferred>(world, eye, view, pass)
 }

@@ -1,3 +1,7 @@
+#[cfg(feature = "render-debug")]
+mod geometry_diagnostics;
+#[cfg(feature = "render-debug")]
+pub use geometry_diagnostics::*;
 mod static_instances;
 pub(crate) mod deferred_static;
 pub use deferred_static::{
@@ -5493,6 +5497,27 @@ impl DrawMesh {
         else {
             return RenderCommandResult::Skip;
         };
+        #[cfg(feature = "render-debug")]
+        let selected_geometry = (selected && pass.is_diagnostic_replay())
+            .then(|| pass.draw_census().map(|counts| {
+                (counts.draws, bevy_render::render_phase::MeshDrawReceipt {
+                    entity: item.main_entity(),
+                    source: mesh_asset_id,
+                    emitted: geometry.id,
+                    index_references: geometry
+                        .indexed_submission()
+                        .map_or(0, |(_, count, _)| u64::from(count)),
+                })
+            }))
+            .flatten();
+        #[cfg(feature = "render-debug")]
+        let record_selected = |pass: &mut TrackedRenderPass| {
+            if let Some((before, receipt)) = selected_geometry
+                && pass.draw_census().is_some_and(|counts| counts.draws > before)
+            {
+                pass.record_mesh_draw(receipt);
+            }
+        };
         if !selected && let Some(parent) = &static_range
             && let Some((frontier, children)) = static_instances.partition_draws(item.main_entity())
         {
@@ -5505,7 +5530,9 @@ impl DrawMesh {
                     return false;
                 }
                 if require_static_rows { submitted_static(submitted_mesh, count, instances, tier); }
-                static_instances.record_partition_draw::<P>(item.main_entity(), bit, instances, count);
+                if !pass.is_diagnostic_replay() {
+                    static_instances.record_partition_draw::<P>(item.main_entity(), bit, instances, count);
+                }
                 true
             };
             let ok = match frontier {
@@ -5526,8 +5553,10 @@ impl DrawMesh {
                 geometry.record_independent_caster(
                     pass, item.main_entity(), mesh_asset_id, count, instances.end - instances.start,
                 );
-                static_instances.observe_primary::<P>(range_eye, item.main_entity(), count, instances.end - instances.start);
-                if tracing::enabled!(target: "mundus_static_ranges", tracing::Level::DEBUG)
+                if !pass.is_diagnostic_replay() {
+                    static_instances.observe_primary::<P>(range_eye, item.main_entity(), count, instances.end - instances.start);
+                }
+                if !pass.is_diagnostic_replay() && tracing::enabled!(target: "mundus_static_ranges", tracing::Level::DEBUG)
                     && static_instances.is_range(item.main_entity())
                 {
                     tracing::debug!(target: "mundus_static_ranges", eye = ?range_eye,
@@ -5537,6 +5566,8 @@ impl DrawMesh {
                 }
                 submitted_static(submitted_mesh, count, instances.end - instances.start, tier);
             }
+            #[cfg(feature = "render-debug")]
+            record_selected(pass);
             return RenderCommandResult::Success;
         }
         if static_instances.is_range(item.main_entity())
@@ -5547,6 +5578,8 @@ impl DrawMesh {
         }
         if let Some(compact) = &geometry.compact {
             compact.draw(pass, item.batch_range().clone());
+            #[cfg(feature = "render-debug")]
+            record_selected(pass);
             return RenderCommandResult::Success;
         }
         let vertex_buffer_slice = geometry.vertex;
@@ -5583,7 +5616,7 @@ impl DrawMesh {
                             vertices.start as i32,
                             batch_range.clone(),
                         );
-                        if !selected {
+                        if !selected && !pass.is_diagnostic_replay() {
                             static_instances.observe_primary::<P>(range_eye, item.main_entity(), *count, batch_range.end - batch_range.start);
                         }
                     }
@@ -5722,6 +5755,8 @@ impl DrawMesh {
                 }
             },
         }
+        #[cfg(feature = "render-debug")]
+        record_selected(pass);
         RenderCommandResult::Success
     }
 }

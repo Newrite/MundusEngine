@@ -218,3 +218,47 @@ fn geometric_normal(@builtin(global_invocation_id) id: vec3<u32>) {
     samples[output + 2u] = bits.y;
     samples[output + 3u] = bits.z;
 }
+
+@compute @workgroup_size(8, 8)
+fn geometry_scalar(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= params.viewport.zw) { return; }
+    let value = textureLoad(float_source, vec2<i32>(depth_pixel(id.xy)), 0);
+    samples[index(id.xy)] = bitcast<u32>(value.x);
+}
+
+@compute @workgroup_size(8, 8)
+fn geometry_scalar_tag(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= params.viewport.zw) { return; }
+    let value = textureLoad(float_source, vec2<i32>(depth_pixel(id.xy)), 0);
+    let at = 2u * index(id.xy);
+    samples[at] = bitcast<u32>(value.x);
+    samples[at + 1u] = bitcast<u32>(value.w);
+}
+
+@compute @workgroup_size(8, 8)
+fn geometry_vector(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= params.viewport.zw) { return; }
+    let value = bitcast<vec4<u32>>(textureLoad(float_source, vec2<i32>(depth_pixel(id.xy)), 0));
+    let at = 4u * index(id.xy);
+    samples[at] = value.x;
+    samples[at + 1u] = value.y;
+    samples[at + 2u] = value.z;
+    samples[at + 3u] = value.w;
+}
+
+
+@group(0) @binding(8) var geometry_coverage: texture_2d<f32>;
+
+@compute @workgroup_size(8, 8)
+fn geometry_color(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= params.viewport.zw) { return; }
+    let texel = vec2<i32>(depth_pixel(id.xy));
+    let value = bitcast<vec4<u32>>(textureLoad(float_source, texel, 0));
+    let covered = textureLoad(geometry_coverage, texel, 0).x;
+    let at = 5u * index(id.xy);
+    samples[at] = value.x;
+    samples[at + 1u] = value.y;
+    samples[at + 2u] = value.z;
+    samples[at + 3u] = value.w;
+    samples[at + 4u] = bitcast<u32>(select(covered, -2.0, covered == 0.0));
+}

@@ -2671,7 +2671,11 @@ impl<P: PhaseItem> RenderCommand<P> for SetLeasePipeline {
         else {
             return RenderCommandResult::Skip;
         };
-        pass.set_render_pipeline(&b.pipeline);
+        if pass.is_diagnostic_replay() {
+            pass.set_item_pipeline(b.batch.pipeline, &b.pipeline);
+        } else {
+            pass.set_render_pipeline(&b.pipeline);
+        }
         RenderCommandResult::Success
     }
 }
@@ -2698,14 +2702,17 @@ impl<P: PhaseItem> RenderCommand<P> for DrawLeaseRows {
         pass.set_bind_group(3, &b.material, &[]);
         pass.set_vertex_buffer(0, b.vertex.slice(b.vertex_offset..));
         pass.set_index_buffer(b.index.slice(..), b.index_format);
+        let observe = !pass.is_diagnostic_replay();
         let mut draw = |bit: u32, r: &Range<u32>| {
             pass.draw_indexed(b.indices.clone(), b.base_vertex, r.clone());
-            c.mask.fetch_or(1 << bit, Ordering::Relaxed);
-            c.count.fetch_add(1, Ordering::Relaxed);
-            c.indices.fetch_add(
-                u64::from(b.indices.end - b.indices.start) * u64::from(r.end - r.start),
-                Ordering::Relaxed,
-            );
+            if observe {
+                c.mask.fetch_or(1 << bit, Ordering::Relaxed);
+                c.count.fetch_add(1, Ordering::Relaxed);
+                c.indices.fetch_add(
+                    u64::from(b.indices.end - b.indices.start) * u64::from(r.end - r.start),
+                    Ordering::Relaxed,
+                );
+            }
         };
         match active.frontier {
             StaticMeshRangeFrontier::Parent => draw(4, &b.parent),
@@ -2727,6 +2734,13 @@ type DrawLease = (
     crate::prepass::SetPrepassViewEmptyBindGroup<1>,
     DrawLeaseRows,
 );
+
+#[cfg(feature = "render-debug")]
+pub(in crate::render::mesh) fn deferred_lease_draw_function<P: PhaseItem>(
+    world: &World,
+) -> Option<bevy_render::render_phase::DrawFunctionId> {
+    world.get_resource::<DrawFunctions<P>>()?.read().get_id::<DrawLease>()
+}
 
 fn record_submitted_frontier(
     state: Res<StaticMeshPrimarySteady>,

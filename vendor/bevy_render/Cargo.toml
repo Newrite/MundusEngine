@@ -39,6 +39,7 @@ edition = "2026_pre"
 root = "src"
 
 [features]
+render-debug = []
 ci_limits = []
 debug = [
     "type_label_buffers",
