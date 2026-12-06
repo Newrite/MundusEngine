@@ -266,19 +266,6 @@ impl RecordsReceipts {
         Ok(())
     }
 
-    pub fn admit(&self, target: &RecordTarget) -> io::Result<()> {
-        self.0
-            .lock()
-            .map_err(|error| io::Error::other(error.to_string()))?
-            .packages
-            .entry(target.directory.clone())
-            .or_insert(PackageReceipts {
-                manifest: target.manifest,
-                records: target.records,
-            });
-        Ok(())
-    }
-
     fn check_additional_targets(&self, files: &ProfileFiles) -> io::Result<()> {
         let expected = self
             .0
@@ -415,25 +402,44 @@ impl GameRoot {
         Ok(path)
     }
 
-    pub fn create_record_target(&self, folder: &Path, id: PackageId) -> io::Result<RecordTarget> {
-        let directory = self.create_author_mod(folder, id)?;
-        let (manifest, receipt, records) = profile_package(&directory, false)?;
-        let records = records.map(|(_, bytes, _)| ResourceFingerprint::from_bytes(&bytes));
-        Ok(RecordTarget::new(directory, &manifest, receipt, records))
+    /// The new explicit author package starts with a valid empty Records file.
+    pub fn create_author_mod(&self, folder: &Path, id: PackageId) -> io::Result<PathBuf> {
+        let (staged, target, _) = self.stage_author_mod(folder, id)?;
+        self.publish_author_mod(staged, &target)?;
+        Ok(target.directory)
     }
 
-    /// The new explicit author package starts with a valid empty Records file.
-    /// Reserve its folder before writing anything, and preserve occupied paths.
-    pub fn create_author_mod(&self, folder: &Path, id: PackageId) -> io::Result<PathBuf> {
-        let dir = self.mod_directory(folder)?;
+    fn stage_author_mod(
+        &self,
+        folder: &Path,
+        id: PackageId,
+    ) -> io::Result<(tempfile::TempDir, RecordTarget, WritablePackage)> {
+        let directory = self.mod_directory(folder)?;
+        let staging = self.checked_path(Path::new(MOD_STAGING))?;
+        fs::create_dir_all(&staging)?;
+        if staging.canonicalize()? != staging {
+            return Err(invalid(
+                "the mod staging folder must be a physical directory",
+            ));
+        }
+        stage_new_mod(&staging, directory, id)
+    }
+
+    fn publish_author_mod(
+        &self,
+        staged: tempfile::TempDir,
+        target: &RecordTarget,
+    ) -> io::Result<()> {
+        let dir = self.mod_directory(target.directory())?;
         let parent = dir.parent().expect("checked mod directory");
         fs::create_dir_all(parent)?;
         let _lock = writer_lock(&confined(parent, Path::new(".create.lock"))?)?;
         for installed in self.installed_package_folders()? {
             let path = self.package_dir(&installed)?;
-            if PackageManifest::read(&path)?.id == id {
+            if PackageManifest::read(&path)?.id == target.id {
                 return Err(invalid(format!(
-                    "PackageId {id} is already installed in {}",
+                    "PackageId {} is already installed in {}",
+                    target.id,
                     installed.display()
                 )));
             }
@@ -444,26 +450,95 @@ impl GameRoot {
                 dir.display()
             )));
         }
-        let staging = self.checked_path(Path::new(MOD_STAGING))?;
-        fs::create_dir_all(&staging)?;
-        if staging.canonicalize()? != staging {
-            return Err(invalid(
-                "the mod staging folder must be a physical directory",
-            ));
-        }
-        let prepared = stage_new_mod(&staging, id)?;
-        publish_new_directory(prepared.path(), &dir).map_err(|error| at(&dir, error))?;
-        let _ = prepared.keep();
-        Ok(dir)
+        publish_new_directory(staged.path(), &dir).map_err(|error| at(&dir, error))?;
+        let _ = staged.keep();
+        Ok(())
     }
 }
 
-fn stage_new_mod(parent: &Path, id: PackageId) -> io::Result<tempfile::TempDir> {
+/// A private empty package and its future Records writer. The Editor can
+/// validate the first draft against the final source path before publishing
+/// the package directory and admitting its receipts.
+pub struct StagedRecordTarget {
+    staged: tempfile::TempDir,
+    target: RecordTarget,
+    writer: Arc<ModTarget>,
+}
+
+impl StagedRecordTarget {
+    pub fn prepare(
+        folder: &Path,
+        id: PackageId,
+        disk: ProfileDraft,
+        session: InstalledProfile,
+        registry: Arc<Registry>,
+        records_receipts: RecordsReceipts,
+    ) -> io::Result<(Self, Arc<ModTarget>, WritablePackage)> {
+        let (staged, target, writable) = session.root.stage_author_mod(folder, id)?;
+        let mut source =
+            TerrainEditorInput::new(target.id.clone(), target.manifest, target.requires.clone());
+        source.records = target.records;
+        let writer = Arc::new(ModTarget {
+            disk,
+            session,
+            directory: target.directory.clone(),
+            records_receipts,
+            registry,
+            source: Mutex::new(source),
+            first_records: None,
+        });
+        Ok((
+            Self {
+                staged,
+                target,
+                writer: writer.clone(),
+            },
+            writer,
+            writable,
+        ))
+    }
+
+    pub fn publish(self) -> io::Result<RecordTarget> {
+        let _profile = self.writer.disk.lock_current()?;
+        let mut receipts = self
+            .writer
+            .records_receipts
+            .0
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        if receipts.packages.contains_key(&self.target.directory) {
+            return Err(invalid(
+                "the Editor already has a predecessor for that package folder",
+            ));
+        }
+        self.writer
+            .session
+            .root
+            .publish_author_mod(self.staged, &self.target)?;
+        receipts.packages.insert(
+            self.target.directory.clone(),
+            PackageReceipts {
+                manifest: self.target.manifest,
+                records: self.target.records,
+            },
+        );
+        Ok(self.target)
+    }
+}
+
+fn stage_new_mod(
+    parent: &Path,
+    directory: PathBuf,
+    id: PackageId,
+) -> io::Result<(tempfile::TempDir, RecordTarget, WritablePackage)> {
     let staged = tempfile::Builder::new()
         .prefix("package-")
         .tempdir_in(parent)?;
     let document = PackageDocument::empty(id.clone());
-    let bytes = mrec::encode(&document, &[], &[], &Registry::new()).map_err(io::Error::other)?;
+    let writable = WritablePackage::unpublished(directory.join(WRITABLE_RECORDS), document.clone());
+    let publication = writable
+        .prepare(&document, &Registry::new())
+        .map_err(io::Error::other)?;
     let manifest = PackageManifest {
         version: MANIFEST_VERSION,
         id,
@@ -476,9 +551,17 @@ fn stage_new_mod(parent: &Path, id: PackageId) -> io::Result<tempfile::TempDir> 
         placements: Vec::new(),
         terrain: Vec::new(),
     };
-    atomic_write(&staged.path().join(WRITABLE_RECORDS), &bytes)?;
-    write_json(&staged.path().join(MANIFEST), &manifest)?;
-    Ok(staged)
+    let bytes = json_bytes(&manifest)?;
+    atomic_write(&staged.path().join(WRITABLE_RECORDS), publication.bytes())?;
+    atomic_write(&staged.path().join(MANIFEST), &bytes)?;
+    let writable = publication.into_saved();
+    let target = RecordTarget::new(
+        directory,
+        &manifest,
+        ResourceFingerprint::from_bytes(&bytes),
+        writable.predecessor(),
+    );
+    Ok((staged, target, writable))
 }
 
 /// A directory rename publishes the ready manifest and MREC together.
@@ -1071,13 +1154,17 @@ mod tests {
         let staging = root.path().join(MOD_STAGING);
         fs::create_dir_all(&staging).unwrap();
         for (folder, id) in [("Core", "mundus.core"), ("Game", "mundus.base")] {
-            let ready = stage_new_mod(&staging, id.parse().unwrap()).unwrap();
-            publish_new_directory(ready.path(), &data.join(folder)).unwrap();
+            let directory = data.join(folder);
+            let (ready, _, _) =
+                stage_new_mod(&staging, directory.clone(), id.parse().unwrap()).unwrap();
+            publish_new_directory(ready.path(), &directory).unwrap();
             let _ = ready.keep();
         }
         let id = "test.author".parse::<PackageId>().unwrap();
-        let abandoned = stage_new_mod(&staging, id.clone()).unwrap().keep();
         let requested = Path::new("Data/Mods/Author");
+        let (abandoned, _, _) =
+            stage_new_mod(&staging, root.path().join(requested), id.clone()).unwrap();
+        let abandoned = abandoned.keep();
         assert!(!root.path().join(requested).exists());
         assert_eq!(root.installed_package_folders().unwrap().len(), 2);
 

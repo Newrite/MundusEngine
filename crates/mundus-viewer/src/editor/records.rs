@@ -12,6 +12,7 @@ use bevy_egui::{EguiContexts, egui};
 use mundus_cook::{
     records::installation::{
         InstalledProfile, ModTarget, ProfileDraft, RecordTarget, RecordsReceipts,
+        StagedRecordTarget,
     },
     resources::{AcceptedSource, PreparedResources},
 };
@@ -220,6 +221,10 @@ struct Edit {
 
 enum Action {
     Apply(Box<Edit>),
+    Copy {
+        edit: Box<Edit>,
+        folder: Option<PathBuf>,
+    },
     Undo,
     Redo,
 }
@@ -228,6 +233,7 @@ struct Preview {
     action: Action,
     selected_before: Option<RecordKey>,
     package: PackageEdit,
+    staged_target: Option<StagedRecordTarget>,
     visible: Arc<RecordStore>,
     surfaces: Option<Arc<NativeWorld>>,
     resources: Option<(Arc<PreparedResources>, Arc<ResourceBindings>)>,
@@ -753,7 +759,7 @@ impl Workspace {
             return Err("A records transaction is in progress".into());
         }
         let (edit, next) = match &action {
-            Action::Apply(edit) => (edit.as_ref(), Some(&edit.after)),
+            Action::Apply(edit) | Action::Copy { edit, .. } => (edit.as_ref(), Some(&edit.after)),
             Action::Undo => {
                 let edit = self.undo.last().ok_or("No record edit to undo")?;
                 (edit, edit.before.as_ref())
@@ -798,18 +804,30 @@ impl Workspace {
         self.status = "Preparing record preview".into();
         self.transaction = Some(IoTaskPool::get().spawn(async move {
             let result = (|| {
-                let mut package = match package {
-                    Some(package) => package,
-                    None => {
+                let (mut package, staged_target) = match (&action, package) {
+                    (Action::Copy { folder: Some(folder), .. }, _) => {
+                        let installed = installed.ok_or("New mods require an installed profile")?;
+                        let (staged, writer, writable) = StagedRecordTarget::prepare(
+                            folder,
+                            target.clone(),
+                            installed.disk,
+                            installed.session,
+                            registry.clone(),
+                            installed.receipts,
+                        ).map_err(|error| error.to_string())?;
+                        (PackageEdit::new(writable, Some(writer)), Some(staged))
+                    }
+                    (_, Some(package)) => (package, None),
+                    (_, None) => {
                         let installed = installed.ok_or("Choose an active mod first")?;
                         let entry = installed.available.get(&target).ok_or("Destination is read only")?;
                         let (writer, writable) = entry.open(installed.disk, installed.session, registry.clone(), installed.receipts)
                             .map_err(|error| error.to_string())?;
-                        PackageEdit::new(writable, Some(Arc::new(writer)))
+                        (PackageEdit::new(writable, Some(Arc::new(writer))), None)
                     }
                 };
                 let mut next = next;
-                if let Action::Apply(edit) = &mut action {
+                if let Action::Apply(edit) | Action::Copy { edit, .. } = &mut action {
                     if edit.allocate {
                         if package.document.ledger.exhausted() {
                             return Err(format!("{} has exhausted its local ID range", package.document.id));
@@ -909,6 +927,7 @@ impl Workspace {
                     action,
                     selected_before,
                     package,
+                    staged_target,
                     visible,
                     surfaces,
                     resources,
@@ -1077,23 +1096,41 @@ impl Workspace {
         }
     }
 
+    fn publish_preview_target(&mut self, preview: &mut Preview) -> Result<(), String> {
+        let Some(staged) = preview.staged_target.take() else {
+            return Ok(());
+        };
+        let installed = self
+            .installed
+            .as_mut()
+            .ok_or("Missing installed Records targets")?;
+        let target = staged.publish().map_err(|error| error.to_string())?;
+        Arc::make_mut(&mut installed.available).insert(preview.package.document.id.clone(), target);
+        Ok(())
+    }
+
     fn finish_preview(&mut self, preview: Preview) {
         let current = self.selected_key();
         let selected = match &preview.action {
-            Action::Apply(edit) if current == preview.selected_before => {
+            Action::Apply(edit) | Action::Copy { edit, .. }
+                if current == preview.selected_before =>
+            {
                 Some(edit.after.key.clone())
             }
             _ => current,
         };
         self.stash_inspector();
-        if let Action::Apply(edit) = &preview.action {
+        if let Action::Apply(edit) | Action::Copy { edit, .. } = &preview.action {
             self.field_drafts
                 .remove(&(Some(edit.package.clone()), edit.after.key.clone()));
             // The no-target inspector draft is used only while choosing the first active mod.
             self.field_drafts.remove(&(None, edit.after.key.clone()));
         }
+        if matches!(preview.action, Action::Copy { .. }) {
+            self.copy_command = None;
+        }
         match preview.action {
-            Action::Apply(edit) => {
+            Action::Apply(edit) | Action::Copy { edit, .. } => {
                 self.undo.push(*edit);
                 self.redo.clear();
             }
@@ -1229,7 +1266,11 @@ pub(crate) fn poll(
         return;
     }
     match finished.result {
-        Ok(Work::Preview(preview)) => {
+        Ok(Work::Preview(mut preview)) => {
+            if let Err(error) = workspace.publish_preview_target(&mut preview) {
+                workspace.status = error;
+                return;
+            }
             if let Some(surfaces) = &preview.surfaces {
                 crate::stream::apply_record_surfaces(
                     &mut index,

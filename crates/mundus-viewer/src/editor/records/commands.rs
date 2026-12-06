@@ -257,16 +257,14 @@ impl Workspace {
         };
         let after = self.copy_operation(command, package, first_source)?;
         let allocate = matches!(command.kind, CopyKind::NewRecord);
-        // Validate the operation and report dependencies before creating a folder.
-        copy_dependencies(&self.visible, package, &after, allocate)?;
-        match destination {
-            CopyDestination::Existing { ref package, .. } if !self.can_write(package) => {
-                return Err(format!("{package} is read only"));
+        let folder = match &destination {
+            CopyDestination::Existing { .. } => {
+                if !self.can_write(package) {
+                    return Err(format!("{package} is read only"));
+                }
+                None
             }
-            CopyDestination::New {
-                ref folder,
-                ref package,
-            } => {
+            CopyDestination::New { folder, .. } => {
                 if matches!(command.kind, CopyKind::Field) {
                     return Err(
                         "Select the full source with Copy as override to start a new mod".into(),
@@ -279,36 +277,26 @@ impl Workspace {
                 ) {
                     return Err("The mod folder must be a single name".into());
                 }
-                let installed = self
-                    .installed
-                    .as_mut()
-                    .ok_or("New mods require an installed profile")?;
-                let folder = Path::new("Data/Mods").join(folder);
-                let entry = installed
-                    .disk
-                    .installed()
-                    .root
-                    .create_record_target(&folder, package.clone())
-                    .map_err(|error| error.to_string())?;
-                installed
-                    .receipts
-                    .admit(&entry)
-                    .map_err(|error| error.to_string())?;
-                Arc::make_mut(&mut installed.available).insert(package.clone(), entry);
+                if self.visible.package_release(package).is_some() {
+                    return Err(format!(
+                        "PackageId {package} is already in this Editor session"
+                    ));
+                }
+                Some(Path::new("Data/Mods").join(folder))
             }
-            _ => {}
-        }
+        };
         self.prepare(
             index,
-            Action::Apply(Box::new(Edit {
-                package: package.clone(),
-                before: None,
-                after,
-                allocate,
-            })),
-        )?;
-        self.copy_command = None;
-        Ok(())
+            Action::Copy {
+                edit: Box::new(Edit {
+                    package: package.clone(),
+                    before: None,
+                    after,
+                    allocate,
+                }),
+                folder,
+            },
+        )
     }
 
     pub(super) fn open_save(&mut self) {

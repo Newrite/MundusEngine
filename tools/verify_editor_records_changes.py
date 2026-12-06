@@ -220,6 +220,56 @@ def editing(check):
     dump(check.out / "observations.json", observations)
 
 
+def rejected_creation(check, widget, key):
+    fixture = Verification(check.out, check.binaries, False)
+    start = fixture.snapshot("before")
+    rejected = {}
+
+    def barrier(name):
+        time.sleep(0.35)
+        if name == "rejected":
+            rejected.update(fixture.snapshot(name))
+            rejected["folder_exists"] = fixture.patch.parent.exists()
+            rejected["staging_names"] = sorted(
+                path.name for path in (fixture.root / "Data/.EditorModStaging").glob("*")
+            )
+            dump(check.out / "rejected-destination.json", rejected)
+            lookup(check, fixture, "game-after-rejected-copy", LATE, 73, 920)
+
+    create_patch = widget == "create_patch"
+    confirm = (named("copy_confirm", "Create patch") if create_patch
+               else step("copy", folder="Patch", package=PATCH))
+    fill_target = [*fill("folder", "Patch"), *fill("package", PATCH)] if create_patch else []
+    _, _, seen = run_route(check, fixture.root, "rejected-create", [
+        *active("Smith"), click("records_tab"), *text("LateSword"),
+        named("record_result", SWORD), pause("selection-painted"),
+        *field(LATE, "visualBase", "mundus.base:0xdead"),
+        pause("source-painted"), click(widget), *fill_target,
+        pause("destination-painted"), capture("before-rejected-copy"), confirm,
+        pause("copy-submitted"), step("status", contains="0xdead"),
+        step("effective_weapon", key=SWORD, provider=LATE, damage=73, mass_grams=920),
+        pause("rejected"), observe("rejected"), capture("rejected-destination"),
+        named("record_input", f"{LATE}/visualBase"),
+        step("record_text", text=OBJECT, replace=True),
+        pause("corrected-source-painted"), capture("corrected-same-destination"),
+        confirm, step("effective_weapon", key=key, provider=PATCH, damage=73, mass_grams=920),
+        click("save"), pause("ready-for-publication"), click("save_selected"),
+        step("save_outcome", package=PATCH),
+    ], extra=["--resolution", "1600x960"], at_pause=barrier)
+    observations = phases(seen, "records")
+    failed = observations["rejected"]["value"]
+    assert failed["selected"] == SWORD and failed["viewed"] == LATE, failed
+    assert failed["shown"]["columns"] == [BASE, SMITH, LATE], failed
+    assert f"{LATE}/visualBase" in widget_ids(observations, "rejected", "record_input")
+    if create_patch:
+        assert "Create patch" in widget_ids(observations, "rejected", "copy_confirm")
+    assert rejected == {**start, "folder_exists": False, "staging_names": []}, rejected
+    saved = fixture.snapshot("corrected-copy-published")
+    assert saved == {**start, "patch": fixture.digest(fixture.patch)} and saved["patch"], saved
+    assert f'put "{key}"' in fixture.export("patch-after-retry", "Patch")
+    lookup(check, fixture, "game-after-corrected-copy", LATE, 73, 920)
+
+
 def presence(check):
     fixture = Verification(check.out, check.binaries, False)
     schema = "proof.presence.item"
@@ -260,7 +310,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--binaries", type=Path, required=True)
-    parser.add_argument("--case", choices=["editing", "presence", "profiles", "all"], default="all")
+    parser.add_argument("--case", choices=["editing", "presence", "profiles", "creation", "all"], default="all")
     args = parser.parse_args()
     output, binaries = args.output.resolve(), args.binaries.resolve()
     if args.case in ("editing", "all"):
@@ -269,6 +319,13 @@ def main():
         presence(Check(output / "presence", binaries))
     if args.case in ("profiles", "all"):
         profile_decisions(Check(output / "profiles", binaries))
+    if args.case in ("creation", "all"):
+        for variant, widget, key in [
+            ("patch", "create_patch", SWORD),
+            ("override", "copy_override", SWORD),
+            ("standalone", "copy_new", f"{PATCH}:0x1"),
+        ]:
+            rejected_creation(Check(output / f"rejected-{variant}", binaries), widget, key)
 
 
 if __name__ == "__main__":

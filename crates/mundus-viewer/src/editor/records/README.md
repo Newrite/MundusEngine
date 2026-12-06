@@ -37,10 +37,12 @@ the next key of the destination package. **Create patch** starts a named
 package with a full override from the selected version. The copy dialogs show
 the source, destination and key behavior. A copy can use a source version
 with draft changes. Apply unapplied input in an existing destination before
-copying over that operation. The
-destination keeps its declared dependencies and adds those needed by its
-operations. Creating a mod adds it to the Editor comparison. Enabling it in
-Game requires a separate profile edit.
+copying over that operation. The destination keeps its declared dependencies and
+adds those needed by its operations. A new copy destination joins the Editor
+comparison after its initial draft passes preview validation. If validation
+fails, correct the source and retry with the same package name. Publish the
+draft from **Changes** and enable the package for Game through the profile
+browser.
 
 The Records catalogue builds once per accepted store using resolved headers
 and borrowed display fields. Search and filter changes refresh its visible
