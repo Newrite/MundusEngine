@@ -162,8 +162,7 @@ struct Selection {
 
 struct PlacementSelection {
     space: String,
-    key: PlacementKey,
-    provider: PackageId,
+    identity: Option<(PlacementKey, PackageId)>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -439,15 +438,15 @@ impl Workspace {
         identity: Option<(&PlacementKey, &PackageId)>,
     ) {
         id.clone_into(&mut self.placement_input);
-        if let Some((key, _)) = identity
-            && let Some(browser) = &mut self.placement_browser
-        {
-            browser.select(key.clone());
+        if let Some(browser) = &mut self.placement_browser {
+            match identity {
+                Some((key, _)) => browser.select(key.clone()),
+                None => browser.select_local(),
+            }
         }
-        self.placement_selection = identity.map(|(key, provider)| PlacementSelection {
+        self.placement_selection = Some(PlacementSelection {
             space: space.to_owned(),
-            key: key.clone(),
-            provider: provider.clone(),
+            identity: identity.map(|(key, provider)| (key.clone(), provider.clone())),
         });
         self.status = match identity {
             Some((key, provider)) => format!("Selected placement {key} from {provider}"),
@@ -1229,8 +1228,10 @@ pub(crate) fn panel(
             if let Some(browser) = &mut workspace.placement_browser {
                 placement_action =
                     browser.inspector(ui, active.as_ref(), &index.0, widgets.as_deref_mut());
-            } else if let Some(PlacementSelection { key, provider, .. }) =
-                &workspace.placement_selection
+            } else if let Some((key, provider)) = workspace
+                .placement_selection
+                .as_ref()
+                .and_then(|selection| selection.identity.as_ref())
             {
                 ui.label(format!("{key} · {provider}"));
             }

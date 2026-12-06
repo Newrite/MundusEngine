@@ -38,7 +38,8 @@ result. The authoring Editor retains the accepted placement ID for editing
 and Undo. For a registered bulk placement, the installed Records Editor
 opens the Placement inspector using the stable key from the accepted
 placement projection. A newer search or list selection supersedes pending
-pixel results. The visible ID serves material inspection in the selected room.
+pixel results. Selecting a room-local row clears the stable-key history and
+keeps the visible ID and room for material inspection.
 A move can change that room and its GPU tag while preserving the PlacementKey.
 See [Placement history](../records/README.md#placement-history) for the other
 ways to select the same instance.

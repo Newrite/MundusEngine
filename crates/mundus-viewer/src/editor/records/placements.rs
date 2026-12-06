@@ -28,7 +28,7 @@ pub(super) struct Browser {
     history: PlacementHistory,
     state: Carry,
     input: String,
-    error: Option<String>,
+    selection_message: Option<String>,
     lookup: Option<Lookup>,
     revision: u64,
 }
@@ -58,7 +58,7 @@ impl Browser {
             lookup: state.key.as_ref().map(|_| Lookup::Requested),
             history,
             state,
-            error: None,
+            selection_message: None,
             revision: 0,
         }
     }
@@ -75,8 +75,17 @@ impl Browser {
         self.revision = self.revision.wrapping_add(1);
         self.input = key.to_string();
         self.state.key = Some(key);
-        self.error = None;
+        self.selection_message = None;
         self.lookup = Some(Lookup::Requested);
+    }
+
+    pub(super) fn select_local(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.state.key = None;
+        self.state.compare = false;
+        self.input.clear();
+        self.lookup = None;
+        self.selection_message = Some("The selected object has no PlacementKey.".into());
     }
 
     pub(super) fn poll(&mut self, stream: &Stream, memory: &Memory, snapshot: &Snapshot) {
@@ -122,7 +131,8 @@ impl Browser {
                 Ok(key) => self.select(key),
                 Err(_) => {
                     self.revision = self.revision.wrapping_add(1);
-                    self.error = Some("Enter a PlacementKey, for example mundus.base:0x4".into());
+                    self.selection_message =
+                        Some("Enter a PlacementKey, for example mundus.base:0x4".into());
                 }
             },
             Action::Select(key) => self.select(key),
@@ -201,8 +211,8 @@ impl Browser {
                 action = Some(Action::Search(self.input.clone()));
             }
         });
-        if let Some(error) = &self.error {
-            ui.label(error);
+        if let Some(message) = &self.selection_message {
+            ui.label(message);
         }
 
         let browse = ui.collapsing("Browse placements", |ui| {
@@ -475,5 +485,52 @@ fn field_value(field: &str, world: &NativeWorld, version: Option<&PlacementVersi
         "Base alias" => put.base_alias.clone().unwrap_or_default(),
         "Origin label" => put.origin.clone().unwrap_or_default(),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::records::Workspace;
+    use mundus_records::storage::RecordStore;
+    use mundus_vfs::{Mount, Vfs};
+    use std::{path::Path, sync::Arc};
+
+    #[test]
+    fn local_hit_clears_the_registered_selection_and_keeps_material_address() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/portal-lab");
+        let assets = Arc::new(Vfs::new(vec![Mount::loose(&source).unwrap()]));
+        let store =
+            RecordStore::open_for_cooking(&assets, &mundus_cook::records::registry().unwrap())
+                .unwrap()
+                .unwrap();
+        let mut workspace = Workspace::viewing(Arc::new(store), assets);
+        workspace.install_placement_history(PlacementHistory::default(), None);
+        let key: PlacementKey = "mundus.base:0x4".parse().unwrap();
+        workspace.select_placement("observatory", "registered-row", Some((&key, key.origin())));
+        let browser = workspace.placement_browser.as_mut().unwrap();
+        browser.dispatch(Action::Compare);
+        assert!(browser.state.compare);
+        assert_eq!(browser.state.key.as_ref(), Some(&key));
+        assert!(matches!(browser.lookup, Some(Lookup::Requested)));
+        let revision = browser.revision();
+
+        workspace.select_placement("courtyard", "sculpture-west", None);
+        let browser = workspace.placement_browser.as_ref().unwrap();
+        assert_eq!(browser.revision(), revision + 1);
+        assert!(browser.state.key.is_none());
+        assert!(!browser.state.compare);
+        assert!(browser.input.is_empty());
+        assert!(browser.lookup.is_none());
+        assert!(
+            browser
+                .selection_message
+                .as_deref()
+                .is_some_and(|text| text.contains("PlacementKey"))
+        );
+        assert_eq!(workspace.placement_input, "sculpture-west");
+        let local = workspace.placement_selection.as_ref().unwrap();
+        assert_eq!(local.space, "courtyard");
+        assert!(local.identity.is_none());
     }
 }
