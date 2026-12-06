@@ -4089,6 +4089,7 @@ dependencies = [
 name = "mundus-viewer"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "ash",
  "bevy",
  "bevy_egui",
@@ -4097,6 +4098,7 @@ dependencies = [
  "bevy_water",
  "bevy_wilderness",
  "blake3",
+ "epaint_default_fonts",
  "image",
  "mimalloc",
  "mundus-cook",
@@ -4104,6 +4106,7 @@ dependencies = [
  "mundus-records",
  "mundus-vfs",
  "mundus-world",
+ "png",
  "serde",
  "serde_json",
  "sysinfo",

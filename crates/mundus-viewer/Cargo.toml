@@ -4,13 +4,14 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-render-debug = ["dep:bevy_pbr", "bevy_pbr/render-debug"]
+render-debug = ["dep:ab_glyph", "dep:bevy_pbr", "bevy_pbr/render-debug", "dep:epaint_default_fonts", "dep:png"]
 allocator-mimalloc = ["dep:mimalloc"]
 dlaa = ["bevy/dlss"]
 rtgi-reference = ["dlaa", "bevy/bevy_solari"]
 tracy = ["bevy/trace_tracy", "dep:tracy-client"]
 
 [dependencies]
+ab_glyph = { version = "=0.2.32", optional = true }
 blake3 = "1.8.7"
 bevy_grass = { path = "../../vendor/bevy_grass", version = "=0.20.6", default-features = false }
 bevy_wilderness = { path = "../../vendor/bevy_wilderness", features = ["grass"] }
@@ -19,6 +20,7 @@ bevy = { version = "=0.20.1", default-features = false, features = ["3d", "keybo
 bevy_water = { path = "../../vendor/bevy_water", version = "=0.20.0", default-features = false }
 bevy_pbr = { version = "=0.20.1", optional = true, default-features = false }
 bevy_egui = { version = "=0.43.1", default-features = false, features = ["render", "default_fonts"] }
+epaint_default_fonts = { version = "=0.36.2", optional = true }
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 mimalloc = { version = "=0.1.52", optional = true, default-features = false }
 mundus-cook = { path = "../mundus-cook" }
@@ -26,6 +28,7 @@ mundus-game = { path = "../mundus-game" }
 mundus-records = { path = "../mundus-records" }
 mundus-vfs = { path = "../mundus-vfs" }
 mundus-world = { path = "../mundus-world" }
+png = { version = "=0.18.1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"

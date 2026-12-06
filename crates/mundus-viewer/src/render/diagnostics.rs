@@ -1,7 +1,9 @@
 //! Demand-driven diagnostic views of one submitted main-eye frame.
 mod capture;
 mod gpu;
+mod id_source;
 pub(crate) mod ui;
+pub(crate) use gpu::install_unrelated_shader_probe;
 
 use std::{
     path::PathBuf,
@@ -288,10 +290,14 @@ impl Frame {
                 value: Some(Value::Scalar(0.)),
             },
             Mode::Depth | Mode::Ao => Sample::new(Value::Scalar(f32::from_bits(value))),
-            Mode::Id if plane.words[index as usize + 1] == 0 => Sample {
+            Mode::Id if plane.words[index as usize + 1] != 1 => Sample {
                 availability: Availability::new(
                     Status::Uncovered,
-                    Some("no placement tag associated with the main opaque surface"),
+                    Some(if plane.words[index as usize + 1] == 2 {
+                        "source placement and portal share depth inside the aperture"
+                    } else {
+                        "no placement tag associated with the main opaque surface"
+                    }),
                 ),
                 value: Some(Value::Id(value)),
             },

@@ -7,7 +7,7 @@ use bevy::{
     camera::{CompositingSpace, MainPassResolutionOverride},
     core_pipeline::{
         Core3d, Core3dSystems,
-        prepass::{PlacementIdPrepass, ViewPrepassTextures},
+        prepass::{DeferredPrepass, PlacementIdPrepass, ViewPrepassTextures},
     },
     diagnostic::FrameCount,
     prelude::*,
@@ -19,14 +19,14 @@ use bevy::{
         renderer::{RenderContext, ViewQuery},
         view::{
             ExtractedView, ResolvedCompositingSpace, RetainedViewEntity, ViewDepthStencilTexture,
-            ViewTarget,
+            ViewTarget, ViewUniformOffset,
         },
     },
 };
 use bevy_pbr::{AmbientOcclusionDiagnostic, ScreenSpaceAmbientOcclusionResources};
 use wgpu::util::DeviceExt;
 
-use super::*;
+use super::{id_source::IdSource, *};
 use crate::{config::lighting::AppliedAmbientOcclusion, render::lighting::EffectiveLighting};
 
 pub(super) fn install(app: &mut App) {
@@ -42,6 +42,32 @@ pub(super) fn install(app: &mut App) {
                 .run_if(has_request),
         );
 }
+
+/// The installed headless proof keeps a non-prepass shader unresolved while
+/// selecting and exporting the ordinary diagnostic view.
+pub(crate) fn install_unrelated_shader_probe(app: &mut App) {
+    use bevy::render::{RenderStartup, render_resource::ComputePipelineDescriptor};
+    use bevy::shader::Shader;
+
+    let unpopulated = app
+        .world_mut()
+        .resource_mut::<Assets<Shader>>()
+        .reserve_handle();
+    app.sub_app_mut(RenderApp).add_systems(
+        RenderStartup,
+        move |mut commands: Commands, cache: Res<PipelineCache>| {
+            let pipeline = cache.queue_compute_pipeline(ComputePipelineDescriptor {
+                label: Some("unrelated diagnostic test pipeline".into()),
+                shader: unpopulated.clone(),
+                ..default()
+            });
+            commands.insert_resource(UnrelatedShaderProbe(pipeline));
+        },
+    );
+}
+
+#[derive(Resource)]
+struct UnrelatedShaderProbe(bevy::render::render_resource::CachedComputePipelineId);
 
 #[derive(Resource, Default)]
 struct Exchange {
@@ -64,6 +90,15 @@ struct ExtractedRequest {
     placement: Option<PlacementPickContext>,
     id_enabled: bool,
     ao: AoSource,
+    aperture: Option<Aperture>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Aperture {
+    entity: Entity,
+    origin: Vec3,
+    right_extent: Vec4,
+    up_extent: Vec4,
 }
 
 type Mapping = Arc<Mutex<Option<Result<Vec<u32>, ()>>>>;
@@ -114,7 +149,18 @@ fn exchange(world: &mut World) {
                     Some(AppliedAmbientOcclusion::Multisampled) => AoSource::Unsupported("the ambient occlusion producer requires a single-sampled camera"),
                     Some(AppliedAmbientOcclusion::Vbao(_)) => AoSource::Enabled,
                 };
-                exchange.request = Some(ExtractedRequest { request, eye, space, placement, id_enabled, ao });
+                let aperture = main.get_resource::<crate::render::Surface>().filter(|surface| {
+                    surface.main_camera == eye && main.get::<Visibility>(surface.entity) == Some(&Visibility::Visible)
+                }).and_then(|surface| {
+                    let material = main.resource::<Assets<crate::render::Aperture>>().get(&surface.material)?;
+                    Some(Aperture {
+                        entity: surface.entity,
+                        origin: material.origin_ready.truncate(),
+                        right_extent: material.right_width,
+                        up_extent: material.up_height,
+                    })
+                });
+                exchange.request = Some(ExtractedRequest { request, eye, space, placement, id_enabled, ao, aperture });
             }
         }
         let ao_view = exchange.request.as_ref().filter(|request| {
@@ -138,6 +184,8 @@ type DiagnosticView = (
     Option<&'static TemporalJitter>,
     Option<&'static MainPassResolutionOverride>,
     Option<&'static ResolvedCompositingSpace>,
+    Has<DeferredPrepass>,
+    Has<ViewUniformOffset>,
 );
 
 #[derive(ShaderType)]
@@ -146,6 +194,11 @@ struct Params {
     extents: UVec4,
     clip_to_view: Mat4,
     color_space: UVec4,
+    world_from_clip: Mat4,
+    eye: Vec4,
+    aperture_origin: Vec4,
+    aperture_right: Vec4,
+    aperture_up: Vec4,
 }
 
 #[derive(Default)]
@@ -240,7 +293,7 @@ struct Inputs<'a> {
     prepass: Option<&'a ViewPrepassTextures>,
     ao: Option<&'a ScreenSpaceAmbientOcclusionResources>,
     ao_frame: Option<u32>,
-    placement_compiling: bool,
+    placement_readiness: Result<(), Availability>,
     viewport: UVec4,
     main_size: UVec2,
 }
@@ -311,11 +364,7 @@ impl<'a> Inputs<'a> {
                 let ids = prepass.placement_id_view().ok_or(Availability::unsupported(
                     "device or current prepass layout cannot provide the placement ID attachment",
                 ))?;
-                if self.placement_compiling {
-                    return Err(Availability::pending(
-                        "render pipelines are still preparing for placement IDs",
-                    ));
-                }
+                self.placement_readiness?;
                 let depth = prepass.depth_only_view().ok_or(Availability::unsupported(
                     "placement tags have no matching source depth attachment",
                 ))?;
@@ -380,14 +429,27 @@ fn read_frame(
     mut pipelines: Local<Pipelines>,
     frame: Res<FrameCount>,
     cache: Res<PipelineCache>,
+    id_source: IdSource,
+    unrelated_probe: Option<Res<UnrelatedShaderProbe>>,
     ao_receipt: Option<Res<AmbientOcclusionDiagnostic>>,
     mut ctx: RenderContext,
 ) {
     let Some(request) = exchange.request.as_ref() else {
         return;
     };
-    let (view, camera, target, depth, prepass, ao, jitter, resolution, color_space) =
-        view_query.into_inner();
+    let (
+        view,
+        camera,
+        target,
+        depth,
+        prepass,
+        ao,
+        jitter,
+        resolution,
+        color_space,
+        deferred,
+        view_uniform,
+    ) = view_query.into_inner();
     if view.retained_view_entity != RetainedViewEntity::new(request.eye.into(), None, 0) {
         return;
     }
@@ -413,14 +475,34 @@ fn read_frame(
         ao_frame: ao_receipt
             .as_deref()
             .and_then(|receipt| receipt.encoded_frame),
-        placement_compiling: cache.waiting_pipelines().next().is_some(),
+        placement_readiness: if request.id_enabled {
+            if view_uniform {
+                id_source.ready(&cache, &view.retained_view_entity, deferred)
+            } else {
+                Err(Availability::pending(
+                    "current camera prepass view uniform is unavailable",
+                ))
+            }
+        } else {
+            Ok(())
+        },
         viewport,
         main_size,
     };
+    let aperture = request.aperture.filter(|aperture| {
+        request.id_enabled
+            && id_source.draws_aperture(&cache, &view.retained_view_entity, aperture.entity)
+    });
+    if request.id_enabled {
+        debug!(render_frame = frame.0, visible = ?request.aperture, qualified = aperture.is_some(),
+            "render diagnostic aperture source");
+    }
+    let world_from_view = view.world_from_view.to_matrix();
+    let clip_to_view = clip.inverse();
     let params = Params {
         viewport,
         extents: main_size.extend(target_size.x).extend(target_size.y),
-        clip_to_view: clip.inverse(),
+        clip_to_view,
         color_space: UVec4::new(
             match ResolvedCompositingSpace::space(color_space) {
                 Some(CompositingSpace::Srgb) => 1,
@@ -431,6 +513,11 @@ fn read_frame(
             0,
             0,
         ),
+        world_from_clip: world_from_view * clip_to_view,
+        eye: world_from_view.w_axis,
+        aperture_origin: aperture.map_or(Vec4::ZERO, |aperture| aperture.origin.extend(1.)),
+        aperture_right: aperture.map_or(Vec4::ZERO, |aperture| aperture.right_extent),
+        aperture_up: aperture.map_or(Vec4::ZERO, |aperture| aperture.up_extent),
     };
     let mut out = Readback {
         frame: Frame {
@@ -481,6 +568,15 @@ fn read_frame(
                 Err(availability) => plane.availability = availability,
             },
             Err(availability) => plane.availability = availability,
+        }
+        if mode == Mode::Id
+            && let Some(probe) = unrelated_probe.as_deref()
+        {
+            let unrelated_waiting = cache
+                .waiting_pipelines()
+                .any(|pending| pending == probe.0.id());
+            info!(render_frame = frame.0, unrelated_waiting, status = ?plane.availability.status,
+                "render diagnostic prepass scope proof");
         }
         out.frame.planes.push(plane);
     }

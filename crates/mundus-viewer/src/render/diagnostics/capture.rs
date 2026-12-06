@@ -1,8 +1,17 @@
-use std::{fs, io, time::SystemTime};
+use std::{
+    fs,
+    io::{self, BufWriter},
+    path::Path,
+    time::SystemTime,
+};
 
+use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 use image::{Rgba, RgbaImage};
 
 use super::*;
+
+const CAPTION_HEIGHT: u32 = 24;
+const METADATA_KEY: &str = "MundusFrame";
 
 pub(super) fn write(
     job: &CaptureJob,
@@ -16,7 +25,14 @@ pub(super) fn write(
     let size = frame.size();
     let columns = if job.modes.len() > 1 { 2 } else { 1 };
     let rows = (job.modes.len() as u32).div_ceil(columns);
-    let mut tiles = (job.modes.len() > 1).then(|| RgbaImage::new(size.x * columns, size.y * rows));
+    let tile_size = UVec2::new(size.x, size.y + CAPTION_HEIGHT);
+    let mut tiles = (job.modes.len() > 1).then(|| {
+        RgbaImage::from_pixel(
+            tile_size.x * columns,
+            tile_size.y * rows,
+            Rgba([23, 30, 37, 255]),
+        )
+    });
     let pixels = if job.pixels.is_empty() {
         vec![size / 2]
     } else {
@@ -28,12 +44,12 @@ pub(super) fn write(
             .plane(mode)
             .ok_or_else(|| io::Error::other("diagnostic mode missing from frame"))?;
         let filename = format!("{}.png", mode.code());
-        let image = visualize(frame, plane, job.depth_range);
-        image.save(staging.path().join(&filename))?;
-        let tile = UVec2::new(index as u32 % columns, index as u32 / columns) * size;
-        if let Some(tiles) = &mut tiles {
-            image::imageops::replace(tiles, &image, i64::from(tile.x), i64::from(tile.y));
-        }
+        let origin = UVec2::new(index as u32 % columns, index as u32 / columns) * tile_size;
+        let tile = if tiles.is_some() {
+            origin + UVec2::new(0, CAPTION_HEIGHT)
+        } else {
+            UVec2::ZERO
+        };
         let controls = pixels
             .iter()
             .map(|&pixel| {
@@ -52,7 +68,7 @@ pub(super) fn write(
             Mode::Ao => Some([0., 1.]),
             _ => None,
         };
-        modes.push(serde_json::json!({
+        let receipt = serde_json::json!({
             "mode": mode,
             "source": mode.source(),
             "units": mode.units(),
@@ -62,25 +78,45 @@ pub(super) fn write(
             "availability": plane.availability,
             "tile_origin": tile.to_array(),
             "controls": controls,
-        }));
+        });
+        let image = visualize(frame, plane, job.depth_range);
+        write_png(
+            &staging.path().join(filename),
+            &image,
+            &metadata(frame, size, std::slice::from_ref(&receipt)),
+        )?;
+        if let Some(tiles) = &mut tiles {
+            image::imageops::replace(tiles, &image, i64::from(tile.x), i64::from(tile.y));
+            let name = match mode {
+                Mode::Depth => format!("{} · {}", mode.label(), job.depth_range.label()),
+                _ => mode.label().to_owned(),
+            };
+            let caption = format!(
+                "{name} · {} · {} frame {}",
+                plane.availability.status.label(),
+                frame.camera.name,
+                frame.frame,
+            );
+            write_caption(tiles, origin, size.x, &caption);
+        }
+        modes.push(receipt);
     }
     let tiled_image = if let Some(tiles) = tiles {
-        tiles.save(staging.path().join("tiles.png"))?;
+        let size = UVec2::new(tiles.width(), tiles.height());
+        write_png(
+            &staging.path().join("tiles.png"),
+            &tiles,
+            &metadata(frame, size, &modes),
+        )?;
         Some("tiles.png")
     } else {
         None
     };
+    let mut receipt = metadata(frame, size, &modes);
+    receipt["tile_image"] = serde_json::json!(tiled_image);
     fs::write(
         staging.path().join("frame.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "schema_version": 1,
-            "request": frame.request,
-            "render_frame": frame.frame,
-            "camera": frame.camera,
-            "image_size": size.to_array(),
-            "tile_image": tiled_image,
-            "modes": modes,
-        }))?,
+        serde_json::to_vec_pretty(&receipt)?,
     )?;
     let timestamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
@@ -90,6 +126,75 @@ pub(super) fn write(
         .join(format!("frame-{timestamp}-{}", frame.frame));
     fs::rename(staging.path(), &path)?;
     Ok(path)
+}
+
+fn metadata(frame: &Frame, size: UVec2, modes: &[serde_json::Value]) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": 1,
+        "request": frame.request,
+        "render_frame": frame.frame,
+        "camera": frame.camera,
+        "image_size": size.to_array(),
+        "modes": modes,
+    })
+}
+
+fn write_png(
+    path: &Path,
+    image: &RgbaImage,
+    receipt: &serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let output = BufWriter::new(fs::File::create(path)?);
+    let mut encoder = png::Encoder::new(output, image.width(), image.height());
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_source_srgb(png::SrgbRenderingIntent::RelativeColorimetric);
+    encoder.add_itxt_chunk(METADATA_KEY.to_owned(), serde_json::to_string(receipt)?)?;
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(image.as_raw())?;
+    writer.finish()?;
+    Ok(())
+}
+
+fn write_caption(image: &mut RgbaImage, origin: UVec2, width: u32, text: &str) {
+    let Ok(font) = FontRef::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT) else {
+        return;
+    };
+    let scale = PxScale::from(14.);
+    let scaled = font.as_scaled(scale);
+    let mut position = point(origin.x as f32 + 8., origin.y as f32 + 4. + scaled.ascent());
+    let mut previous = None;
+    for character in text.chars() {
+        let glyph = scaled.glyph_id(character);
+        if let Some(previous) = previous {
+            position.x += scaled.kern(previous, glyph);
+        }
+        let advance = scaled.h_advance(glyph);
+        if position.x + advance >= (origin.x + width).saturating_sub(6) as f32 {
+            break;
+        }
+        if let Some(outline) = font.outline_glyph(glyph.with_scale_and_position(scale, position)) {
+            let bounds = outline.px_bounds();
+            outline.draw(|x, y, coverage| {
+                let x = bounds.min.x as i64 + i64::from(x);
+                let y = bounds.min.y as i64 + i64::from(y);
+                if x < i64::from(origin.x)
+                    || x >= i64::from(origin.x + width)
+                    || y < i64::from(origin.y)
+                    || y >= i64::from(origin.y + CAPTION_HEIGHT)
+                {
+                    return;
+                }
+                let pixel = image.get_pixel_mut(x as u32, y as u32);
+                for channel in &mut pixel.0[..3] {
+                    *channel =
+                        (f32::from(*channel) + (240. - f32::from(*channel)) * coverage) as u8;
+                }
+            });
+        }
+        position.x += advance;
+        previous = Some(glyph);
+    }
 }
 
 pub(super) fn visualize(frame: &Frame, plane: &Plane, depth_range: DepthRange) -> RgbaImage {
@@ -118,7 +223,7 @@ pub(super) fn visualize(frame: &Frame, plane: &Plane, depth_range: DepthRange) -
             Mode::Final => Rgba(plane.words[index].to_le_bytes()),
             Mode::Depth if plane.words[index] == 0 => uncovered(x, y),
             Mode::Depth => gray(1. - depth_range.unit(f32::from_bits(plane.words[index]))),
-            Mode::Id if plane.words[2 * index + 1] == 0 => uncovered(x, y),
+            Mode::Id if plane.words[2 * index + 1] != 1 => uncovered(x, y),
             Mode::Id => Rgba(id_color(plane.words[2 * index])),
             Mode::Ao => gray(f32::from_bits(plane.words[index])),
         }
@@ -150,6 +255,9 @@ fn id_color(tag: u32) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CAPTION_HEIGHT: u32 = 24;
+    const METADATA_KEY: &str = "MundusFrame";
 
     #[test]
     fn a_valid_black_texel_and_unavailable_sources_remain_distinct() {

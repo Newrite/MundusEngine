@@ -2,6 +2,7 @@ mod gpu_timing;
 use gpu_timing::gpu_pass_ms;
 mod fixture;
 pub(crate) mod material_witness;
+mod render_graph;
 pub(crate) use fixture::Fixture;
 
 use std::{
@@ -118,6 +119,9 @@ pub(crate) fn install(
         complete: complete.clone(),
     })
     .add_systems(Update, request_capture.after(terrain::update));
+    if !capture_ao && std::env::var("MUNDUS_CAPTURE_RENDER_GRAPH").as_deref() == Ok("1") {
+        render_graph::install(app);
+    }
     complete
 }
 
@@ -389,13 +393,18 @@ fn request_capture(
     crate::main_view::screenshot(&mut commands).observe(
         move |mut screenshot: On<ScreenshotCaptured>,
               mut capture: ResMut<SpawnCapture>,
+              graph: Option<ResMut<render_graph::Observation>>,
               mut exit: MessageWriter<AppExit>| {
             let image = std::mem::take(&mut screenshot.image);
             match capture.receive(image) {
                 Ok(true) => {
                     info!("spawn capture receipt mesh_frame={frame}");
                     info!("spawn capture saved: {}", capture.path.display());
-                    exit.write(AppExit::Success);
+                    if let Some(mut graph) = graph {
+                        graph.await_screenshot(frame);
+                    } else {
+                        exit.write(AppExit::Success);
+                    }
                 }
                 Ok(false) => {}
                 Err(error) => {

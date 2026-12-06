@@ -75,6 +75,8 @@ enum Step {
         zoom: f32,
     },
     #[cfg(feature = "render-debug")]
+    QueueUnrelatedRenderShader,
+    #[cfg(feature = "render-debug")]
     WorkbenchHover {
         position: [f32; 2],
     },
@@ -473,6 +475,10 @@ pub(crate) fn install(
     if steps.is_empty() || !app.world().contains_resource::<Mode>() {
         return Err("The active mod proof needs an installed Editor and at least one step".into());
     }
+    #[cfg(feature = "render-debug")]
+    if steps.iter().any(|step| matches!(step, Step::QueueUnrelatedRenderShader)) {
+        crate::render::diagnostics::install_unrelated_shader_probe(app);
+    }
     app.insert_resource(Proof {
         dir,
         steps,
@@ -608,6 +614,11 @@ fn run(
                 exit.write(AppExit::error());
             }
         }
+        return;
+    }
+    #[cfg(feature = "render-debug")]
+    if matches!(proof.steps[step], Step::QueueUnrelatedRenderShader) {
+        mode.proof_step += 1;
         return;
     }
     #[cfg(feature = "render-debug")]

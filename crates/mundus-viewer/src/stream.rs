@@ -4099,7 +4099,7 @@ fn radial_color_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("MUNDUS_STATIC_COLOR_LOD").as_deref() != Ok("projected"))
 }
 
-fn pipeline_ready(cache: &PipelineCache, id: CachedRenderPipelineId) -> Result<bool, String> {
+pub(crate) fn pipeline_ready(cache: &PipelineCache, id: CachedRenderPipelineId) -> Result<bool, String> {
     pipeline_state_ready(cache.get_render_pipeline_state(id))
         .map_err(|err| format!("pipeline {id:?}: {err}"))
 }

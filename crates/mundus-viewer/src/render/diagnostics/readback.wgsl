@@ -3,6 +3,11 @@ struct Params {
     extents: vec4<u32>,
     clip_to_view: mat4x4<f32>,
     color_space: vec4<u32>,
+    world_from_clip: mat4x4<f32>,
+    eye: vec4<f32>,
+    aperture_origin: vec4<f32>,
+    aperture_right: vec4<f32>,
+    aperture_up: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -19,6 +24,34 @@ fn index(pixel: vec2<u32>) -> u32 {
 fn depth_pixel(pixel: vec2<u32>) -> vec2<u32> {
     let fraction = (vec2<f32>(pixel) + 0.5) / vec2<f32>(params.viewport.zw);
     return params.viewport.xy + vec2<u32>(fraction * vec2<f32>(params.extents.xy));
+}
+
+fn depth_ndc(texel: vec2<u32>) -> vec2<f32> {
+    let local = vec2<f32>(texel - params.viewport.xy) + 0.5;
+    return (local / vec2<f32>(params.extents.xy) * 2.0 - 1.0) * vec2(1.0, -1.0);
+}
+
+// The main-eye aperture and placement picker use this rectangle association.
+// Equal depth cannot identify a coplanar surface, including where the
+// aperture clamps at near depth.
+fn aperture_covers_placement(texel: vec2<u32>, depth: f32) -> bool {
+    if params.aperture_origin.w == 0.0 { return false; }
+    let h = params.world_from_clip * vec4(depth_ndc(texel), depth, 1.0);
+    let point = h.xyz / h.w;
+    let origin = params.aperture_origin.xyz;
+    let right = params.aperture_right.xyz;
+    let up = params.aperture_up.xyz;
+    let normal = cross(right, up);
+    let eye_z = dot(params.eye.xyz - origin, normal);
+    let surface_z = dot(point - origin, normal);
+    if eye_z < 0.0 || surface_z >= eye_z { return false; }
+    let absolute = max(abs(origin), abs(point));
+    let f32_epsilon = 1.1920929e-7;
+    let tolerance = 4.0 * f32_epsilon * max(1.0, max(absolute.x, max(absolute.y, absolute.z)));
+    if surface_z > tolerance { return false; }
+    let hit = mix(params.eye.xyz, point, eye_z / (eye_z - surface_z)) - origin;
+    let local = abs(vec2(dot(hit, right), dot(hit, up)));
+    return all(local <= vec2(params.aperture_right.w, params.aperture_up.w));
 }
 
 fn srgb(linear: vec3<f32>) -> vec3<f32> {
@@ -64,9 +97,7 @@ fn linear_depth(@builtin(global_invocation_id) id: vec3<u32>) {
     let z = textureLoad(main_depth, texel, 0);
     var metres = 0.0;
     if z > 0.0 {
-        let local = vec2<f32>(texel - params.viewport.xy) + 0.5;
-        let ndc = (local / vec2<f32>(params.extents.xy) * 2.0 - 1.0) * vec2(1.0, -1.0);
-        let point = params.clip_to_view * vec4(ndc, z, 1.0);
+        let point = params.clip_to_view * vec4(depth_ndc(texel), z, 1.0);
         metres = max(0.0, -point.z / point.w);
     }
     samples[index(id.xy)] = bitcast<u32>(metres);
@@ -81,7 +112,11 @@ fn instance_id(@builtin(global_invocation_id) id: vec3<u32>) {
     let tag = textureLoad(placement_ids, texel, 0).x;
     let offset = index(id.xy) * 2u;
     samples[offset] = tag;
-    samples[offset + 1u] = select(0u, 1u, tag != 0u && main_z > 0.0 && main_z == prepass_z);
+    var coverage = 0u;
+    if tag != 0u && main_z > 0.0 && main_z == prepass_z {
+        coverage = select(1u, 2u, aperture_covers_placement(texel, main_z));
+    }
+    samples[offset + 1u] = coverage;
 }
 
 @compute @workgroup_size(8, 8)
