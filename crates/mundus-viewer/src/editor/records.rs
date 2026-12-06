@@ -389,9 +389,16 @@ impl Workspace {
             .is_some_and(|browser| browser.edit.carry.rebase())
     }
 
-    pub(in crate::editor) fn placement_refresh(&mut self) -> Option<bool> {
-        let browser = self.placement_browser.as_mut()?;
-        std::mem::take(&mut browser.edit.refresh).then_some(browser.edit.carry.rebase())
+    pub(in crate::editor) fn placement_refresh_pending(&self) -> bool {
+        self.placement_browser
+            .as_ref()
+            .is_some_and(|browser| browser.edit.refresh)
+    }
+
+    pub(in crate::editor) fn take_placement_refresh(&mut self) {
+        if let Some(browser) = &mut self.placement_browser {
+            browser.edit.refresh = false;
+        }
     }
 
     pub(in crate::editor) fn placement_status(&self) -> Option<&str> {

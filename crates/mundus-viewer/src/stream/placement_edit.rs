@@ -58,7 +58,7 @@ impl Stream {
             return;
         };
         let removed = std::mem::replace(&mut room.placements, PlacementDraws::empty(room.root));
-        self.skin_installs.release(&space);
+        self.skin_installs.release_direct(&space);
         self.release_draw_set(&space, &removed, commands);
         commands.entity(draw_root).despawn();
         self.placement_revision += 1;
@@ -143,6 +143,16 @@ impl Stream {
         // preview root owns both the rigid and the skinned visual parts.
         if let Some(skinned) = draws.skinned_root {
             commands.entity(skinned).insert(ChildOf(root));
+        }
+        if draws.pose_bytes != 0 {
+            self.skin_installs.admit(
+                &Arc::from(space),
+                None,
+                draws
+                    .mesh_groups
+                    .iter()
+                    .filter_map(|(&slot, group)| group.installed_skins.map(|_| slot)),
+            );
         }
         room.placements = draws;
         self.editing_draw = Some((space.to_owned(), root));

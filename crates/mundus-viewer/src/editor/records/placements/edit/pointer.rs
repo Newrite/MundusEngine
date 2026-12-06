@@ -74,7 +74,7 @@ impl Drag {
             return None;
         }
         let point = intersection(view.ray(sample)?, self.origin, self.normal)?;
-        self.current.translation = (self.origin + point - self.hit).to_array();
+        self.current.translation = (self.origin + (point - self.hit)).to_array();
         self.current.is_valid().then_some(())
     }
 }

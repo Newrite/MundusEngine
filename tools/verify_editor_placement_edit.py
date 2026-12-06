@@ -9,7 +9,7 @@ from pathlib import Path
 
 from gpu_capture import PICK_LOGGING, run_cli
 from verify_editor_placement_history import (
-    BASE, ORDER, SIZE, WEAPON, active, fingerprint, observe, search, step,
+    BASE, ORDER, SIZE, WEAPON, active, fingerprint, observe, search, step, verify_lifecycle,
 )
 from verify_editor_picking import match_pixel_requests
 from verify_records_slice import Check, ROOT, dump, read, receipts
@@ -152,7 +152,7 @@ def early(check, installation, form):
         pause("before-preview"),
         edit("open", source=PACKAGE_A),
         preview("initial", room=COURTYARD, target=PACKAGE_A, base="obelisk"),
-        *drag(160),
+        *drag(190),
         preview("moved"),
         edit("undo"), preview("undo"),
         edit("redo"), preview("redo"),
@@ -198,11 +198,17 @@ def early(check, installation, form):
         key: changed.get(key) for key in ("key", "definition", "marker", "baseAlias", "origin", "source")
     }
     assert pose_bytes(changed["pose"]) == pose_bytes(views["moved"]["pose"]), changed
-    author_changes = difference(authors, fingerprint(installation))
+    all_author_changes = difference(authors, fingerprint(installation))
+    locks = {
+        path: change for path, change in all_author_changes.items()
+        if path.endswith(("/.Profile.lock", "/.terrain.lock", "/catalog.lock", "/publish.lock"))
+    }
+    assert all((installation / path).stat().st_size == 0 for path in locks), locks
+    author_changes = {path: change for path, change in all_author_changes.items() if path not in locks}
     assert all(path.startswith(MOD_A.as_posix() + "/Assets/") for path in author_changes), author_changes
 
     return {"before": before, "after": after, "products": edited_products(before, after),
-            "author_changes": author_changes, "derived_files": snapshots, "pick": pick, "views": views,
+            "author_changes": author_changes, "lock_files": locks, "authored_a": {"before": authored_before, "after": active_section}, "derived_files": snapshots, "pick": pick, "views": views,
             "author_save": receipts(text, "PLACEMENT_SAVE_RECEIPT"), "startup_locator": receipts(text, "PLACEMENT_KEYED_STARTUP"),
             "screens": [str(proof / name) for name in ("edited-a.png", "profile-b.png")], "log": str(log)}
 
@@ -232,7 +238,7 @@ def winner(check, installation, form, previous):
         pause("before"),
         edit("open", source=PACKAGE_A),
         preview("initial", room=COURTYARD),
-        *drag(380),
+        *drag(450),
         preview("crossed", room=COURTYARD),
         pause("dragged"),
         edit("save"),
@@ -296,12 +302,16 @@ def controls(check, installation, form):
         _, log, events = run_route(check, installation, "loose-conflict", [
             *active(MOD_A), search(KEY), observe(KEY, "found", winner=PACKAGE_A), edit("open", source=PACKAGE_A),
             preview("start"), *drag(-70), preview("retained"), pause("external"),
+            *active(MOD_B),
+            step("status", contains="opened placement section changed on disk"),
+            step("target", id=PACKAGE_A, enabled=True),
+            preview("after-rejected-switch"),
             edit("save"), step("placement_status", contains="changed on disk"), preview("after-conflict"),
             edit("reload"), preview("after-reload"), edit("save"), preview("after-retry"),
             edit("profile"), observe(KEY, "found", winner=PACKAGE_A),
         ], ("--profile", "Control"), external)
         history = phases(events, "preview")
-        for name in ("after-conflict", "after-reload", "after-retry"):
+        for name in ("after-rejected-switch", "after-conflict", "after-reload", "after-retry"):
             assert history[name]["value"]["pose"] == history["retained"]["value"]["pose"], history
         assert read(path)["operations"][0]["origin"] == changed_origin
         out["conflict"] = {"log": str(log), "observations": events}
@@ -349,6 +359,11 @@ def main():
         report = {"early": early(check, installation, form)}
         dump(check.out / f"report-{form}.json", report)
         if not args.early_only:
+            report["lifecycle"] = verify_lifecycle(check, installation, form, [
+                (COURTYARD, origin["pose"]),
+                (COURTYARD, report["early"]["views"]["moved"]["pose"]),
+                (OBSERVATORY, POSE_B),
+            ])
             report["winner"] = winner(check, installation, form, report["early"]["views"]["moved"]["pose"])
             dump(check.out / f"report-{form}.json", report)
             report["controls"] = controls(check, installation, form)

@@ -254,12 +254,19 @@ impl Mode {
         let disk = self.disk.clone();
         let selection = self.draft.clone();
         let key = workspace.selected_key();
-        let space = pilot.space.clone();
-        let pose = pilot.pose;
-        let open_portals = pilot.open;
         let edit = self.picker.as_ref().and_then(|picker| picker.edit.clone());
         let proof_step = self.proof_step;
         let mut records = workspace.carry(discard_records)?;
+        let profile_view = if placement_refresh {
+            None
+        } else {
+            records
+                .placement
+                .as_mut()
+                .and_then(|placement| placement.close_view())
+        };
+        let (space, pose, open_portals) =
+            profile_view.unwrap_or_else(|| (pilot.space.clone(), pilot.pose, pilot.open));
         if let Destination::Reload(folder) = &destination
             && placement_refresh
             && workspace.placement_rebase()
@@ -427,14 +434,16 @@ pub(crate) fn poll(
         };
         mode.report(result);
     }
-    if !mode.editing()
-        && !workspace.busy()
-        && !terrain.as_ref().is_some_and(|terrain| terrain.busy())
-        && workspace.placement_refresh().is_some()
-        && let Some(folder) = mode.folder.clone()
-    {
-        let result = mode.prepare(Destination::Reload(folder), &workspace, &pilot, false, true);
-        mode.report(result);
+    if !mode.editing() && !workspace.busy() && workspace.placement_refresh_pending() {
+        if terrain.as_ref().is_some_and(|terrain| terrain.dirty()) {
+            mode.status = Some("Placement is ready to reopen. Save the pending Terrain changes to keep them across reopening.".into());
+        } else if !terrain.as_ref().is_some_and(|terrain| terrain.busy())
+            && let Some(folder) = mode.folder.clone()
+        {
+            workspace.take_placement_refresh();
+            let result = mode.prepare(Destination::Reload(folder), &workspace, &pilot, false, true);
+            mode.report(result);
+        }
     }
     if let Some(result) = mode
         .preparing

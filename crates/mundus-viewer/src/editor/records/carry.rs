@@ -39,7 +39,12 @@ impl Workspace {
         let accepts = |owner: Option<&PackageId>| !discard || owner != discarded;
         let checkpoint = installed
             .receipts
-            .checkpoint(discard_path)
+            .checkpoint(
+                discard_path,
+                self.placement_browser.as_ref().is_some_and(|browser| {
+                    browser.has_placement_drafts() && !browser.edit.carry.rebase()
+                }),
+            )
             .map_err(|error| error.to_string())?;
         let documents = self
             .packages
@@ -76,6 +81,10 @@ impl Workspace {
             .filter(|id| accepts(Some(id)))
             .filter(|id| {
                 self.packages.get(*id).is_some_and(PackageEdit::dirty)
+                    || self
+                        .placement_browser
+                        .as_ref()
+                        .is_some_and(|browser| browser.placement_drafts_for(id))
                     || fields
                         .iter()
                         .any(|(owner, _, _)| owner.as_ref() == Some(id))

@@ -30,6 +30,12 @@ pub(crate) struct Carry {
     edit: edit::Carry,
 }
 
+impl Carry {
+    pub(in crate::editor) fn close_view(&mut self) -> Option<(String, mundus_world::Pose, bool)> {
+        self.edit.close_view()
+    }
+}
+
 pub(super) struct Browser {
     history: PlacementHistory,
     state: Carry,

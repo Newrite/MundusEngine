@@ -32,6 +32,11 @@ impl InstallQueue {
         self.groups.retain(|(name, _, _)| name.as_ref() != space);
     }
 
+    pub(super) fn release_direct(&mut self, space: &str) {
+        self.groups
+            .retain(|(name, owner, _)| name.as_ref() != space || owner.is_some());
+    }
+
     pub(super) fn release_page(&mut self, space: &str, page: PlacementPageId) {
         self.groups
             .retain(|(name, owner, _)| name.as_ref() != space || *owner != Some(page));

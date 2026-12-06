@@ -486,6 +486,23 @@ struct WritableSection<'a> {
     operations: Vec<&'a RawValue>,
 }
 
+#[derive(Serialize)]
+struct WritablePut<'a> {
+    op: &'static str,
+    key: &'a PlacementKey,
+    space: &'a SpaceKey,
+    definition: &'a RecordKey,
+    pose: Pose,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    marker: Option<PlacementMarker>,
+    #[serde(rename = "baseAlias", skip_serializing_if = "Option::is_none")]
+    base_alias: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'a SourcePlacement>,
+}
+
 pub(crate) fn replace_section_row(
     bytes: &[u8],
     key: &PlacementKey,
@@ -508,11 +525,17 @@ pub(crate) fn replace_section_row(
     let new = change
         .map(|change| match change {
             PlacementOperation::Put { space, put } => {
-                serde_json::value::to_raw_value(&serde_json::json!({
-                    "op": "put", "key": key, "space": space, "definition": put.definition,
-                    "pose": put.pose, "marker": put.marker, "baseAlias": put.base_alias,
-                    "origin": put.origin, "source": source,
-                }))
+                serde_json::value::to_raw_value(&WritablePut {
+                    op: "put",
+                    key,
+                    space,
+                    definition: &put.definition,
+                    pose: put.pose,
+                    marker: put.marker,
+                    base_alias: put.base_alias.as_deref(),
+                    origin: put.origin.as_deref(),
+                    source,
+                })
             }
             PlacementOperation::Remove => serde_json::value::to_raw_value(&serde_json::json!({
                 "op": "remove", "key": key,

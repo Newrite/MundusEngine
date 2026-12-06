@@ -189,9 +189,10 @@ impl ModTarget {
                 "an opened placement section changed on disk; reload Placement",
             ));
         }
+        let manifest_path = confined(&self.directory, Path::new(MANIFEST))?;
         let check_manifest = || {
-            PackageManifest::read_with_receipt(&self.directory)
-                .is_ok_and(|(_, current)| current == source.manifest)
+            read(&manifest_path)
+                .is_ok_and(|bytes| ResourceFingerprint::from_bytes(&bytes) == source.manifest)
         };
         let mut receipt = PlacementSave {
             section: section.clone(),
@@ -216,7 +217,9 @@ impl ModTarget {
                             aliases: &[],
                             max_written_bytes: u64::MAX,
                         },
-                        PublicationGuard::new(&|| true, &check_manifest),
+                        PublicationGuard::new(&|| true, &|| {
+                            check_manifest() && check_receipt(&vfs, &section, previous).is_ok()
+                        }),
                     )?;
                     receipt.payload_written = stats.entries.written_bytes;
                     receipt.catalog_written = stats.catalog_bytes;

@@ -23,6 +23,11 @@ pub(in crate::editor) struct Carry {
 }
 
 impl Carry {
+    pub(in crate::editor) fn close_view(&mut self) -> Option<(String, Pose, bool)> {
+        let saved = self.view.take()?.previous;
+        Some((saved.space, saved.pose, saved.open))
+    }
+
     pub(in crate::editor) fn rebase(&self) -> bool {
         self.rebase
     }
@@ -183,6 +188,18 @@ impl Browser {
             .drafts
             .iter()
             .find(|draft| &draft.key == key && &draft.target == target)
+    }
+
+    pub(in crate::editor::records) fn has_placement_drafts(&self) -> bool {
+        self.edit.carry.drafts.iter().any(Draft::changed)
+    }
+
+    pub(in crate::editor::records) fn placement_drafts_for(&self, target: &PackageId) -> bool {
+        self.edit
+            .carry
+            .drafts
+            .iter()
+            .any(|draft| &draft.target == target && draft.changed())
     }
 
     pub(in crate::editor::records) fn edited(&self, target: &PackageId) -> bool {
@@ -362,6 +379,9 @@ impl Browser {
         let key = self.state.key.clone().ok_or("Select a placement first.")?;
         match command {
             Command::Open(source) => {
+                if self.operation(target).is_some() && &source != target {
+                    return Err("The active mod already has an operation for this key.".into());
+                }
                 let view =
                     View {
                         target: target.clone(),
@@ -399,7 +419,7 @@ impl Browser {
                 let lo = Vec3::from_array(room_bounds.min) + Vec3::splat(0.1);
                 let hi = Vec3::from_array(room_bounds.max) - Vec3::splat(0.1);
                 let camera =
-                    center + Vec3::new(0.0, 0.33, 1.0).normalize() * (radius * 2.6).max(1.0);
+                    center + Vec3::new(0.0, 0.33, 1.0).normalize() * (radius * 4.2).max(1.0);
                 let camera = if lo.cmple(hi).all() {
                     camera.clamp(lo, hi)
                 } else {
@@ -559,6 +579,13 @@ impl Browser {
                     .find(|draft| draft.target == saving.target && draft.key == saving.key)
                 {
                     draft.baseline.clone_from(&draft.current);
+                    if let Some(view) = self.edit.carry.view.as_mut()
+                        && view.target == saving.target
+                        && view.key == saving.key
+                        && matches!(draft.current, Some(PlacementOperation::Put { .. }))
+                    {
+                        view.source.clone_from(&view.target);
+                    }
                 }
                 self.edit.status =
                     Some("Placement saved. Reopening its accepted projection…".into());
@@ -580,7 +607,9 @@ impl Browser {
         let mut command = None;
         let operation = self.operation(target);
         let busy = self.editing_placement();
-        if self.edit.carry.view.is_some() {
+        if self.edit.carry.view.as_ref().is_some_and(|view| {
+            &view.target == target && self.state.key.as_ref() == Some(&view.key)
+        }) {
             if ui.button("Return to profile view").clicked() {
                 command = Some(Command::Profile);
             }

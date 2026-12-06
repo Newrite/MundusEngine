@@ -114,11 +114,18 @@ struct InputReceipts {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct RecordsCheckpoint(Vec<(PathBuf, Option<Receipt>, Option<Receipt>)>);
+pub struct RecordsCheckpoint {
+    packages: Vec<(PathBuf, Option<Receipt>, Option<Receipt>)>,
+    placements: Vec<(PackageId, Vec<(PlacementSectionMount, Receipt)>)>,
+}
 
 impl RecordsCheckpoint {
     pub fn allow_manifest_change(&mut self, directory: &Path) {
-        if let Some((_, manifest, _)) = self.0.iter_mut().find(|(path, _, _)| path == directory) {
+        if let Some((_, manifest, _)) = self
+            .packages
+            .iter_mut()
+            .find(|(path, _, _)| path == directory)
+        {
             *manifest = None;
         }
     }
@@ -137,25 +144,46 @@ impl RecordsReceipts {
         })))
     }
 
-    pub fn checkpoint(&self, discard: Option<&Path>) -> io::Result<RecordsCheckpoint> {
+    pub fn checkpoint(
+        &self,
+        discard: Option<&Path>,
+        check_placement: bool,
+    ) -> io::Result<RecordsCheckpoint> {
         let inputs = self
             .0
             .lock()
             .map_err(|error| io::Error::other(error.to_string()))?;
-        Ok(RecordsCheckpoint(
+        let packages = inputs
+            .packages
+            .iter()
+            .filter(|(path, _)| Some(path.as_path()) != discard)
+            .map(|(path, receipts)| {
+                (
+                    path.clone(),
+                    Some(key(receipts.manifest)),
+                    receipts.records.map(key),
+                )
+            })
+            .collect();
+        let placements = if check_placement {
             inputs
-                .packages
+                .placements
                 .iter()
-                .filter(|(path, _)| Some(path.as_path()) != discard)
-                .map(|(path, receipts)| {
-                    (
-                        path.clone(),
-                        Some(key(receipts.manifest)),
-                        receipts.records.map(key),
-                    )
+                .map(|(provider, sections)| {
+                    let receipts = sections
+                        .iter()
+                        .map(|(descriptor, fingerprint)| (descriptor.clone(), key(*fingerprint)))
+                        .collect();
+                    (provider.clone(), receipts)
                 })
-                .collect(),
-        ))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(RecordsCheckpoint {
+            packages,
+            placements,
+        })
     }
 
     pub fn check_checkpoint(&self, checkpoint: &RecordsCheckpoint) -> io::Result<()> {
@@ -163,7 +191,7 @@ impl RecordsReceipts {
             .0
             .lock()
             .map_err(|error| io::Error::other(error.to_string()))?;
-        for (path, manifest, records) in &checkpoint.0 {
+        for (path, manifest, records) in &checkpoint.packages {
             if let Some(current) = inputs.packages.get(path)
                 && (manifest.is_some_and(|manifest| key(current.manifest) != manifest)
                     || current.records.map(key) != *records)
@@ -172,6 +200,18 @@ impl RecordsReceipts {
                     path,
                     "an opened package changed on disk; reload it before switching with drafts",
                 ));
+            }
+        }
+        for (provider, expected) in &checkpoint.placements {
+            if inputs.placements.get(provider).is_none_or(|current| {
+                current.len() != expected.len()
+                    || expected.iter().any(|(section, expected)| {
+                        current.get(section).map(|fingerprint| key(*fingerprint)) != Some(*expected)
+                    })
+            }) {
+                return Err(invalid(format!(
+                    "{provider}: an opened placement section changed on disk; reload Placement before switching with drafts"
+                )));
             }
         }
         Ok(())
