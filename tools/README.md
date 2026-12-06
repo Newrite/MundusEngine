@@ -65,6 +65,15 @@ page payloads and physical publication on covered and winning saves.
 python -B tools/verify_editor_placement_edit.py artifacts/editor-placement-edit
 ```
 
+The [selection outline verifier](verify_editor_outline.py) captures the same
+camera before and after a GPU pick in loose and packed installations. It checks
+open and occluded edges, shared model instances and mask holes, the live edit
+preview, and the draw and publication counters.
+
+```powershell
+python -B tools/verify_editor_outline.py artifacts/editor-outline-proof
+```
+
 The [installed portal graph verifier](verify_installed_portal_graph.py) installs the [Gallery Annex package](../data/portal-lab-interior-mod/records/package.kdl) alongside an independent pose override. It checks the package's new Space, environment and Portal, then crosses the new edge in both directions in Game and Editor and uses the Editor viewport to select the original obelisk key. The proof compares physical page and locator changes against the stock observatory, checks that disabling the package restores the pose override, and selects the package's second World and header through the installed profile. Both installed hosts exercise fully loose and packed inputs on a Vulkan-capable Windows host.
 
 ```powershell
