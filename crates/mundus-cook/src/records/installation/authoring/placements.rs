@@ -27,7 +27,12 @@ pub(in crate::records::installation) fn admitted(
         .filter(|(_, range)| !range.is_empty())
         .collect();
     owners.sort_unstable_by_key(|(_, range)| range.start);
-    let mut expected = PlacementReceipts::new();
+    // An accepted package with no sections is distinct from a package
+    // intentionally omitted by the next session's selection.
+    let mut expected: PlacementReceipts = assets
+        .keys()
+        .map(|provider| (provider.clone(), BTreeMap::new()))
+        .collect();
     for receipt in receipts {
         let index = owners.partition_point(|(_, range)| range.end <= receipt.mount);
         let (package, range) = owners[index];

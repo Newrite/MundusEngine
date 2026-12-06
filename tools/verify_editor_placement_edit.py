@@ -16,7 +16,7 @@ from verify_records_slice import Check, ROOT, dump, read, receipts
 from verify_stable_placement_move import (
     COURTYARD, KEY, MOD_A, MOD_B, OBSERVATORY, PACKAGE_A, PACKAGE_B, POSE_A, POSE_B,
     SECTION, capture_args, install, lookup, pack_entries, page_label, pose_bytes,
-    prepare_mods, read_packed_json, seed_source, select_mods,
+    prepare_mods, read_packed_json, seed_source, select_mods, write_b_section,
 )
 
 
@@ -43,6 +43,34 @@ def pause(name):
 
 def navigation(name, room):
     return step("observe_navigation", name=name, room=room)
+
+
+def source_witness(installation):
+    return {path: {"sha256": sha, "bytes": (installation / path).stat().st_size}
+            for path, sha in fingerprint(installation).items()}
+
+
+def indexes(projection):
+    def signature(path):
+        data = path.read_bytes()
+        return {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+
+    def describe(path, key):
+        pack = Path(path)
+        entry = pack_entries(pack)[key]
+        return {
+            "logical_index": {"digest": entry["digest"], "bytes": entry["bytes"]},
+            "physical_vfs_index": signature(pack / "active.idx"),
+            "entries": pack_entries(pack),
+        }
+
+    result = {
+        f"{room} page index": describe(receipt["effective_pack"], receipt["effective_index"])
+        for room, receipt in projection["rooms"].items()
+    }
+    locator = projection["locator"]
+    result["locator manifest"] = describe(locator["pack_path"], locator["index_key"])
+    return result
 
 
 def file_witness(installation):
@@ -131,16 +159,17 @@ def difference(before, after):
 def early(check, installation, form):
     name = f"{form}-early-edit"
     before = lookup(check, installation, form, "early-before")
-    authors = fingerprint(installation)
+    authors = source_witness(installation)
     snapshots = {}
     authored_before = author_section(installation, MOD_A, form)
+    before_indexes = indexes(before)
     args, _, _ = capture_args(installation, name, True, True)
     args = args[3:-2] + ["--pick-pixel", "720,440"]
 
     def snapshot(phase):
         snapshots[phase] = file_witness(installation)
         if phase != "after-save":
-            assert fingerprint(installation) == authors, ("writes before Save", phase)
+            assert source_witness(installation) == authors, ("writes before Save", phase)
 
     proof, log, events = run_route(check, installation, name, [
         *active(MOD_A),
@@ -198,7 +227,7 @@ def early(check, installation, form):
         key: changed.get(key) for key in ("key", "definition", "marker", "baseAlias", "origin", "source")
     }
     assert pose_bytes(changed["pose"]) == pose_bytes(views["moved"]["pose"]), changed
-    all_author_changes = difference(authors, fingerprint(installation))
+    all_author_changes = difference(authors, source_witness(installation))
     locks = {
         path: change for path, change in all_author_changes.items()
         if path.endswith(("/.Profile.lock", "/.terrain.lock", "/catalog.lock", "/publish.lock"))
@@ -208,8 +237,10 @@ def early(check, installation, form):
     assert all(path.startswith(MOD_A.as_posix() + "/Assets/") for path in author_changes), author_changes
 
     return {"before": before, "after": after, "products": edited_products(before, after),
+            "indexes": {"before": before_indexes, "after": indexes(after)},
             "author_changes": author_changes, "lock_files": locks, "authored_a": {"before": authored_before, "after": active_section}, "derived_files": snapshots, "pick": pick, "views": views,
             "author_save": receipts(text, "PLACEMENT_SAVE_RECEIPT"), "startup_locator": receipts(text, "PLACEMENT_KEYED_STARTUP"),
+            "startup_pages": receipts(text, "PLACEMENT_STARTUP_ROOM"),
             "screens": [str(proof / name) for name in ("edited-a.png", "profile-b.png")], "log": str(log)}
 
 
@@ -225,6 +256,8 @@ def winner(check, installation, form, previous):
     start = before["keys"][KEY]["placement"]["pose"]
     assert pose_bytes(start) == pose_bytes(previous), start
     assert before["keys"][KEY]["provider"] == PACKAGE_A
+    before_indexes = indexes(before)
+    authors = source_witness(installation)
     snapshots = {}
     exact_rotation = [0.0, 0.38268343, 0.0, 0.9238795]
 
@@ -252,7 +285,10 @@ def winner(check, installation, form, previous):
     after = lookup(check, installation, form, "winner-after", profile="Control")
     current = after["keys"][KEY]["placement"]["pose"]
     views = {name: row["value"] for name, row in phases(events, "preview").items()}
+    assert pose_bytes(views["initial"]["pose"]) == pose_bytes(previous)
     assert pose_bytes(current) == pose_bytes(views["crossed"]["pose"]) == pose_bytes(views["reopened"]["pose"])
+    winner_indexes = indexes(after)
+    winning_author_changes = difference(authors, source_witness(installation))
     old_address = before["locator_entries"][KEY]["Found"]["address"]
     new_address = after["locator_entries"][KEY]["Found"]["address"]
     assert old_address["page"]["cell"] != new_address["page"]["cell"], (old_address, new_address, views)
@@ -281,6 +317,7 @@ def winner(check, installation, form, previous):
     rotation = lookup(check, installation, form, "rotation", profile="Control")
     assert pose_bytes(rotation["keys"][KEY]["placement"]["pose"]) == pose_bytes(put)
     return {"before": before, "after": after, "products": products, "views": views,
+            "indexes": {"before": before_indexes, "after": winner_indexes}, "author_changes": winning_author_changes,
             "address": {"before": old_address, "after": new_address, "neighbors": moved_neighbors},
             "derived_files": snapshots, "file_changes": difference(snapshots["before"], snapshots["after"]),
             "author_save": receipts(text, "PLACEMENT_SAVE_RECEIPT"), "startup_pages": receipts(text, "PLACEMENT_STARTUP_ROOM"),
@@ -296,12 +333,20 @@ def controls(check, installation, form):
 
         def external(phase):
             section = read(path)
-            section["operations"][0]["origin"] = changed_origin
+            section["operations"][0]["origin"] = (
+                changed_origin if phase == "external" else "external/clean-draft"
+            )
             dump(path, section)
 
         _, log, events = run_route(check, installation, "loose-conflict", [
             *active(MOD_A), search(KEY), observe(KEY, "found", winner=PACKAGE_A), edit("open", source=PACKAGE_A),
-            preview("start"), *drag(-70), preview("retained"), pause("external"),
+            preview("start"), *drag(-70), preview("first-drag"),
+            edit("undo"), preview("clean-retained"), pause("external-clean"),
+            *active(MOD_B),
+            step("status", contains="opened placement section changed on disk"),
+            step("target", id=PACKAGE_A, enabled=True),
+            edit("reload"), preview("clean-rebased"), edit("redo"), preview("retained"),
+            pause("external"),
             *active(MOD_B),
             step("status", contains="opened placement section changed on disk"),
             step("target", id=PACKAGE_A, enabled=True),
@@ -311,6 +356,8 @@ def controls(check, installation, form):
             edit("profile"), observe(KEY, "found", winner=PACKAGE_A),
         ], ("--profile", "Control"), external)
         history = phases(events, "preview")
+        assert history["clean-retained"]["value"]["pose"] == history["clean-rebased"]["value"]["pose"]
+        assert history["first-drag"]["value"]["pose"] == history["retained"]["value"]["pose"]
         for name in ("after-rejected-switch", "after-conflict", "after-reload", "after-retry"):
             assert history[name]["value"]["pose"] == history["retained"]["value"]["pose"], history
         assert read(path)["operations"][0]["origin"] == changed_origin
@@ -327,6 +374,28 @@ def controls(check, installation, form):
     placed = lookup(check, installation, form, "first-override", profile="Control")
     out["operations"] = {"log": str(log), "observations": events, "game": placed}
     return out
+
+
+def hidden_by_remove(check, installation, form, authored_b):
+    removed = installation.with_name("removed-install")
+    shutil.copytree(installation, removed, ignore=shutil.ignore_patterns("Cache", "Screenshots"))
+    authored = installation.with_name("removed-b")
+    shutil.copytree(authored_b, authored)
+    write_b_section(check, removed, form, authored, {
+        "version": 2, "operations": [{"op": "remove", "key": KEY}],
+    }, "removed")
+    proof, log, events = run_route(check, removed, f"{form}-view-under-remove", [
+        *active(MOD_A),
+        search(KEY),
+        observe(KEY, "removed", winner=PACKAGE_B, active_operation="Put"),
+        edit("open", source=PACKAGE_A),
+        preview("hidden-put", source=PACKAGE_A, target=PACKAGE_A, room=COURTYARD),
+        edit("profile"),
+        observe(KEY, "removed", winner=PACKAGE_B),
+    ])
+    result = lookup(check, removed, form, "removed")
+    assert result["keys"][KEY]["status"] == "removed"
+    return {"log": str(log), "observations": events, "game": result}
 
 
 def main():
@@ -367,6 +436,8 @@ def main():
             report["winner"] = winner(check, installation, form, report["early"]["views"]["moved"]["pose"])
             dump(check.out / f"report-{form}.json", report)
             report["controls"] = controls(check, installation, form)
+            if form == "packed":
+                report["late_remove"] = hidden_by_remove(check, installation, form, mods[MOD_B])
             dump(check.out / f"report-{form}.json", report)
 
 

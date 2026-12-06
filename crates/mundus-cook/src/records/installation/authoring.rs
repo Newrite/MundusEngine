@@ -203,12 +203,12 @@ impl RecordsReceipts {
             }
         }
         for (provider, expected) in &checkpoint.placements {
-            if inputs.placements.get(provider).is_none_or(|current| {
-                current.len() != expected.len()
+            if let Some(current) = inputs.placements.get(provider)
+                && (current.len() != expected.len()
                     || expected.iter().any(|(section, expected)| {
                         current.get(section).map(|fingerprint| key(*fingerprint)) != Some(*expected)
-                    })
-            }) {
+                    }))
+            {
                 return Err(invalid(format!(
                     "{provider}: an opened placement section changed on disk; reload Placement before switching with drafts"
                 )));

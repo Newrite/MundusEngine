@@ -1577,6 +1577,11 @@ fn run(
     }
     render::scene_probe::install(&mut app, &vfs)?;
     if let Some(placements) = placements {
+        if editor_mod_proof.is_some() {
+            for receipt in placements.lookup_receipts() {
+                println!("PLACEMENT_STARTUP_ROOM {receipt}");
+            }
+        }
         let canonical = app.world().resource::<SceneIndex>().3.clone();
         placements.install(&mut app, &canonical)?;
     }

@@ -58,14 +58,19 @@ impl Draft {
     }
 
     fn undo(&mut self) {
-        if let Some(previous) = self.undo.pop() {
+        if self.blocked {
+            self.current = self.undo.pop().unwrap_or_else(|| self.baseline.clone());
+            self.blocked = false;
+        } else if let Some(previous) = self.undo.pop() {
             self.redo
                 .push(std::mem::replace(&mut self.current, previous));
         }
     }
 
     fn redo(&mut self) {
-        if let Some(next) = self.redo.pop() {
+        if !self.blocked
+            && let Some(next) = self.redo.pop()
+        {
             self.undo.push(std::mem::replace(&mut self.current, next));
         }
     }
@@ -75,15 +80,14 @@ impl Draft {
         baseline: Option<PlacementOperation>,
         source: Option<&PlacementOperation>,
     ) {
-        let current_put = baseline.as_ref().or(source);
-        self.blocked = matches!(self.current, Some(PlacementOperation::Put { .. }))
-            && !matches!(current_put, Some(PlacementOperation::Put { .. }));
+        let template = baseline.as_ref().or(source);
         let rebase = |operation: &mut Option<PlacementOperation>| {
             if *operation == self.baseline {
                 operation.clone_from(&baseline);
-            } else if let Some(PlacementOperation::Put { put, .. }) = operation
-                && let Some(PlacementOperation::Put { space, put: base }) = current_put
-            {
+            } else if let Some(PlacementOperation::Put { put, .. }) = operation {
+                let Some(PlacementOperation::Put { space, put: base }) = template else {
+                    return false;
+                };
                 let pose = put.pose;
                 *operation = Some(PlacementOperation::Put {
                     space: space.clone(),
@@ -93,9 +97,11 @@ impl Draft {
                     },
                 });
             }
+            true
         };
-        rebase(&mut self.current);
-        self.undo.iter_mut().chain(&mut self.redo).for_each(rebase);
+        self.blocked = !rebase(&mut self.current);
+        self.undo.retain_mut(rebase);
+        self.redo.retain_mut(rebase);
         self.baseline = baseline;
     }
 }
@@ -191,7 +197,7 @@ impl Browser {
     }
 
     pub(in crate::editor::records) fn has_placement_drafts(&self) -> bool {
-        self.edit.carry.drafts.iter().any(Draft::changed)
+        !self.edit.carry.drafts.is_empty()
     }
 
     pub(in crate::editor::records) fn placement_drafts_for(&self, target: &PackageId) -> bool {
@@ -199,7 +205,7 @@ impl Browser {
             .carry
             .drafts
             .iter()
-            .any(|draft| &draft.target == target && draft.changed())
+            .any(|draft| &draft.target == target)
     }
 
     pub(in crate::editor::records) fn edited(&self, target: &PackageId) -> bool {
@@ -269,6 +275,15 @@ impl Browser {
             draft.rebase(baseline, source);
         }
         self.edit.carry.drafts = drafts;
+        if self
+            .edit
+            .carry
+            .view
+            .as_ref()
+            .is_some_and(|view| self.current_put(view).is_none())
+        {
+            self.leave_preview();
+        }
         self.edit.status =
             Some("Placement reloaded. Review the retained draft before saving.".into());
     }
@@ -697,7 +712,7 @@ impl Browser {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
-                    !busy && draft.is_some_and(|draft| !draft.undo.is_empty()),
+                    !busy && draft.is_some_and(|draft| draft.blocked || !draft.undo.is_empty()),
                     egui::Button::new("Undo placement"),
                 )
                 .clicked()
@@ -706,7 +721,7 @@ impl Browser {
             }
             if ui
                 .add_enabled(
-                    !busy && draft.is_some_and(|draft| !draft.redo.is_empty()),
+                    !busy && draft.is_some_and(|draft| !draft.blocked && !draft.redo.is_empty()),
                     egui::Button::new("Redo placement"),
                 )
                 .clicked()

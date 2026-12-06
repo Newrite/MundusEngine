@@ -494,3 +494,41 @@ fn editor_saves_early_placement_in_its_original_loose_or_packed_section() {
         );
     }
 }
+
+#[test]
+fn placement_checkpoint_allows_an_omitted_package_but_detects_a_changed_open_section() {
+    let fixture = Fixture::new();
+    fixture.overlay("mod.a", put(COURTYARD, None), true, false);
+    fixture.overlay("mod.b", put(OBSERVATORY, None), true, true);
+    let full = fixture
+        .profile(&["mod.a", "mod.b"])
+        .open_editor_with_budget(None, u64::MAX, false)
+        .unwrap();
+    let checkpoint = full.records_receipts.checkpoint(None, true).unwrap();
+    let subset = fixture.profile(&["mod.a"]);
+    subset
+        .open_editor_with_budget(None, u64::MAX, false)
+        .unwrap()
+        .records_receipts
+        .check_checkpoint(&checkpoint)
+        .unwrap();
+
+    let directory = fixture.root.path().join("Data/Mods/mod.a");
+    let section = directory.join("Assets").join(SECTION);
+    let mut edit = fs::read(&section).unwrap();
+    edit.push(b' ');
+    fs::write(&section, edit).unwrap();
+    let changed = subset
+        .open_editor_with_budget(None, u64::MAX, false)
+        .unwrap();
+    let error = changed
+        .records_receipts
+        .check_checkpoint(&checkpoint)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("opened placement section changed on disk"),
+        "{error}"
+    );
+}
