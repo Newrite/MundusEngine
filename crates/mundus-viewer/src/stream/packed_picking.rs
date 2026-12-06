@@ -78,17 +78,22 @@ impl PageSections {
 pub(super) struct Rows {
     first: u32,
     ids: Box<[Box<str>]>,
+    by_id: Box<[u32]>,
 }
 
 impl Rows {
     pub(super) fn new(first: u32, records: &[Placement]) -> Option<Self> {
-        first.checked_add(u32::try_from(records.len()).ok()?)?;
+        let count = u32::try_from(records.len()).ok()?;
+        first.checked_add(count)?;
+        let mut by_id: Vec<_> = (0..count).collect();
+        by_id.sort_unstable_by(|&a, &b| records[a as usize].id.cmp(&records[b as usize].id));
         Some(Self {
             first,
             ids: records
                 .iter()
                 .map(|placement| Box::from(placement.id.as_str()))
                 .collect(),
+            by_id: by_id.into_boxed_slice(),
         })
     }
 
@@ -108,6 +113,11 @@ impl Rows {
     pub(super) fn id(&self, ordinal: u32) -> Option<&str> {
         let row = usize::try_from(ordinal.checked_sub(self.first)?).ok()?;
         self.ids.get(row).map(Box::as_ref)
+    }
+
+    pub(super) fn find(&self, id: &str) -> Option<usize> {
+        let index = self.by_id.binary_search_by(|&row| self.ids[row as usize].as_ref().cmp(id)).ok()?;
+        Some(self.by_id[index] as usize)
     }
 }
 
@@ -145,11 +155,34 @@ mod tests {
         let rows = Rows {
             first: u32::MAX - 1,
             ids: [Box::from("placement")].into(),
+            by_id: [0].into(),
         };
         assert_eq!(rows.tag(0), Some(u32::MAX));
         assert_eq!(rows.tag(1), None);
         assert_eq!(rows.id(u32::MAX - 1), Some("placement"));
         assert_eq!(rows.id(u32::MAX), None);
         assert_eq!(rows.id(u32::MAX - 2), None);
+        assert_eq!(rows.find("placement"), Some(0));
+        assert_eq!(rows.find("another placement"), None);
+    }
+
+    #[test]
+    fn a_reused_tag_range_is_resolved_by_current_placement_id() {
+        let placement = |id: &str| Placement {
+            id: id.into(),
+            pose: mundus_world::Pose {
+                translation: [0.; 3],
+                rotation: [0., 0., 0., 1.],
+            },
+            base: "shared-model".into(),
+            marker: None,
+            origin: None,
+        };
+        let old = Rows::new(4, &[placement("removed"), placement("retained")]).unwrap();
+        let new = Rows::new(4, &[placement("replacement"), placement("retained")]).unwrap();
+        assert_eq!(old.find("removed").and_then(|row| old.tag(row)), Some(5));
+        assert_eq!(new.id(4), Some("replacement"));
+        assert_eq!(new.find("removed"), None);
+        assert_eq!(new.find("retained").and_then(|row| new.tag(row)), Some(6));
     }
 }

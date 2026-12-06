@@ -92,6 +92,26 @@ impl Browser {
         self.revision
     }
 
+    pub(super) fn has_selection(&self) -> bool {
+        self.state.key.is_some()
+    }
+
+    pub(super) fn outline_lookup_pending(&self) -> bool {
+        matches!(self.lookup, Some(Lookup::Requested | Lookup::Pending(_)))
+    }
+
+    pub(super) fn outline_placement(&self, space: &str) -> Option<crate::stream::OutlinePlacement<'_>> {
+        let Some(Lookup::Complete(Ok(lookup))) = &self.lookup else {
+            return None;
+        };
+        match &lookup.outcome {
+            KeyedPlacementLookupOutcome::Found { room, placement, page, .. } if room == space => {
+                Some(crate::stream::OutlinePlacement::Published { id: &placement.id, page: Some(*page) })
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn select(&mut self, key: PlacementKey) {
         if self.state.key.as_ref() != Some(&key) {
             self.leave_preview();
@@ -539,7 +559,7 @@ mod tests {
         let mut workspace = Workspace::viewing(Arc::new(store), assets);
         workspace.install_placement_history(PlacementHistory::default(), None);
         let key: PlacementKey = "mundus.base:0x4".parse().unwrap();
-        workspace.select_placement("observatory", "registered-row", Some((&key, key.origin())));
+        workspace.select_placement("observatory", "registered-row", Some((&key, key.origin())), None);
         let browser = workspace.placement_browser.as_mut().unwrap();
         browser.dispatch(Action::Compare);
         assert!(browser.state.compare);
@@ -547,7 +567,7 @@ mod tests {
         assert!(matches!(browser.lookup, Some(Lookup::Requested)));
         let revision = browser.revision();
 
-        workspace.select_placement("courtyard", "sculpture-west", None);
+        workspace.select_placement("courtyard", "sculpture-west", None, None);
         let browser = workspace.placement_browser.as_ref().unwrap();
         assert_eq!(browser.revision(), revision + 1);
         assert!(browser.state.key.is_none());

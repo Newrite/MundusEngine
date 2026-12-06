@@ -1931,6 +1931,9 @@ pub fn batch_and_prepare_sorted_render_phase<I, GFBD>(
                         &mut phase_indirect_parameters_buffers.buffers,
                     );
                 }
+                if no_indirect_drawing {
+                    *phase.items[current_index].batch_range_mut() = 0..0;
+                }
 
                 continue;
             };
@@ -1973,6 +1976,14 @@ pub fn batch_and_prepare_sorted_render_phase<I, GFBD>(
 
             // Make space in the data buffer for this instance.
             let output_index = data_buffer.add() as u32;
+            if no_indirect_drawing {
+                // A direct phase can also replay this particular member. The
+                // batch head is widened separately by flush; its first row
+                // remains the head entity's own row.
+                let (range, extra) = phase.items[current_index].batch_range_and_extra_index_mut();
+                *range = output_index..output_index + 1;
+                *extra = PhaseItemExtraIndex::None;
+            }
 
             // If we can't batch, break the existing batch or batch set and make
             // a new one.

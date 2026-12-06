@@ -167,6 +167,8 @@ struct Selection {
 
 struct PlacementSelection {
     space: String,
+    id: String,
+    page: Option<mundus_world::PlacementPageId>,
     identity: Option<(PlacementKey, PackageId)>,
 }
 
@@ -491,6 +493,7 @@ impl Workspace {
         space: &str,
         id: &str,
         identity: Option<(&PlacementKey, &PackageId)>,
+        page: Option<mundus_world::PlacementPageId>,
     ) {
         id.clone_into(&mut self.placement_input);
         if let Some(browser) = &mut self.placement_browser {
@@ -501,12 +504,37 @@ impl Workspace {
         }
         self.placement_selection = Some(PlacementSelection {
             space: space.to_owned(),
+            id: id.to_owned(),
+            page,
             identity: identity.map(|(key, provider)| (key.clone(), provider.clone())),
         });
         self.status = match identity {
             Some((key, provider)) => format!("Selected placement {key} from {provider}"),
             None => format!("Selected placement {id}"),
         };
+    }
+
+    pub(super) fn outline_placement(&self, space: &str) -> Option<crate::stream::OutlinePlacement<'_>> {
+        if let Some(browser) = &self.placement_browser {
+            if browser.viewing_placement_edit(self.active.as_ref()) {
+                return Some(crate::stream::OutlinePlacement::Preview);
+            }
+            if browser.has_selection() {
+                return browser.outline_placement(space);
+            }
+        }
+        self.placement_selection.as_ref().filter(|selection| {
+            selection.space == space && selection.identity.is_none()
+        }).map(|selection| crate::stream::OutlinePlacement::Published {
+            id: &selection.id,
+            page: selection.page,
+        })
+    }
+
+    pub(crate) fn outline_lookup_pending(&self) -> bool {
+        self.placement_browser.as_ref().is_some_and(|browser| {
+            !browser.viewing_placement_edit(self.active.as_ref()) && browser.outline_lookup_pending()
+        })
     }
 
     pub(crate) fn select(&mut self, key: RecordKey) {

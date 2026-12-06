@@ -1705,6 +1705,97 @@ pub(super) fn encode(world: &World, eye: Entity, context: &mut RenderContext) {
     }
 }
 
+/// The current color representation of one selected row, including a
+/// cross-phase material/mesh LOD and its decode binding.
+pub(in crate::render::mesh) struct SelectedColorDraw<'w> {
+    pipeline: CachedRenderPipelineId,
+    bindings: ViewBindings<'w>,
+    model: &'w BindGroup,
+    material: &'w BindGroup,
+    vertex: &'w Buffer,
+    index: &'w Buffer,
+    format: IndexFormat,
+    job: CullJob,
+    row: u32,
+    direct: bool,
+}
+
+impl<'w> SelectedColorDraw<'w> {
+    pub(in crate::render::mesh) fn pipeline(&self) -> CachedRenderPipelineId {
+        self.pipeline
+    }
+
+    pub(in crate::render::mesh) fn row_stream(&self) -> Option<[u32; 3]> {
+        (!self.direct).then_some([self.row, self.job.bindings[0], self.job.bindings[1]])
+    }
+
+    pub(in crate::render::mesh) fn record(
+        &self,
+        pass: &mut TrackedRenderPass<'w>,
+        pipeline: CachedRenderPipelineId,
+        prepared: &'w RenderPipeline,
+        row_stream: Option<&'w Buffer>,
+    ) {
+        pass.set_item_pipeline(pipeline, prepared);
+        pass.set_bind_group(0, self.bindings.group, &self.bindings.offsets[..self.bindings.count]);
+        pass.set_bind_group(1, self.bindings.empty, &[]);
+        pass.set_bind_group(2, self.model, &[]);
+        pass.set_bind_group(3, self.material, &[]);
+        pass.set_vertex_buffer(0, self.vertex.slice(..));
+        pass.set_index_buffer(self.index.slice(..), self.format);
+        let rows = if let Some(stream) = row_stream {
+            pass.set_vertex_buffer(1, stream.slice(..));
+            0..1
+        } else {
+            pass.set_immediates(0, bytemuck::bytes_of(&self.job.bindings));
+            self.row..self.row + 1
+        };
+        pass.draw_indexed(
+            self.job.first_index..self.job.first_index + self.job.index_count,
+            self.job.base_vertex,
+            rows,
+        );
+    }
+}
+
+pub(in crate::render::mesh) fn selected_color_draw(
+    world: &World,
+    eye: Entity,
+    entity: MainEntity,
+    local_row: u32,
+) -> Option<SelectedColorDraw<'_>> {
+    let view = world.get_resource::<StaticGpuScene>()?.views.get(&eye)?;
+    if !view.active {
+        return None;
+    }
+    let (run, slot) = view.phases.iter().find_map(|phase| {
+        let slot = phase.members.get(&entity)?.slot?;
+        Some((phase.runs.get(&slot.run)?, slot))
+    })?;
+    let job = *run.jobs.get(slot.index as usize)?;
+    if !(run.active || run.direct_ready) || job.bindings[0] == u32::MAX || local_row >= job.row_count {
+        return None;
+    }
+    let key = slot.run;
+    let (pipeline, direct) = match key.direct {
+        Some(pipeline) => (pipeline, true),
+        None => (key.pipeline?, false),
+    };
+    let allocator = world.resource::<MeshAllocator>();
+    Some(SelectedColorDraw {
+        pipeline,
+        bindings: view_bindings(world, eye)?,
+        model: run.color_model.as_ref().map_or(&run.model, |(_, binding)| binding),
+        material: material_group(world.resource::<MaterialBindGroupAllocators>(), key.material)?,
+        vertex: allocator.buffer_for_slab(key.vertex)?,
+        index: allocator.buffer_for_slab(key.index)?,
+        format: if key.index_width == 2 { IndexFormat::Uint16 } else { IndexFormat::Uint32 },
+        job,
+        row: job.first_row.checked_add(local_row)?,
+        direct,
+    })
+}
+
 pub(super) fn draw<'w, P: StaticDeferredPhase>(
     world: &'w World,
     eye: Entity,

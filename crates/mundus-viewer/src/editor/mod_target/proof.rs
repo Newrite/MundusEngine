@@ -400,6 +400,7 @@ fn run(
     widgets: Res<Widgets>,
     mut input: Query<&mut EguiInput, With<PrimaryEguiContext>>,
     mut exit: MessageWriter<AppExit>,
+    outline: Option<Res<crate::render::selection_outline::SelectionOutline>>,
 ) {
     if proof.complete {
         return;
@@ -427,6 +428,11 @@ fn run(
         if !proof.finish_with_spawn_capture {
             exit.write(AppExit::Success);
         }
+        return;
+    }
+    if matches!(proof.steps[step], Step::Capture { .. })
+        && (workspace.outline_lookup_pending() || outline.is_some_and(|outline| !outline.ready_for_capture()))
+    {
         return;
     }
     if let Some(result) = placement_step(

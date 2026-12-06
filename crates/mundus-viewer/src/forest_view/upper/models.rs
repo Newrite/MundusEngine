@@ -82,6 +82,7 @@ pub(in crate::forest_view) struct ModelAllocation {
     recipe: Material,
     pub(in crate::forest_view) rows: u32,
     pub(in crate::forest_view) indices_per_instance: u32,
+    pick_rows: Box<[(u32, u32)]>,
     pose_bytes: u64,
     gpu_bytes: u64,
     residency: AtomicU8,
@@ -109,6 +110,18 @@ impl Deref for Model {
 }
 
 impl Model {
+    pub(in crate::forest_view) fn selected_rows(
+        &self,
+        tag: u32,
+    ) -> impl Iterator<Item = bevy::pbr::SelectionDepthDraw> + '_ {
+        let start = self.pick_rows.partition_point(|(value, _)| *value < tag);
+        self.pick_rows[start..].iter().take_while(move |(value, _)| *value == tag)
+            .map(|&(_, row)| bevy::pbr::SelectionDepthDraw {
+                entity: self.representative,
+                row: Some(row),
+            })
+    }
+
     pub(in crate::forest_view) fn regional_binding(&self) -> Option<StaticMeshRegionalBinding> {
         Some(StaticMeshRegionalBinding {
             representative: self.representative.into(),
@@ -734,7 +747,7 @@ fn stage_model<'a>(
     let pose_bytes = u64::from(rows) * size_of::<Affine3A>() as u64;
     let gpu_bytes = u64::from(rows) * StaticMeshInstances::instance_stride();
     let tag_bytes = if members.is_some() {
-        u64::from(rows) * size_of::<u32>() as u64
+        u64::from(rows) * (size_of::<u32>() + size_of::<(u32, u32)>()) as u64
     } else {
         0
     };
@@ -755,10 +768,15 @@ fn stage_model<'a>(
     let instances = StaticMeshInstances::new(packed.into())
         .and_then(|instances| instances.with_reserved_page(page))
         .ok_or(ModelStageError::Invalid)?;
+    let mut pick_rows = Vec::new();
     let row_tags = if let Some(members) = members {
         let tags = stream
             .editor_pick_tags_for_members(room, members)
             .ok_or(ModelStageError::Invalid)?;
+        pick_rows.extend(tags.iter().copied().enumerate()
+            .filter(|&(_, tag)| tag != 0)
+            .map(|(row, tag)| (tag, row as u32)));
+        pick_rows.sort_unstable();
         Some(StaticMeshRowTags::new(&instances, tags).ok_or(ModelStageError::Invalid)?)
     } else {
         None
@@ -811,6 +829,7 @@ fn stage_model<'a>(
         recipe,
         rows,
         indices_per_instance,
+        pick_rows: pick_rows.into_boxed_slice(),
         pose_bytes,
         gpu_bytes,
         residency: AtomicU8::new(ModelResidency::Active as u8),

@@ -284,6 +284,30 @@ impl ForestRuntime {
         self.active.values()
     }
 
+    pub(crate) fn outline_rows(
+        &self,
+        room: Entity,
+        eye: Entity,
+        position: [f32; 3],
+        tag: u32,
+        draws: &mut Vec<bevy::pbr::SelectionDepthDraw>,
+    ) {
+        let Ok(leaf) = HlodNode::from_world_xz(HlodLevel::Cell128, [position[0], position[2]]) else {
+            return;
+        };
+        let mut node = Some(leaf);
+        while let Some(root) = node {
+            if let Some(active) = self.active.get(&Address { eye, root })
+                && active.cut.scope().tier.room == room
+            {
+                for model in active.cut.models().iter().filter(|model| model.node.contains(leaf)) {
+                    draws.extend(model.selected_rows(tag));
+                }
+            }
+            node = root.parent();
+        }
+    }
+
     /// Capture the active color ownership for an Editor click. Packet generations
     /// and coverage changes invalidate a pending result, while advancing frame
     /// receipts of the same cut do not.

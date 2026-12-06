@@ -379,6 +379,12 @@ impl Browser {
         self.edit.drag.is_some()
     }
 
+    pub(in crate::editor) fn viewing_placement_edit(&self, active: Option<&PackageId>) -> bool {
+        self.edit.carry.view.as_ref().is_some_and(|view| {
+            active == Some(&view.target) && self.state.key.as_ref() == Some(&view.key)
+        })
+    }
+
     pub(in crate::editor::records) fn edit_command(
         &mut self,
         command: Command,

@@ -6,6 +6,14 @@ forest surface leaves the current selection in place. The portal image is
 an aperture in the current room. Cross it to pick in the destination room.
 Alpha-blended surfaces leave the opaque selection underneath available.
 
+The viewport draws a thin amber silhouette for the current placement. The
+published PlacementKey identifies the instance in the profile view. Editing a
+specific Put outlines its live preview, including during drag, Undo and Redo.
+Room-local selection holds its placement ID and page address. Each frame
+resolves those identities against resident draws, so removing or unloading a
+placement suppresses its outline even if its old tag is reused.
+[Rendering and GPU work](../../render/README.md#selection-outline)
+
 Two placements can overlap in projection while only one has a triangle at
 the cursor. A depth sample and the nearest bounding box cannot identify that
 triangle's owner, especially across a masked canopy or a substituted LOD.

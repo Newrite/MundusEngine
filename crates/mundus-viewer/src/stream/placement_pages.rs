@@ -1066,6 +1066,17 @@ impl PageRoom {
         draws.packed_pick_rows.as_ref()?.id(ordinal)
     }
 
+    pub(super) fn packed_pick_page(&self, ordinal: u32) -> Option<PlacementPageId> {
+        Some(self.packed_pick.as_ref()?.locate(ordinal)?.page)
+    }
+
+    pub(super) fn authored_page(&self, ordinal: usize) -> Option<&PageDraws> {
+        let PageSource::Authoring(catalog) = &self.source else {
+            return None;
+        };
+        self.current_forest_page(catalog.page_of(ordinal)?.descriptor.id)
+    }
+
     fn release_packed_pick_rows(&mut self, draws: &PlacementDraws) {
         if let Some(picks) = &mut self.packed_pick
             && let Some(rows) = &draws.packed_pick_rows
@@ -3398,7 +3409,7 @@ fn publish_page(
         layer_root,
         &layers,
         proof,
-        authored_ordinals.as_deref(),
+        authored_ordinals.as_ref(),
         packed_pick_base,
         placements,
         batches,

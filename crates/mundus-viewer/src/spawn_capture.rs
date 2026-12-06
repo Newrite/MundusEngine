@@ -136,6 +136,7 @@ struct CaptureStreams<'w, 's> {
     viewport: Option<ResMut<'w, crate::render::viewport_depth::ViewportDepth>>,
     material_witness: material_witness::Sources<'w, 's>,
     scripted_picks: Option<ResMut<'w, ScriptedPicks>>,
+    outline: Option<Res<'w, crate::render::selection_outline::SelectionOutline>>,
     editor_proof: Option<Res<'w, crate::editor::mod_target::proof::Proof>>,
     output: Res<'w, MainViewOutput>,
     phase: Option<Res<'w, StreamingPhase>>,
@@ -222,6 +223,7 @@ fn request_capture(
         mut viewport,
         material_witness,
         mut scripted_picks,
+        outline,
         editor_proof,
         ..
     } = streams;
@@ -344,7 +346,9 @@ fn request_capture(
             }
         }
     }
-    if editor_proof.is_some_and(|proof| !proof.complete) {
+    if editor_proof.is_some_and(|proof| !proof.complete)
+        || outline.is_some_and(|outline| !outline.ready_for_capture())
+    {
         return;
     }
     if let Some((settled, bindings)) = fixture_witness {

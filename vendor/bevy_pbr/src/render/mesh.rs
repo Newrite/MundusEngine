@@ -17,6 +17,8 @@ pub use compact_shadow::{
 mod masked_shadow;
 mod planar_lods;
 mod stock_planar_lods;
+mod selection_depth;
+pub use selection_depth::{SelectionDepthDraw, SelectionDepthPipelines, SelectionDepthResult, draw_selection_depth, install_selection_depth};
 pub use planar_lods::PlanarMeshLods;
 pub use planar_lods::{
     MainViewMeshLod, MainViewMeshLodCamera, MainViewSingletonLod, install_main_view_mesh_lods,
@@ -5028,7 +5030,7 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
     }
 }
 
-pub struct DrawMesh;
+pub struct DrawMesh<const SELECTED: bool = false>;
 
 /// Shadow-only geometry override. The source material and model bind groups
 /// have already been bound by the prepass command tuple.
@@ -5123,6 +5125,7 @@ impl<const LOCAL_GROUP: bool> RenderCommand<Shadow> for DrawShadowMesh<LOCAL_GRO
             preprocess,
             (direct && compact.is_some()) || singleton,
             LOCAL_GROUP,
+            false,
             params,
             pass,
             |source, static_group, meshes, allocator, pipelines| {
@@ -5315,7 +5318,7 @@ type MeshGeometryParams = (
     SRes<StaticMeshInstanceBuffers>,
 );
 
-impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
+impl<P: PhaseItem, const SELECTED: bool> RenderCommand<P> for DrawMesh<SELECTED> {
     type Param = (
         MeshGeometryParams,
         Option<SRes<StockPlanarLods>>,
@@ -5355,12 +5358,13 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
                     .is_some_and(|mesh| mesh.main_view_singleton_lod())
                 && lod.singleton_current(lod.0.source, materials.mesh_material(item.main_entity()))
         });
-        Self::render_geometry(
+        DrawMesh::render_geometry(
             item,
             direct.then_some(view),
             preprocess,
             singleton_choice.is_some(),
             false,
+            SELECTED,
             params,
             pass,
             |source, static_range, meshes, allocator, _| {
@@ -5369,10 +5373,10 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
                 } else {
                     (singleton_choice, None)
                 };
-                Self::color_geometry_override(source, main, planar, meshes, allocator)
+                DrawMesh::color_geometry_override(source, main, planar, meshes, allocator)
             },
             |mesh, count, instances, _| {
-                if let Some(phase) = phase {
+                if !SELECTED && let Some(phase) = phase {
                     phase.record(choice, mesh, count, instances);
                 }
             },
@@ -5405,6 +5409,7 @@ impl DrawMesh {
         has_preprocess_bind_group: bool,
         ordinary_lod: bool,
         require_static_rows: bool,
+        selected: bool,
         (
             meshes,
             mesh_instances,
@@ -5452,7 +5457,24 @@ impl DrawMesh {
             static_instances::Draw::Ordinary if require_static_rows => return RenderCommandResult::Skip,
             static_instances::Draw::Ordinary => None,
             static_instances::Draw::Pending => return RenderCommandResult::Skip,
-            static_instances::Draw::Ready(_, range) => Some(range),
+            static_instances::Draw::Ready(_, range) => {
+                if selected {
+                    let Some(start) = range.start.checked_add(item.batch_range().start) else {
+                        return RenderCommandResult::Skip;
+                    };
+                    if start >= range.end {
+                        return RenderCommandResult::Skip;
+                    }
+                    if let Some((StaticMeshRangeFrontier::Children, children)) = static_instances.partition_draws(item.main_entity())
+                        && !children.iter().any(|child| child.contains(&item.batch_range().start))
+                    {
+                        return RenderCommandResult::Skip;
+                    }
+                    Some(start..start + 1)
+                } else {
+                    Some(range)
+                }
+            }
         };
         // Shadow and reflected overrides still require a ready static range.
         let alternate = if static_range.is_some() || ordinary_lod {
@@ -5471,7 +5493,7 @@ impl DrawMesh {
         else {
             return RenderCommandResult::Skip;
         };
-        if let Some(parent) = &static_range
+        if !selected && let Some(parent) = &static_range
             && let Some((frontier, children)) = static_instances.partition_draws(item.main_entity())
         {
             let Some((submitted_mesh, count, tier)) = geometry.indexed_submission() else {
@@ -5500,7 +5522,7 @@ impl DrawMesh {
         if let Some(instances) = static_range.as_ref()
             && geometry.draw_ready_indexed(pass, instances.clone(), |_| {})
         {
-            if let Some((submitted_mesh, count, tier)) = geometry.indexed_submission() {
+            if !selected && let Some((submitted_mesh, count, tier)) = geometry.indexed_submission() {
                 geometry.record_independent_caster(
                     pass, item.main_entity(), mesh_asset_id, count, instances.end - instances.start,
                 );
@@ -5561,7 +5583,9 @@ impl DrawMesh {
                             vertices.start as i32,
                             batch_range.clone(),
                         );
-                        static_instances.observe_primary::<P>(range_eye, item.main_entity(), *count, batch_range.end - batch_range.start);
+                        if !selected {
+                            static_instances.observe_primary::<P>(range_eye, item.main_entity(), *count, batch_range.end - batch_range.start);
+                        }
                     }
                     PhaseItemExtraIndex::IndirectParametersIndex {
                         range: indirect_parameters_range,

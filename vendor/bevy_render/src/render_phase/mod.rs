@@ -1836,6 +1836,84 @@ where
         ))
     }
 
+    /// Resolve one member of a prepared direct draw, retaining its own model
+    /// row and any dynamic uniform offset. The returned range contains one row.
+    pub fn prepared_direct_member(&self, main: MainEntity, render: Entity) -> Option<BPI> {
+        if self.external_meshes.get(&main) == Some(&render) {
+            return self.external_item(main);
+        }
+        let key = self.queued_bin(main)?;
+        let bin = (key.batch_set_key.clone(), key.bin_key.clone());
+        let (row, extra) = match key.phase_type {
+            BinnedRenderPhaseType::UnbatchableMesh => {
+                let group = self.unbatchable_meshes.get(&bin)?;
+                if group.entities.get(&main) != Some(&render) {
+                    return None;
+                }
+                let indices = if let Some(rows) = group.model_owned_rows() {
+                    rows.indices(None, main, render)?
+                } else {
+                    let prepared_count = match &group.buffer_indices {
+                        UnbatchableBinnedEntityIndexSet::NoEntities => 0,
+                        UnbatchableBinnedEntityIndexSet::Sparse { instance_range, .. } => instance_range.len(),
+                        UnbatchableBinnedEntityIndexSet::Dense(indices) => indices.len(),
+                    };
+                    if prepared_count != group.entities.len() {
+                        return None;
+                    }
+                    let index = group.entities.keys().position(|&entity| entity == main)?;
+                    group.buffer_indices.indices_for_entity_index(u32::try_from(index).ok()?)?
+                };
+                (indices.instance_index, indices.extra_index)
+            }
+            BinnedRenderPhaseType::BatchableMesh => {
+                let (bin_index, _, members) = self.batchable_meshes.get_full(&bin)?;
+                let mut offset = u32::try_from(members.entities.get_index_of(&main)?).ok()?;
+                let batch = match &self.batch_sets {
+                    BinnedRenderPhaseBatchSets::Direct(batches) => {
+                        let batch = batches.get(bin_index)?;
+                        if batch.instance_range.len() != members.entities.len() {
+                            return None;
+                        }
+                        batch
+                    }
+                    BinnedRenderPhaseBatchSets::DynamicUniforms(sets) => {
+                        let batches = sets.get(bin_index)?;
+                        if batches.iter().map(|batch| batch.instance_range.len()).sum::<usize>()
+                            != members.entities.len()
+                        {
+                            return None;
+                        }
+                        batches.iter().find(|batch| {
+                            let len = batch.instance_range.end - batch.instance_range.start;
+                            if offset < len {
+                                true
+                            } else {
+                                offset -= len;
+                                false
+                            }
+                        })?
+                    }
+                    BinnedRenderPhaseBatchSets::MultidrawIndirect(_) => return None,
+                };
+                (batch.instance_range.start.checked_add(offset)?, batch.extra_index.clone())
+            }
+            _ => return None,
+        };
+        if matches!(extra, PhaseItemExtraIndex::IndirectParametersIndex { .. }) {
+            return None;
+        }
+        Some(BPI::new(bin.0, bin.1, (render, main), row..row.checked_add(1)?, extra))
+    }
+
+    /// Resolve a current custom draw that supplies its own model range.
+    pub fn prepared_model_alias(&self, main: MainEntity, render: Entity) -> Option<BPI> {
+        let key = self.queued_bin(main)?;
+        let bin = (key.batch_set_key.clone(), key.bin_key.clone());
+        (self.non_mesh_items.get(&bin)?.entities.get(&main) == Some(&render))
+            .then(|| BPI::new(bin.0, bin.1, (render, main), 0..1, PhaseItemExtraIndex::None))
+    }
+
     /// Current external owners for when the recorder needs to draw its full fallback.
     pub fn external_entities(&self) -> impl Iterator<Item = MainEntity> + '_ {
         self.external_meshes.keys().copied()

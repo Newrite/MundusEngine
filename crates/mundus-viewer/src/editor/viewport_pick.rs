@@ -489,7 +489,7 @@ pub(crate) fn pick(
             let identity = stream.keyed_placement_identity(&pending.space, id);
             records
                 .as_mut()?
-                .select_placement(&pending.space, id, identity);
+                .select_placement(&pending.space, id, identity, stream.outline_pick_page(&pending.space, tag));
             Some((id.to_owned(), identity))
         });
         let outcome = match (result.depth, placement.as_ref()) {

@@ -31,6 +31,8 @@ use bevy::{
 };
 use bevy_egui::{EguiGlobalSettings, PrimaryEguiContext};
 
+pub(crate) mod selection_outline;
+
 use crate::{
     Pilot, SceneIndex,
     config::ExteriorView,

@@ -99,6 +99,8 @@ pub(crate) mod forest_source;
 mod placement_edit;
 pub(crate) use placement_edit::PlacementExclusion;
 mod packed_picking;
+mod selection_outline;
+pub(crate) use selection_outline::OutlinePlacement;
 #[cfg(test)]
 pub(crate) mod placement_page_tests;
 mod placement_pages;
@@ -374,6 +376,7 @@ struct PlacementDraws {
     authored_ray: Option<Arc<crate::rtgi::authored::Manifest>>,
     authoring_layout: Option<Arc<authoring::DrawLayout>>,
     packed_pick_rows: Option<packed_picking::Rows>,
+    outline_parts: selection_outline::OutlineParts,
     ray_watch: placement_pages::RayDrawWatch,
     pose_bytes: u64,
     static_draws: StaticDraws,
@@ -463,6 +466,7 @@ impl PlacementDraws {
             authored_ray: None,
             authoring_layout: None,
             packed_pick_rows: None,
+            outline_parts: default(),
             ray_watch: default(),
             pose_bytes: 0,
             static_draws: default(),
@@ -5560,7 +5564,7 @@ fn spawn_placements(
     root: Entity,
     layers: &RenderLayers,
     mut packed_shadow_proofs: Option<placement_pages::PackedShadowProofs>,
-    authored_ordinals: Option<&[usize]>,
+    authored_ordinals: Option<&Arc<[usize]>>,
     packed_pick_base: Option<u32>,
     prepared: PreparedPlacements,
     batches: batches::BatchPlan,
@@ -5623,6 +5627,11 @@ fn spawn_placements(
     };
     let pick_layout = ((authoring || packed_pick_rows.is_some()) && !batches.groups.is_empty())
         .then(|| Arc::new(authoring::DrawLayout::new(&batches)));
+    let mut outline_parts = selection_outline::OutlineParts::new(
+        authoring || packed_pick_rows.is_some(),
+        prepared.index.len(),
+        authored_ordinals.cloned(),
+    );
     let mut deferred_singletons = 0;
     let mut static_draws = StaticDraws {
         reserved_bytes: batches.reserved_bytes,
@@ -5910,6 +5919,7 @@ fn spawn_placements(
                 draw
             };
             let material = assets[draw].2;
+            outline_parts.push(draw, ordinal, pick_layout.as_deref(), &static_draws);
             if let Some(slot) = subject.mesh {
                 if let Some(lod) = static_draws.lod_mut(draw) {
                     lod.members.push(placements.len());
@@ -5991,6 +6001,7 @@ fn spawn_placements(
         authored_ray: prepared.ray,
         authoring_layout: pick_layout.filter(|_| authoring),
         packed_pick_rows,
+        outline_parts,
         ray_watch: default(),
         pose_bytes: prepared.pose_bytes as u64, // already admitted against a u64 budget
         static_draws,

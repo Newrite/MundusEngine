@@ -2151,11 +2151,16 @@ fn run(
 
 fn install_viewport_picking(app: &mut App) {
     render::viewport_depth::install_placement(app);
+    render::selection_outline::install(app);
     app.add_systems(
         PostUpdate,
         editor::viewport_pick::pick
             .after(CameraUpdateSystems)
             .after(TransformSystems::Propagate)
             .after(EguiPostUpdateSet::ProcessOutput),
+    );
+    app.add_systems(
+        PostUpdate,
+        editor::selection_outline::update.after(editor::viewport_pick::pick),
     );
 }

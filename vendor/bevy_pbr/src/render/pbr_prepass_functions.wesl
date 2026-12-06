@@ -44,6 +44,9 @@ fn prepass_sample_color_and_alpha_discard(in: VertexOutput) {
 
 @if(MAY_DISCARD) {
 @if(BINDLESS) {
+@if(STATIC_SCENE_ROWS || STATIC_COLOR_LOD)
+    let slot = in.static_color_material_slot;
+@else
     let slot = mesh[in.instance_index].material_and_lightmap_bind_group_slot & 0xffffu;
     var output_color: vec4<f32> = pbr_bindings::material_array[material_indices[slot].material].base_color;
     let flags = pbr_bindings::material_array[material_indices[slot].material].flags;

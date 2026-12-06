@@ -22,6 +22,12 @@ from the sparse components on existing static draw owners. Generated grass
 writes zero and the background motion-vector draw preserves existing IDs.
 Other views use their ordinary attachments and shaders.
 
+The Editor selection depth replay resolves individual rows in prepared
+direct bins, model-owned aliases, static color LOD jobs and sorted
+transparent draws. PBR reuses each row's vertex path and depth alpha test in
+a private depth-only variant. The view opt-in leaves the normal prepass
+attachments and submission on their existing paths.
+
 Wilderness shares biplanar weights, projection axes, and normal blending
 between the clipmap composite and near overlay. Each shader owns its sampling
 and derivatives.

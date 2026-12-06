@@ -14,6 +14,28 @@
 - [shadow_fragment_proof.rs](shadow_fragment_proof.rs) samples Vulkan fragment statistics for a physical directional map.
 - [turn_probe.rs](turn_probe.rs) samples main-camera pipeline specialization around turns with Tracy enabled.
 
+## Selection outline
+
+The Editor main eye replays the selected object's resident geometry into
+private single-sample depth, drawing one row of each model part. The replay
+uses the view's active geometry tier, model binding and material alpha test.
+All parts share the depth surface, so material boundaries inside the
+silhouette produce no edges. The render path follows current physical draw
+owners, including a live placement preview and selectable per-tree models.
+
+After scene post-processing, a fullscreen triangle expands the outside edge
+by one physical-pixel sample and blends amber below egui. It compares
+selected and scene depth at each covered neighbor to attenuate the line
+behind opaque geometry. Game and the Editor without a resident selection
+skip both passes. The selection depth and composite touch neither the scene
+depth nor the placement-ID attachment.
+
+In the headless Editor, enable `mundus_selection_outline=debug` to see actual
+depth draws, index and vertex references, private depth dimensions and
+composite passes by render frame. `row_uploads` counts changes to the small
+input stream used on devices that render a selected static color LOD
+without its direct immediate variant.
+
 ## Static GPU scene
 
 Ordinary rigid opaque and alpha-masked placement batches keep stable row

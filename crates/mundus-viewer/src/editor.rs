@@ -22,6 +22,7 @@ pub(crate) mod lighting;
 pub(super) mod mod_target;
 pub(super) mod profiles;
 pub(crate) mod records;
+pub(crate) mod selection_outline;
 pub(crate) mod terrain;
 pub(crate) mod texture_retention;
 pub(crate) mod viewport_pick;

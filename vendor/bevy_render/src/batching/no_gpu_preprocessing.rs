@@ -89,8 +89,12 @@ pub fn batch_and_prepare_sorted_render_phase<I, GBD>(
 
     for phase in phases.values_mut() {
         super::batch_and_prepare_sorted_render_phase::<I, GBD>(phase, |item| {
-            let (buffer_data, compare_data) =
-                GBD::get_batch_data(&system_param_item, (item.entity(), item.main_entity()))?;
+            let Some((buffer_data, compare_data)) =
+                GBD::get_batch_data(&system_param_item, (item.entity(), item.main_entity()))
+            else {
+                *item.batch_range_mut() = 0..0;
+                return None;
+            };
             let buffer_index = batched_instance_buffer.push(buffer_data);
 
             let index = buffer_index.index;
