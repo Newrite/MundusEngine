@@ -3,11 +3,12 @@ use bevy::{
     prelude::*,
     window::{AppLifecycle, WindowEvent},
 };
-use bevy_egui::{EguiContext, EguiZoomFactor, PrimaryEguiContext, input::EguiWantsInput};
+use bevy_egui::{EguiContext, EguiZoomFactor, PrimaryEguiContext};
 
 use crate::{
     editor::{records::Workspace, viewport_pick::viewport_sample},
     main_view::MainViewport,
+    portal::FlightControls,
 };
 
 /// The input owned by the installed world viewport this update.
@@ -15,13 +16,13 @@ use crate::{
 pub(crate) struct CameraInput {
     pub(crate) look_delta: Vec2,
     pub(crate) keyboard: bool,
+    pub(crate) controls: FlightControls,
 }
 
 pub(crate) fn camera_input(
     viewport: MainViewport,
     mut events: MessageReader<WindowEvent>,
     mut ui: Query<(&mut EguiContext, &EguiZoomFactor), With<PrimaryEguiContext>>,
-    gui: Res<EguiWantsInput>,
     workspace: Res<Workspace>,
     tab: Option<Res<super::Tab>>,
     mut state: Local<LookGesture>,
@@ -47,14 +48,19 @@ pub(crate) fn camera_input(
             zoom.zoom_factor,
         )
     });
-    let input_owned =
-        gui.is_using_pointer() || gui.is_popup_open() || workspace.placement_pointer_captured();
+    let input_owned = ui
+        .is_some_and(|(context, _)| context.egui_is_using_pointer() || context.any_popup_open())
+        || workspace.placement_pointer_captured();
+    let keyboard_owned = ui.is_some_and(|(context, _)| {
+        context.egui_wants_keyboard_input() || context.any_popup_open()
+    });
     *input = state.frame(
         Frame {
             window: entity,
             focused: window.focused,
             cursor: window.cursor_position(),
             input_owned,
+            keyboard_owned,
         },
         events.read(),
         |logical| {
@@ -70,6 +76,7 @@ pub(crate) struct LookGesture {
     cursor: Option<Vec2>,
     keyboard: bool,
     looking: bool,
+    keys: ButtonInput<KeyCode>,
 }
 
 impl Default for LookGesture {
@@ -80,6 +87,7 @@ impl Default for LookGesture {
             cursor: None,
             keyboard: true,
             looking: false,
+            keys: ButtonInput::default(),
         }
     }
 }
@@ -89,6 +97,7 @@ struct Frame {
     focused: bool,
     cursor: Option<Vec2>,
     input_owned: bool,
+    keyboard_owned: bool,
 }
 
 impl LookGesture {
@@ -106,6 +115,7 @@ impl LookGesture {
             };
         }
         let mut look_delta = Vec2::ZERO;
+        self.keys.clear();
         let eligible = |cursor: Option<Vec2>| !frame.input_owned && cursor.is_some_and(&inside);
         if !eligible(self.cursor) {
             self.looking = false;
@@ -125,9 +135,12 @@ impl LookGesture {
                     self.cursor = None;
                     self.looking = false;
                 }
-                WindowEvent::WindowFocused(event) if event.window == frame.window => {
-                    self.focused = event.focused;
-                    if !event.focused {
+                WindowEvent::WindowFocused(event)
+                    if event.window == frame.window || event.focused =>
+                {
+                    self.focused = event.focused && event.window == frame.window;
+                    if !self.focused {
+                        self.keys.reset_all();
                         self.looking = false;
                         look_delta = Vec2::ZERO;
                     }
@@ -135,6 +148,7 @@ impl LookGesture {
                 WindowEvent::KeyboardFocusLost(_)
                 | WindowEvent::AppLifecycle(AppLifecycle::WillSuspend | AppLifecycle::Suspended) => {
                     self.focused = false;
+                    self.keys.reset_all();
                     self.looking = false;
                     look_delta = Vec2::ZERO;
                 }
@@ -151,11 +165,23 @@ impl LookGesture {
                 WindowEvent::MouseButtonInput(event) if event.window == frame.window => {
                     if event.state == ButtonState::Pressed {
                         self.keyboard = self.focused && eligible(self.cursor);
+                        if !self.keyboard {
+                            self.keys.reset_all();
+                        }
                         if event.button == MouseButton::Right {
                             self.looking = self.keyboard;
                         }
                     } else if event.button == MouseButton::Right {
                         self.looking = false;
+                    }
+                }
+                WindowEvent::KeyboardInput(event) if event.window == frame.window => {
+                    if event.state.is_pressed() {
+                        if self.focused && self.keyboard && !frame.keyboard_owned && !event.repeat {
+                            self.keys.press(event.key_code);
+                        }
+                    } else {
+                        self.keys.release(event.key_code);
                     }
                 }
                 WindowEvent::MouseMotion(event) if self.looking => look_delta += event.delta,
@@ -168,9 +194,14 @@ impl LookGesture {
             self.looking = false;
             look_delta = Vec2::ZERO;
         }
+        let keyboard = self.focused && self.keyboard && !frame.keyboard_owned;
+        if !keyboard {
+            self.keys.reset_all();
+        }
         CameraInput {
             look_delta,
-            keyboard: self.focused && self.keyboard,
+            keyboard,
+            controls: FlightControls::from_keys(&self.keys),
         }
     }
 }
@@ -196,6 +227,7 @@ mod tests {
             focused: true,
             cursor: Some(cursor),
             input_owned: false,
+            keyboard_owned: false,
         }
     }
 
@@ -276,6 +308,64 @@ mod tests {
         assert!(result.keyboard);
         let expected = Quat::from_rotation_y(-0.045);
         assert!(fly_rotation(result).abs_diff_eq(expected, 1e-6));
+    }
+
+    #[test]
+    fn focus_transfer_discards_world_keys_and_ignores_records_input() {
+        use bevy::input::keyboard::{Key, KeyboardInput};
+
+        let mut world = World::new();
+        let primary = world.spawn_empty().id();
+        let detached = world.spawn_empty().id();
+        let focus = |window, focused| WindowEvent::from(WindowFocused { window, focused });
+        let key = |window| {
+            WindowEvent::from(KeyboardInput {
+                window,
+                key_code: KeyCode::KeyW,
+                logical_key: Key::Character("w".into()),
+                state: ButtonState::Pressed,
+                text: Some("w".into()),
+                repeat: false,
+            })
+        };
+        let mut gesture = LookGesture::default();
+        let world = frame(primary, WORLD);
+        let output = gesture.frame(
+            world,
+            [cursor(primary, WORLD), press(primary), key(primary)].iter(),
+            inside,
+        );
+        assert_eq!(output.controls.local, Vec3::NEG_Z);
+        let mut records = frame(primary, WORLD);
+        records.focused = false;
+        let output = gesture.frame(
+            records,
+            [
+                focus(detached, true),
+                key(detached),
+                press(detached),
+                raw(Vec2::ONE),
+            ]
+            .iter(),
+            inside,
+        );
+        assert!(!output.keyboard);
+        assert_eq!(output.controls.local, Vec3::ZERO);
+        assert_eq!(output.look_delta, Vec2::ZERO);
+        let output = gesture.frame(
+            frame(primary, WORLD),
+            [focus(primary, true), key(detached), raw(Vec2::ONE)].iter(),
+            inside,
+        );
+        assert_eq!(output.controls.local, Vec3::ZERO);
+        assert_eq!(output.look_delta, Vec2::ZERO);
+        let output = gesture.frame(
+            frame(primary, WORLD),
+            [press(primary), key(primary), raw(Vec2::ONE)].iter(),
+            inside,
+        );
+        assert_eq!(output.controls.local, Vec3::NEG_Z);
+        assert_eq!(output.look_delta, Vec2::ONE);
     }
 
     #[test]

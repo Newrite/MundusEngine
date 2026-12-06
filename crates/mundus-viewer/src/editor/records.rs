@@ -8,7 +8,7 @@ use bevy::{
     prelude::*,
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
-use bevy_egui::{EguiContexts, egui};
+use bevy_egui::{EguiContext, EguiContexts, egui};
 use mundus_cook::{
     records::installation::{
         InstalledProfile, ModTarget, ProfileDraft, RecordTarget, RecordsReceipts,
@@ -32,9 +32,12 @@ use super::{
     Editor,
     mod_target::{
         PendingEdit,
-        proof::{Widget, Widgets},
+        proof::{DetachedWidgets, Widget, Widgets},
     },
-    workbench::{self, Tab},
+    workbench::{
+        self, Tab,
+        records_window::{RecordsContext, RecordsWindow, RecordsWindowCommand},
+    },
 };
 use crate::{
     Pilot, SceneIndex, geometry::MeshStream, records_host::SessionRecords, stream::Stream,
@@ -267,6 +270,12 @@ impl Workspace {
 
     pub(crate) fn set_resource_inputs(&mut self, inputs: ResourceInputs) {
         self.resource_inputs = Some(inputs);
+    }
+
+    pub(super) fn prepared_resources(&self) -> Option<&Arc<PreparedResources>> {
+        self.resource_inputs
+            .as_ref()
+            .map(|inputs| &inputs.resources)
     }
 
     pub(crate) fn new(
@@ -1364,6 +1373,7 @@ pub(crate) fn panel(
     viewport_layout: super::workbench::UiViewport,
     mut tab: Option<ResMut<Tab>>,
     terrain: Option<Res<super::terrain::PackageTerrainEditor>>,
+    mut records_window: Option<ResMut<RecordsWindow>>,
 ) -> Result {
     let Some(mut workspace) = workspace else {
         return Ok(());
@@ -1372,6 +1382,29 @@ pub(crate) fn panel(
         .as_deref()
         .and_then(|editor| selected_material(editor, &pilot.space, &index));
     let context = contexts.ctx_mut()?;
+    if let Some(tab) = tab.as_deref_mut()
+        && *tab == Tab::Records
+        && let Some(window) = records_window.as_deref_mut()
+    {
+        if window.detached() {
+            workbench::records(context, Some(&viewport_layout), |ui| {
+                if ui.button("Focus Records window").clicked() {
+                    window.request(RecordsWindowCommand::Focus);
+                }
+            });
+        } else {
+            workspace.draw_installed(
+                context,
+                Some(&viewport_layout),
+                window,
+                tab,
+                mod_mode.as_deref_mut(),
+                &index,
+                widgets.as_deref_mut(),
+            );
+        }
+        return Ok(());
+    }
     let installed = mod_mode.is_some() || workspace.installed.is_some();
     let viewport = context.viewport_rect();
     let width = if installed {
@@ -1607,12 +1640,7 @@ pub(crate) fn panel(
         Some(Tab::World) => {
             workbench::inspector(context, &viewport_layout, "world selection", show);
         }
-        Some(Tab::Records) => {
-            let busy = workspace.busy() || mod_mode.as_ref().is_some_and(|mode| mode.editing());
-            workbench::records(context, &viewport_layout, |ui| {
-                action = workspace.show_records_workspace(ui, busy, widgets.as_deref_mut());
-            });
-        }
+        Some(Tab::Records) => {}
         Some(Tab::Changes) => {
             let busy = workspace.busy() || mod_mode.as_ref().is_some_and(|mode| mode.editing());
             workbench::changes(context, &viewport_layout, |ui| {
@@ -1672,8 +1700,8 @@ pub(crate) fn panel(
             }
             command => workspace.dispatch_placement(command),
         }
-        if open_records && let Some(tab) = tab.as_mut() {
-            **tab = Tab::Records;
+        if open_records && let Some(tab) = tab.as_deref_mut() {
+            open_records_view(tab, records_window.as_deref_mut());
         }
     }
     if page.is_none() && workspace.comparison_open {
@@ -1730,7 +1758,9 @@ pub(crate) fn panel(
             }
         }
     }
-    if let Some(command) = workspace.show_copy(context, widgets.as_deref_mut()) {
+    if page.is_none()
+        && let Some(command) = workspace.show_copy(context, widgets.as_deref_mut())
+    {
         action = Some(command);
     }
     if page.is_none()
@@ -1746,9 +1776,9 @@ pub(crate) fn panel(
             **tab = Tab::Changes;
         }
         if matches!(action, UiAction::Select(_))
-            && let Some(tab) = tab.as_mut()
+            && let Some(tab) = tab.as_deref_mut()
         {
-            **tab = Tab::Records;
+            open_records_view(tab, records_window.as_deref_mut());
         }
         let result = workspace.dispatch(action, &index, mod_mode.as_deref_mut());
         workspace.report(result);
@@ -1756,7 +1786,122 @@ pub(crate) fn panel(
     Ok(())
 }
 
+fn open_records_view(tab: &mut Tab, window: Option<&mut RecordsWindow>) {
+    if let Some(window) = window.filter(|window| window.detached()) {
+        window.request(RecordsWindowCommand::Focus);
+    } else {
+        *tab = Tab::Records;
+    }
+}
+
+fn records_shortcut(context: &egui::Context, undo: bool, redo: bool) -> Option<UiAction> {
+    if context.egui_wants_keyboard_input() {
+        return None;
+    }
+    context.input_mut(|input| {
+        use egui::{Key, Modifiers};
+        if !input.focused {
+            return None;
+        }
+        if redo
+            && (input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                || input.consume_key(Modifiers::COMMAND, Key::Y))
+        {
+            return Some(UiAction::Redo);
+        }
+        if undo && input.consume_key(Modifiers::COMMAND, Key::Z) {
+            return Some(UiAction::Undo);
+        }
+        None
+    })
+}
+
+pub(crate) fn detached_panel(
+    mut context: Single<&mut EguiContext, With<RecordsContext>>,
+    mut workspace: ResMut<Workspace>,
+    mut window: ResMut<RecordsWindow>,
+    mut tab: ResMut<Tab>,
+    mut mode: ResMut<super::mod_target::Mode>,
+    index: Res<SceneIndex>,
+    mut widgets: Option<ResMut<DetachedWidgets>>,
+) {
+    let widgets = widgets.as_deref_mut().map(|widgets| {
+        widgets.0.clear();
+        &mut widgets.0
+    });
+    workspace.draw_installed(
+        context.get_mut(),
+        None,
+        &mut window,
+        &mut tab,
+        Some(&mut mode),
+        &index,
+        widgets,
+    );
+}
+
 impl Workspace {
+    fn draw_installed(
+        &mut self,
+        context: &egui::Context,
+        viewport: Option<&workbench::UiViewport>,
+        window: &mut RecordsWindow,
+        tab: &mut Tab,
+        mode: Option<&mut super::mod_target::Mode>,
+        index: &SceneIndex,
+        mut widgets: Option<&mut Widgets>,
+    ) {
+        let picker_open = mode.as_ref().is_some_and(|mode| mode.has_records_picker());
+        let busy = self.busy() || mode.as_ref().is_some_and(|mode| mode.editing());
+        let mut action = None;
+        workbench::records(context, viewport, |ui| {
+            ui.horizontal(|ui| {
+                let detached = viewport.is_none();
+                let (label, command, widget) = if detached {
+                    (
+                        "Reattach",
+                        RecordsWindowCommand::Attach,
+                        Widget::AttachRecords,
+                    )
+                } else {
+                    (
+                        "Detach to window",
+                        RecordsWindowCommand::Detach,
+                        Widget::DetachRecords,
+                    )
+                };
+                let response = ui.button(label);
+                if let Some(widgets) = &mut widgets {
+                    widgets.note(widget, &response, ui.clip_rect());
+                }
+                if response.clicked() {
+                    window.request(command);
+                }
+                if detached && let Some(active) = self.active.as_ref() {
+                    ui.label(format!("Active mod · {active}"));
+                }
+            });
+            let body = egui::Rect::from_min_max(ui.cursor().min, ui.max_rect().max);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+                action = self.show_records_workspace(ui, busy, widgets.as_deref_mut());
+            });
+        });
+        let dialog_open = self.copy_command.is_some() || picker_open;
+        if let Some(copy) = self.show_copy(context, widgets) {
+            action = Some(copy);
+        }
+        if action.is_none() && !busy && !dialog_open && !context.any_popup_open() {
+            action = records_shortcut(context, !self.undo.is_empty(), !self.redo.is_empty());
+        }
+        if let Some(action) = action {
+            if matches!(action, UiAction::Save) {
+                *tab = Tab::Changes;
+            }
+            let result = self.dispatch(action, index, mode);
+            self.report(result);
+        }
+    }
+
     pub(super) fn dispatch(
         &mut self,
         action: UiAction,

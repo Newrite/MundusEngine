@@ -11,9 +11,13 @@ use std::{
 
 use bevy::{
     app::AppExit,
+    camera::RenderTarget,
     ecs::system::SystemParam,
     prelude::*,
-    render::{render_resource::Extent3d, view::screenshot::ScreenshotCaptured},
+    render::{
+        render_resource::Extent3d,
+        view::screenshot::{Screenshot, ScreenshotCaptured},
+    },
 };
 use bevy_egui::{EguiContext, EguiInput, PrimaryEguiContext, egui};
 use mundus_records::{Lookup, PackageId, PlacementKey, RecordKey, SchemaId, TerrainLayerKey};
@@ -32,7 +36,10 @@ use crate::{
         },
         terrain::dispatch_brush,
         viewport_pick::ScriptedPicks,
-        workbench::Tab,
+        workbench::{
+            Tab,
+            records_window::{RecordsContext, RecordsWindow},
+        },
     },
     main_view::MainViewOutput,
     records_host::SessionRecords,
@@ -146,6 +153,24 @@ enum Step {
     ObserveRecords {
         name: String,
     },
+    ObserveRecordsWindow {
+        name: String,
+        detached: bool,
+    },
+    CaptureRecordsWindow {
+        name: String,
+    },
+    RecordsWindowFocus {
+        detached: bool,
+    },
+    RecordsWindowShortcut {
+        #[serde(default)]
+        redo: bool,
+    },
+    RecordsWindowGesture {
+        detached: bool,
+    },
+    CloseRecordsWindow,
     ChooseSave {
         packages: BTreeSet<PackageId>,
     },
@@ -296,6 +321,8 @@ pub(in crate::editor) enum Widget {
     RecordFields,
     World,
     RecordsTab,
+    DetachRecords,
+    AttachRecords,
     Changes,
     Terrain,
     OpenPlacement,
@@ -309,6 +336,9 @@ pub(crate) struct Widgets {
     fixed: BTreeMap<Widget, egui::Rect>,
     named: BTreeMap<(String, String), egui::Rect>,
 }
+
+#[derive(Resource, Default)]
+pub(crate) struct DetachedWidgets(pub(in crate::editor) Widgets);
 
 impl Widgets {
     pub(in crate::editor) fn clear(&mut self) {
@@ -384,12 +414,18 @@ type ResidentGroup = (Entity, Option<AssetId<Mesh>>, u32);
 
 struct RenderWitness {
     world: Arc<mundus_world::NativeWorld>,
+    resources: Option<Arc<mundus_cook::resources::PreparedResources>>,
     draws: Vec<ResidentDraw>,
     groups: Vec<ResidentGroup>,
 }
 
 impl RenderWitness {
-    fn observe(index: &SceneIndex, stream: &Stream, space: &str) -> Result<Self, String> {
+    fn observe(
+        workspace: &Workspace,
+        index: &SceneIndex,
+        stream: &Stream,
+        space: &str,
+    ) -> Result<Self, String> {
         let draws = ["sculpture-west", "obelisk"]
             .into_iter()
             .map(|name| {
@@ -401,6 +437,7 @@ impl RenderWitness {
             .collect::<Result<_, String>>()?;
         Ok(Self {
             world: index.0.clone(),
+            resources: workspace.prepared_resources().cloned(),
             draws,
             groups: stream.startup_static_groups(space).collect(),
         })
@@ -447,6 +484,7 @@ pub(crate) fn install(
         complete: false,
     })
     .init_resource::<Widgets>()
+    .init_resource::<DetachedWidgets>()
     .add_systems(
         Update,
         run.after(super::poll).after(crate::render::update_views),
@@ -476,10 +514,25 @@ struct WorkbenchProof<'w, 's> {
             &'static mut EguiContext,
             &'static Camera,
         ),
-        With<PrimaryEguiContext>,
+        (With<PrimaryEguiContext>, Without<RecordsContext>),
     >,
     eye: Query<'w, 's, (Entity, &'static Camera), With<MainEye>>,
-    windows: Query<'w, 's, &'static Window>,
+    records_window: Res<'w, RecordsWindow>,
+    records_input: Query<
+        'w,
+        's,
+        (
+            &'static mut EguiInput,
+            &'static RenderTarget,
+            &'static Camera,
+        ),
+        (With<RecordsContext>, Without<PrimaryEguiContext>),
+    >,
+    detached_widgets: Res<'w, DetachedWidgets>,
+    windows: Query<'w, 's, (Entity, &'static Window, Has<bevy::window::PrimaryWindow>)>,
+    world_cameras: Query<'w, 's, Entity, With<Camera3d>>,
+    main_output: Res<'w, MainViewOutput>,
+    keys: Res<'w, ButtonInput<KeyCode>>,
     picks: Option<ResMut<'w, ScriptedPicks>>,
 }
 
@@ -555,15 +608,9 @@ fn run(
     }
     if let Step::ClickWidget { widget } = proof.steps[step] {
         let result = workbench
-            .input
-            .single_mut()
-            .map_err(|error| error.to_string())
-            .and_then(|(input, ..)| {
-                if click_widget(
-                    &mut proof,
-                    workbench.widgets.fixed.get(&widget).copied(),
-                    input,
-                ) {
+            .click(proof.as_mut(), widget)
+            .and_then(|completed| {
+                if completed {
                     append(&proof.dir, json!({"clicked_widget":format!("{widget:?}")}))?;
                     mode.proof_step += 1;
                 }
@@ -583,6 +630,17 @@ fn run(
             | Step::ObserveRecords { .. }
     ) {
         let result = records_input(&mut proof, step, &workspace, &mut workbench);
+        match result {
+            Ok(true) => mode.proof_step += 1,
+            Ok(false) => {}
+            Err(error) => {
+                let _ = append(&proof.dir, json!({"error":error,"step":step}));
+                exit.write(AppExit::error());
+            }
+        }
+        return;
+    }
+    if let Some(result) = workbench.records_window_step(&mut proof, step, &mut commands, &pilot) {
         match result {
             Ok(true) => mode.proof_step += 1,
             Ok(false) => {}
@@ -644,6 +702,263 @@ fn run(
 }
 
 impl WorkbenchProof<'_, '_> {
+    fn click(&mut self, proof: &mut Proof, widget: Widget) -> Result<bool, String> {
+        let detached = self.records_window.detached()
+            && matches!(
+                widget,
+                Widget::AttachRecords
+                    | Widget::RecordSearch
+                    | Widget::RecordPackageFilter
+                    | Widget::RecordAllPackages
+                    | Widget::RecordActiveOnly
+                    | Widget::RecordHistory
+                    | Widget::RecordSuggestedColumns
+                    | Widget::RecordAllColumns
+                    | Widget::RecordDifferences
+                    | Widget::RecordApplyCell
+                    | Widget::RecordVersionActions
+                    | Widget::RecordFields
+                    | Widget::CopyField
+                    | Widget::CopyOverride
+                    | Widget::CopyNew
+                    | Widget::CreatePatch
+                    | Widget::Save
+            );
+        if detached {
+            let Ok((input, ..)) = self.records_input.single_mut() else {
+                return Ok(false);
+            };
+            Ok(click_widget(
+                proof,
+                self.detached_widgets.0.fixed.get(&widget).copied(),
+                input,
+            ))
+        } else {
+            let (input, ..) = self.input.single_mut().map_err(|error| error.to_string())?;
+            Ok(click_widget(
+                proof,
+                self.widgets.fixed.get(&widget).copied(),
+                input,
+            ))
+        }
+    }
+
+    fn records_window_step(
+        &mut self,
+        proof: &mut Proof,
+        step: usize,
+        commands: &mut Commands,
+        pilot: &Pilot,
+    ) -> Option<Result<bool, String>> {
+        let action = &proof.steps[step];
+        if !matches!(
+            action,
+            Step::ObserveRecordsWindow { .. }
+                | Step::CaptureRecordsWindow { .. }
+                | Step::RecordsWindowFocus { .. }
+                | Step::RecordsWindowShortcut { .. }
+                | Step::RecordsWindowGesture { .. }
+                | Step::CloseRecordsWindow
+        ) {
+            return None;
+        }
+        Some((|| {
+            let headless = matches!(self.main_output.as_ref(), MainViewOutput::Image { .. });
+            let window = self.records_window.window();
+            match action {
+                Step::ObserveRecordsWindow { name, detached } => {
+                    if window.is_some() != *detached {
+                        return Ok(false);
+                    }
+                    let (eye_entity, eye) = self.eye.single().map_err(|error| error.to_string())?;
+                    let secondary = self.records_input.single().ok().map(|(_, target, camera)| {
+                        json!({
+                            "target": format!("{target:?}"),
+                            "size": camera.physical_target_size().map(|size| size.to_array()),
+                            "scale": camera.target_scaling_factor(),
+                        })
+                    });
+                    if *detached
+                        && secondary
+                            .as_ref()
+                            .is_none_or(|value| value["size"].is_null())
+                    {
+                        return Ok(false);
+                    }
+                    append(
+                        &proof.dir,
+                        json!({
+                            "records_window": name,
+                            "window": window.map(Entity::to_bits),
+                            "secondary": secondary,
+                            "world_cameras": self.world_cameras.iter().map(Entity::to_bits).collect::<Vec<_>>(),
+                            "world_eye": eye_entity.to_bits(),
+                            "viewport": eye.physical_viewport_rect().map(|view| [view.min.to_array(), view.max.to_array()]),
+                            "pose": pilot.pose,
+                            "tab": format!("{:?}", *self.tab),
+                        "global_w_pressed": self.keys.pressed(KeyCode::KeyW),
+                            "focus": self.windows.iter().map(|(id, window, primary)| json!({
+                                "id": id.to_bits(), "primary": primary, "focused": window.focused,
+                            })).collect::<Vec<_>>(),
+                        }),
+                    )?;
+                }
+                Step::CaptureRecordsWindow { name } => {
+                    if let Some(result) = proof.captured.take() {
+                        result?;
+                        proof.requested = false;
+                    } else {
+                        if !proof.requested {
+                            let Ok((_, target, _)) = self.records_input.single() else {
+                                return Ok(false);
+                            };
+                            let path = capture_path(&proof.dir, name)?;
+                            proof.requested = true;
+                            commands.spawn(Screenshot(target.clone())).observe(
+                                move |event: On<ScreenshotCaptured>, mut proof: ResMut<Proof>| {
+                                    proof.captured = Some(write_capture(&event.image, &path));
+                                },
+                            );
+                        }
+                        return Ok(false);
+                    }
+                }
+                Step::RecordsWindowFocus { detached } => {
+                    if !headless {
+                        return Err("Synthetic window focus requires --headless".into());
+                    }
+                    let secondary = window.ok_or("Records window is docked")?;
+                    let focus = *detached;
+                    commands.queue(move |world: &mut World| {
+                        let primary = world
+                            .query_filtered::<Entity, With<bevy::window::PrimaryWindow>>()
+                            .iter(world)
+                            .next()
+                            .unwrap_or_else(|| {
+                                world
+                                    .spawn((Window::default(), bevy::window::PrimaryWindow))
+                                    .id()
+                            });
+                        for (window, focused) in [(primary, !focus), (secondary, focus)] {
+                            if let Some(mut data) = world.get_mut::<Window>(window) {
+                                data.focused = focused;
+                            }
+                            let change = bevy::window::WindowFocused { window, focused };
+                            world.write_message(change.clone());
+                            world.write_message(bevy::window::WindowEvent::from(change));
+                        }
+                    });
+                }
+                Step::RecordsWindowShortcut { redo } => {
+                    let mut input = if window.is_some() {
+                        let (input, ..) = self
+                            .records_input
+                            .single_mut()
+                            .map_err(|error| error.to_string())?;
+                        input
+                    } else {
+                        let (input, ..) =
+                            self.input.single_mut().map_err(|error| error.to_string())?;
+                        input
+                    };
+                    if headless {
+                        input.focused = window
+                            .and_then(|id| self.windows.get(id).ok())
+                            .is_none_or(|(_, window, _)| window.focused);
+                    }
+                    for pressed in [true, false] {
+                        input.events.push(egui::Event::Key {
+                            key: egui::Key::Z,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers: egui::Modifiers {
+                                ctrl: true,
+                                command: true,
+                                shift: *redo,
+                                ..default()
+                            },
+                        });
+                    }
+                }
+                Step::RecordsWindowGesture { detached } => {
+                    use bevy::{
+                        input::{
+                            ButtonState,
+                            keyboard::{Key, KeyboardInput},
+                            mouse::{MouseButtonInput, MouseMotion},
+                        },
+                        window::{CursorMoved, WindowEvent},
+                    };
+                    if !headless {
+                        return Err("Synthetic window gestures require --headless".into());
+                    }
+                    let (target, ..) = self
+                        .windows
+                        .iter()
+                        .find(|(_, _, primary)| *primary != *detached)
+                        .ok_or("Missing synthetic input window")?;
+                    let key = KeyboardInput {
+                        key_code: KeyCode::KeyW,
+                        logical_key: Key::Character("w".into()),
+                        state: ButtonState::Pressed,
+                        text: Some("w".into()),
+                        repeat: false,
+                        window: target,
+                    };
+                    let pos = Vec2::new(700., 300.);
+                    let press_key = *detached;
+                    commands.queue(move |world: &mut World| {
+                        if let Some(mut window) = world.get_mut::<Window>(target) {
+                            window.set_cursor_position(Some(pos));
+                        }
+                        if press_key {
+                            // Keep W held through the focus transfer. This also reaches
+                            // Bevy's normal global keyboard resource.
+                            world.write_message(key.clone());
+                            world.write_message(WindowEvent::from(key));
+                        }
+                        for event in [
+                            CursorMoved {
+                                window: target,
+                                position: pos,
+                                delta: None,
+                            }
+                            .into(),
+                            MouseButtonInput {
+                                window: target,
+                                button: MouseButton::Right,
+                                state: ButtonState::Pressed,
+                            }
+                            .into(),
+                            MouseMotion {
+                                delta: Vec2::new(18., 0.),
+                            }
+                            .into(),
+                            MouseButtonInput {
+                                window: target,
+                                button: MouseButton::Right,
+                                state: ButtonState::Released,
+                            }
+                            .into(),
+                        ] {
+                            world.write_message::<WindowEvent>(event);
+                        }
+                    });
+                }
+                Step::CloseRecordsWindow => {
+                    if !headless {
+                        return Err("Synthetic window close requires --headless".into());
+                    }
+                    let window = window.ok_or("Records window is docked")?;
+                    commands.write_message(bevy::window::WindowCloseRequested { window });
+                }
+                _ => unreachable!(),
+            }
+            Ok(true)
+        })())
+    }
+
     fn step(
         &mut self,
         proof: &mut Proof,
@@ -902,19 +1217,32 @@ fn records_input(
     workspace: &Workspace,
     workbench: &mut WorkbenchProof,
 ) -> Result<bool, String> {
-    let (mut input, ..) = workbench
-        .input
-        .single_mut()
-        .map_err(|error| error.to_string())?;
-    match &proof.steps[step] {
+    let action = &proof.steps[step];
+    let main = match action {
+        Step::ClickRecordWidget { group, .. } | Step::RecordScroll { group, .. } => {
+            matches!(group.as_str(), "save_package" | "package_outcome")
+        }
+        Step::ObserveRecords { .. } => *workbench.tab == Tab::Changes,
+        _ => false,
+    };
+    let detached = !main && workbench.records_window.detached();
+    let (mut input, widgets) = if detached {
+        let Ok((input, ..)) = workbench.records_input.single_mut() else {
+            return Ok(false);
+        };
+        (input, &workbench.detached_widgets.0)
+    } else {
+        let (input, ..) = workbench
+            .input
+            .single_mut()
+            .map_err(|error| error.to_string())?;
+        (input, workbench.widgets.as_ref())
+    };
+    match action {
         Step::ClickRecordWidget { group, id } => {
             let group = group.clone();
             let id = id.clone();
-            let rect = workbench
-                .widgets
-                .named
-                .get(&(group.clone(), id.clone()))
-                .copied();
+            let rect = widgets.named.get(&(group.clone(), id.clone())).copied();
             if !click_widget(proof, rect, input) {
                 return Ok(false);
             }
@@ -950,7 +1278,7 @@ fn records_input(
             }
         }
         Step::RecordScroll { group, id, delta } => {
-            let Some(rect) = workbench.widgets.named.get(&(group.clone(), id.clone())) else {
+            let Some(rect) = widgets.named.get(&(group.clone(), id.clone())) else {
                 return Ok(false);
             };
             input
@@ -970,7 +1298,7 @@ fn records_input(
                 json!({
                     "records": name,
                     "value": workspace.records_observation(),
-                    "widgets": workbench.widgets.record_rects(),
+                    "widgets": widgets.record_rects(),
                 }),
             )?;
         }
@@ -1152,11 +1480,23 @@ fn execute(
         Step::Undo => workspace.dispatch(UiAction::Undo, index, Some(mode))?,
         Step::Redo => workspace.dispatch(UiAction::Redo, index, Some(mode))?,
         Step::RememberWorld => {
-            *baseline = Some(RenderWitness::observe(index, stream, &pilot.space)?)
+            *baseline = Some(RenderWitness::observe(
+                workspace,
+                index,
+                stream,
+                &pilot.space,
+            )?)
         }
         Step::ReusedWorld => {
-            let observed = RenderWitness::observe(index, stream, &pilot.space)?;
+            let observed = RenderWitness::observe(workspace, index, stream, &pilot.space)?;
             let baseline = baseline.as_ref().ok_or("No initial render witness")?;
+            if !match (&baseline.resources, &observed.resources) {
+                (Some(baseline), Some(current)) => Arc::ptr_eq(baseline, current),
+                (None, None) => true,
+                _ => false,
+            } {
+                return Err("Records operation replaced the prepared resources".into());
+            }
             if !Arc::ptr_eq(&baseline.world, &observed.world)
                 || baseline.draws != observed.draws
                 || baseline.groups != observed.groups
@@ -1366,25 +1706,10 @@ fn execute(
                 if !*requested {
                     *requested = true;
                     let name = name.as_deref().unwrap_or("active-mod");
-                    if name.is_empty()
-                        || !name
-                            .bytes()
-                            .all(|value| value.is_ascii_alphanumeric() || value == b'-')
-                    {
-                        return Err("Capture name must be alphanumeric.".into());
-                    }
-                    let path = dir.join(format!("{name}.png"));
+                    let path = capture_path(dir, name)?;
                     crate::main_view::screenshot(commands).observe(
                         move |event: On<ScreenshotCaptured>, mut proof: ResMut<Proof>| {
-                            let save = || -> Result<(), Box<dyn Error>> {
-                                let rgb = event.image.clone().try_into_dynamic()?.into_rgb8();
-                                if !crate::route::contains_pixel_variation(rgb.as_raw()) {
-                                    return Err("Active mod capture is uniform".into());
-                                }
-                                rgb.save(&path)?;
-                                Ok(())
-                            };
-                            proof.captured = Some(save().map_err(|error| error.to_string()));
+                            proof.captured = Some(write_capture(&event.image, &path));
                         },
                     );
                 }
@@ -1394,6 +1719,29 @@ fn execute(
         _ => unreachable!(),
     }
     Ok(true)
+}
+
+fn capture_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|value| value.is_ascii_alphanumeric() || value == b'-')
+    {
+        return Err("Capture name must be alphanumeric.".into());
+    }
+    Ok(dir.join(format!("{name}.png")))
+}
+
+fn write_capture(image: &Image, path: &Path) -> Result<(), String> {
+    let rgb = image
+        .clone()
+        .try_into_dynamic()
+        .map_err(|error| error.to_string())?
+        .into_rgb8();
+    if !crate::route::contains_pixel_variation(rgb.as_raw()) {
+        return Err("Active mod capture is uniform".into());
+    }
+    rgb.save(path).map_err(|error| error.to_string())
 }
 
 fn contains(found: &Value, expected: &Value) -> bool {

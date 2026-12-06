@@ -6,6 +6,10 @@ commands, and the separate writable user layer. [World editor model](../../../mu
 The installed Editor [workbench](workbench.rs) gives World, Changes, and
 Terrain a right inspector. Records uses the main workspace and its own input
 while the world view stays admitted at the same camera pose and size.
+[Records can detach](records/README.md#records-window) into a native window.
+The second egui context renders through a UI-only camera in the existing app.
+The main-camera controls and placement picking read input and capture ownership
+from the primary window and its context.
 `MainViewport` gives the world camera, projection, portal rendering and input
 one physical rectangle. A UI-only camera composites across the same final
 output and supplies the primary egui context. Switching inspector tools keeps

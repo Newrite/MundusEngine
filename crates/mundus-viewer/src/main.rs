@@ -1324,6 +1324,8 @@ fn run(
         }),
         exit_condition: if headless {
             ExitCondition::DontExit
+        } else if editor_browse {
+            ExitCondition::OnPrimaryClosed
         } else {
             ExitCondition::OnAllClosed
         },
@@ -1776,6 +1778,15 @@ fn run(
         records.install_records(&mut app);
         if let Some(mut workspace) = records.editor {
             if editor_browse {
+                editor::workbench::records_window::install(&mut app);
+                app.add_systems(
+                    editor::workbench::records_window::RecordsContextPass,
+                    (
+                        editor::records::detached_panel,
+                        editor::mod_target::detached_picker,
+                    )
+                        .chain(),
+                );
                 if let Some(history) = placement_history {
                     workspace.install_placement_history(
                         history,

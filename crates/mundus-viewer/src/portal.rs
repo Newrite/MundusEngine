@@ -328,17 +328,23 @@ pub fn fly(
     {
         return;
     }
-    let (look_delta, keyboard) = if let Some(input) = editor_input {
+    let (look_delta, controls) = if let Some(input) = editor_input {
         (
             (input.look_delta != Vec2::ZERO).then_some(input.look_delta),
-            input.keyboard,
+            input.keyboard.then_some(input.controls),
         )
     } else {
         let look = buttons.pressed(MouseButton::Right)
             && !gui
                 .as_ref()
                 .is_some_and(|gui| gui.wants_any_pointer_input());
-        (look.then_some(mouse.delta), true)
+        let keys_available = !gui
+            .as_ref()
+            .is_some_and(|gui| gui.wants_any_keyboard_input());
+        (
+            look.then_some(mouse.delta),
+            keys_available.then(|| FlightControls::from_keys(&keys)),
+        )
     };
     let mut eye = transform(pilot.pose);
     if let Some(look_delta) = look_delta {
@@ -350,31 +356,41 @@ pub fn fly(
             roll,
         );
     }
-    if keyboard
-        && !gui
-            .as_ref()
-            .is_some_and(|gui| gui.wants_any_keyboard_input())
-    {
-        let axis = |positive, negative| {
-            (i8::from(keys.pressed(positive)) - i8::from(keys.pressed(negative))) as f32
-        };
-        let local = Vec3::new(
-            axis(KeyCode::KeyD, KeyCode::KeyA),
-            axis(KeyCode::KeyE, KeyCode::KeyQ),
-            axis(KeyCode::KeyS, KeyCode::KeyW),
-        );
-        let speed = if keys.pressed(KeyCode::ShiftLeft) {
-            9.
-        } else {
-            3.
-        };
-        eye.translation +=
-            eye.rotation * local.normalize_or_zero() * (time.delta_secs().min(0.1) * speed);
-        if keys.just_pressed(KeyCode::KeyO) {
+    if let Some(controls) = controls {
+        let speed = if controls.fast { 9. } else { 3. };
+        eye.translation += eye.rotation
+            * controls.local.normalize_or_zero()
+            * (time.delta_secs().min(0.1) * speed);
+        if controls.toggle_portals {
             pilot.open = !pilot.open;
         }
     }
     motion.0 = Some(eye);
+}
+
+/// Flight actions shared by the standalone Game and the installed Editor's window input.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FlightControls {
+    pub(crate) local: Vec3,
+    fast: bool,
+    toggle_portals: bool,
+}
+
+impl FlightControls {
+    pub(crate) fn from_keys(keys: &ButtonInput<KeyCode>) -> Self {
+        let axis = |positive, negative| {
+            (i8::from(keys.pressed(positive)) - i8::from(keys.pressed(negative))) as f32
+        };
+        Self {
+            local: Vec3::new(
+                axis(KeyCode::KeyD, KeyCode::KeyA),
+                axis(KeyCode::KeyE, KeyCode::KeyQ),
+                axis(KeyCode::KeyS, KeyCode::KeyW),
+            ),
+            fast: keys.pressed(KeyCode::ShiftLeft),
+            toggle_portals: keys.just_pressed(KeyCode::KeyO),
+        }
+    }
 }
 
 pub fn advance(

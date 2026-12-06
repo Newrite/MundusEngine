@@ -10,7 +10,7 @@ use bevy::{
     prelude::*,
     window::{AppLifecycle, PrimaryWindow, WindowEvent, WindowRef},
 };
-use bevy_egui::{EguiContext, EguiZoomFactor, PrimaryEguiContext, input::EguiWantsInput};
+use bevy_egui::{EguiContext, EguiZoomFactor, PrimaryEguiContext, egui};
 
 use crate::{
     Pilot, SceneIndex,
@@ -66,12 +66,12 @@ struct GuiPointer {
     captured: bool,
 }
 
-impl From<&EguiWantsInput> for GuiPointer {
-    fn from(gui: &EguiWantsInput) -> Self {
+impl From<&egui::Context> for GuiPointer {
+    fn from(gui: &egui::Context) -> Self {
         Self {
-            popup_open: gui.is_popup_open(),
+            popup_open: gui.any_popup_open(),
             // Hover depends on each event's position. This snapshot only tracks active capture.
-            captured: gui.is_using_pointer(),
+            captured: gui.egui_is_using_pointer(),
         }
     }
 }
@@ -270,7 +270,6 @@ pub(crate) fn pick(
     primary: Query<(Entity, &Window), With<PrimaryWindow>>,
     main: Query<PickCamera, With<MainEye>>,
     mut ui: Query<(&mut EguiContext, &EguiZoomFactor), With<PrimaryEguiContext>>,
-    gui: Res<EguiWantsInput>,
     tab: Option<Res<super::workbench::Tab>>,
     pilot: Res<Pilot>,
     index: Res<SceneIndex>,
@@ -378,7 +377,7 @@ pub(crate) fn pick(
                 cursor: window.cursor_position(),
                 view: view.map(|view| view.view),
                 space: &pilot.space,
-                gui: GuiPointer::from(gui.as_ref()),
+                gui: ui.map_or_else(GuiPointer::default, |(context, _)| context.into()),
             },
             events.read(),
             |position| {

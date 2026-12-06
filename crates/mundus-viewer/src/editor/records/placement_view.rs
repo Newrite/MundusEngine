@@ -1,5 +1,5 @@
 //! Bind the active edit to the current installed room and egui viewport.
-use bevy::prelude::*;
+use bevy::{prelude::*, window::PrimaryWindow};
 use bevy_egui::{EguiContexts, egui};
 use serde_json::{Value, json};
 
@@ -91,6 +91,7 @@ pub(crate) fn placement_pointer(
     stream: Res<Stream>,
     eye: Query<(&Camera, &GlobalTransform), With<MainEye>>,
     tab: Option<Res<super::Tab>>,
+    primary: Query<&Window, With<PrimaryWindow>>,
     proof: Option<Res<crate::editor::mod_target::proof::Proof>>,
 ) -> Result {
     pointer.physical_handle = None;
@@ -115,7 +116,9 @@ pub(crate) fn placement_pointer(
     let context = contexts.ctx_mut()?;
     let scale = context.pixels_per_point();
     let ready = stream.ready(&preview.room) && stream.placement_preview_binding(&preview.room);
-    if tab.as_deref().is_some_and(|tab| !tab.shows_world_view()) {
+    if tab.as_deref().is_some_and(|tab| !tab.shows_world_view())
+        || primary.single().is_ok_and(|window| !window.focused)
+    {
         if browser.moving_placement() {
             browser.pointer(&view, PointerEvent::Cancel, scale, ready)?;
         }

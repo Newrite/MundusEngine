@@ -167,16 +167,10 @@ fn viewport_click_completes_before_later_panel_hover_in_the_same_batch() {
         output.textures_delta.clear();
     }
 
-    let mut app = App::new();
-    app.init_resource::<EguiWantsInput>()
-        .add_systems(Update, bevy_egui::input::write_egui_wants_input_system);
-    app.world_mut().spawn(context);
-    app.update();
-    let gui = app.world().resource::<EguiWantsInput>();
-    assert!(gui.is_pointer_over_area());
+    assert!(ctx.is_pointer_over_egui());
 
     let mut gesture = Gesture::new();
-    gesture.gui = GuiPointer::from(gui);
+    gesture.gui = GuiPointer::from(&*ctx);
     assert_eq!(
         gesture.frame(&[
             gesture.moved(CENTER),

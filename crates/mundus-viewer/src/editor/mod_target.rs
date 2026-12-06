@@ -11,7 +11,7 @@ use bevy::{
     prelude::*,
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
-use bevy_egui::{EguiContexts, egui};
+use bevy_egui::{EguiContext, EguiContexts, egui};
 use mundus_cook::records::installation::{GameRoot, InstalledPackage, ProfileDraft};
 use mundus_records::{PackageId, RecordKey, TerrainLayerKey};
 use mundus_world::Pose;
@@ -365,6 +365,19 @@ impl Mode {
         }
     }
 
+    pub(super) fn has_records_picker(&self) -> bool {
+        self.picker.as_ref().is_some_and(|picker| {
+            matches!(
+                picker.edit,
+                Some(
+                    PendingEdit::Record { .. }
+                        | PendingEdit::Template { .. }
+                        | PendingEdit::Import { .. }
+                )
+            )
+        })
+    }
+
     pub(super) fn editing(&self) -> bool {
         self.preparing.is_some() || self.saving.is_some() || self.switching
     }
@@ -498,8 +511,9 @@ pub(crate) fn panel(
     viewport: super::workbench::UiViewport,
     mut tab: ResMut<super::workbench::Tab>,
     mut widgets: Option<ResMut<proof::Widgets>>,
+    mut records_window: ResMut<super::workbench::records_window::RecordsWindow>,
 ) -> Result {
-    use super::workbench::{self, Tab};
+    use super::workbench::{self, Tab, records_window::RecordsWindowCommand};
 
     let context = contexts.ctx_mut()?;
     let mut action = None;
@@ -519,7 +533,11 @@ pub(crate) fn panel(
                     widgets.note(widget, &response, ui.clip_rect());
                 }
                 if response.clicked() {
-                    *tab = page;
+                    if page == Tab::Records && records_window.detached() {
+                        records_window.request(RecordsWindowCommand::Focus);
+                    } else {
+                        *tab = page;
+                    }
                 }
             }
             ui.separator();
@@ -569,18 +587,54 @@ pub(crate) fn panel(
             }
         });
     });
-    let enabled = !mode.editing();
-    let Mode {
-        folder,
-        disk,
-        draft,
-        catalogue,
-        picker,
-        ..
-    } = &mut *mode;
-    let folder = folder.as_ref();
-    if let Some(picker) = picker {
-        egui::Window::new("Active mod")
+    if !records_window.detached() || !mode.has_records_picker() {
+        action = mode
+            .draw_picker(context, &workspace, terrain.as_deref())
+            .or(action);
+    }
+    if let Some(action) = action {
+        let result = mode.dispatch(action, &mut workspace, terrain.as_deref(), &pilot, &index);
+        mode.report(result);
+    }
+    Ok(())
+}
+
+pub(crate) fn detached_picker(
+    mut context: Single<&mut EguiContext, With<super::workbench::records_window::RecordsContext>>,
+    mut mode: ResMut<Mode>,
+    mut workspace: ResMut<Workspace>,
+    terrain: Option<Res<PackageTerrainEditor>>,
+    pilot: Res<Pilot>,
+    index: Res<SceneIndex>,
+) {
+    if mode.has_records_picker()
+        && let Some(action) = mode.draw_picker(context.get_mut(), &workspace, terrain.as_deref())
+    {
+        let result = mode.dispatch(action, &mut workspace, terrain.as_deref(), &pilot, &index);
+        mode.report(result);
+    }
+}
+
+impl Mode {
+    fn draw_picker(
+        &mut self,
+        context: &egui::Context,
+        workspace: &Workspace,
+        terrain: Option<&PackageTerrainEditor>,
+    ) -> Option<Action> {
+        let mut action = None;
+        let enabled = !self.editing();
+        let Mode {
+            folder,
+            disk,
+            draft,
+            catalogue,
+            picker,
+            ..
+        } = self;
+        let folder = folder.as_ref();
+        if let Some(picker) = picker {
+            egui::Window::new("Active mod")
             .collapsible(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(context, |ui| {
@@ -656,15 +710,10 @@ pub(crate) fn panel(
                     }
                 });
             });
+        }
+        action
     }
-    if let Some(action) = action {
-        let result = mode.dispatch(action, &mut workspace, terrain.as_deref(), &pilot, &index);
-        mode.report(result);
-    }
-    Ok(())
-}
 
-impl Mode {
     fn dispatch(
         &mut self,
         action: Action,

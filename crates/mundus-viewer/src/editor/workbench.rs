@@ -5,6 +5,7 @@ use bevy_egui::egui;
 use crate::{main_view::EditorViewport, render::MainEye};
 
 mod camera_input;
+pub(crate) mod records_window;
 pub(crate) use camera_input::{CameraInput, camera_input};
 
 pub(super) fn over_overlay(context: &egui::Context, zoom: f32, position: Vec2) -> bool {
@@ -82,10 +83,19 @@ pub(super) fn inspector(
 
 pub(super) fn records(
     context: &egui::Context,
-    viewport: &UiViewport,
+    viewport: Option<&UiViewport>,
     show: impl FnOnce(&mut egui::Ui),
 ) {
-    authoring_workspace(context, viewport, "records workspace", show);
+    if let Some(viewport) = viewport {
+        authoring_workspace(context, viewport, "records workspace", show);
+    } else {
+        show(&mut region(
+            context,
+            "records workspace",
+            context.viewport_rect(),
+            egui::Color32::from_rgb(26, 30, 33),
+        ));
+    }
 }
 
 pub(super) fn changes(

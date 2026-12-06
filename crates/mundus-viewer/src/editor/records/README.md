@@ -72,6 +72,25 @@ without resolving placements or rematerializing terrain for a Records edit.
 Saving keeps value-edit history and closes history across a local key
 allocation now reserved by the published ledger.
 
+## Records window
+
+Choose **Detach to window** in Records and move the native window by its title
+bar. The main window returns to World. Its **Records** tab focuses the detached
+window. **Reattach** or the native close button returns the workspace to the
+main window with its current selection, comparison, and unapplied drafts.
+The editor remembers the detached position during the session and centers it on
+the primary monitor when the saved position is inaccessible.
+
+Use Ctrl+Z (Command+Z on macOS) for Records Undo, and Ctrl+Shift+Z or Ctrl+Y for
+Redo. A focused text field uses its own editing history. Version dialogs open
+with Records. **Review & save packages** opens Changes in the main window.
+
+`python -B tools/verify_editor_records_window.py <new-output> --binaries <release-bin-directory>`
+reproduces the installed Portal Lab checks with offscreen rendering. On a
+separate test desktop, run the installed Editor with
+`Game.exe --editor-browse --profile Default` and check detach, native movement,
+reattach, and close against the operating system's window and monitor data.
+
 ## Placement history
 
 Placements use their own key and package history. Each Put shows its own
