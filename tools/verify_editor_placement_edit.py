@@ -9,7 +9,7 @@ from pathlib import Path
 
 from gpu_capture import PICK_LOGGING, run_cli
 from verify_editor_placement_history import (
-    BASE, ORDER, SIZE, WEAPON, active, fingerprint, observe, search, step, verify_lifecycle,
+    BASE, ORDER, PROFILE_PICK, SIZE, WEAPON, active, fingerprint, observe, search, step, verify_lifecycle,
 )
 from verify_editor_picking import match_pixel_requests
 from verify_records_slice import Check, ROOT, dump, read, receipts
@@ -164,7 +164,7 @@ def early(check, installation, form):
     authored_before = author_section(installation, MOD_A, form)
     before_indexes = indexes(before)
     args, _, _ = capture_args(installation, name, True, True)
-    args = args[3:-2] + ["--pick-pixel", "720,440"]
+    args = args[3:-2] + ["--pick-pixel", ",".join(map(str, PROFILE_PICK))]
 
     def snapshot(phase):
         snapshots[phase] = file_witness(installation)
@@ -202,7 +202,7 @@ def early(check, installation, form):
         step("capture", name="profile-b"),
     ], args, snapshot)
     text = log.read_text(encoding="utf-8")
-    pick, = match_pixel_requests(text, [{"command_id": 1, "pixel": [720, 440]}])
+    pick, = match_pixel_requests(text, [{"command_id": 1, "pixel": list(PROFILE_PICK)}])
     assert (pick["placement_key"], pick["placement_provider"], pick["space"]) == (KEY, PACKAGE_B, OBSERVATORY), pick
     views = {name: row["value"] for name, row in phases(events, "preview").items()}
     assert pose_bytes(views["initial"]["pose"]) == pose_bytes(POSE_A), views

@@ -55,10 +55,11 @@ allocation now reserved by the published ledger.
 
 ## Placement history
 
-In installed `Game.exe --editor-browse`, Alt-click a registered instance,
-find its PlacementKey, or choose it under **Browse placements**. The inspector
-shows the key owner, active package's operation, winning operation and the
-selected world's lookup result. **Compare** shows each package in session order
+In installed `Game.exe --editor-browse`, open **World** and Alt-click a
+registered instance, find its PlacementKey, or choose it under **Browse
+placements**. The selection identifies its name, key, editable version and
+space, and the full profile's winner independently. **Compare** opens Records
+and shows each package in session order
 with its authored Put fields or Remove. An adopted canonical scene row is
 identified separately. A placement whose winning Put targets a different world
 can have a history and a Missing result in the current world.

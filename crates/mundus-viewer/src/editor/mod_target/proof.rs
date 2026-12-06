@@ -9,8 +9,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bevy::{app::AppExit, prelude::*, render::view::screenshot::ScreenshotCaptured};
-use bevy_egui::{EguiInput, PrimaryEguiContext, egui};
+use bevy::{
+    app::AppExit,
+    ecs::system::SystemParam,
+    prelude::*,
+    render::{render_resource::Extent3d, view::screenshot::ScreenshotCaptured},
+};
+use bevy_egui::{EguiContext, EguiInput, PrimaryEguiContext, egui};
 use mundus_records::{Lookup, PackageId, PlacementKey, RecordKey, SchemaId, TerrainLayerKey};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,8 +31,12 @@ use crate::{
             UiAction,
         },
         terrain::dispatch_brush,
+        viewport_pick::ScriptedPicks,
+        workbench::Tab,
     },
+    main_view::MainViewOutput,
     records_host::SessionRecords,
+    render::MainEye,
 };
 
 #[derive(Deserialize)]
@@ -53,6 +62,18 @@ enum Step {
         event: GestureEvent,
         #[serde(default)]
         delta: [f32; 2],
+    },
+    ResizeWorkbench {
+        size: [u32; 2],
+        zoom: f32,
+    },
+    ObserveWorkbench {
+        name: String,
+    },
+    WorkbenchPick {
+        pixel: [u32; 2],
+        #[serde(default)]
+        outside: bool,
     },
     ObservePlacementPreview {
         name: String,
@@ -244,6 +265,14 @@ pub(in crate::editor) enum Widget {
     FirstPlacement,
     ComparePlacement,
     WinningPlacementBase,
+    World,
+    RecordsTab,
+    Changes,
+    Terrain,
+    OpenPlacement,
+    ReturnProfile,
+    UndoPlacement,
+    RedoPlacement,
 }
 
 #[derive(Resource, Default)]
@@ -341,6 +370,7 @@ pub(crate) struct Proof {
     click: Option<Click>,
     gesture_anchor: Option<Vec2>,
     pointer_pending: bool,
+    pick_pending: bool,
     finish_with_spawn_capture: bool,
     pub(crate) complete: bool,
 }
@@ -364,13 +394,14 @@ pub(crate) fn install(
         click: None,
         gesture_anchor: None,
         pointer_pending: false,
+        pick_pending: false,
         finish_with_spawn_capture,
         complete: false,
     })
     .init_resource::<Widgets>()
     .add_systems(
         Update,
-        run.after(super::poll).after(crate::stream::stream_spaces),
+        run.after(super::poll).after(crate::render::update_views),
     );
     Ok(())
 }
@@ -385,6 +416,25 @@ fn append(dir: &Path, event: Value) -> Result<(), String> {
     writeln!(file, "{event}").map_err(|error| error.to_string())
 }
 
+#[derive(SystemParam)]
+struct WorkbenchProof<'w, 's> {
+    widgets: Res<'w, Widgets>,
+    tab: ResMut<'w, Tab>,
+    input: Query<
+        'w,
+        's,
+        (
+            &'static mut EguiInput,
+            &'static mut EguiContext,
+            &'static Camera,
+        ),
+        With<PrimaryEguiContext>,
+    >,
+    eye: Query<'w, 's, (Entity, &'static Camera), With<MainEye>>,
+    windows: Query<'w, 's, &'static Window>,
+    picks: Option<ResMut<'w, ScriptedPicks>>,
+}
+
 fn run(
     mut commands: Commands,
     mut proof: ResMut<Proof>,
@@ -397,8 +447,7 @@ fn run(
     mut pilot: ResMut<Pilot>,
     pointer: Option<ResMut<PlacementPointer>>,
     budget: Option<Res<HostGrant>>,
-    widgets: Res<Widgets>,
-    mut input: Query<&mut EguiInput, With<PrimaryEguiContext>>,
+    mut workbench: WorkbenchProof,
     mut exit: MessageWriter<AppExit>,
     outline: Option<Res<crate::render::selection_outline::SelectionOutline>>,
 ) {
@@ -431,7 +480,8 @@ fn run(
         return;
     }
     if matches!(proof.steps[step], Step::Capture { .. })
-        && (workspace.outline_lookup_pending() || outline.is_some_and(|outline| !outline.ready_for_capture()))
+        && (workspace.outline_lookup_pending()
+            || outline.is_some_and(|outline| !outline.ready_for_capture()))
     {
         return;
     }
@@ -443,7 +493,7 @@ fn run(
         &index,
         pointer,
         budget,
-        input.single_mut().ok(),
+        workbench.input.single_mut().ok().map(|(input, ..)| input),
     ) {
         match result {
             Ok(true) => mode.proof_step += 1,
@@ -456,11 +506,12 @@ fn run(
         return;
     }
     if let Step::ClickWidget { widget } = proof.steps[step] {
-        let result = input
+        let result = workbench
+            .input
             .single_mut()
             .map_err(|error| error.to_string())
-            .and_then(|input| {
-                if click_widget(&mut proof, &widgets, widget, input) {
+            .and_then(|(input, ..)| {
+                if click_widget(&mut proof, &workbench.widgets, widget, input) {
                     append(&proof.dir, json!({"clicked_widget":format!("{widget:?}")}))?;
                     mode.proof_step += 1;
                 }
@@ -471,6 +522,24 @@ fn run(
             exit.write(AppExit::error());
         }
         return;
+    }
+    if let Some(result) = workbench.step(&mut proof, step, &mut commands, &pilot, &index, &stream) {
+        match result {
+            Ok(true) => mode.proof_step += 1,
+            Ok(false) => {}
+            Err(error) => {
+                let _ = append(&proof.dir, json!({"error":error,"step":step}));
+                exit.write(AppExit::error());
+            }
+        }
+        return;
+    }
+    match proof.steps[step] {
+        Step::Select { .. } | Step::OpenRecord { .. } | Step::Compare { .. } => {
+            *workbench.tab = Tab::Records;
+        }
+        Step::SearchPlacement { .. } => *workbench.tab = Tab::World,
+        _ => {}
     }
     mode.proof_step += 1;
     let mut captured = proof.captured.take();
@@ -501,6 +570,133 @@ fn run(
             let _ = append(&proof.dir, json!({"error":error, "step":step}));
             exit.write(AppExit::error());
         }
+    }
+}
+
+impl WorkbenchProof<'_, '_> {
+    fn step(
+        &mut self,
+        proof: &mut Proof,
+        index: usize,
+        commands: &mut Commands,
+        pilot: &Pilot,
+        scene: &SceneIndex,
+        stream: &Stream,
+    ) -> Option<Result<bool, String>> {
+        let step = &proof.steps[index];
+        if !matches!(
+            step,
+            Step::ResizeWorkbench { .. }
+                | Step::ObserveWorkbench { .. }
+                | Step::WorkbenchPick { .. }
+        ) {
+            return None;
+        }
+        Some((|| {
+            if !self.windows.is_empty() {
+                return Err("The workbench GPU proof requires --headless".into());
+            }
+            match step {
+                Step::ResizeWorkbench { size, zoom } => {
+                    let size = UVec2::from_array(*size);
+                    if size.min_element() == 0 || !zoom.is_finite() || !(1.0..=2.0).contains(zoom) {
+                        return Err(
+                            "Expected a nonempty workbench size and zoom from 1 to 2".into()
+                        );
+                    }
+                    let (_, mut context, _) =
+                        self.input.single_mut().map_err(|err| err.to_string())?;
+                    context.get_mut().set_zoom_factor(*zoom);
+                    commands.queue(move |world: &mut World| {
+                        let target = {
+                            let mut output = world.resource_mut::<MainViewOutput>();
+                            let MainViewOutput::Image {
+                                target,
+                                size: current,
+                            } = &mut *output
+                            else {
+                                return;
+                            };
+                            *current = size;
+                            target.clone()
+                        };
+                        {
+                            let mut images = world.resource_mut::<Assets<Image>>();
+                            let Some(mut image) = images.get_mut(&target) else {
+                                return;
+                            };
+                            image.resize(Extent3d {
+                                width: size.x,
+                                height: size.y,
+                                depth_or_array_layers: 1,
+                            });
+                        }
+                        // CameraUpdateSystems runs before AssetEventSystems. Announce this
+                        // synthetic resize before the render app can extract the new image.
+                        world.write_message(AssetEvent::<Image>::Modified { id: target.id() });
+                    });
+                }
+                Step::ObserveWorkbench { name } => {
+                    let (entity, eye) = self.eye.single().map_err(|err| err.to_string())?;
+                    let (_, mut context, ui) =
+                        self.input.single_mut().map_err(|err| err.to_string())?;
+                    let (Some(view), Some(ui_view)) =
+                        (eye.physical_viewport_rect(), ui.physical_viewport_rect())
+                    else {
+                        return Ok(false);
+                    };
+                    append(
+                        &proof.dir,
+                        json!({
+                            "workbench": name, "tab": format!("{:?}", *self.tab),
+                            "room": pilot.space, "camera": pilot.pose, "eye": entity.to_bits(),
+                            "viewport": [view.min.to_array(), view.max.to_array()],
+                            "gui_viewport": [ui_view.min.to_array(), ui_view.max.to_array()],
+                            "pixels_per_point": context.get_mut().pixels_per_point(),
+                            "scene": format!("{:p}", Arc::as_ptr(&scene.0)),
+                            "static_groups": format!("{:?}", stream.startup_static_groups(&pilot.space).collect::<Vec<_>>()),
+                            "streaming": stream.placement_inspection_counters(),
+                        }),
+                    )?;
+                }
+                Step::WorkbenchPick { pixel, outside } => {
+                    if !proof.pick_pending {
+                        if self.picks.is_some() {
+                            return Err(
+                                "A capture pixel request already owns the viewport picker".into()
+                            );
+                        }
+                        let mut picks = ScriptedPicks::new(vec![UVec2::from_array(*pixel)]);
+                        picks.allow().map_err(str::to_owned)?;
+                        commands.insert_resource(picks);
+                        proof.pick_pending = true;
+                        return Ok(false);
+                    }
+                    let picks = self
+                        .picks
+                        .as_deref_mut()
+                        .ok_or("Missing workbench pick queue")?;
+                    match picks.allow() {
+                        Ok(false) => return Ok(false),
+                        Ok(true) if *outside => return Err("Expected UI boundary rejection".into()),
+                        Err(error)
+                            if !outside || !error.contains("outside the physical viewport") =>
+                        {
+                            return Err(error.into());
+                        }
+                        _ => {}
+                    }
+                    commands.remove_resource::<ScriptedPicks>();
+                    proof.pick_pending = false;
+                    append(
+                        &proof.dir,
+                        json!({"workbench_pick": pixel, "outside": outside}),
+                    )?;
+                }
+                _ => unreachable!(),
+            }
+            Ok(true)
+        })())
     }
 }
 

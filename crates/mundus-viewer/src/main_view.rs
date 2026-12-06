@@ -1,5 +1,7 @@
+use bevy_egui::{EguiZoomFactor, PrimaryEguiContext};
+
 use bevy::{
-    camera::RenderTarget,
+    camera::{RenderTarget, Viewport},
     ecs::{system::SystemParam, world::EntityWorldMut},
     prelude::*,
     render::{
@@ -79,20 +81,53 @@ pub(crate) fn screenshot<'a>(commands: &'a mut Commands) -> bevy::ecs::system::E
     entity
 }
 
-/// Full main-eye viewport before Bevy updates camera target information.
-/// Windowed apps need the window's current physical size during resize.
+#[derive(Resource, Default)]
+pub(crate) struct EditorViewport;
+
+/// Main-eye viewport before Bevy updates camera target information.
+/// Installed Editor layout and its consumers use the same physical bounds.
 #[derive(SystemParam)]
 pub(crate) struct MainViewport<'w, 's> {
     output: Option<Res<'w, MainViewOutput>>,
     window: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    zoom: Query<'w, 's, &'static EguiZoomFactor, With<PrimaryEguiContext>>,
+    workbench: Option<Res<'w, EditorViewport>>,
 }
 
 impl MainViewport<'_, '_> {
-    pub(crate) fn size(&self) -> Option<UVec2> {
+    pub(crate) fn output_size(&self) -> Option<UVec2> {
         match self.output.as_deref() {
             Some(MainViewOutput::Image { size, .. }) => Some(*size),
             _ => self.window.single().ok().map(Window::physical_size),
         }
+    }
+
+    pub(crate) fn size(&self) -> Option<UVec2> {
+        self.editor_rect()
+            .map(|rect| rect.size())
+            .or_else(|| self.output_size())
+    }
+
+    pub(crate) fn editor_rect(&self) -> Option<URect> {
+        self.workbench.as_ref()?;
+        let output = self.output_size()?;
+        let window_scale = self.window.single().map_or(1., Window::scale_factor);
+        let zoom = self.zoom.single().map_or(1., |zoom| zoom.zoom_factor);
+        Some(editor_rect(output, window_scale * zoom))
+    }
+
+    pub(crate) fn editor_viewport(&self) -> Option<Viewport> {
+        let rect = self.editor_rect()?;
+        Some(Viewport {
+            physical_position: rect.min,
+            physical_size: rect.size(),
+            ..default()
+        })
+    }
+
+    pub(crate) fn editor_window(&self) -> Option<&Window> {
+        self.workbench.as_ref()?;
+        self.window.single().ok()
     }
 
     pub(crate) fn target(&self) -> RenderTarget {
@@ -102,10 +137,123 @@ impl MainViewport<'_, '_> {
     }
 }
 
+fn editor_rect(output: UVec2, pixels_per_point: f32) -> URect {
+    let width = output.x as f32;
+    let height = output.y as f32;
+    let right_panel = (width * 0.30).clamp(280. * pixels_per_point, 390. * pixels_per_point);
+    let right_panel =
+        (right_panel.min(width * 0.52).round() as u32).min(output.x.saturating_sub(1));
+    let toolbar = (70. * pixels_per_point).min(height * 0.38).round() as u32;
+    URect::from_corners(
+        UVec2::new(0, toolbar),
+        UVec2::new(output.x - right_panel, output.y),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn editor_viewport_aligns_the_scaled_toolbar_and_inspector_to_output_pixels() {
+        let original = editor_rect(UVec2::new(1440, 900), 1.0);
+        assert_eq!(original.min, UVec2::new(0, 70));
+        assert_eq!(original.max, UVec2::new(1050, 900));
+        let resized = editor_rect(UVec2::new(1281, 841), 1.25);
+        assert_eq!(resized.min, UVec2::new(0, 88));
+        assert_eq!(resized.max, UVec2::new(897, 841));
+        assert_eq!(editor_rect(UVec2::ONE, 2.0).size().y, 1);
+    }
+
+    #[test]
+    fn editor_authored_pixels_are_not_scaled_again_by_camera_update() {
+        use bevy::{
+            camera::PhysicalViewport,
+            render::{camera::camera_system, texture::ManualTextureViews},
+            window::{WindowCreated, WindowResized, WindowResolution, WindowScaleFactorChanged},
+        };
+
+        let mut app = App::new();
+        app.add_message::<WindowCreated>()
+            .add_message::<WindowResized>()
+            .add_message::<WindowScaleFactorChanged>()
+            .add_message::<AssetEvent<Image>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<ManualTextureViews>()
+            .add_systems(Update, camera_system);
+        let world = app.world_mut();
+        let window = world
+            .spawn((
+                Window {
+                    resolution: WindowResolution::new(1000, 720),
+                    ..default()
+                },
+                PrimaryWindow,
+            ))
+            .id();
+        let first = Viewport {
+            physical_position: UVec2::new(0, 70),
+            physical_size: UVec2::new(700, 650),
+            ..default()
+        };
+        let installed = world
+            .spawn((
+                Camera {
+                    viewport: Some(first.clone()),
+                    ..default()
+                },
+                RenderTarget::default(),
+                Projection::default(),
+                PhysicalViewport,
+            ))
+            .id();
+        let ordinary = world
+            .spawn((
+                Camera {
+                    viewport: Some(first),
+                    ..default()
+                },
+                RenderTarget::default(),
+                Projection::default(),
+            ))
+            .id();
+        app.update();
+
+        let world = app.world_mut();
+        let mut window_entity = world.entity_mut(window);
+        let mut window_settings = window_entity.get_mut::<Window>().unwrap();
+        window_settings.resolution.set_scale_factor(1.25);
+        window_settings
+            .resolution
+            .set_physical_resolution(1281, 841);
+        let expected = editor_rect(UVec2::new(1281, 841), 1.25);
+        world.get_mut::<Camera>(installed).unwrap().viewport = Some(Viewport {
+            physical_position: expected.min,
+            physical_size: expected.size(),
+            ..default()
+        });
+        world.write_message(WindowScaleFactorChanged {
+            window,
+            scale_factor: 1.25,
+        });
+        app.update();
+
+        let world = app.world();
+        let camera = world.get::<Camera>(installed).unwrap();
+        assert_eq!(camera.target_scaling_factor(), Some(1.25));
+        assert_eq!(camera.physical_viewport_rect(), Some(expected));
+        assert_eq!(
+            world
+                .get::<Camera>(ordinary)
+                .unwrap()
+                .physical_viewport_rect(),
+            Some(
+                URect::from_corners(UVec2::new(0, 87), UVec2::new(875, 899))
+                    .intersect(URect::from_corners(UVec2::ZERO, UVec2::new(1281, 841)))
+            )
+        );
+    }
 
     #[test]
     fn image_capture_uses_the_main_target_without_a_window() {

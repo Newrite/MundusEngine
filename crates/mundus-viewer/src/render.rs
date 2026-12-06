@@ -14,7 +14,7 @@ pub(crate) mod water;
 use bevy::{
     asset::embedded_asset,
     camera::{
-        Exposure, Hdr, RenderTarget,
+        Exposure, Hdr, PhysicalViewport, RenderTarget,
         visibility::{GpuFrustumView, NoFrustumCulling, RenderLayers},
     },
     core_pipeline::prepass::{DeferredPrepass, DepthPrepass},
@@ -243,9 +243,10 @@ fn setup(
         MainEye,
         bevy::pbr::MainViewMeshLodCamera,
         main_camera,
-        output,
+        output.clone(),
         DepthPrepass,
         Camera {
+            viewport: viewport.editor_viewport(),
             clear_color: color.into(),
             ..default()
         },
@@ -265,7 +266,28 @@ fn setup(
     }
     if let Some(mut settings) = settings {
         settings.auto_create_primary_context = false;
-        main_eye.insert(PrimaryEguiContext);
+        if viewport.editor_rect().is_some() {
+            main_eye.insert(PhysicalViewport);
+            let mut ui = main_eye.commands_mut().spawn((
+                Camera2d,
+                Camera {
+                    order: 1,
+                    clear_color: ClearColorConfig::None,
+                    ..default()
+                },
+                output,
+                RenderLayers::none(),
+                Msaa::Off,
+                Tonemapping::None,
+                PrimaryEguiContext,
+            ));
+            if exterior.atmosphere.is_some() {
+                // Match MainEye's intermediate format to share its compositing texture.
+                ui.insert(Hdr);
+            }
+        } else {
+            main_eye.insert(PrimaryEguiContext);
+        }
     }
     if placement_picking.is_some() {
         main_eye.insert(bevy::core_pipeline::prepass::PlacementIdPrepass);
@@ -369,7 +391,10 @@ pub fn update_views(
     mut surface: ResMut<Surface>,
     mut materials: ResMut<Assets<Aperture>>,
     mut images: ResMut<Assets<Image>>,
-    mut main: Single<(&mut Transform, &mut RenderLayers), (With<MainEye>, Without<PortalEye>)>,
+    mut main: Single<
+        (&mut Camera, &mut Transform, &mut RenderLayers),
+        (With<MainEye>, Without<PortalEye>),
+    >,
     mut rtt: Single<
         (
             &mut Camera,
@@ -386,7 +411,15 @@ pub fn update_views(
         return;
     };
     let size = size.max(UVec2::ONE);
-    let (main_transform, main_layers) = &mut *main;
+    let (main_camera, main_transform, main_layers) = &mut *main;
+    if let Some(viewport) = viewport.editor_viewport()
+        && main_camera.viewport.as_ref().is_none_or(|current| {
+            current.physical_position != viewport.physical_position
+                || current.physical_size != viewport.physical_size
+        })
+    {
+        main_camera.viewport = Some(viewport);
+    }
     main_transform.set_if_neq(transform(pilot.pose));
     main_layers.set_if_neq(
         stream

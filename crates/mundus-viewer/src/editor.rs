@@ -26,6 +26,7 @@ pub(crate) mod selection_outline;
 pub(crate) mod terrain;
 pub(crate) mod texture_retention;
 pub(crate) mod viewport_pick;
+pub(crate) mod workbench;
 
 struct PlacementSelection {
     id: String,

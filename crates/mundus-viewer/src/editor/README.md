@@ -1,7 +1,16 @@
 # Viewer editor
 
-[editor.rs](../editor.rs) coordinates the authoring session, Egui panels, edit
+[editor.rs](../editor.rs) coordinates the authoring session, egui panels, edit
 commands, and the separate writable user layer. [World editor model](../../../mundus-world/src/README.md)
+
+The installed Editor [workbench](workbench.rs) keeps the world in its centre
+and switches the right inspector among World, Records, Changes, and Terrain.
+`MainViewport` gives the world camera, projection, portal rendering and input
+one physical rectangle. A UI-only camera composites across the same final
+output and supplies the primary egui context. Switching inspector tools keeps
+the viewport geometry and the admitted world and preview. Selecting a Put for
+editing explicitly opens its space. Returning to the profile restores the
+camera's saved room and pose.
 
 - [hlod.rs](hlod.rs) stages derived products from current effective placement
   pages. [Editor HLOD](hlod/README.md)

@@ -10,7 +10,7 @@ use bevy::{
     prelude::*,
     window::{AppLifecycle, PrimaryWindow, WindowEvent, WindowRef},
 };
-use bevy_egui::{EguiContext, EguiZoomFactor, egui, input::EguiWantsInput};
+use bevy_egui::{EguiContext, EguiZoomFactor, PrimaryEguiContext, egui, input::EguiWantsInput};
 
 use crate::{
     Pilot, SceneIndex,
@@ -253,15 +253,12 @@ impl<C: Copy + PartialEq> ViewportClicks<C> {
 }
 
 #[derive(QueryData)]
-#[query_data(mutable)]
 pub(crate) struct PickCamera {
     entity: Entity,
     camera: &'static Camera,
     transform: &'static GlobalTransform,
     projection: &'static Projection,
     target: &'static RenderTarget,
-    gui: &'static mut EguiContext,
-    zoom: &'static EguiZoomFactor,
 }
 
 #[expect(
@@ -271,7 +268,8 @@ pub(crate) struct PickCamera {
 pub(crate) fn pick(
     mut events: MessageReader<WindowEvent>,
     primary: Query<(Entity, &Window), With<PrimaryWindow>>,
-    mut main: Query<PickCamera, With<MainEye>>,
+    main: Query<PickCamera, With<MainEye>>,
+    mut ui: Query<(&mut EguiContext, &EguiZoomFactor), With<PrimaryEguiContext>>,
     gui: Res<EguiWantsInput>,
     pilot: Res<Pilot>,
     index: Res<SceneIndex>,
@@ -293,8 +291,7 @@ pub(crate) fn pick(
         return;
     };
 
-    let mut main = main.single_mut().ok();
-    let view = main.as_ref().and_then(|eye| {
+    let view = main.single().ok().and_then(|eye| {
         let main_target = match (window, eye.target) {
             (Some(_), RenderTarget::Window(WindowRef::Primary)) => true,
             (Some((window, _)), RenderTarget::Window(WindowRef::Entity(target))) => {
@@ -340,9 +337,9 @@ pub(crate) fn pick(
     let script_request = scripted.as_deref().and_then(ScriptedPicks::next);
     let mut click = None;
     let superseded = if let Some((window_entity, window)) = window {
-        let main = main.as_mut().map(|eye| {
-            let context: &egui::Context = eye.gui.bypass_change_detection().get_mut();
-            (context, eye.zoom.zoom_factor)
+        let mut ui = ui.single_mut().ok();
+        let ui = ui.as_mut().map(|(context, zoom)| {
+            (&*context.bypass_change_detection().get_mut(), zoom.zoom_factor)
         });
         clicks.frame(
             Frame {
@@ -355,7 +352,7 @@ pub(crate) fn pick(
             },
             events.read(),
             |position| {
-                main.is_some_and(|(context, zoom)| {
+                ui.is_some_and(|(context, zoom)| {
                     let position = position / zoom;
                     context
                         .layer_id_at(egui::pos2(position.x, position.y))

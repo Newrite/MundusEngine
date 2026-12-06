@@ -16,7 +16,7 @@ from PIL import Image
 from gpu_capture import PICK_LOGGING, run_cli
 import verify_named_material_slots as slots
 from verify_editor_placement_edit import edit, navigation, phases, pointer, preview, run_route
-from verify_editor_placement_history import SIZE, active, counters, observe, search, step, unchanged
+from verify_editor_placement_history import PROFILE_PICK, SIZE, VIEWPORT, active, counters, observe, search, step, unchanged
 from verify_editor_picking import match_pixel_requests
 from verify_records_slice import Check, ROOT, WORLD, dump, read, receipts
 from verify_stable_placement_move import (
@@ -27,7 +27,22 @@ from verify_stable_placement_move import (
 
 
 WIDTH, HEIGHT = map(int, SIZE.split("x"))
-FOCAL = HEIGHT / (2 * math.tan(math.pi / 8))
+VIEW_HEIGHT = VIEWPORT[3] - VIEWPORT[1]
+FOCAL = VIEW_HEIGHT / (2 * math.tan(math.pi / 8))
+
+
+def workbench_pixel(x, y):
+    # Convert a control in the former full-size perspective to the workbench camera's gate.
+    scale = VIEW_HEIGHT / HEIGHT
+    return (round(PROFILE_PICK[0] + (x - WIDTH / 2) * scale),
+            round(PROFILE_PICK[1] + (y - HEIGHT / 2) * scale))
+
+
+def workbench_box(left, top, right, bottom):
+    x0, y0 = workbench_pixel(left, top)
+    x1, y1 = workbench_pixel(right, bottom)
+    return np.s_[max(VIEWPORT[1], y0):min(VIEWPORT[3], y1),
+                 max(VIEWPORT[0], x0):min(VIEWPORT[2], x1)]
 STONE_CAMERA = (3, 1.06, 11.8)
 TREE_CAMERA = (-4, 1.05, 11.8)
 STONE = "mundus.base:0x1c"
@@ -79,8 +94,8 @@ def add_tree_model(check, installation, form):
 
 def project(camera, x, y, z):
     scale = FOCAL / (camera[2] - z)
-    return [round(WIDTH / 2 + (x - camera[0]) * scale),
-            round(HEIGHT / 2 - (y - camera[1]) * scale)]
+    return [round(PROFILE_PICK[0] + (x - camera[0]) * scale),
+            round(PROFILE_PICK[1] - (y - camera[1]) * scale)]
 
 
 def tree_pixel(key, u, v, camera=TREE_CAMERA):
@@ -149,7 +164,7 @@ def profile(check, installation, form, amber):
     fixture = read(folder / "fixture.json")
     fixture["motion"][-1]["translation"][0] = -5.70  # keep both tips of the obelisk in frame
     dump(folder / "fixture.json", fixture)
-    args = args[3:-2] + ["--pick-pixel", "720,440"]
+    args = args[3:-2] + ["--pick-pixel", ",".join(map(str, PROFILE_PICK))]
     proof, log, events = run_route(check, installation, name, [
         *active(MOD_A), observe(KEY, "found", active=PACKAGE_A, winner=PACKAGE_B),
         navigation("before", OBSERVATORY), screenshot("b"),
@@ -162,20 +177,20 @@ def profile(check, installation, form, amber):
         edit("profile"), navigation("after", OBSERVATORY),
         observe(KEY, "found", winner=PACKAGE_B), screenshot("return-b"),
     ], args)
-    pick, = match_pixel_requests(log.read_text(encoding="utf-8"), [{"command_id": 1, "pixel": [720, 440]}])
+    pick, = match_pixel_requests(log.read_text(encoding="utf-8"), [{"command_id": 1, "pixel": list(PROFILE_PICK)}])
     assert (pick["placement_key"], pick["placement_provider"], pick["space"]) == (KEY, PACKAGE_B, OBSERVATORY)
     views = {k: v["value"]["pose"] for k, v in phases(events, "preview").items()}
     assert views["initial"] == views["undo"] != views["drag"] == views["redo"], views
     for phase, event in phases(events, "preview").items():
         name = "a" if phase == "initial" else phase
         frame = rgb(proof / f"{name}.png")
-        for y in (505, 520, 535):
+        for y in (workbench_pixel(0, y)[1] for y in (505, 520, 535)):
             _, x = obelisk_bounds(event["camera"], views[phase]["translation"], y)
             color_error = abs(frame[y, x - 3:x + 4] - amber).max(axis=1)
             assert color_error.min() < 30, (phase, x, y, color_error)
     nav = phases(events, "navigation")
     assert nav["before"]["pose"] == nav["after"]["pose"], nav
-    b, neutral, restored = [rgb(proof / f"{name}.png")[80:780, 465:920]
+    b, neutral, restored = [rgb(proof / f"{name}.png")[workbench_box(465, 80, 920, 780)]
                             for name in ("b", "b-without-outline", "return-b")]
     assert (abs(b - neutral).max(axis=2) > 4).sum() > 300
     assert np.array_equal(b, restored)
@@ -197,7 +212,7 @@ def inactive(check, installation, form, key, status):
         screenshot("sculpture"),
         search(key), observe(key, status, winner=PACKAGE_B), screenshot("inactive"),
     ])
-    baseline, selected, inactive_frame = [rgb(proof / f"{name}.png")[270:815, 16:1040]
+    baseline, selected, inactive_frame = [rgb(proof / f"{name}.png")[workbench_box(16, 270, 1040, 815)]
                                           for name in ("idle", "sculpture", "inactive")]
     assert (abs(selected - baseline).max(axis=2) > 4).sum() > 150
     assert np.array_equal(inactive_frame, baseline)
@@ -284,8 +299,8 @@ def tree_edges(before_path, front_path, rear_path):
     # The stems are disjoint here. Both rows of the shared opaque mesh are
     # visible, independent from the alpha-masked crown above.
     for own, other, left, right in ((front, rear, 602, 715), (rear, front, 726, 832)):
-        assert (own[545:645, left:right] > 4).any(axis=1).all()
-        assert other[545:645, left:right].max() <= 1
+        assert (own[workbench_box(left, 545, right, 645)] > 4).any(axis=1).all()
+        assert other[workbench_box(left, 545, right, 645)].max() <= 1
     # No line at the material boundary where the selected stem joins its crown.
     for key, delta in ((FRONT, front), (REAR, rear)):
         x, y = tree_pixel(key, 0.5, 1)
@@ -299,28 +314,28 @@ def tree_edges(before_path, front_path, rear_path):
 
 
 def verify(check, installation, form):
-    stone_click = ([821, 460], STONE)
+    stone_click = (list(workbench_pixel(821, 460)), STONE)
     capture(check, installation, form, "game", STONE_CAMERA, [], editor=False)
     before, _ = capture(check, installation, form, "before", STONE_CAMERA, [])
     after, stone_picks = capture(check, installation, form, "selected", STONE_CAMERA, [stone_click])
     original, selected = rgb(before), rgb(after)
-    edges = [stone_edges(original, selected, y) for y in (559, 575, 591)]
+    edges = [stone_edges(original, selected, y) for y in (workbench_pixel(0, y)[1] for y in (559, 575, 591))]
     # A textured patch beside the obstacle, spanning dozens of triangle texels.
-    interior = np.s_[497:657, 800:850]
+    interior = workbench_box(800, 497, 850, 657)
     assert np.array_equal(original[interior], selected[interior])
     hidden = edges[1]["hidden"]["pixel"]
     _, occluder_picks = capture(check, installation, form, "occluder", STONE_CAMERA,
                                 [stone_click, (hidden, PLINTH)])
     retained, empty_picks = capture(check, installation, form, "empty", STONE_CAMERA,
-                                    [stone_click, ([360, 28], None)])
-    assert np.array_equal(selected[285:770, 695:920], rgb(retained)[285:770, 695:920])
+                                    [stone_click, (list(workbench_pixel(360, 28)), None)])
+    assert np.array_equal(selected[workbench_box(695, 285, 920, 770)], rgb(retained)[workbench_box(695, 285, 920, 770)])
     for name, image in (("before", before), ("selected", after)):
-        magnify(image, (708, 450, 902, 682), 3, check.out / f"{form}-{name}-detail.png")
+        magnify(image, (*workbench_pixel(708, 450), *workbench_pixel(902, 682)), 3, check.out / f"{form}-{name}-detail.png")
     closer = (*STONE_CAMERA[:2], STONE_CAMERA[2] - 0.6)
     bare, _ = capture(check, installation, form, "closer-before", closer, [])
     near, _ = capture(check, installation, form, "closer-selected", closer,
                       [(project(closer, 3.32, 1.0, 8.7), STONE)])
-    close_edges = stone_edges(rgb(bare), rgb(near), 575, closer)
+    close_edges = stone_edges(rgb(bare), rgb(near), workbench_pixel(0, 575)[1], closer)
     assert all(abs(close_edges[k]["width_px"] - edges[1][k]["width_px"]) <= 1 for k in close_edges)
     counts = publication(check, installation, form)
     route, views = profile(check, installation, form, edges[1]["visible"]["after"])

@@ -33,6 +33,7 @@ use super::{
         PendingEdit,
         proof::{Widget, Widgets},
     },
+    workbench::{self, Tab},
 };
 use crate::{
     Pilot, SceneIndex, geometry::MeshStream, records_host::SessionRecords, stream::Stream,
@@ -514,7 +515,10 @@ impl Workspace {
         };
     }
 
-    pub(super) fn outline_placement(&self, space: &str) -> Option<crate::stream::OutlinePlacement<'_>> {
+    pub(super) fn outline_placement(
+        &self,
+        space: &str,
+    ) -> Option<crate::stream::OutlinePlacement<'_>> {
         if let Some(browser) = &self.placement_browser {
             if browser.viewing_placement_edit(self.active.as_ref()) {
                 return Some(crate::stream::OutlinePlacement::Preview);
@@ -523,17 +527,19 @@ impl Workspace {
                 return browser.outline_placement(space);
             }
         }
-        self.placement_selection.as_ref().filter(|selection| {
-            selection.space == space && selection.identity.is_none()
-        }).map(|selection| crate::stream::OutlinePlacement::Published {
-            id: &selection.id,
-            page: selection.page,
-        })
+        self.placement_selection
+            .as_ref()
+            .filter(|selection| selection.space == space && selection.identity.is_none())
+            .map(|selection| crate::stream::OutlinePlacement::Published {
+                id: &selection.id,
+                page: selection.page,
+            })
     }
 
     pub(crate) fn outline_lookup_pending(&self) -> bool {
         self.placement_browser.as_ref().is_some_and(|browser| {
-            !browser.viewing_placement_edit(self.active.as_ref()) && browser.outline_lookup_pending()
+            !browser.viewing_placement_edit(self.active.as_ref())
+                && browser.outline_lookup_pending()
         })
     }
 
@@ -1237,6 +1243,9 @@ pub(crate) fn panel(
     mut pilot: ResMut<Pilot>,
     index: Res<SceneIndex>,
     budget: Option<Res<placement_view::HostGrant>>,
+    viewport_layout: super::workbench::UiViewport,
+    mut tab: Option<ResMut<Tab>>,
+    terrain: Option<Res<super::terrain::PackageTerrainEditor>>,
 ) -> Result {
     let Some(mut workspace) = workspace else {
         return Ok(());
@@ -1269,21 +1278,32 @@ pub(crate) fn panel(
     }
     let mut action = None;
     let mut placement_action = None;
-    if let Some(widgets) = &mut widgets {
-        widgets.clear();
-    }
+    let page = tab.as_deref().copied();
+    let show_world = page.is_none_or(|page| page == Tab::World);
+    let show_records = page.is_none_or(|page| page == Tab::Records);
     let active = workspace.target_id();
     let installed_snapshot = workspace.visible.clone();
-    window.show(context, |ui| {
+    let show = |ui: &mut egui::Ui| {
         if installed {
-            ui.spacing_mut().text_edit_width = (width - 105.).max(110.);
+            let width = ui.available_width();
+            ui.spacing_mut().text_edit_width = (width - 115.).max(60.);
         }
         if let Some(key) = placement_material
             && ui.button("Inspect selected placement material").clicked()
         {
             action = Some(UiAction::Select(key.clone()));
         }
-        if editor.is_none() {
+        if editor.is_none() && show_world {
+            if let Some(browser) = &mut workspace.placement_browser {
+                placement_action = browser.inspector(
+                    ui,
+                    active.as_ref(),
+                    &index.0,
+                    installed_snapshot.snapshot(),
+                    widgets.as_deref_mut(),
+                );
+            }
+            ui.separator();
             ui.horizontal(|ui| {
                 let query = ui.add(
                     egui::TextEdit::singleline(&mut workspace.placement_input)
@@ -1312,16 +1332,21 @@ pub(crate) fn panel(
                     }
                 }
             });
-            if let Some(browser) = &mut workspace.placement_browser {
-                placement_action =
-                    browser.inspector(ui, active.as_ref(), &index.0, widgets.as_deref_mut());
-            } else if let Some((key, provider)) = workspace
-                .placement_selection
-                .as_ref()
-                .and_then(|selection| selection.identity.as_ref())
+            if let Some(selection) = &workspace.placement_selection
+                && selection.identity.is_none()
             {
-                ui.label(format!("{key} · {provider}"));
+                ui.strong(&selection.id);
+                ui.label(format!("Placement · {}", selection.space));
             }
+        }
+        if !show_records {
+            if !workspace.status.is_empty() {
+                ui.label(&workspace.status);
+            }
+            return;
+        }
+        if page.is_some() {
+            ui.heading("Records");
         }
         ui.horizontal(|ui| {
             let query = ui.add(
@@ -1464,10 +1489,77 @@ pub(crate) fn panel(
         if !workspace.status.is_empty() {
             ui.label(&workspace.status);
         }
-    });
-    let compare_width = (viewport.width() - width - 49.).max(250.);
+    };
+    match page {
+        None => {
+            window.show(context, show);
+        }
+        Some(Tab::World | Tab::Records) => {
+            let id = if show_world {
+                "world selection"
+            } else {
+                "record selection"
+            };
+            workbench::inspector(context, &viewport_layout, id, show);
+        }
+        Some(Tab::Changes) => {
+            workbench::inspector(context, &viewport_layout, "changes", |ui| {
+                ui.heading("Changes");
+                let placement = workspace
+                    .placement_browser
+                    .as_ref()
+                    .is_some_and(placements::Browser::has_placement_drafts);
+                let records = workspace.dirty || workspace.has_field_draft();
+                if placement {
+                    ui.label("Placement drafts");
+                    if ui.button("Review in World").clicked()
+                        && let Some(tab) = tab.as_mut()
+                    {
+                        **tab = Tab::World;
+                    }
+                }
+                if records {
+                    ui.label("Record drafts");
+                    if ui.button("Review in Records").clicked()
+                        && let Some(tab) = tab.as_mut()
+                    {
+                        **tab = Tab::Records;
+                    }
+                    if ui
+                        .add_enabled(!workspace.busy(), egui::Button::new("Save packages…"))
+                        .clicked()
+                    {
+                        action = Some(UiAction::Save);
+                    }
+                }
+                let terrain = terrain
+                    .as_deref()
+                    .is_some_and(super::terrain::PackageTerrainEditor::dirty);
+                if terrain {
+                    ui.label("Terrain edits");
+                    if ui.button("Review in Terrain").clicked()
+                        && let Some(tab) = tab.as_mut()
+                    {
+                        **tab = Tab::Terrain;
+                    }
+                }
+                if !placement && !records && !terrain {
+                    ui.label("No unsaved changes.");
+                }
+            });
+        }
+        Some(Tab::Terrain) => {}
+    }
+    let compare_width = workbench::view_rect(context, &viewport_layout).map_or_else(
+        || (viewport.width() - width - 49.).max(250.),
+        |view| (view.width() - 24.).max(160.),
+    );
     let compare_height = (viewport.height() * 0.30).clamp(95., 300.);
     if let Some(command) = placement_action.take() {
+        let open_records = matches!(
+            command,
+            placements::Action::OpenBase(_) | placements::Action::Compare
+        );
         match command {
             placements::Action::Edit(edit) => {
                 if mod_mode.as_ref().is_some_and(|mode| mode.editing()) || workspace.busy() {
@@ -1488,8 +1580,12 @@ pub(crate) fn panel(
             }
             command => workspace.dispatch_placement(command),
         }
+        if open_records && let Some(tab) = tab.as_mut() {
+            **tab = Tab::Records;
+        }
     }
-    if !workspace.comparison_open
+    if page.is_none_or(|page| matches!(page, Tab::World | Tab::Records))
+        && !workspace.comparison_open
         && let Some(browser) = &mut workspace.placement_browser
     {
         placement_action = browser.comparison(
@@ -1501,7 +1597,7 @@ pub(crate) fn panel(
             widgets.as_deref_mut(),
         );
     }
-    if workspace.comparison_open {
+    if show_records && workspace.comparison_open {
         let busy = workspace.busy() || mod_mode.as_ref().is_some_and(|mode| mode.editing());
         let access = workspace.comparison_access();
         let Workspace {
@@ -1553,6 +1649,11 @@ pub(crate) fn panel(
         action = Some(command);
     }
     if let Some(command) = placement_action {
+        if matches!(command, placements::Action::OpenBase(_))
+            && let Some(tab) = tab.as_mut()
+        {
+            **tab = Tab::Records;
+        }
         match command {
             placements::Action::Edit(edit) => {
                 if mod_mode.as_ref().is_some_and(|mode| mode.editing()) || workspace.busy() {
@@ -1575,6 +1676,11 @@ pub(crate) fn panel(
         }
     }
     if let Some(action) = action {
+        if matches!(action, UiAction::Select(_))
+            && let Some(tab) = tab.as_mut()
+        {
+            **tab = Tab::Records;
+        }
         let result = workspace.dispatch(action, &index, mod_mode.as_deref_mut());
         workspace.report(result);
     }

@@ -1804,6 +1804,8 @@ fn run(
                         settings.memory,
                     )))
                     .init_resource::<editor::records::PlacementPointer>()
+                    .init_resource::<editor::workbench::Tab>()
+                    .init_resource::<main_view::EditorViewport>()
                     .add_systems(
                         Update,
                         editor::records::update_placement_preview
@@ -1813,7 +1815,9 @@ fn run(
                     )
                     .add_systems(
                         EguiPrimaryContextPass,
-                        editor::records::placement_pointer.after(editor::mod_target::panel),
+                        editor::records::placement_pointer
+                            .after(editor::mod_target::panel)
+                            .after(editor::records::panel),
                     )
                     .insert_resource(editor::mod_target::Mode::new(
                         disk_profile.expect("installed editor disk profile"),
@@ -1833,8 +1837,8 @@ fn run(
                         (
                             editor::terrain::browse_tools,
                             editor::mod_target::panel
-                                .after(editor::records::panel)
-                                .after(editor::terrain::browse_tools),
+                                .before(editor::records::panel)
+                                .before(editor::terrain::browse_tools),
                         ),
                     );
             }
@@ -1893,8 +1897,19 @@ fn run(
             if !app.is_plugin_added::<EguiPlugin>() {
                 app.add_plugins(EguiPlugin::default());
             }
-            app.add_systems(EguiPrimaryContextPass, editor::terrain::panel);
+            app.add_systems(
+                EguiPrimaryContextPass,
+                editor::terrain::panel.after(editor::mod_target::panel),
+            );
         }
+    }
+    if editor_browse {
+        app.configure_sets(
+            PostUpdate,
+            EguiPostUpdateSet::EndPass
+                .after(CameraUpdateSystems)
+                .after(TransformSystems::Propagate),
+        );
     }
     if let Some(path) = editor_mod_proof {
         editor::mod_target::proof::install(&mut app, path, capture_spawn.is_some())?;

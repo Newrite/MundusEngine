@@ -22,6 +22,9 @@ WEAPON = "mundus.base:0x2"
 SECOND = "mundus.base:0xc"
 ORDER = ["mundus.core", BASE, PACKAGE_A, PACKAGE_B]
 SIZE = "1440x880"
+# Expected 1x workbench bounds at SIZE. GPU captures use absolute output pixels.
+VIEWPORT = (0, 70, 1050, 880)
+PROFILE_PICK = (525, 475)
 
 
 def step(action, **fields):
@@ -135,7 +138,7 @@ def verify_live(check, installation, form, versions):
     args, _, screenshot = capture_args(installation, name, True, True)
     args = args[1:-2]
     args[args.index("--resolution") + 1] = SIZE
-    args += ["--pick-pixel", "720,440"]
+    args += ["--pick-pixel", ",".join(map(str, PROFILE_PICK))]
     proof, log, events = route(check, installation, name, [
         *active(MOD_A),
         step("target", id=PACKAGE_A, enabled=True, order=ORDER),
@@ -143,6 +146,7 @@ def verify_live(check, installation, form, versions):
         step("set_field", key=WEAPON, field="damage", value=94),
         observe(KEY, "found", active=PACKAGE_A, active_operation="Put", winner=PACKAGE_B, order=ORDER),
         counters("before_inspection"),
+        click("world"),
         click("compare_placement"),
         step("pause", name="compare-visible"),
         observe(KEY, "found", comparison=True),
@@ -160,7 +164,7 @@ def verify_live(check, installation, form, versions):
         counters("after_inspection"),
     ], args)
     text = log.read_text(encoding="utf-8")
-    pick, = match_pixel_requests(text, [{"command_id": 1, "pixel": [720, 440]}])
+    pick, = match_pixel_requests(text, [{"command_id": 1, "pixel": list(PROFILE_PICK)}])
     startup = receipts(text, "PLACEMENT_KEYED_STARTUP")[-1]
     assert startup["reused"] and startup["published_bytes"] == 0, startup
     assert pick["outcome"] == "accepted" and pick["space"] == OBSERVATORY, pick

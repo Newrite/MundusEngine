@@ -1,0 +1,78 @@
+//! Installed Editor shell around the main camera's pixel-aligned viewport.
+use bevy::{ecs::system::SystemParam, prelude::*};
+use bevy_egui::egui;
+
+use crate::{main_view::EditorViewport, render::MainEye};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Resource)]
+pub(crate) enum Tab {
+    #[default]
+    World,
+    Terrain,
+    Records,
+    Changes,
+}
+
+#[derive(SystemParam)]
+pub(crate) struct UiViewport<'w, 's> {
+    editor: Option<Res<'w, EditorViewport>>,
+    eye: Query<'w, 's, &'static Camera, With<MainEye>>,
+}
+
+pub(super) fn view_rect(context: &egui::Context, viewport: &UiViewport) -> Option<egui::Rect> {
+    viewport.editor.as_ref()?;
+    let rect = viewport.eye.single().ok()?.physical_viewport_rect()?;
+    let point = |pixel: UVec2| {
+        let point = pixel.as_vec2() / context.pixels_per_point();
+        egui::pos2(point.x, point.y)
+    };
+    Some(egui::Rect::from_min_max(point(rect.min), point(rect.max)))
+}
+
+pub(super) fn header(
+    context: &egui::Context,
+    viewport: &UiViewport,
+    show: impl FnOnce(&mut egui::Ui),
+) {
+    let Some(view) = view_rect(context, viewport) else {
+        return;
+    };
+    let mut rect = context.viewport_rect();
+    rect.max.y = view.top();
+    let mut ui = region(
+        context,
+        "workbench header",
+        rect,
+        egui::Color32::from_rgb(25, 39, 45),
+    );
+    show(&mut ui);
+}
+
+pub(super) fn inspector(
+    context: &egui::Context,
+    viewport: &UiViewport,
+    id: &str,
+    show: impl FnOnce(&mut egui::Ui),
+) {
+    let Some(view) = view_rect(context, viewport) else {
+        return;
+    };
+    let rect = egui::Rect::from_min_max(view.right_top(), context.viewport_rect().right_bottom());
+    let mut ui = region(context, id, rect, egui::Color32::from_rgb(27, 31, 35));
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show(&mut ui, show);
+}
+
+fn region(context: &egui::Context, id: &str, rect: egui::Rect, color: egui::Color32) -> egui::Ui {
+    context
+        .layer_painter(egui::LayerId::background())
+        .rect_filled(rect, 0., color);
+    let mut ui = egui::Ui::new(
+        context.clone(),
+        egui::Id::new(id),
+        egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(12., 7.))),
+    );
+    ui.spacing_mut().interact_size.y = 22.;
+    ui
+}

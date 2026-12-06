@@ -127,6 +127,7 @@ pub(crate) fn placement_pointer(
             } => {
                 if pressed
                     && (owns_pointer
+                        || !view.contains(physical(pos))
                         || modifiers.alt
                         || context.input(|state| state.pointer.secondary_down()))
                 {
@@ -160,18 +161,16 @@ pub(crate) fn placement_pointer(
     }
     if let Ok(Some(preview)) = browser.preview(active.as_ref(), &index.0) {
         let physical = view.physical(preview.record.pose.translation.into());
-        browser.paint_handle(
-            context,
-            physical.unwrap_or(Vec2::splat(-1.)),
-            &preview,
-            ready,
-        );
+        let handle = physical.filter(|&point| ready && view.contains(point));
+        if let Some(point) = handle {
+            browser.paint_handle(context, &view, point);
+        }
         if proof.is_some() {
             pointer.scale = scale;
-            pointer.physical_handle = physical.filter(|_| ready);
+            pointer.physical_handle = handle;
             pointer.observation = Some(json!({
                 "key": preview.key, "target": preview.target, "source": preview.source,
-                "room": preview.room, "pose": preview.record.pose, "base": preview.record.base,
+                "room": preview.room, "space": preview.space, "pose": preview.record.pose, "base": preview.record.base,
                 "ready": ready, "dragging": browser.moving_placement(),
                 "handle": pointer.physical_handle,
             }));

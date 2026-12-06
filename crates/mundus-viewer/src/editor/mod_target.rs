@@ -483,41 +483,59 @@ pub(crate) fn panel(
     terrain: Option<Res<PackageTerrainEditor>>,
     pilot: Res<Pilot>,
     index: Res<SceneIndex>,
+    viewport: super::workbench::UiViewport,
+    mut tab: ResMut<super::workbench::Tab>,
+    mut widgets: Option<ResMut<proof::Widgets>>,
 ) -> Result {
+    use super::workbench::{self, Tab};
+
     let context = contexts.ctx_mut()?;
     let mut action = None;
-    let mut viewport = egui::Ui::new(
-        context.clone(),
-        egui::Id::new("editor-world"),
-        egui::UiBuilder::new()
-            .layer_id(egui::LayerId::background())
-            .max_rect(context.viewport_rect()),
-    );
-    egui::Panel::top("active_mod").show(&mut viewport, |ui| {
+    if let Some(widgets) = &mut widgets {
+        widgets.clear();
+    }
+    workbench::header(context, &viewport, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("Profile · {}", mode.draft.name));
+            for (page, label, widget) in [
+                (Tab::World, "World", proof::Widget::World),
+                (Tab::Records, "Records", proof::Widget::RecordsTab),
+                (Tab::Changes, "Changes", proof::Widget::Changes),
+                (Tab::Terrain, "Terrain", proof::Widget::Terrain),
+            ] {
+                let response = ui.selectable_label(*tab == page, label);
+                if let Some(widgets) = &mut widgets {
+                    widgets.note(widget, &response, ui.clip_rect());
+                }
+                if response.clicked() {
+                    *tab = page;
+                }
+            }
             ui.separator();
-            match (&mode.folder, &mode.id) {
-                (Some(folder), Some(id)) => {
-                    ui.strong(format!("Active mod · {id}"));
-                    if let Some(position) = mode.order.iter().position(|package| package == id) {
-                        ui.label(format!("Editor · {} of {}", position + 1, mode.order.len()));
-                    }
-                    ui.label(if mode.in_game(folder) {
-                        "Enabled in Game"
-                    } else {
-                        "Disabled in Game"
-                    });
-                }
-                _ => {
-                    ui.strong("No active mod");
-                }
+            ui.strong(format!("Profile · {}", mode.draft.name));
+            if let Some(id) = &mode.id {
+                ui.strong(format!("Active mod · {id}"));
+            } else {
+                ui.strong("No active mod");
             }
             if ui
                 .add_enabled(!mode.editing(), egui::Button::new("Choose active mod…"))
                 .clicked()
             {
                 action = Some(Action::Open);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("In scene · {}", pilot.space));
+            if let (Some(folder), Some(id)) = (&mode.folder, &mode.id) {
+                ui.separator();
+                if let Some(position) = mode.order.iter().position(|package| package == id) {
+                    ui.label(format!("Mod {} of {}", position + 1, mode.order.len()));
+                }
+                ui.label(if mode.in_game(folder) {
+                    "Enabled in Game"
+                } else {
+                    "Disabled in Game"
+                });
             }
             if mode.picker.is_none()
                 && let Some(status) = &mode.status

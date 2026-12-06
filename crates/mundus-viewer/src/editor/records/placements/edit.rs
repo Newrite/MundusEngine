@@ -298,6 +298,17 @@ impl Browser {
         }
     }
 
+    pub(super) fn editing_version(
+        &self,
+        active: Option<&PackageId>,
+    ) -> Option<(&PackageId, &PackageId, &SpaceKey, &PlacementPut)> {
+        let view = self.edit.carry.view.as_ref().filter(|view| {
+            active == Some(&view.target) && self.state.key.as_ref() == Some(&view.key)
+        })?;
+        let (space, put) = self.current_put(view)?;
+        Some((&view.target, &view.source, space, put))
+    }
+
     pub(in crate::editor::records) fn preview(
         &self,
         active: Option<&PackageId>,
@@ -623,7 +634,9 @@ impl Browser {
         ui: &mut egui::Ui,
         target: &PackageId,
         world: &NativeWorld,
+        mut widgets: Option<&mut crate::editor::mod_target::proof::Widgets>,
     ) -> Option<Command> {
+        use crate::editor::mod_target::proof::Widget;
         let entry = self.entry()?;
         let mut command = None;
         let operation = self.operation(target);
@@ -631,7 +644,11 @@ impl Browser {
         if self.edit.carry.view.as_ref().is_some_and(|view| {
             &view.target == target && self.state.key.as_ref() == Some(&view.key)
         }) {
-            if ui.button("Return to profile view").clicked() {
+            let profile = ui.button("Return to profile view");
+            if let Some(widgets) = &mut widgets {
+                widgets.note(Widget::ReturnProfile, &profile, ui.clip_rect());
+            }
+            if profile.clicked() {
                 command = Some(Command::Profile);
             }
             let view = self.edit.carry.view.as_ref().expect("checked preview");
@@ -660,10 +677,12 @@ impl Browser {
         } else {
             match operation {
                 Some(PlacementOperation::Put { .. }) => {
-                    if ui
-                        .add_enabled(!busy, egui::Button::new(format!("Show {target} in scene")))
-                        .clicked()
-                    {
+                    let open =
+                        ui.add_enabled(!busy, egui::Button::new(format!("Show {target} in scene")));
+                    if let Some(widgets) = &mut widgets {
+                        widgets.note(Widget::OpenPlacement, &open, ui.clip_rect());
+                    }
+                    if open.clicked() {
                         command = Some(Command::Open(target.clone()));
                     }
                 }
@@ -716,22 +735,24 @@ impl Browser {
         }
         let draft = self.draft(target);
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    !busy && draft.is_some_and(|draft| draft.blocked || !draft.undo.is_empty()),
-                    egui::Button::new("Undo placement"),
-                )
-                .clicked()
-            {
+            let undo = ui.add_enabled(
+                !busy && draft.is_some_and(|draft| draft.blocked || !draft.undo.is_empty()),
+                egui::Button::new("Undo placement"),
+            );
+            if let Some(widgets) = &mut widgets {
+                widgets.note(Widget::UndoPlacement, &undo, ui.clip_rect());
+            }
+            if undo.clicked() {
                 command = Some(Command::Undo);
             }
-            if ui
-                .add_enabled(
-                    !busy && draft.is_some_and(|draft| !draft.blocked && !draft.redo.is_empty()),
-                    egui::Button::new("Redo placement"),
-                )
-                .clicked()
-            {
+            let redo = ui.add_enabled(
+                !busy && draft.is_some_and(|draft| !draft.blocked && !draft.redo.is_empty()),
+                egui::Button::new("Redo placement"),
+            );
+            if let Some(widgets) = &mut widgets {
+                widgets.note(Widget::RedoPlacement, &redo, ui.clip_rect());
+            }
+            if redo.clicked() {
                 command = Some(Command::Redo);
             }
             if ui

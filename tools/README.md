@@ -74,6 +74,16 @@ preview, and the draw and publication counters.
 python -B tools/verify_editor_outline.py artifacts/editor-outline-proof
 ```
 
+The [installed workbench verifier](verify_editor_workbench.py) selects Portal
+Lab's winning B placement on the GPU, resizes the composed image at 125% egui
+scale, and checks the physical viewport boundaries. It uses the workbench
+buttons to open A, switch inspector tools, drag its handle, undo, redo, and
+return to B. The script saves no-HWND screenshots and checks world reuse.
+
+```powershell
+python -B tools/verify_editor_workbench.py artifacts/editor-workbench --binaries target/release
+```
+
 The [installed portal graph verifier](verify_installed_portal_graph.py) installs the [Gallery Annex package](../data/portal-lab-interior-mod/records/package.kdl) alongside an independent pose override. It checks the package's new Space, environment and Portal, then crosses the new edge in both directions in Game and Editor and uses the Editor viewport to select the original obelisk key. The proof compares physical page and locator changes against the stock observatory, checks that disabling the package restores the pose override, and selects the package's second World and header through the installed profile. Both installed hosts exercise fully loose and packed inputs on a Vulkan-capable Windows host.
 
 ```powershell

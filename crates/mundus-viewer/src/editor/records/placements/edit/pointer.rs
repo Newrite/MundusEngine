@@ -34,6 +34,12 @@ impl Viewport<'_> {
         point.is_finite().then_some(point)
     }
 
+    pub fn contains(&self, point: Vec2) -> bool {
+        self.camera.physical_viewport_rect().is_some_and(|rect| {
+            point.cmpge(rect.min.as_vec2()).all() && point.cmplt(rect.max.as_vec2()).all()
+        })
+    }
+
     fn ray(&self, physical: Vec2) -> Option<Ray3d> {
         self.camera
             .viewport_to_world(self.view, physical / self.camera.target_scaling_factor()?)
@@ -47,10 +53,7 @@ impl Drag {
         let origin = Vec3::from_array(start.translation);
         let normal = view.view.forward().as_vec3();
         let anchor = view.physical(origin)?;
-        if sample.cmplt(rect.min.as_vec2()).any()
-            || sample.cmpge(rect.max.as_vec2()).any()
-            || anchor.distance(sample) > HIT_RADIUS * scale
-        {
+        if !view.contains(sample) || anchor.distance(sample) > HIT_RADIUS * scale {
             return None;
         }
         let hit = intersection(view.ray(sample)?, origin, normal)?;
@@ -70,6 +73,7 @@ impl Drag {
         if self.view != *view.view
             || Some(self.rect) != view.camera.physical_viewport_rect()
             || self.scale != scale
+            || !view.contains(sample)
         {
             return None;
         }
@@ -145,61 +149,42 @@ impl Browser {
     pub(in crate::editor) fn paint_handle(
         &self,
         context: &egui::Context,
+        view: &Viewport,
         physical: Vec2,
-        preview: &Preview,
-        ready: bool,
     ) {
-        let position = (physical / context.pixels_per_point()).to_array();
-        let position = egui::pos2(position[0], position[1]);
-        let painter = context.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            egui::Id::new("placement move handle"),
-        ));
+        let Some(rect) = view.camera.physical_viewport_rect() else {
+            return;
+        };
+        if !view.contains(physical) {
+            return;
+        }
+        let logical = |point: Vec2| {
+            let point = point / context.pixels_per_point();
+            egui::pos2(point.x, point.y)
+        };
+        let position = logical(physical);
+        let clip =
+            egui::Rect::from_min_max(logical(rect.min.as_vec2()), logical(rect.max.as_vec2()));
+        // Draw below floating egui windows. The handle is owned by the world gesture.
+        let painter = context
+            .layer_painter(egui::LayerId::background())
+            .with_clip_rect(clip);
         let color = if self.edit.drag.is_some() {
             egui::Color32::LIGHT_GREEN
         } else {
             egui::Color32::from_rgb(255, 202, 92)
         };
-        if ready && context.viewport_rect().contains(position) {
-            painter.circle_filled(
-                position,
-                HIT_RADIUS - 1.,
-                egui::Color32::from_black_alpha(230),
-            );
-            painter.circle_stroke(position, HIT_RADIUS - 1., egui::Stroke::new(1.6, color));
-            for axis in [egui::vec2(8., 0.), egui::vec2(0., 8.)] {
-                painter.line_segment(
-                    [position - axis, position + axis],
-                    egui::Stroke::new(1.8, color),
-                );
-            }
-        }
-        let text = if preview.target == preview.source {
-            format!(
-                "Editing {} · {} · {} ({})",
-                preview.target, preview.key, preview.room, preview.space
-            )
-        } else {
-            format!(
-                "First override in {} · {} · {} ({}) · from {}",
-                preview.target, preview.key, preview.room, preview.space, preview.source
-            )
-        };
-        let text = if ready {
-            text
-        } else {
-            format!("{text} · preparing preview…")
-        };
-        let label = painter.layout_no_wrap(text, egui::FontId::proportional(14.), color);
-        let viewport = context.viewport_rect();
-        let left = viewport.left() + 16.;
-        let top = viewport.top() + 29.;
-        let origin = egui::pos2(left + 8., top + 5.);
-        painter.rect_filled(
-            egui::Rect::from_min_size(egui::pos2(left, top), label.size() + egui::vec2(16., 10.)),
-            4.,
-            egui::Color32::from_black_alpha(220),
+        painter.circle_filled(
+            position,
+            HIT_RADIUS - 1.,
+            egui::Color32::from_black_alpha(230),
         );
-        painter.galley(origin, label, color);
+        painter.circle_stroke(position, HIT_RADIUS - 1., egui::Stroke::new(1.6, color));
+        for axis in [egui::vec2(8., 0.), egui::vec2(0., 8.)] {
+            painter.line_segment(
+                [position - axis, position + axis],
+                egui::Stroke::new(1.8, color),
+            );
+        }
     }
 }

@@ -81,6 +81,11 @@ impl Default for Viewport {
     }
 }
 
+/// The camera owner recomputes its viewport in target pixels when DPI changes.
+/// The render camera updater still clamps the viewport and updates the projection.
+#[derive(Component, Default, Debug, Clone, Copy)]
+pub struct PhysicalViewport;
+
 impl Viewport {
     /// Cut the viewport rectangle so that it lies inside a rectangle of the
     /// given size.

@@ -100,14 +100,23 @@ impl Browser {
         matches!(self.lookup, Some(Lookup::Requested | Lookup::Pending(_)))
     }
 
-    pub(super) fn outline_placement(&self, space: &str) -> Option<crate::stream::OutlinePlacement<'_>> {
+    pub(super) fn outline_placement(
+        &self,
+        space: &str,
+    ) -> Option<crate::stream::OutlinePlacement<'_>> {
         let Some(Lookup::Complete(Ok(lookup))) = &self.lookup else {
             return None;
         };
         match &lookup.outcome {
-            KeyedPlacementLookupOutcome::Found { room, placement, page, .. } if room == space => {
-                Some(crate::stream::OutlinePlacement::Published { id: &placement.id, page: Some(*page) })
-            }
+            KeyedPlacementLookupOutcome::Found {
+                room,
+                placement,
+                page,
+                ..
+            } if room == space => Some(crate::stream::OutlinePlacement::Published {
+                id: &placement.id,
+                page: Some(*page),
+            }),
             _ => None,
         }
     }
@@ -244,11 +253,68 @@ impl Browser {
         ui: &mut egui::Ui,
         active: Option<&PackageId>,
         world: &NativeWorld,
+        snapshot: &Snapshot,
         mut widgets: Option<&mut Widgets>,
     ) -> Option<Action> {
         let mut action = None;
-        ui.separator();
-        ui.strong("Placement");
+        if let Some(key) = &self.state.key {
+            let entry = self.entry();
+            let winner = entry.and_then(|entry| entry.versions.last());
+            let editing = self.editing_version(active);
+            let put = editing.map(|(_, _, _, put)| put).or_else(|| {
+                entry?
+                    .versions
+                    .iter()
+                    .rev()
+                    .find_map(|version| match &version.operation {
+                        PlacementOperation::Put { put, .. } => Some(put),
+                        PlacementOperation::Remove => None,
+                    })
+            });
+            let base_name = put.and_then(|put| match snapshot.outcome(&put.definition) {
+                mundus_records::Lookup::Found(record) => record.editor_id.as_deref(),
+                _ => None,
+            });
+            let name = base_name
+                .or_else(|| entry?.source.as_ref().map(|source| source.id.as_str()))
+                .or_else(|| put?.base_alias.as_deref());
+            ui.heading(name.unwrap_or("Placement"));
+            ui.label(format!("Placement · {key}"));
+            if let Some((target, source, space, _)) = editing {
+                ui.strong(format!(
+                    "Editing · {target} / {}",
+                    space_label(world, space)
+                ));
+                if target != source {
+                    ui.label(format!("Source version · {source}"));
+                }
+            } else if let Some(active) = active {
+                let version = entry
+                    .and_then(|entry| entry.versions.iter().find(|row| &row.provider == active));
+                ui.label(format!(
+                    "Editable version · {active} / {}",
+                    version_location(world, version)
+                ));
+            } else {
+                ui.label("Read only · choose an active mod to edit");
+            }
+            if let Some(winner) = winner {
+                ui.strong(format!(
+                    "Profile winner · {} / {}",
+                    winner.provider,
+                    version_location(world, Some(winner))
+                ));
+            }
+            if let Some(winner) = winner
+                && !matches!(&winner.operation, PlacementOperation::Put { space, .. } if world.space_id(space).is_some())
+            {
+                ui.label(format!("{} · {}", world.id, self.lookup_label()));
+            }
+            ui.separator();
+        } else {
+            ui.heading("Selection");
+            ui.label("Alt + click a placement in the scene, or find it by key.");
+        }
         ui.horizontal(|ui| {
             let input =
                 ui.add(egui::TextEdit::singleline(&mut self.input).hint_text("PlacementKey"));
@@ -303,35 +369,12 @@ impl Browser {
             );
         }
 
-        if let Some(key) = &self.state.key {
-            ui.monospace(key.to_string());
-            ui.label(format!("Key owner · {}", key.origin()));
+        if self.state.key.is_some() {
             let entry = self.entry();
             let versions = entry.map_or(&[][..], |entry| entry.versions.as_slice());
             let active_version =
                 active.and_then(|id| versions.iter().find(|row| &row.provider == id));
-            if let Some(active) = active {
-                ui.label(format!(
-                    "Active mod · {active} · {}",
-                    operation_label(active_version)
-                ));
-            }
             let winner = versions.last();
-            if let Some(winner) = winner {
-                ui.label(format!(
-                    "Winning operation · {} · {}",
-                    winner.provider,
-                    operation_label(Some(winner))
-                ));
-            }
-            ui.label(format!("{} · {}", world.id, self.lookup_label()));
-            if let Some(source) = entry.and_then(|entry| entry.source.as_ref()) {
-                ui.label(format!(
-                    "Canonical scene row · {} / {}",
-                    space_label(world, &source.space),
-                    source.id
-                ));
-            }
             if let Some(viewed) = active_version.or(winner) {
                 if let PlacementOperation::Put { put, .. } = &viewed.operation {
                     ui.horizontal_wrapped(|ui| {
@@ -350,7 +393,8 @@ impl Browser {
                 }
             }
             if let Some(active) = active
-                && let Some(edit) = self.show_edit_controls(ui, active, world)
+                && let Some(edit) =
+                    self.show_edit_controls(ui, active, world, widgets.as_deref_mut())
             {
                 action = Some(Action::Edit(edit));
             }
@@ -511,6 +555,14 @@ fn operation_label(version: Option<&PlacementVersion>) -> &'static str {
     }
 }
 
+fn version_location(world: &NativeWorld, version: Option<&PlacementVersion>) -> String {
+    match version.map(|row| &row.operation) {
+        Some(PlacementOperation::Put { space, .. }) => space_label(world, space),
+        Some(PlacementOperation::Remove) => "Remove".into(),
+        None => "No operation".into(),
+    }
+}
+
 fn space_label(world: &NativeWorld, key: &SpaceKey) -> String {
     world
         .space_id(key)
@@ -559,7 +611,12 @@ mod tests {
         let mut workspace = Workspace::viewing(Arc::new(store), assets);
         workspace.install_placement_history(PlacementHistory::default(), None);
         let key: PlacementKey = "mundus.base:0x4".parse().unwrap();
-        workspace.select_placement("observatory", "registered-row", Some((&key, key.origin())), None);
+        workspace.select_placement(
+            "observatory",
+            "registered-row",
+            Some((&key, key.origin())),
+            None,
+        );
         let browser = workspace.placement_browser.as_mut().unwrap();
         browser.dispatch(Action::Compare);
         assert!(browser.state.compare);

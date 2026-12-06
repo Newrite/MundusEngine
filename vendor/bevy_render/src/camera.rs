@@ -25,7 +25,8 @@ use bevy_camera::{
     visibility::{self, GpuFrustumView, RenderLayers, VisibleEntities},
     Camera, Camera2d, Camera3d, CameraMainTextureUsages, CameraOutputMode, CameraUpdateSystems,
     ClearColor, ClearColorConfig, CompositingSpace, Exposure, Hdr, ManualTextureViewHandle,
-    MsaaWriteback, NormalizedRenderTarget, Projection, RenderTarget, RenderTargetInfo, Viewport,
+    MsaaWriteback, NormalizedRenderTarget, PhysicalViewport, Projection, RenderTarget,
+    RenderTargetInfo, Viewport,
 };
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
@@ -360,7 +361,7 @@ pub fn camera_system(
     windows: Query<(Entity, &Window)>,
     images: Res<Assets<Image>>,
     manual_texture_views: Res<ManualTextureViews>,
-    mut cameras: Query<(&mut Camera, &RenderTarget, &mut Projection)>,
+    mut cameras: Query<(&mut Camera, &RenderTarget, &mut Projection, Has<PhysicalViewport>)>,
 ) -> Result<(), BevyError> {
     let primary_window = primary_window.iter().next();
 
@@ -381,7 +382,7 @@ pub fn camera_system(
         })
         .collect();
 
-    for (mut camera, render_target, mut camera_projection) in &mut cameras {
+    for (mut camera, render_target, mut camera_projection, physical_viewport) in &mut cameras {
         let mut viewport_size = camera
             .viewport
             .as_ref()
@@ -403,7 +404,8 @@ pub fn camera_system(
             // This can happen when the window is moved between monitors with different DPIs.
             // Without this, the viewport will take a smaller portion of the window moved to
             // a higher DPI monitor.
-            if normalized_target.is_changed(&scale_factor_changed_window_ids, &HashSet::default())
+            if !physical_viewport
+                && normalized_target.is_changed(&scale_factor_changed_window_ids, &HashSet::default())
                 && let Some(old_scale_factor) = camera
                     .computed
                     .target_info

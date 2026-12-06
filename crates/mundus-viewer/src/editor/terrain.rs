@@ -500,16 +500,20 @@ pub(crate) fn browse_tools(
     pilot: Res<Pilot>,
     mut controls: Local<Option<BrushControls>>,
     mut contexts: EguiContexts,
+    viewport: super::workbench::UiViewport,
+    tab: Res<super::workbench::Tab>,
 ) -> Result {
-    if editor.is_some() {
+    if editor.is_some() || *tab != super::workbench::Tab::Terrain {
         return Ok(());
     }
-    let Some(room) = stream.package_terrain(&pilot.space).cloned() else {
-        return Ok(());
-    };
-    let controls = controls.get_or_insert_with(BrushControls::new);
     let context = contexts.ctx_mut()?;
-    terrain_window(context).show(context, |ui| {
+    super::workbench::inspector(context, &viewport, "terrain", |ui| {
+        ui.heading("Terrain");
+        let Some(room) = stream.package_terrain(&pilot.space).cloned() else {
+            ui.label("This space has no terrain to edit.");
+            return;
+        };
+        let controls = controls.get_or_insert_with(BrushControls::new);
         if let Some(edit) = controls.tools(ui, &pilot, &room.palette, |_| true) {
             controls.error = dispatch_brush(
                 None,
@@ -535,12 +539,27 @@ pub(crate) fn panel(
     mut stream: ResMut<Stream>,
     pilot: Res<Pilot>,
     mut contexts: EguiContexts,
+    viewport: super::workbench::UiViewport,
+    tab: Option<Res<super::workbench::Tab>>,
 ) -> Result {
-    let Some(room) = editor.rooms.get(&pilot.space).cloned() else {
+    if tab
+        .as_deref()
+        .is_some_and(|tab| *tab != super::workbench::Tab::Terrain)
+    {
         return Ok(());
-    };
+    }
+    if tab.is_none() && !editor.rooms.contains_key(&pilot.space) {
+        return Ok(());
+    }
     let context = contexts.ctx_mut()?;
-    terrain_window(context).show(context, |ui| {
+    let show = |ui: &mut egui::Ui| {
+        if tab.is_some() {
+            ui.heading("Terrain");
+        }
+        let Some(room) = editor.rooms.get(&pilot.space).cloned() else {
+            ui.label("This space has no terrain to edit.");
+            return;
+        };
         ui.label(format!("Active mod · {}", editor.source.package));
         if mode.as_ref().is_some_and(|mode| mode.editing()) {
             ui.label("Changing active mod…");
@@ -586,7 +605,12 @@ pub(crate) fn panel(
                 Err(error) => error,
             });
         }
-    });
+    };
+    if tab.is_some() {
+        super::workbench::inspector(context, &viewport, "terrain", show);
+    } else {
+        terrain_window(context).show(context, show);
+    }
     Ok(())
 }
 

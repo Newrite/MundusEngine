@@ -64,6 +64,9 @@ pixel, room, sampled render frame, raw and accepted placement tags, depth, and
 outcome. For a registered placement it includes the placement key and winning
 package. The capture saves a final PNG after the last result and returns a
 failure when the viewport or GPU sample is unavailable. Windowed Alt-click
-retains its native focus, DPI and UI ownership checks.
+retains its native focus, DPI and UI ownership checks. In the installed Editor,
+measure coordinates from the upper-left of the full output, including the
+workbench. The picker rejects a pixel on the header or inspector before GPU
+submission.
 
 [Gesture tests](tests.rs) cover input ownership and invalidation.
