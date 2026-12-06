@@ -1943,6 +1943,7 @@ pub(super) fn draw<'w, P: StaticDeferredPhase>(
                                 base_vertex: job.base_vertex,
                                 draw: SubmittedMesh {
                                     entity: *entity,
+                                    ownership: bevy_render::render_phase::GeometryOwnership::StaticModel,
                                     source: member.queued.source,
                                     emitted: slot.emitted,
                                     owner: "static_scene_counted",
@@ -1970,6 +1971,7 @@ pub(super) fn draw<'w, P: StaticDeferredPhase>(
                     #[cfg(feature = "render-debug")]
                     DrawMesh::record_geometry(pass, *entity, scene.members[entity].queued.source,
                         slot.emitted, "static_scene_direct",
+                        bevy_render::render_phase::GeometryOwnership::StaticModel,
                         job.first_row..job.first_row + job.row_count, job.index_count, 0, None);
                 }
             }

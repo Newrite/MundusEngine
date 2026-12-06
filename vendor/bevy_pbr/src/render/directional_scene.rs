@@ -906,6 +906,7 @@ pub(super) fn record<'w>(
                 let (owner, lod) = group.product;
                 bevy_render::render_phase::SubmittedMesh {
                     entity, source: member.source, emitted: member.target, owner,
+                    ownership: bevy_render::render_phase::GeometryOwnership::StaticModel,
                     rows: group.args.first_instance..group.args.first_instance + group.args.instance_count,
                     index_count: group.args.index_count, vertex_count: 0, generation: None, lod,
                     group_bounds: None,

@@ -2708,7 +2708,8 @@ impl<P: PhaseItem> RenderCommand<P> for DrawLeaseRows {
             #[cfg(feature = "render-debug")]
             if let Some(receipt) = pass.submitted_geometry() {
                 receipt.draws.push(bevy_render::render_phase::SubmittedMesh {
-                    entity: item.main_entity(),
+                    entity: b.owner,
+                    ownership: bevy_render::render_phase::GeometryOwnership::ProxyStorage,
                     source: b.mesh_id,
                     emitted: b.mesh_id,
                     owner: match (active.packet.is_authoritative_regional(), bit == 4) {

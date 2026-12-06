@@ -1,6 +1,6 @@
 //! Joins request-scoped render command receipts to extracted stream ownership.
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Range,
     sync::{
         Arc, Mutex,
@@ -12,8 +12,9 @@ use bevy::{
     pbr::{OpaqueSnapshot, PlanarWaterReceiver},
     render::{
         render_phase::{
-            CountedGeometry, CountedGeometryJob, GeometryConsumer, GeometryPassReceipt,
-            GeometryPassState, ReflectionExportReceipt, SubmittedGeometry, SubmittedMesh,
+            CountedGeometry, CountedGeometryJob, GeometryConsumer, GeometryOwnership,
+            GeometryPassReceipt, GeometryPassState, ReflectionExportReceipt, SubmittedGeometry,
+            SubmittedMesh,
         },
         renderer::RenderContext,
     },
@@ -141,6 +142,7 @@ impl Inputs {
         };
         Mesh {
             entity: draw.entity.id().to_bits(),
+            ownership: draw.ownership,
             source: handle_text(draw.source),
             emitted: handle_text(draw.emitted),
             authored_source: source.cloned(),
@@ -159,6 +161,8 @@ impl Inputs {
 #[derive(serde::Serialize)]
 struct Mesh {
     entity: u64,
+    #[serde(serialize_with = "serialize_ownership")]
+    ownership: GeometryOwnership,
     source: String,
     emitted: String,
     authored_source: Option<Tier>,
@@ -172,7 +176,27 @@ struct Mesh {
     vertex_count: u32,
 }
 
+fn serialize_ownership<S: serde::Serializer>(
+    ownership: &GeometryOwnership,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(ownership.code())
+}
+
 impl Mesh {
+    fn comparable_model(&self) -> Option<(GeometryOwnership, u64, &str)> {
+        matches!(
+            self.ownership,
+            GeometryOwnership::Individual | GeometryOwnership::StaticModel
+        )
+        .then_some((self.ownership, self.entity, self.source.as_str()))
+    }
+
+    fn terrain_binding(&self) -> Option<(u64, &str)> {
+        (self.ownership == GeometryOwnership::Individual)
+            .then_some((self.entity, self.emitted.as_str()))
+    }
+
     fn replacement(&self) -> bool {
         self.source != self.emitted
             || self.owner.starts_with("regional_")
@@ -198,19 +222,26 @@ impl Mesh {
     }
 
     fn line(&self) -> String {
-        let mut tier = self
-            .level
-            .map_or_else(|| self.owner.to_owned(), |tier| format!("LOD {tier}"));
+        let mut tier = self.level.map_or_else(
+            || self.owner.to_owned(),
+            |tier| format!("LOD {tier} · {}", self.owner),
+        );
         if let Some(generation) = self.generation {
-            tier.push_str(&format!(" · {} generation {generation}", self.owner));
+            tier.push_str(&format!(" · generation {generation}"));
         }
         let source = self.authored_source.as_ref().map_or_else(
             || self.source.clone(),
             |tier| format!("LOD {} / {}", tier.level, self.source),
         );
         format!(
-            "{} · entity {} · {} → {} / {} · {} rows · {} indices each",
+            "{} · {} {} · {} → {} / {} · {} rows · {} indices each",
             self.name(),
+            match self.ownership {
+                GeometryOwnership::Individual => "entity",
+                GeometryOwnership::StaticModel => "model group",
+                GeometryOwnership::ProxyStorage => "proxy storage",
+                GeometryOwnership::BatchRepresentative => "batch representative",
+            },
             self.entity,
             source,
             tier,
@@ -279,7 +310,7 @@ struct TerrainSubmission {
 #[derive(serde::Serialize)]
 struct Disagreement {
     cascade: u32,
-    distinct_actors: usize,
+    distinct_sources: usize,
     entity: u64,
     main_mesh: String,
     shadow_mesh: String,
@@ -439,8 +470,8 @@ impl Report {
                 if mode == Mode::ShadowLod {
                     if let Some(example) = self.main_shadow_disagreements.first() {
                         lines.push(format!(
-                            "C{} · {} shared actors submit different meshes",
-                            example.cascade, example.distinct_actors
+                            "C{} · {} matching sources submit different mesh handles",
+                            example.cascade, example.distinct_sources
                         ));
                         lines.push(format!(
                             "  Entity {} · main {} · shadow {}",
@@ -811,7 +842,10 @@ impl Pending {
                 .collect();
             for pass in passes.iter().filter(|pass| pass.consumer == "main") {
                 terrain_submissions.extend(pass.draws.iter().filter_map(|draw| {
-                    let &page = bound.get(&(draw.entity, draw.emitted.as_str()))?;
+                    let &page = bound.get(&draw.terrain_binding()?)?;
+                    if draw.index_count != terrain.pages[page].indices_per_draw {
+                        return None;
+                    }
                     Some(TerrainSubmission {
                         page,
                         pass: pass.pass,
@@ -846,7 +880,7 @@ impl Pending {
                 "Main and mirror receipts cover observed opaque and G-buffer mesh commands.",
                 "Directional receipts describe current raster, proven retained depth, or residual raster after a seed. Point and spot views are outside this channel.",
                 "Known draw groups can coalesce into one native command. Generic stock GPU-preprocessed indirect and custom draws can contribute work without a mesh receipt.",
-                "Submission and residency do not establish visibility at a pixel. Terrain rows join the captured entity and exact mesh binding.",
+                "Terrain joins individually owned commands by exact entity and mesh binding. A stock batch representative covers a wider command, and proxy storage identifies the replacement itself. A reported main/shadow difference compares emitted mesh handles; equal handles can have different physical index backing.",
             ],
             passes,
             reflection,
@@ -861,14 +895,17 @@ impl Pending {
 }
 
 fn compare_casters(passes: &[Pass], frame: u32) -> Vec<Disagreement> {
-    let mut primary: HashMap<u64, Option<&str>> = HashMap::new();
+    let mut primary = HashMap::new();
     for draw in passes
         .iter()
         .filter(|pass| pass.consumer == "main")
         .flat_map(|pass| &pass.draws)
     {
+        let Some(model) = draw.comparable_model() else {
+            continue;
+        };
         primary
-            .entry(draw.entity)
+            .entry(model)
             .and_modify(|mesh| {
                 if *mesh != Some(draw.emitted.as_str()) {
                     *mesh = None;
@@ -884,15 +921,16 @@ fn compare_casters(passes: &[Pass], frame: u32) -> Vec<Disagreement> {
             if pass.source_render_frame != Some(frame) {
                 return None;
             }
-            let mut seen = BTreeSet::new();
+            let mut seen = HashSet::new();
             let mut pairs = pass.draws.iter().filter_map(|draw| {
-                let main = primary.get(&draw.entity).copied().flatten()?;
-                (draw.emitted != main && seen.insert(draw.entity)).then_some((main, draw))
+                let model = draw.comparable_model()?;
+                let main = primary.get(&model).copied().flatten()?;
+                (draw.emitted != main && seen.insert(model)).then_some((main, draw))
             });
             let (main, draw) = pairs.next()?;
             Some(Disagreement {
                 cascade,
-                distinct_actors: 1 + pairs.count(),
+                distinct_sources: 1 + pairs.count(),
                 entity: draw.entity,
                 main_mesh: main.to_owned(),
                 shadow_mesh: draw.emitted.clone(),
@@ -994,6 +1032,7 @@ mod tests {
             base_vertex: -12,
             draw: SubmittedMesh {
                 entity: Entity::PLACEHOLDER.into(),
+                ownership: GeometryOwnership::StaticModel,
                 source: AssetId::default(),
                 emitted: AssetId::default(),
                 owner: "static_scene_counted",
@@ -1005,6 +1044,92 @@ mod tests {
                 group_bounds: None,
             },
         }
+    }
+
+    fn draw(entity: u64, ownership: GeometryOwnership, source: &str, emitted: &str) -> Mesh {
+        Mesh {
+            entity,
+            ownership,
+            source: source.into(),
+            emitted: emitted.into(),
+            authored_source: None,
+            authored_emitted: None,
+            owner: "fixture",
+            level: None,
+            generation: None,
+            rows: 0..1,
+            group_bounds: None,
+            index_count: 600,
+            vertex_count: 0,
+        }
+    }
+
+    fn pass(consumer: &'static str, cascade: Option<u32>, draws: Vec<Mesh>) -> Pass {
+        Pass {
+            consumer,
+            render_view: 10,
+            owner: 11,
+            viewing_camera: 12,
+            pass: "fixture",
+            cascade,
+            atlas_layer: cascade,
+            atlas: None,
+            state: "raster",
+            source_render_frame: Some(31),
+            depth_seed_generation: None,
+            depth_seed_groups: None,
+            tracked_commands: None,
+            cpu_packed_commands: 0,
+            unsupported_stock_indirect_calls: 0,
+            counted_runs: Vec::new(),
+            draws,
+            proxies: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_a_proven_common_model_can_report_a_caster_difference() {
+        use GeometryOwnership::{BatchRepresentative, ProxyStorage, StaticModel};
+        let carrier = 80;
+        let main = pass(
+            "main",
+            None,
+            vec![
+                draw(carrier, StaticModel, "stock", "color"),
+                draw(31, StaticModel, "stock", "color"),
+                draw(90, BatchRepresentative, "stock", "color"),
+            ],
+        );
+        let shadow = pass(
+            "directional",
+            Some(1),
+            vec![
+                // A single carrier can submit models from both independent stores.
+                draw(200, ProxyStorage, "forest_a", "forest_a"),
+                draw(201, ProxyStorage, "forest_b", "forest_b"),
+                // Even a proxy store whose ID equals a real source is a different scope.
+                draw(carrier, ProxyStorage, "stock", "proxy"),
+                draw(carrier, StaticModel, "other_source", "other_shadow"),
+                draw(90, BatchRepresentative, "stock", "shadow"),
+                draw(31, StaticModel, "stock", "shadow"),
+            ],
+        );
+        let comparisons = compare_casters(&[main, shadow], 31);
+        assert_eq!(comparisons.len(), 1);
+        assert_eq!(comparisons[0].distinct_sources, 1);
+        assert_eq!(comparisons[0].entity, 31);
+        assert_eq!(comparisons[0].main_mesh, "color");
+        assert_eq!(comparisons[0].shadow_mesh, "shadow");
+    }
+
+    #[test]
+    fn a_representative_cannot_assign_sibling_rows_to_a_terrain_page() {
+        let entity = 8;
+        let mut batch = draw(entity, GeometryOwnership::ordinary(2), "terrain", "terrain");
+        batch.rows = 7..9;
+        let individual = draw(entity, GeometryOwnership::ordinary(1), "terrain", "terrain");
+        assert_eq!(batch.terrain_binding(), None);
+        assert_eq!(individual.terrain_binding(), Some((8, "terrain")));
     }
 
     #[test]

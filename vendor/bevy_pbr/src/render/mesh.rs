@@ -5413,6 +5413,7 @@ impl DrawMesh {
         source: AssetId<Mesh>,
         emitted: AssetId<Mesh>,
         owner: &'static str,
+        ownership: bevy_render::render_phase::GeometryOwnership,
         rows: core::ops::Range<u32>,
         index_count: u32,
         vertex_count: u32,
@@ -5426,6 +5427,7 @@ impl DrawMesh {
                 source,
                 emitted,
                 owner,
+                ownership,
                 rows,
                 index_count,
                 vertex_count,
@@ -5464,6 +5466,8 @@ impl DrawMesh {
         ) -> Option<ShadowDrawGeometry<'w>>,
         mut submitted_static: impl FnMut(AssetId<Mesh>, u32, u32, Option<CompactShadowProductTier>),
     ) -> RenderCommandResult {
+        #[cfg(feature = "render-debug")]
+        use bevy_render::render_phase::GeometryOwnership;
         // If we're using GPU preprocessing, then we're dependent on that
         // compute shader having been run, which of course can only happen if
         // it's compiled. Otherwise, our mesh instance data won't be present.
@@ -5562,7 +5566,8 @@ impl DrawMesh {
                 #[cfg(feature = "render-debug")]
                 Self::record_geometry(pass, item.main_entity(), mesh_asset_id, submitted_mesh,
                     if frontier == StaticMeshRangeFrontier::Parent { "range_parent" } else { "range_child" },
-                    span.clone(), count, 0, tier.and_then(submitted_authored_lod));
+                    GeometryOwnership::StaticModel, span.clone(), count, 0,
+                    tier.and_then(submitted_authored_lod));
                 if require_static_rows { submitted_static(submitted_mesh, count, instances, tier); }
                 if !pass.is_diagnostic_replay() {
                     static_instances.record_partition_draw::<P>(item.main_entity(), bit, instances, count);
@@ -5591,7 +5596,8 @@ impl DrawMesh {
                         Some(CompactShadowProductTier::Authored(_)) => "compact_authored",
                         None if geometry.paired.is_some() => "paired_cards",
                         None => "retained_range",
-                    }, instances.clone(), count, 0, tier.and_then(submitted_authored_lod));
+                    }, GeometryOwnership::StaticModel, instances.clone(), count, 0,
+                    tier.and_then(submitted_authored_lod));
                 geometry.record_independent_caster(
                     pass, item.main_entity(), mesh_asset_id, count, instances.end - instances.start,
                 );
@@ -5625,7 +5631,9 @@ impl DrawMesh {
                 Self::record_geometry(pass, item.main_entity(), mesh_asset_id, emitted,
                     if matches!(tier, Some(CompactShadowProductTier::Generated)) {
                         "compact_generated"
-                    } else { "compact_authored" }, item.batch_range().clone(), count, 0,
+                    } else { "compact_authored" },
+                    GeometryOwnership::ordinary(item.batch_range().end - item.batch_range().start),
+                    item.batch_range().clone(), count, 0,
                     tier.and_then(submitted_authored_lod));
             }
             #[cfg(feature = "render-debug")]
@@ -5642,6 +5650,12 @@ impl DrawMesh {
             (0, vertex_buffer_slice.range)
         };
         pass.set_vertex_buffer(0, vertex_buffer_slice.buffer.slice(vertex_offset..));
+        #[cfg(feature = "render-debug")]
+        let ownership = if static_range.is_some() {
+            GeometryOwnership::StaticModel
+        } else {
+            GeometryOwnership::ordinary(item.batch_range().end - item.batch_range().start)
+        };
         let batch_range = static_range.unwrap_or_else(|| item.batch_range().clone());
 
         // Draw either directly or indirectly, as appropriate. If we're in
@@ -5668,7 +5682,7 @@ impl DrawMesh {
                         );
                         #[cfg(feature = "render-debug")]
                         Self::record_geometry(pass, item.main_entity(), mesh_asset_id, geometry.id,
-                            "stock_direct", batch_range.clone(), *count, 0, None);
+                            "stock_direct", ownership, batch_range.clone(), *count, 0, None);
                         if !selected && !pass.is_diagnostic_replay() {
                             static_instances.observe_primary::<P>(range_eye, item.main_entity(), *count, batch_range.end - batch_range.start);
                         }
@@ -5747,7 +5761,7 @@ impl DrawMesh {
                     pass.draw(vertices, batch_range.clone());
                     #[cfg(feature = "render-debug")]
                     Self::record_geometry(pass, item.main_entity(), mesh_asset_id, geometry.id,
-                        "stock_direct", batch_range.clone(), 0, elements, None);
+                        "stock_direct", ownership, batch_range.clone(), 0, elements, None);
                     if require_static_rows {
                         submitted_static(geometry.id, elements, batch_range.end - batch_range.start, None);
                     }

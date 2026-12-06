@@ -185,7 +185,13 @@ references from its actual indirect arguments. The reader copies the recorded
 draw ranges into one bounded staging buffer and verifies each command against
 its source job. The counted row span addresses the compacted output, while a
 direct row span addresses that command's bound instance buffer. Budget-excluded,
-failed and ambiguous copies carry reasons.
+failed and ambiguous copies carry reasons. Ordinary GPU batches carry a
+representative entity for their command. Proxy draws carry the storage entity
+of their own model. The same-frame main/shadow comparison requires a common
+individually owned instance or stock static model with the same source mesh.
+It counts different emitted mesh handles. Equal handles may refer to different
+compact, paired-card or stock index data. Terrain raster joins require
+individual entity ownership and the page's physical indexed mesh.
 Generic stock GPU-preprocessed indirect and uninstrumented custom commands
 can appear in pass totals without an attributed mesh row. A directional or
 terrain owner can have zero current submitted rows. An inactive source,

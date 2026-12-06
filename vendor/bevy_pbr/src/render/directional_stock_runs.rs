@@ -315,6 +315,7 @@ pub(crate) fn render_directional_stock_runs<'w>(
                 let (owner, lod) = command.geometry.capture_tier();
                 issued.members.push(bevy_render::render_phase::SubmittedMesh {
                     entity: item.main_entity(), source: command.source,
+                    ownership: bevy_render::render_phase::GeometryOwnership::StaticModel,
                     emitted: command.geometry.mesh_id(), owner,
                     rows: rows.clone(), index_count: command.geometry.index_count(), vertex_count: 0,
                     generation: None, lod,

@@ -68,8 +68,41 @@ impl GeometryPassReceipt {
     }
 }
 
+/// What the recorded entity proves about the rows of one physical draw.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GeometryOwnership {
+    /// An ordinary direct draw with one entity's instance row.
+    Individual,
+    /// The prepared range belongs to one stock static model group.
+    StaticModel,
+    /// A regional or forest replacement binds separate model storage.
+    ProxyStorage,
+    /// The bin or sorted batch names a representative of multiple entities.
+    BatchRepresentative,
+}
+
+impl GeometryOwnership {
+    pub fn ordinary(rows: u32) -> Self {
+        if rows == 1 {
+            Self::Individual
+        } else {
+            Self::BatchRepresentative
+        }
+    }
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Individual => "individual",
+            Self::StaticModel => "static_model",
+            Self::ProxyStorage => "proxy_storage",
+            Self::BatchRepresentative => "batch_representative",
+        }
+    }
+}
+
 pub struct SubmittedMesh {
     pub entity: MainEntity,
+    pub ownership: GeometryOwnership,
     pub source: AssetId<Mesh>,
     pub emitted: AssetId<Mesh>,
     pub owner: &'static str,

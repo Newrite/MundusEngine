@@ -1155,6 +1155,7 @@ impl<'w> PreparedDraw<'w> {
             let model = self.source_model;
             receipt.draws.push(bevy_render::render_phase::SubmittedMesh {
                 entity: model.storage,
+                ownership: bevy_render::render_phase::GeometryOwnership::ProxyStorage,
                 source: model.source.mesh,
                 emitted: model.source.mesh,
                 owner: "forest_shadow_cut",

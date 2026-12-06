@@ -217,6 +217,8 @@ pub struct LateDirectionalShadowRefinement;
 struct Draw {
     #[cfg(feature = "render-debug")]
     mesh: AssetId<Mesh>,
+    #[cfg(feature = "render-debug")]
+    storage: MainEntity,
     pipeline_id: CachedRenderPipelineId,
     pipeline: RenderPipeline,
     model: BindGroup,
@@ -1302,6 +1304,8 @@ impl QueuedDirectionalForest {
                             draws.push(Draw {
                                 #[cfg(feature = "render-debug")]
                                 mesh: model.source.mesh,
+                                #[cfg(feature = "render-debug")]
+                                storage: model.storage,
                                 pipeline_id,
                                 pipeline: pipeline.clone(),
                                 model: group_binding,
@@ -1535,7 +1539,8 @@ impl RenderCommand<Shadow> for DrawQueuedDirectionalForest {
                     #[cfg(feature = "render-debug")]
                     if let Some(receipt) = pass.submitted_geometry() {
                         receipt.draws.push(bevy_render::render_phase::SubmittedMesh {
-                            entity: item.main_entity(),
+                            entity: draw.storage,
+                            ownership: bevy_render::render_phase::GeometryOwnership::ProxyStorage,
                             source: draw.mesh,
                             emitted: draw.mesh,
                             owner: "forest_shadow_queue",
