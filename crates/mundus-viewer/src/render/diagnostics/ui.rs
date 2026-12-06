@@ -270,6 +270,9 @@ fn describe(mode: Mode, sample: Sample) -> String {
     let value = match sample.value {
         Some(Value::Color([r, g, b, a])) => format!("sRGB {r}, {g}, {b}, {a}"),
         Some(Value::Scalar(value)) if mode == Mode::Depth => format!("{value:.4} m"),
+        Some(Value::Scalar(value)) if mode == Mode::TriangleDensity => {
+            format!("{value:e} {}", mode.units())
+        }
         Some(Value::Scalar(value)) => format!("{value:.5} {}", mode.units()),
         Some(Value::Count(value)) => format!("{value} {}", mode.units()),
         Some(Value::VertexColor([r, g, b, a])) => {
@@ -326,6 +329,34 @@ fn annotate(painter: &egui::Painter, tile: egui::Rect, lines: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn triangle_density_preserves_small_values_and_marks_uncovered_samples() {
+        let mode = Mode::TriangleDensity;
+        let tiny = describe(mode, Sample::new(Value::Scalar(3.5e-6)));
+        assert_eq!(tiny, "3.5e-6 px⁻² (main pass)");
+        assert_eq!(
+            describe(mode, Sample::new(Value::Scalar(0.))),
+            "0e0 px⁻² (main pass)",
+        );
+        let measured = 1.4035788e-5_f32;
+        let label = describe(mode, Sample::new(Value::Scalar(measured)));
+        assert_eq!(
+            label
+                .strip_suffix(" px⁻² (main pass)")
+                .unwrap()
+                .parse::<f32>()
+                .unwrap(),
+            measured,
+        );
+        assert_eq!(
+            describe(
+                mode,
+                Sample::empty(Availability::new(Status::Uncovered, Some("no sample")))
+            ),
+            "Uncovered · no sample",
+        );
+    }
 
     #[test]
     fn cursor_uses_one_channel_tile_and_excludes_its_right_bottom_edge() {

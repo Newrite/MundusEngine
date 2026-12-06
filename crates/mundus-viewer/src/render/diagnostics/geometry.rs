@@ -328,10 +328,13 @@ pub(super) fn marker_radius(frame: &Frame, plane: &Plane) -> i32 {
     }
 }
 
-pub(super) fn marker_offsets(radius: i32) -> impl Iterator<Item = IVec2> {
+pub(super) fn marker_offsets(radius: i32) -> impl Iterator<Item = (IVec2, u8)> {
     (-radius..=radius)
         .flat_map(move |x| (-radius..=radius).map(move |y| IVec2::new(x, y)))
-        .filter(move |offset| offset.length_squared() <= radius * radius)
+        .filter_map(move |offset| {
+            let distance_squared = offset.length_squared();
+            (distance_squared <= radius * radius).then_some((offset, distance_squared as u8))
+        })
 }
 
 pub(super) fn marker_source(frame: &Frame, plane: &Plane, pixel: UVec2) -> UVec2 {
@@ -339,12 +342,12 @@ pub(super) fn marker_source(frame: &Frame, plane: &Plane, pixel: UVec2) -> UVec2
         return pixel;
     }
     marker_offsets(marker_radius(frame, plane))
-        .filter_map(|offset| {
+        .filter_map(|(offset, distance_squared)| {
             let at = (pixel.as_ivec2() + offset).as_uvec2();
             matches!(frame.sample(plane, at).value, Some(Value::Vector(_)))
-                .then_some((offset.length_squared(), at))
+                .then_some((distance_squared, at))
         })
-        .min_by_key(|(distance, _)| *distance)
+        .min_by_key(|(distance_squared, at)| (*distance_squared, at.y, at.x))
         .map_or(pixel, |(_, at)| at)
 }
 

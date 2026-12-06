@@ -130,8 +130,9 @@ the prepared vertex deformation and clip transform. Point replays ignore
 face culling, alpha mask, visibility dither and scene occlusion so hidden
 vertices can be inspected. When more than one selected point lands on the
 same pixel, the private reverse-Z depth selects one. Images draw a small
-marker around sparse captured points for legibility. The Editor cursor resolves
-the marker to its raw point pixel. CLI controls use their exact requested
+marker around sparse captured points for legibility. The image and Editor cursor
+choose the nearest raw point, with ties going to the earliest point in row-major
+order. CLI controls use their exact requested
 pixel. In installed headless
 Editor, `--render-debug-placement PACKAGE:0xID` selects via the same stable-key
 lookup used by the Editor's placement browser. Their receipts identify the

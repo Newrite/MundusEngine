@@ -201,7 +201,7 @@ impl Mode {
             Self::Vertices => "world-space position (m)",
             Self::VertexNormals => "world-space unit vector (X, Y, Z)",
             Self::VertexColor => "linear RGBA",
-            Self::TriangleDensity => "triangles per main-pass pixel squared",
+            Self::TriangleDensity => "px⁻² (main pass)",
             Self::Overdraw => "covered primitive samples per main-pass pixel",
         }
     }

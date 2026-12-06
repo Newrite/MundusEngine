@@ -275,6 +275,7 @@ fn selected_points(frame: &Frame, plane: &Plane) -> RgbaImage {
     let size = frame.size();
     let mut image = RgbaImage::from_fn(size.x, size.y, uncovered);
     let radius = geometry::marker_radius(frame, plane);
+    let mut nearest = (radius > 0).then(|| vec![u8::MAX; plane.words.len() / 4]);
     for (index, words) in plane.words.chunks_exact(4).enumerate() {
         if f32::from_bits(words[3]) != 1. {
             continue;
@@ -288,13 +289,19 @@ fn selected_points(frame: &Frame, plane: &Plane) -> RgbaImage {
         } else {
             vector_color(plane.mode, value, frame.camera.exposure)
         };
-        for offset in geometry::marker_offsets(radius) {
+        let Some(nearest) = nearest.as_mut() else {
+            image.put_pixel(pixel.x, pixel.y, color);
+            continue;
+        };
+        for (offset, distance_squared) in geometry::marker_offsets(radius) {
             let at = (pixel.as_ivec2() + offset).as_uvec2();
             if !at.cmplt(size).all() {
                 continue;
             }
-            let at_index = (at.y as usize * size.x as usize + at.x as usize) * 4;
-            if offset == IVec2::ZERO || f32::from_bits(plane.words[at_index + 3]) != 1. {
+            let prior = &mut nearest[(at.y as usize * size.x as usize) + at.x as usize];
+            // The first point in row-major order wins an equal-distance tie.
+            if distance_squared < *prior {
+                *prior = distance_squared;
                 image.put_pixel(at.x, at.y, color);
             }
         }
@@ -359,9 +366,8 @@ mod tests {
     const CAPTION_HEIGHT: u32 = 24;
     const METADATA_KEY: &str = "MundusFrame";
 
-    #[test]
-    fn a_valid_black_texel_and_unavailable_sources_remain_distinct() {
-        let frame = Frame {
+    fn test_frame(size: UVec2) -> Frame {
+        Frame {
             request: 1,
             frame: 2,
             camera: CameraAtFrame {
@@ -370,16 +376,72 @@ mod tests {
                 space: String::new(),
                 world_from_view: Mat4::IDENTITY.to_cols_array_2d(),
                 clip_from_view: Mat4::IDENTITY.to_cols_array_2d(),
-                target_size: [20, 20],
+                target_size: (size + UVec2::splat(20)).to_array(),
                 viewport_origin: [10, 10],
-                viewport_size: [1, 1],
-                main_pass_size: [1, 1],
+                viewport_size: size.to_array(),
+                main_pass_size: size.to_array(),
                 exposure: 1.,
             },
             placement: None,
             planes: Vec::new(),
             timing: None,
-        };
+        }
+    }
+
+    #[test]
+    fn selected_markers_use_the_same_nearest_point_as_hover() {
+        let size = UVec2::new(24, 8);
+        let frame = test_frame(size);
+        let first = UVec2::new(10, 3);
+        let second = UVec2::new(13, 3);
+        let tie_lower = UVec2::new(10, 4);
+        let tie_upper = UVec2::new(12, 2);
+        let middle = UVec2::new(11, 3);
+        let normals = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        for (points, expected) in [
+            ([first, second], first),
+            ([tie_lower, tie_upper], tie_upper),
+        ] {
+            let mut plane = Plane {
+                mode: Mode::VertexNormals,
+                availability: Availability::READY,
+                source_frame: Some(frame.frame),
+                gi: None,
+                geometry: None,
+                words: [0.0_f32, 0.0, 0.0, -2.0]
+                    .map(f32::to_bits)
+                    .repeat((size.x * size.y) as usize),
+            };
+            for (pixel, [x, y, z]) in points.into_iter().zip(normals) {
+                let index = ((pixel.y * size.x + pixel.x) * 4) as usize;
+                plane.words[index..index + 4].copy_from_slice(&[x, y, z, 1.0].map(f32::to_bits));
+            }
+            let image = visualize(&frame, &plane, DepthRange::default());
+            assert_eq!(geometry::marker_source(&frame, &plane, middle), expected);
+            assert_eq!(
+                image.get_pixel(middle.x, middle.y),
+                image.get_pixel(expected.x, expected.y),
+            );
+            assert_eq!(
+                frame.sample(&plane, middle).availability.status,
+                Status::Uncovered
+            );
+            for (pixel, normal) in points.into_iter().zip(normals) {
+                assert_eq!(geometry::marker_source(&frame, &plane, pixel), pixel);
+                assert_eq!(
+                    *image.get_pixel(pixel.x, pixel.y),
+                    vector_color(plane.mode, normal, frame.camera.exposure),
+                );
+                assert!(
+                    matches!(frame.sample(&plane, pixel).value, Some(Value::Vector(v)) if v == normal)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_valid_black_texel_and_unavailable_sources_remain_distinct() {
+        let frame = test_frame(UVec2::ONE);
         let mut plane = Plane {
             mode: Mode::Ao,
             availability: Availability::READY,
