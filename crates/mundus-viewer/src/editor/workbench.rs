@@ -4,6 +4,16 @@ use bevy_egui::egui;
 
 use crate::{main_view::EditorViewport, render::MainEye};
 
+mod camera_input;
+pub(crate) use camera_input::{CameraInput, camera_input};
+
+pub(super) fn over_overlay(context: &egui::Context, zoom: f32, position: Vec2) -> bool {
+    let position = position / zoom;
+    context
+        .layer_id_at(egui::pos2(position.x, position.y))
+        .is_some_and(|layer| layer.order != egui::Order::Background)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Resource)]
 pub(crate) enum Tab {
     #[default]

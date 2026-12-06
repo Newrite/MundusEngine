@@ -10,7 +10,9 @@ one physical rectangle. A UI-only camera composites across the same final
 output and supplies the primary egui context. Switching inspector tools keeps
 the viewport geometry and the admitted world and preview. Selecting a Put for
 editing explicitly opens its space. Returning to the profile restores the
-camera's saved room and pose.
+camera's saved room and pose. Right-drag ownership follows the native pointer
+position at the press and consumes the raw motion that follows it. A press
+in the toolbar, inspector, or a floating control belongs to the UI.
 
 - [hlod.rs](hlod.rs) stages derived products from current effective placement
   pages. [Editor HLOD](hlod/README.md)

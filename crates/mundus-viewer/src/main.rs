@@ -1806,6 +1806,8 @@ fn run(
                     .init_resource::<editor::records::PlacementPointer>()
                     .init_resource::<editor::workbench::Tab>()
                     .init_resource::<main_view::EditorViewport>()
+                    .init_resource::<editor::workbench::CameraInput>()
+                    .add_systems(Update, editor::workbench::camera_input.before(portal::fly))
                     .add_systems(
                         Update,
                         editor::records::update_placement_preview

@@ -5,7 +5,8 @@ use bevy_egui::input::EguiWantsInput;
 use mundus_world::{Portal, PortalEndpoint, Pose};
 
 use crate::{
-    Pilot, SceneIndex, main_view::MainViewport, pose, route::Route, stream::Stream, transform,
+    Pilot, SceneIndex, editor::workbench::CameraInput, pose, route::Route, stream::Stream,
+    transform,
 };
 
 pub const PREFETCH_DISTANCE: f32 = 7.0;
@@ -304,12 +305,6 @@ pub struct Motion(pub Option<Transform>);
 #[derive(Resource)]
 pub(crate) struct FlightTerrainCoverageControl;
 
-#[derive(Default)]
-pub(crate) struct ViewportFocus {
-    keyboard: Option<bool>,
-    looking: bool,
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "Input and motion are separate ECS resources"
@@ -322,8 +317,7 @@ pub fn fly(
     gui: Option<Res<EguiWantsInput>>,
     route: Option<Res<Route>>,
     placement_editor: Option<Res<crate::editor::records::Workspace>>,
-    viewport: MainViewport,
-    mut focus: Local<ViewportFocus>,
+    editor_input: Option<Res<CameraInput>>,
     mut pilot: ResMut<Pilot>,
     mut motion: ResMut<Motion>,
 ) {
@@ -334,39 +328,25 @@ pub fn fly(
     {
         return;
     }
-    let pointer_free = !gui
-        .as_ref()
-        .is_some_and(|gui| gui.wants_any_pointer_input());
-    let (looking, keyboard) = if let Some(window) = viewport.editor_window() {
-        let inside = window.focused
-            && pointer_free
-            && window.physical_cursor_position().is_some_and(|point| {
-                viewport.editor_rect().is_some_and(|rect| {
-                    point.cmpge(rect.min.as_vec2()).all() && point.cmplt(rect.max.as_vec2()).all()
-                })
-            });
-        if buttons.get_just_pressed().next().is_some() {
-            focus.keyboard = Some(inside);
-        }
-        if !inside || !buttons.pressed(MouseButton::Right) {
-            focus.looking = false;
-        } else if buttons.just_pressed(MouseButton::Right) {
-            focus.looking = true;
-        }
+    let (look_delta, keyboard) = if let Some(input) = editor_input {
         (
-            focus.looking,
-            window.focused && focus.keyboard.unwrap_or(true),
+            (input.look_delta != Vec2::ZERO).then_some(input.look_delta),
+            input.keyboard,
         )
     } else {
-        (buttons.pressed(MouseButton::Right) && pointer_free, true)
+        let look = buttons.pressed(MouseButton::Right)
+            && !gui
+                .as_ref()
+                .is_some_and(|gui| gui.wants_any_pointer_input());
+        (look.then_some(mouse.delta), true)
     };
     let mut eye = transform(pilot.pose);
-    if looking {
+    if let Some(look_delta) = look_delta {
         let (yaw, pitch, roll) = eye.rotation.to_euler(EulerRot::YXZ);
         eye.rotation = Quat::from_euler(
             EulerRot::YXZ,
-            yaw - mouse.delta.x * 0.003,
-            (pitch - mouse.delta.y * 0.003).clamp(-1.55, 1.55),
+            yaw - look_delta.x * 0.003,
+            (pitch - look_delta.y * 0.003).clamp(-1.55, 1.55),
             roll,
         );
     }

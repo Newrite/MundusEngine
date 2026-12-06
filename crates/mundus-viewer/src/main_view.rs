@@ -89,7 +89,7 @@ pub(crate) struct EditorViewport;
 #[derive(SystemParam)]
 pub(crate) struct MainViewport<'w, 's> {
     output: Option<Res<'w, MainViewOutput>>,
-    window: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    window: Query<'w, 's, (Entity, &'static Window), With<PrimaryWindow>>,
     zoom: Query<'w, 's, &'static EguiZoomFactor, With<PrimaryEguiContext>>,
     workbench: Option<Res<'w, EditorViewport>>,
 }
@@ -98,7 +98,11 @@ impl MainViewport<'_, '_> {
     pub(crate) fn output_size(&self) -> Option<UVec2> {
         match self.output.as_deref() {
             Some(MainViewOutput::Image { size, .. }) => Some(*size),
-            _ => self.window.single().ok().map(Window::physical_size),
+            _ => self
+                .window
+                .single()
+                .ok()
+                .map(|(_, window)| window.physical_size()),
         }
     }
 
@@ -111,7 +115,10 @@ impl MainViewport<'_, '_> {
     pub(crate) fn editor_rect(&self) -> Option<URect> {
         self.workbench.as_ref()?;
         let output = self.output_size()?;
-        let window_scale = self.window.single().map_or(1., Window::scale_factor);
+        let window_scale = self
+            .window
+            .single()
+            .map_or(1., |(_, window)| window.scale_factor());
         let zoom = self.zoom.single().map_or(1., |zoom| zoom.zoom_factor);
         Some(editor_rect(output, window_scale * zoom))
     }
@@ -125,7 +132,7 @@ impl MainViewport<'_, '_> {
         })
     }
 
-    pub(crate) fn editor_window(&self) -> Option<&Window> {
+    pub(crate) fn editor_window(&self) -> Option<(Entity, &Window)> {
         self.workbench.as_ref()?;
         self.window.single().ok()
     }

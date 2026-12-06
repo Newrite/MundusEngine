@@ -10,7 +10,7 @@ use bevy::{
     prelude::*,
     window::{AppLifecycle, PrimaryWindow, WindowEvent, WindowRef},
 };
-use bevy_egui::{EguiContext, EguiZoomFactor, PrimaryEguiContext, egui, input::EguiWantsInput};
+use bevy_egui::{EguiContext, EguiZoomFactor, PrimaryEguiContext, input::EguiWantsInput};
 
 use crate::{
     Pilot, SceneIndex,
@@ -353,10 +353,7 @@ pub(crate) fn pick(
             events.read(),
             |position| {
                 ui.is_some_and(|(context, zoom)| {
-                    let position = position / zoom;
-                    context
-                        .layer_id_at(egui::pos2(position.x, position.y))
-                        .is_some_and(|layer| layer.order != egui::Order::Background)
+                    super::workbench::over_overlay(context, zoom, position)
                 })
             },
             |position, _| click = Some(position),
@@ -663,7 +660,11 @@ fn aperture_covers_surface(frame: Transform, half: [f32; 2], eye: Vec3, point: V
     at.truncate().abs().cmple(Vec2::from_array(half)).all()
 }
 
-fn viewport_sample(viewport: URect, scale_factor: f32, logical_position: Vec2) -> Option<UVec2> {
+pub(super) fn viewport_sample(
+    viewport: URect,
+    scale_factor: f32,
+    logical_position: Vec2,
+) -> Option<UVec2> {
     if !scale_factor.is_finite() || scale_factor <= 0. || !logical_position.is_finite() {
         return None;
     }
