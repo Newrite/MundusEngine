@@ -27,7 +27,13 @@ use mundus_world::{
 };
 use serde_json::Value;
 
-use super::{Editor, mod_target::PendingEdit};
+use super::{
+    Editor,
+    mod_target::{
+        PendingEdit,
+        proof::{Widget, Widgets},
+    },
+};
 use crate::{
     Pilot, SceneIndex, geometry::MeshStream, records_host::SessionRecords, stream::Stream,
     texture::TextureStream,
@@ -42,7 +48,7 @@ pub(crate) mod proof;
 mod tests;
 pub(crate) use carry::Carry;
 use commands::CopyCommand;
-pub(super) use commands::{CellEdit, CopyDestination, CopyKind};
+pub(super) use commands::{CellEdit, CopyDestination};
 pub(super) use draft::FieldPath;
 use draft::{DraftFields, RecordDetail};
 
@@ -818,11 +824,36 @@ impl Workspace {
         selection.pending = None;
         match result {
             Ok((mut detail, comparison)) => {
-                if let Some(draft) = self
-                    .field_drafts
-                    .remove(&(self.active.clone(), selection.key.clone()))
+                let inspector = (self.active.clone(), selection.key.clone());
+                // Unapplied input belongs to the field, not to the old complete
+                // Put. Undo/redo may have changed another field while this input
+                // remained open in either editor.
+                for version in &detail.versions {
+                    let identity = (Some(version.provider.clone()), selection.key.clone());
+                    if identity == inspector {
+                        continue;
+                    }
+                    if let Some(draft) = self.field_drafts.get_mut(&identity) {
+                        let rebase = DraftFields::new(&version.operation, &self.registry).and_then(
+                            |mut latest| {
+                                latest.restore_inputs(&draft.inputs())?;
+                                Ok(latest)
+                            },
+                        );
+                        match rebase {
+                            Ok(latest) => *draft = latest,
+                            Err(error) => {
+                                self.status =
+                                    format!("{} · draft retained · {error}", version.provider)
+                            }
+                        }
+                    }
+                }
+                if let Some(draft) = self.field_drafts.remove(&inspector)
+                    && let Err(error) = detail.draft.restore_inputs(&draft.inputs())
                 {
-                    detail.draft = draft;
+                    self.field_drafts.insert(inspector, draft);
+                    self.status = format!("Draft retained · {error}");
                 }
                 if self.comparison_open
                     && self.viewed_version.as_ref().is_none_or(|provider| {
@@ -1036,7 +1067,6 @@ pub(super) enum UiAction {
     ApplyCell,
     OpenCopy(commands::CopyKind),
     Copy(commands::CopyDestination),
-    OpenSave,
     SaveSelected,
     Apply(Result<OperationDocument, String>),
     Export(Result<OperationDocument, String>),
@@ -1051,6 +1081,7 @@ pub(crate) fn panel(
     mut contexts: EguiContexts,
     workspace: Option<ResMut<Workspace>>,
     mut mod_mode: Option<ResMut<super::mod_target::Mode>>,
+    mut widgets: Option<ResMut<Widgets>>,
     editor: Option<Res<Editor>>,
     stream: Res<Stream>,
     pilot: Res<Pilot>,
@@ -1086,6 +1117,9 @@ pub(crate) fn panel(
         window = window.default_height((viewport.height() - 83.).clamp(150., 535.));
     }
     let mut action = None;
+    if let Some(widgets) = &mut widgets {
+        widgets.clear();
+    }
     let active = workspace.target_id();
     let installed_snapshot = workspace.visible.clone();
     window.show(context, |ui| {
@@ -1251,19 +1285,20 @@ pub(crate) fn panel(
             {
                 action = Some(UiAction::Redo);
             }
-            if ui
-                .add_enabled(
-                    !busy
-                        && (workspace.dirty
-                            || (workspace.has_field_draft() && workspace.installed.is_some())),
-                    egui::Button::new(if workspace.installed.is_some() {
-                        "Save packages…"
-                    } else {
-                        "Save records"
-                    }),
-                )
-                .clicked()
-            {
+            let save = ui.add_enabled(
+                !busy
+                    && (workspace.dirty
+                        || (workspace.has_field_draft() && workspace.installed.is_some())),
+                egui::Button::new(if workspace.installed.is_some() {
+                    "Save packages…"
+                } else {
+                    "Save records"
+                }),
+            );
+            if let Some(widgets) = &mut widgets {
+                widgets.note(Widget::Save, &save, ui.clip_rect());
+            }
+            if save.clicked() {
                 action = Some(UiAction::Save);
             }
         });
@@ -1307,6 +1342,7 @@ pub(crate) fn panel(
                 cell.as_ref(),
                 field.as_deref_mut(),
                 busy,
+                widgets.as_deref_mut(),
             );
             if close {
                 workspace.comparison_open = false;
@@ -1319,7 +1355,7 @@ pub(crate) fn panel(
     if let Some(command) = workspace.show_copy(context) {
         action = Some(command);
     }
-    if let Some(command) = workspace.show_save(context) {
+    if let Some(command) = workspace.show_save(context, widgets.as_deref_mut()) {
         action = Some(command);
     }
     if let Some(action) = action {
@@ -1377,10 +1413,6 @@ impl Workspace {
             UiAction::ApplyCell => self.apply_cell(index),
             UiAction::OpenCopy(kind) => self.open_copy(kind),
             UiAction::Copy(destination) => self.copy(index, destination),
-            UiAction::OpenSave => {
-                self.open_save();
-                Ok(())
-            }
             UiAction::SaveSelected => {
                 let selected = self
                     .save_selection
@@ -1437,6 +1469,10 @@ impl Workspace {
             }
             UiAction::Undo => self.prepare(index, Action::Undo),
             UiAction::Redo => self.prepare(index, Action::Redo),
+            UiAction::Save if self.installed.is_some() => {
+                self.open_save();
+                Ok(())
+            }
             UiAction::Save => self.save(),
         }
     }

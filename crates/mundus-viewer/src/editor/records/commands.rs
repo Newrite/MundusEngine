@@ -11,8 +11,7 @@ pub(in crate::editor) struct CellEdit {
     pub(in crate::editor) field: FieldPath,
 }
 
-#[derive(Clone, Copy, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy)]
 pub(in crate::editor) enum CopyKind {
     Field,
     Override,
@@ -295,7 +294,11 @@ impl Workspace {
         });
     }
 
-    pub(super) fn show_save(&mut self, context: &egui::Context) -> Option<UiAction> {
+    pub(super) fn show_save(
+        &mut self,
+        context: &egui::Context,
+        mut widgets: Option<&mut Widgets>,
+    ) -> Option<UiAction> {
         let busy = self.busy();
         if self.save_selection.is_none() {
             return None;
@@ -383,13 +386,14 @@ impl Workspace {
                             }
                         });
                     }
-                    if ui
-                        .add_enabled(
-                            !selection.selected.is_empty(),
-                            egui::Button::new("Save selected"),
-                        )
-                        .clicked()
-                    {
+                    let save = ui.add_enabled(
+                        !selection.selected.is_empty(),
+                        egui::Button::new("Save selected"),
+                    );
+                    if let Some(widgets) = &mut widgets {
+                        widgets.note(Widget::SaveSelected, &save, ui.clip_rect());
+                    }
+                    if save.clicked() {
                         command = Some(UiAction::SaveSelected);
                     }
                 });

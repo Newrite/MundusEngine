@@ -1,6 +1,6 @@
 //! Headless route through the same command handlers as the active mod UI.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     fs::{self, OpenOptions},
     io::Write,
@@ -10,6 +10,7 @@ use std::{
 };
 
 use bevy::{app::AppExit, prelude::*, render::view::screenshot::ScreenshotCaptured};
+use bevy_egui::{EguiInput, PrimaryEguiContext, egui};
 use mundus_records::{Lookup, PackageId, RecordKey, SchemaId, TerrainLayerKey};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,7 +21,7 @@ use super::{
 };
 use crate::{
     editor::{
-        records::{CellEdit, CopyDestination, CopyKind, FieldPath, UiAction},
+        records::{CellEdit, CopyDestination, FieldPath, UiAction},
         terrain::dispatch_brush,
     },
     records_host::SessionRecords,
@@ -64,16 +65,14 @@ enum Step {
     },
     ApplyCell,
     Copy {
-        kind: CopyKind,
         package: PackageId,
         folder: Option<String>,
         first_source: Option<PackageId>,
     },
-    OpenSave,
-    ChooseSave {
-        packages: BTreeSet<PackageId>,
+    ClickWidget {
+        widget: Widget,
     },
-    SaveSelected {
+    ChooseSave {
         packages: BTreeSet<PackageId>,
     },
     SaveOutcome {
@@ -157,6 +156,72 @@ enum Step {
     },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::editor) enum Widget {
+    Save,
+    SaveSelected,
+    CopyField,
+    CopyOverride,
+    CopyNew,
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct Widgets(BTreeMap<Widget, egui::Rect>);
+
+impl Widgets {
+    pub(in crate::editor) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub(in crate::editor) fn note(
+        &mut self,
+        widget: Widget,
+        response: &egui::Response,
+        clip: egui::Rect,
+    ) {
+        let visible = response.rect.intersect(clip);
+        if response.enabled() && visible.is_positive() {
+            self.0.insert(widget, visible);
+        }
+    }
+}
+
+struct Click {
+    position: egui::Pos2,
+    pressed: bool,
+}
+
+fn click_widget(
+    proof: &mut Proof,
+    widgets: &Widgets,
+    widget: Widget,
+    mut input: Mut<EguiInput>,
+) -> bool {
+    let events = &mut input.0.events;
+    if let Some(click) = &mut proof.click {
+        events.push(egui::Event::PointerButton {
+            pos: click.position,
+            button: egui::PointerButton::Primary,
+            pressed: !click.pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        if click.pressed {
+            proof.click = None;
+            return true;
+        }
+        click.pressed = true;
+    } else if let Some(rect) = widgets.0.get(&widget) {
+        let position = rect.center();
+        events.push(egui::Event::PointerMoved(position));
+        proof.click = Some(Click {
+            position,
+            pressed: false,
+        });
+    }
+    false
+}
+
 type ResidentDraw = (Entity, AssetId<Mesh>, AssetId<StandardMaterial>);
 type ResidentGroup = (Entity, Option<AssetId<Mesh>>, u32);
 
@@ -193,6 +258,7 @@ struct Proof {
     captured: Option<Result<(), String>>,
     requested: bool,
     baseline: Option<RenderWitness>,
+    click: Option<Click>,
 }
 
 pub(crate) fn install(app: &mut App, dir: PathBuf) -> Result<(), Box<dyn Error>> {
@@ -207,7 +273,9 @@ pub(crate) fn install(app: &mut App, dir: PathBuf) -> Result<(), Box<dyn Error>>
         captured: None,
         requested: false,
         baseline: None,
+        click: None,
     })
+    .init_resource::<Widgets>()
     .add_systems(
         Update,
         run.after(super::poll).after(crate::stream::stream_spaces),
@@ -235,6 +303,8 @@ fn run(
     index: Res<SceneIndex>,
     records: Res<SessionRecords>,
     pilot: Res<Pilot>,
+    widgets: Res<Widgets>,
+    mut input: Query<&mut EguiInput, With<PrimaryEguiContext>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     if proof.started.elapsed() > Duration::from_secs(120) {
@@ -257,6 +327,23 @@ fn run(
     if step == proof.steps.len() {
         let _ = append(&proof.dir, json!({"complete":true, "steps":step}));
         exit.write(AppExit::Success);
+        return;
+    }
+    if let Step::ClickWidget { widget } = proof.steps[step] {
+        let result = input
+            .single_mut()
+            .map_err(|error| error.to_string())
+            .and_then(|input| {
+                if click_widget(&mut proof, &widgets, widget, input) {
+                    append(&proof.dir, json!({"clicked_widget":format!("{widget:?}")}))?;
+                    mode.proof_step += 1;
+                }
+                Ok(())
+            });
+        if let Err(error) = result {
+            let _ = append(&proof.dir, json!({"error":error,"step":step}));
+            exit.write(AppExit::error());
+        }
         return;
     }
     mode.proof_step += 1;
@@ -399,14 +486,18 @@ fn execute(
             .cell_input()
             .ok_or("No writable cell selected")?
             .set(value.as_ref())?,
-        Step::ApplyCell => workspace.dispatch(UiAction::ApplyCell, index, Some(mode))?,
+        Step::ApplyCell => {
+            let key = workspace.selected_key().ok_or("Select a record first")?;
+            if !workspace.selection_ready(&key)? {
+                return Ok(false);
+            }
+            workspace.dispatch(UiAction::ApplyCell, index, Some(mode))?;
+        }
         Step::Copy {
-            kind,
             package,
             folder,
             first_source,
         } => {
-            workspace.dispatch(UiAction::OpenCopy(*kind), index, Some(mode))?;
             let destination = if let Some(folder) = folder {
                 CopyDestination::New {
                     package: package.clone(),
@@ -420,12 +511,7 @@ fn execute(
             };
             workspace.dispatch(UiAction::Copy(destination), index, Some(mode))?;
         }
-        Step::OpenSave => workspace.dispatch(UiAction::OpenSave, index, Some(mode))?,
         Step::ChooseSave { packages } => workspace.choose_save_packages(packages.clone())?,
-        Step::SaveSelected { packages } => {
-            workspace.choose_save_packages(packages.clone())?;
-            workspace.dispatch(UiAction::SaveSelected, index, Some(mode))?;
-        }
         Step::SaveOutcome { package, error } => {
             let actual = workspace
                 .save_outcome(package)
@@ -524,7 +610,7 @@ fn execute(
                 "damage": weapon.damage, "mass_grams": weapon.mass_grams, "visual_base": weapon.visual_base}),
             )?;
         }
-        Step::SaveMod => workspace.dispatch(UiAction::Save, index, Some(mode))?,
+        Step::SaveMod => workspace.save()?,
         Step::SaveTerrain => terrain.as_deref_mut().ok_or("No terrain editor")?.save()?,
         Step::Status { contains } => {
             let candidates = [

@@ -49,10 +49,14 @@ def observed(package, damage, mass, draft=False):
 
 def save(*packages):
     return [
-        step("open_save"),
+        step("click_widget", widget="save"),
         step("choose_save", packages=packages),
-        step("save_selected", packages=packages),
+        step("click_widget", widget="save_selected"),
     ]
+
+
+def copy(kind, package, **arguments):
+    return [step("click_widget", widget=kind), step("copy", package=package, **arguments)]
 
 
 def successful(package):
@@ -148,18 +152,30 @@ class Verification:
         return (self.root / relative).read_text(encoding="utf-8")
 
     def editor(self, name, steps, pauses=None):
+        # The pointer follows actual widget bounds. Allow the newly opened
+        # window and asynchronous record selection to complete their layout.
+        callbacks = dict(pauses or ())
+        expanded = []
+        for i, current in enumerate(steps):
+            if current["action"] == "click_widget":
+                settle = f"widget-{i}-ready"
+                expanded.append(step("pause", name=settle))
+                callbacks[settle] = lambda: time.sleep(0.24)
+            expanded.append(current)
+        waits = [(current["name"], callbacks[current["name"]])
+                 for current in expanded if current["action"] == "pause"]
         folder = self.root / "Screenshots" / name
-        save_json(folder / "steps.json", steps)
+        save_json(folder / "steps.json", expanded)
         flags = [self.game, "--editor-browse", "--headless", "--resolution", "1440x880",
                  "--editor-mod-proof",
                  folder.relative_to(self.root)]
-        if not pauses:
+        if not waits:
             self.run(name, *flags)
             return
         with (self.output / f"{name}.log").open("wb") as log:
             with subprocess.Popen(flags, cwd=self.root, stdout=log, stderr=subprocess.STDOUT) as proc:
                 try:
-                    for pause, callback in pauses:
+                    for pause, callback in waits:
                         deadline = time.monotonic() + 100
                         while not (folder / f"{pause}.ready").exists():
                             if proc.poll() is not None or time.monotonic() > deadline:
@@ -191,10 +207,11 @@ class Verification:
             step("apply_cell"),
             step("set_field", key=SWORD, field="massGrams", value=815),
             select(OBJECT), compare(OBJECT), select(SWORD), compare(),
-            observed(SMITH, 69, 815, draft=True), step("apply_draft"), step("reused_world"),
-            step("open_save"), step("choose_save", packages=[LATE]),
+            observed(SMITH, 69, 815, draft=True), step("apply_draft"),
+            observed(SMITH, 69, 815), step("reused_world"),
+            step("click_widget", widget="save"), step("choose_save", packages=[LATE]),
             step("pause", name="save-visible"), step("capture", name="save-only-late"),
-            step("save_selected", packages=[LATE]), successful(LATE),
+            step("click_widget", widget="save_selected"), successful(LATE),
             observed(SMITH, 69, 815), step("pause", name="late-only"),
             *save(SMITH), successful(SMITH),
             step("target", id=SMITH, enabled=True, order=order),
@@ -209,13 +226,13 @@ class Verification:
             step("open_picker"), step("existing", folder="Data/Mods/Smith"),
             select(SWORD), compare(), observed(SMITH, 69, 815),
             cell(LATE, "damage"),
-            step("copy", kind="field", package=SMITH), observed(SMITH, 75, 815),
+            *copy("copy_field", SMITH), observed(SMITH, 75, 815),
             *save(SMITH), successful(SMITH), step("pause", name="field-only"),
             step("view_version", provider=SMITH),
-            step("copy", kind="override", package=PATCH, folder="Patch"),
+            *copy("copy_override", PATCH, folder="Patch"),
             step("effective_weapon", key=SWORD, provider=PATCH, damage=75, mass_grams=815),
             compare(), step("view_version", provider=SMITH),
-            step("copy", kind="new_record", package=PATCH),
+            *copy("copy_new", PATCH),
             step("effective_weapon", key=f"{PATCH}:0x1", provider=PATCH, damage=75, mass_grams=815),
             *save(PATCH), successful(PATCH),
             step("target", id=SMITH, enabled=True, order=order + [PATCH]),
@@ -264,7 +281,7 @@ class Verification:
             ]),
             value(76), step("apply_cell"),
             select(OBJECT), compare(OBJECT), step("view_version", provider="mundus.base"),
-            step("copy", kind="new_record", package=SMITH),
+            *copy("copy_new", SMITH),
             select(f"{PATCH}:0x1"), compare(f"{PATCH}:0x1"),
             cell(PATCH, "visualBase", f"{PATCH}:0x1"), value(f"{SMITH}:0x2"), step("apply_cell"),
             *save(LATE, PATCH), successful(LATE),
@@ -289,6 +306,17 @@ class Verification:
             cell(SMITH, "damage"), value(77), step("apply_cell"),
             observed(SMITH, 77, 817), step("undo"), observed(SMITH, 75, 815),
             step("redo"), observed(SMITH, 77, 817),
+            step("set_field", key=SWORD, field="massGrams", value=818),
+            step("undo"), observed(SMITH, 75, 818, draft=True),
+            step("apply_draft"), observed(SMITH, 75, 818),
+            compare(), cell(LATE, "damage"), value(81), step("apply_cell"),
+            cell(LATE, "massGrams"), value(923), step("undo"), step("apply_cell"),
+            step("versions", key=SWORD, viewed=LATE, columns=[
+                {"provider": "mundus.base"},
+                {"provider": SMITH, "fields": {"damage": 75, "massGrams": 818}},
+                {"provider": LATE, "fields": {"damage": 76, "massGrams": 923}},
+                {"provider": PATCH},
+            ]),
         ])
         assert self.snapshot("after-switches") == before_switches
 

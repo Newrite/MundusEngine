@@ -8,7 +8,7 @@ use mundus_records::{
 use serde_json::Value;
 
 use super::{
-    UiAction,
+    UiAction, Widget, Widgets,
     commands::{CellEdit, ColumnAccess, CopyKind},
     draft::{FieldDraft, FieldPath},
 };
@@ -211,6 +211,7 @@ impl Table {
         selected: Option<&CellEdit>,
         mut input: Option<&mut FieldDraft>,
         busy: bool,
+        mut widgets: Option<&mut Widgets>,
     ) -> (bool, Option<UiAction>) {
         let mut close = false;
         let mut action = None;
@@ -407,14 +408,26 @@ impl Table {
                                         if input.is_some() && ui.button("Apply draft").clicked() {
                                             action = Some(UiAction::ApplyCell);
                                         }
-                                        if ui.button("Copy field…").clicked() {
+                                        let copy = ui.button("Copy field…");
+                                        if let Some(widgets) = &mut widgets {
+                                            widgets.note(Widget::CopyField, &copy, ui.clip_rect());
+                                        }
+                                        if copy.clicked() {
                                             action = Some(UiAction::OpenCopy(CopyKind::Field));
                                         }
                                     }
-                                    if ui.button("Copy as override…").clicked() {
+                                    let copy = ui.button("Copy as override…");
+                                    if let Some(widgets) = &mut widgets {
+                                        widgets.note(Widget::CopyOverride, &copy, ui.clip_rect());
+                                    }
+                                    if copy.clicked() {
                                         action = Some(UiAction::OpenCopy(CopyKind::Override));
                                     }
-                                    if ui.button("Copy as new record…").clicked() {
+                                    let copy = ui.button("Copy as new record…");
+                                    if let Some(widgets) = &mut widgets {
+                                        widgets.note(Widget::CopyNew, &copy, ui.clip_rect());
+                                    }
+                                    if copy.clicked() {
                                         action = Some(UiAction::OpenCopy(CopyKind::NewRecord));
                                     }
                                 });

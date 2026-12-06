@@ -50,6 +50,8 @@ fn invalid_native_preview_keeps_the_accepted_workspace() {
             installed_records: None,
             installed_owners: None,
             mod_target: None,
+            authoring_targets: None,
+            carry: None,
             browse: false,
             placements: Default::default(),
             terrain_roots: Default::default(),

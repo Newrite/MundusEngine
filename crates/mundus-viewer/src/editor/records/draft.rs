@@ -486,6 +486,8 @@ fn required_fields(fields: &[Field]) -> Map<String, Value> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -525,13 +527,53 @@ mod tests {
         assert!(draft.changed());
         assert_eq!(draft.before, Some(value));
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
+    #[test]
+    fn rebasing_only_changed_inputs_retains_invalid_text() {
+        let field = |id, name: &'static str| Field {
+            id,
+            name: name.into(),
+            kind: FieldKind::U16 {
+                min: 0,
+                max: u16::MAX,
+            },
+            optional: false,
+            default: None,
+        };
+        let damage = field(1, "damage");
+        let mass = field(2, "mass");
+        let mut pending = DraftFields {
+            fields: Some(vec![
+                FieldDraft::new(damage.clone(), Some(json!(81))),
+                FieldDraft::new(mass.clone(), Some(json!(920))),
+            ]),
+            ..Default::default()
+        };
+        let mass_path = FieldPath {
+            component: None,
+            field: "mass".into(),
+        };
+        pending.field_mut(&mass_path).unwrap().text = "invalid".into();
+        let mut latest = DraftFields {
+            fields: Some(vec![
+                FieldDraft::new(damage, Some(json!(79))),
+                FieldDraft::new(mass, Some(json!(920))),
+            ]),
+            ..Default::default()
+        };
+        latest.restore_inputs(&pending.inputs()).unwrap();
+        let damage_path = FieldPath {
+            component: None,
+            field: "damage".into(),
+        };
+        assert_eq!(
+            latest.field_mut(&damage_path).unwrap().value().unwrap(),
+            Some(json!(79))
+        );
+        let mass = latest.field_mut(&mass_path).unwrap();
+        assert_eq!(mass.text, "invalid");
+        assert!(mass.value().is_err());
+    }
 
     fn operation(body: Value) -> OperationDocument {
         OperationDocument {
