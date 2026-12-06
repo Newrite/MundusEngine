@@ -3381,6 +3381,20 @@ mod tests {
 
     #[test]
     fn sorted_replay_requires_a_current_mesh_row_and_preserves_custom_draw_ranges() {
+        use super::{
+            DrawFunctionId, PhaseItem, PhaseItemExtraIndex, SortedPhaseItem, ViewSortedRenderPhases,
+        };
+        use crate::{
+            sync_world::MainEntity,
+            view::{ExtractedView, RetainedViewEntity},
+        };
+        use bevy_ecs::{
+            entity::{Entity, EntityHash},
+            world::World,
+        };
+        use core::ops::Range;
+        use indexmap::IndexMap;
+
         struct Item {
             key: (Entity, MainEntity),
             range: Range<u32>,
