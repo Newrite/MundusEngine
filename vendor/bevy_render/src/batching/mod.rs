@@ -12,7 +12,7 @@ use crate::{
     batching::gpu_preprocessing::BufferDataInput,
     render_phase::{
         BinnedPhaseItem, CachedRenderPipelinePhaseItem, PhaseItemExtraIndex, SortedPhaseItem,
-        SortedRenderPhase, ViewBinnedRenderPhases,
+        ViewBinnedRenderPhases,
     },
     render_resource::GpuArrayBufferable,
     sync_world::MainEntity,
@@ -217,14 +217,14 @@ where
 /// This is common code factored out from
 /// [`gpu_preprocessing::batch_and_prepare_sorted_render_phase`] and
 /// [`no_gpu_preprocessing::batch_and_prepare_sorted_render_phase`].
-fn batch_and_prepare_sorted_render_phase<I, GBD>(
-    phase: &mut SortedRenderPhase<I>,
+fn batch_and_prepare_sorted_render_phase<'a, I, GBD>(
+    items: impl Iterator<Item = &'a mut I>,
     mut process_item: impl FnMut(&mut I) -> Option<(GBD::BatchSetCompareData, GBD::BatchCompareData)>,
 ) where
-    I: CachedRenderPipelinePhaseItem + SortedPhaseItem,
+    I: CachedRenderPipelinePhaseItem + SortedPhaseItem + 'a,
     GBD: GetBatchData,
 {
-    let items = phase.items.values_mut().map(|item| {
+    let items = items.map(|item| {
         let batch_data = match process_item(item) {
             Some(compare_data) if I::AUTOMATIC_BATCHING => {
                 Some(BatchSetMeta::new(item, compare_data))

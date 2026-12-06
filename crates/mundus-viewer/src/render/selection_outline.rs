@@ -8,13 +8,17 @@ use std::{
 use bevy::{
     asset::embedded_asset,
     camera::MainPassResolutionOverride,
-    core_pipeline::{Core3d, Core3dSystems, FullscreenShader, core_3d::CORE_3D_DEPTH_FORMAT},
+    core_pipeline::{
+        Core3d, Core3dSystems, FullscreenShader,
+        core_3d::{CORE_3D_DEPTH_FORMAT, Transparent3d},
+    },
     diagnostic::FrameCount,
     pbr::{SelectionDepthDraw, SelectionDepthPipelines, SelectionDepthResult},
     prelude::*,
     render::{
-        Extract, ExtractSchedule, RenderApp, RenderStartup,
+        Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems,
         camera::ExtractedCamera,
+        render_phase::ViewSortedRenderPhases,
         render_resource::*,
         renderer::{RenderContext, RenderDevice, ViewQuery},
         view::{ExtractedView, ViewDepthStencilTexture, ViewTarget},
@@ -78,6 +82,27 @@ fn extract(selection: Extract<Res<SelectionOutline>>, mut extracted: ResMut<Extr
     extracted.rendered = Some(selection.rendered.clone());
 }
 
+fn request_blended_rows(
+    selection: Res<ExtractedSelection>,
+    eyes: Query<&ExtractedView>,
+    mut phases: ResMut<ViewSortedRenderPhases<Transparent3d>>,
+) {
+    if selection.draws.is_empty() {
+        return;
+    }
+    for view in &eyes {
+        let retained = view.retained_view_entity;
+        if retained.auxiliary_entity.is_none()
+            && Some(retained.main_entity.id()) == selection.camera
+            && let Some(phase) = phases.get_mut(&retained)
+        {
+            phase.request_direct_rows(selection.draws.iter().filter_map(|(draw, render)| {
+                draw.row.is_none().then_some((*render, draw.entity.into()))
+            }));
+        }
+    }
+}
+
 #[derive(Resource)]
 struct Composite {
     layout: BindGroupLayoutDescriptor,
@@ -99,6 +124,12 @@ pub(crate) fn install(app: &mut App) {
         .init_resource::<ExtractedSelection>()
         .add_systems(ExtractSchedule, extract)
         .add_systems(RenderStartup, init)
+        .add_systems(
+            Render,
+            request_blended_rows
+                .in_set(RenderSystems::PrepareResources)
+                .before(RenderSystems::PrepareResourcesBatchPhases),
+        )
         .add_systems(
             Core3d,
             render

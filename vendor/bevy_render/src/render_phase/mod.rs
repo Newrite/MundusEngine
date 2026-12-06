@@ -2686,6 +2686,9 @@ where
         match self.entry(retained_view_entity) {
             Entry::Occupied(mut entry) => {
                 let render_phase = entry.get_mut();
+                if let Some(rows) = render_phase.direct_rows.as_deref_mut() {
+                    rows.0.clear();
+                }
                 for (render_entity, main_entity) in render_phase.transient_items.drain(..) {
                     render_phase
                         .items
@@ -2887,6 +2890,25 @@ where
     /// Items within this render phase that will be automatically removed after
     /// this frame.
     pub transient_items: Vec<(Entity, MainEntity)>,
+    pub(crate) direct_rows: Option<Box<SortedDirectRows>>,
+}
+
+type SortedDirectRow = (u32, PhaseItemExtraIndex);
+
+#[derive(Default)]
+pub(crate) struct SortedDirectRows(HashMap<(Entity, MainEntity), Option<SortedDirectRow>, EntityHash>);
+
+impl SortedDirectRows {
+    pub(crate) fn record(
+        &mut self,
+        key: (Entity, MainEntity),
+        index: u32,
+        extra: &PhaseItemExtraIndex,
+    ) {
+        if let Some(row) = self.0.get_mut(&key) {
+            *row = Some((index, extra.clone()));
+        }
+    }
 }
 
 impl<I> Default for SortedRenderPhase<I>
@@ -2897,6 +2919,7 @@ where
         Self {
             items: IndexMap::default(),
             transient_items: vec![],
+            direct_rows: None,
         }
     }
 }
@@ -2905,6 +2928,31 @@ impl<I> SortedRenderPhase<I>
 where
     I: SortedPhaseItem,
 {
+    /// Ask the batcher to report exact direct model rows for specific items
+    /// during the current frame. The stock phase ranges remain untouched.
+    pub fn request_direct_rows(&mut self, keys: impl IntoIterator<Item = (Entity, MainEntity)>) {
+        if let Some(rows) = self.direct_rows.as_deref_mut() {
+            rows.0.clear();
+        }
+        for key in keys {
+            if self.items.contains_key(&key) {
+                self.direct_rows
+                    .get_or_insert_with(Default::default)
+                    .0
+                    .insert(key, None);
+            }
+        }
+    }
+
+    /// Get the replay row recorded by successful direct mesh preparation.
+    /// A stock or custom draw range alone does not establish row ownership.
+    pub fn prepared_direct_row(
+        &self,
+        key: (Entity, MainEntity),
+    ) -> Option<(u32, PhaseItemExtraIndex)> {
+        self.direct_rows.as_deref()?.0.get(&key)?.clone()
+    }
+
     /// Adds a [`PhaseItem`] to this render phase, which will persist between
     /// frames until removed.
     #[inline]
@@ -3330,6 +3378,100 @@ impl RenderBin {
 mod tests {
     use bevy_platform::collections::HashMap;
     use proptest_derive::Arbitrary;
+
+    #[test]
+    fn sorted_replay_requires_a_current_mesh_row_and_preserves_custom_draw_ranges() {
+        struct Item {
+            key: (Entity, MainEntity),
+            range: Range<u32>,
+            extra: PhaseItemExtraIndex,
+        }
+
+        impl PhaseItem for Item {
+            fn entity(&self) -> Entity {
+                self.key.0
+            }
+
+            fn main_entity(&self) -> MainEntity {
+                self.key.1
+            }
+
+            fn draw_function(&self) -> DrawFunctionId {
+                unreachable!("the test only prepares items")
+            }
+
+            fn batch_range(&self) -> &Range<u32> {
+                &self.range
+            }
+
+            fn batch_range_mut(&mut self) -> &mut Range<u32> {
+                &mut self.range
+            }
+
+            fn extra_index(&self) -> PhaseItemExtraIndex {
+                self.extra.clone()
+            }
+
+            fn batch_range_and_extra_index_mut(
+                &mut self,
+            ) -> (&mut Range<u32>, &mut PhaseItemExtraIndex) {
+                (&mut self.range, &mut self.extra)
+            }
+        }
+
+        impl SortedPhaseItem for Item {
+            type SortKey = ();
+
+            fn sort_key(&self) {}
+
+            fn recalculate_sort_keys(
+                _: &mut IndexMap<(Entity, MainEntity), Self, EntityHash>,
+                _: &ExtractedView,
+            ) {
+            }
+
+            fn indexed(&self) -> bool {
+                false
+            }
+        }
+
+        let mut world = World::new();
+        let retained = RetainedViewEntity::new(world.spawn_empty().id().into(), None, 0);
+        let custom = (world.spawn_empty().id(), world.spawn_empty().id().into());
+        let mesh = (Entity::PLACEHOLDER, world.spawn_empty().id().into());
+        let mut phases = ViewSortedRenderPhases::default();
+        phases.prepare_for_new_frame(retained);
+        let phase = phases.get_mut(&retained).unwrap();
+        for (key, range) in [(custom, 0..1), (mesh, 21..25)] {
+            phase.add_retained(Item {
+                key,
+                range,
+                extra: PhaseItemExtraIndex::None,
+            });
+        }
+        phase.request_direct_rows([custom, mesh]);
+        phase.direct_rows
+            .as_deref_mut()
+            .unwrap()
+            .record(mesh, 23, &PhaseItemExtraIndex::None);
+        assert_eq!(
+            phase.prepared_direct_row(mesh),
+            Some((23, PhaseItemExtraIndex::None))
+        );
+        assert_eq!(phase.prepared_direct_row(custom), None);
+        assert_eq!(phase.items[&custom].batch_range(), &(0..1));
+
+        // The next frame can lack a PBR input while retaining the old stock
+        // batch span. Neither that span nor a custom item's 0..1 is a replay row.
+        phases.prepare_for_new_frame(retained);
+        let phase = phases.get_mut(&retained).unwrap();
+        assert_eq!(phase.prepared_direct_row(mesh), None);
+        phase.request_direct_rows([custom, mesh]);
+        assert_eq!(phase.items[&mesh].batch_range(), &(21..25));
+        assert_eq!(phase.items[&custom].batch_range(), &(0..1));
+        assert_eq!(phase.prepared_direct_row(mesh), None);
+        assert_eq!(phase.prepared_direct_row(custom), None);
+    }
 
     use crate::render_phase::{GpuRenderBinnedMeshInstance, RenderBinnedMeshInstanceIndex};
 

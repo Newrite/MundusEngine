@@ -315,14 +315,7 @@ fn replay_blended<'w>(
         .resource::<ViewSortedRenderPhases<Transparent3d>>()
         .get(&view.retained_view_entity)?;
     let stock = phase.items.get(&(render, main))?;
-    if stock.batch_range.is_empty()
-        || matches!(
-            stock.extra_index,
-            PhaseItemExtraIndex::IndirectParametersIndex { .. }
-        )
-    {
-        return None;
-    }
+    let (row, extra_index) = phase.prepared_direct_row((render, main))?;
     let materials = world.resource::<ErasedRenderAssets<PreparedMaterial>>();
     let material = world
         .resource::<RenderMaterialInstances>()
@@ -387,8 +380,8 @@ fn replay_blended<'w>(
         pipeline,
         entity: stock.entity,
         draw_function: stock.draw_function,
-        batch_range: stock.batch_range.start..stock.batch_range.start + 1,
-        extra_index: stock.extra_index.clone(),
+        batch_range: row..row + 1,
+        extra_index,
         indexed: stock.indexed,
     };
     draw(world, eye, &item, pass);
