@@ -266,7 +266,13 @@ def stone_edges(before, after, y, camera=STONE_CAMERA):
                        "width_px": int((window > 2).sum()), "before": before[y, strongest].tolist(),
                        "after": after[y, strongest].tolist()}
         assert 1 <= edges[kind]["width_px"] <= 4, edges
-    assert edges["visible"]["max_rgb_delta"] > edges["hidden"]["max_rgb_delta"] > 2, edges
+    # Visibility describes the amber line itself. A bright blue background can
+    # produce a bigger before/after channel difference than a dark occluder.
+    for edge in edges.values():
+        r, g, b = edge["after"]
+        assert r > g > b and edge["max_rgb_delta"] > 2, edges
+    luma = [0.2126, 0.7152, 0.0722]
+    assert np.dot(luma, edges["visible"]["after"]) > np.dot(luma, edges["hidden"]["after"]), edges
     assert np.max(delta[left + 5:right - 4]) <= 1, (left, right, y)
     return edges
 
@@ -348,4 +354,3 @@ def verify(check, installation, form):
 
 if __name__ == "__main__":
     run_cli(main)
-
