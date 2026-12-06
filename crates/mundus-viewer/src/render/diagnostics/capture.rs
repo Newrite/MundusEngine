@@ -52,6 +52,7 @@ pub(super) fn write(
         };
         let controls = pixels
             .iter()
+            .filter(|_| !mode.world())
             .map(|&pixel| {
                 let sample = frame.sample(plane, pixel);
                 let physical = checked_target_pixel(pixel, frame.camera.viewport_origin);
@@ -86,6 +87,7 @@ pub(super) fn write(
             "display_encoding": mode.display_encoding(),
             "irradiance_volume": plane.gi,
             "geometry_replay": plane.geometry,
+            "world_summary": frame.world.as_ref().filter(|_| mode.world()).map(|report| report.lines(mode)),
             "image": filename,
             "source_render_frame": plane.source_frame,
             "availability": plane.availability,
@@ -127,6 +129,9 @@ pub(super) fn write(
     };
     let mut receipt = metadata(frame, size, &modes);
     receipt["tile_image"] = serde_json::json!(tiled_image);
+    if let Some(world) = &frame.world {
+        receipt["open_world"] = serde_json::to_value(world)?;
+    }
     fs::write(
         staging.path().join("frame.json"),
         serde_json::to_vec_pretty(&receipt)?,
@@ -213,6 +218,27 @@ fn write_caption(image: &mut RgbaImage, origin: UVec2, width: u32, text: &str) {
 
 pub(super) fn visualize(frame: &Frame, plane: &Plane, depth_range: DepthRange) -> RgbaImage {
     let size = frame.size();
+    if plane.mode.world() {
+        let mut image = RgbaImage::from_pixel(size.x, size.y, Rgba([25, 34, 42, 255]));
+        if size.y >= CAPTION_HEIGHT {
+            write_caption(&mut image, UVec2::ZERO, size.x, plane.mode.label());
+        }
+        if size.y >= 2 * CAPTION_HEIGHT {
+            let state = plane.availability.reason.unwrap_or(plane.availability.status.label());
+            write_caption(&mut image, UVec2::new(0, CAPTION_HEIGHT), size.x,
+                &format!("{} · frame {} · {state}", frame.camera.name, frame.frame));
+        }
+        if let Some(report) = &frame.world {
+            for (row, line) in report.lines(plane.mode).into_iter().enumerate() {
+                let y = 52 + row as u32 * CAPTION_HEIGHT;
+                if y + CAPTION_HEIGHT > size.y {
+                    break;
+                }
+                write_caption(&mut image, UVec2::new(0, y), size.x, &line);
+            }
+        }
+        return image;
+    }
     if plane.availability.status != Status::Ready {
         return RgbaImage::from_fn(size.x, size.y, |x, y| {
             let stripe = (x.saturating_add(y) / 12).is_multiple_of(2);
@@ -385,6 +411,7 @@ mod tests {
             placement: None,
             planes: Vec::new(),
             timing: None,
+            world: None,
         }
     }
 

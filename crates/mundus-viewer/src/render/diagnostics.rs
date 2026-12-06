@@ -5,6 +5,7 @@ mod geometry;
 mod geometry_timing;
 mod gpu;
 mod id_source;
+mod world;
 pub(crate) mod ui;
 pub(crate) use gpu::install_unrelated_shader_probe;
 
@@ -47,6 +48,10 @@ pub(crate) enum Mode {
     VertexColor,
     TriangleDensity,
     Overdraw,
+    MainLod,
+    ShadowLod,
+    ReflectionLod,
+    TerrainResidency,
 }
 
 impl Mode {
@@ -64,7 +69,10 @@ impl Mode {
         Self::TriangleDensity,
         Self::Overdraw,
     ];
-    pub(crate) const ALL: [Self; 19] = [
+    const WORLD: [Self; 4] = [
+        Self::MainLod, Self::ShadowLod, Self::ReflectionLod, Self::TerrainResidency,
+    ];
+    pub(crate) const ALL: [Self; 23] = [
         Self::Final,
         Self::Depth,
         Self::Id,
@@ -84,7 +92,15 @@ impl Mode {
         Self::VertexColor,
         Self::TriangleDensity,
         Self::Overdraw,
+        Self::MainLod,
+        Self::ShadowLod,
+        Self::ReflectionLod,
+        Self::TerrainResidency,
     ];
+
+    fn world(self) -> bool {
+        Self::WORLD.contains(&self)
+    }
 
     pub(crate) fn code(self) -> &'static str {
         match self {
@@ -107,6 +123,10 @@ impl Mode {
             Self::VertexColor => "vertex-color",
             Self::TriangleDensity => "triangle-density",
             Self::Overdraw => "overdraw",
+            Self::MainLod => "main-lod",
+            Self::ShadowLod => "shadow-lod",
+            Self::ReflectionLod => "reflection-lod",
+            Self::TerrainResidency => "terrain-residency",
         }
     }
 
@@ -131,6 +151,10 @@ impl Mode {
             Self::VertexColor => "Vertex color",
             Self::TriangleDensity => "Triangle density",
             Self::Overdraw => "Overdraw",
+            Self::MainLod => "Main LOD and HLOD",
+            Self::ShadowLod => "Directional caster LOD",
+            Self::ReflectionLod => "Reflection geometry",
+            Self::TerrainResidency => "Terrain residency",
         }
     }
 
@@ -183,6 +207,10 @@ impl Mode {
             Self::Overdraw => {
                 "primary StandardMaterial triangle sample count after face cull, mask and dither, before depth"
             }
+            Self::MainLod => "native main-eye opaque and G-buffer mesh commands",
+            Self::ShadowLod => "directional atlas layers consumed by the selected camera",
+            Self::ReflectionLod => "opaque geometry from the linked native mirror and its export receipt",
+            Self::TerrainResidency => "current terrain allocations joined to native main-eye mesh commands",
         }
     }
 
@@ -203,6 +231,9 @@ impl Mode {
             Self::VertexColor => "linear RGBA",
             Self::TriangleDensity => "px⁻² (main pass)",
             Self::Overdraw => "covered primitive samples per main-pass pixel",
+            Self::MainLod | Self::ReflectionLod => "submitted mesh rows",
+            Self::ShadowLod => "submitted mesh rows by cascade",
+            Self::TerrainResidency => "page allocations and submitted mesh rows",
         }
     }
 
@@ -283,6 +314,8 @@ impl Mode {
             Self::VertexColor => "sRGB of the RGB components, raw alpha in controls",
             Self::TriangleDensity => "linear grayscale of clamped log2(1 + 65536 * density) / 12",
             Self::Overdraw => "linear grayscale of clamped log2(1 + count) / 5",
+            Self::MainLod | Self::ShadowLod | Self::ReflectionLod => "submission summary",
+            Self::TerrainResidency => "residency summary",
         }
     }
 }
@@ -481,6 +514,7 @@ struct Frame {
     placement: Option<PlacementPickContext>,
     planes: Vec<Plane>,
     timing: Option<serde_json::Value>,
+    world: Option<world::Report>,
 }
 
 impl Frame {
@@ -495,6 +529,9 @@ impl Frame {
     fn sample(&self, plane: &Plane, pixel: UVec2) -> Sample {
         if plane.availability.status != Status::Ready {
             return Sample::empty(plane.availability);
+        }
+        if plane.mode.world() {
+            return Sample::empty(Availability::new(Status::Uncovered, Some("submission table has no pixel sample")));
         }
         let size = self.size();
         if !pixel.cmplt(size).all() {

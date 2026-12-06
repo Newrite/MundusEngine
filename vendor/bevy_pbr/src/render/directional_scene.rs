@@ -135,6 +135,8 @@ struct EncodingSample {
 }
 
 struct RunMember {
+    #[cfg(feature = "render-debug")]
+    product: (&'static str, Option<usize>),
     args: DrawIndexedIndirectArgs,
     visible: bool,
 }
@@ -547,6 +549,8 @@ impl View {
                         run.members.insert(
                             main,
                             RunMember {
+                                #[cfg(feature = "render-debug")]
+                                product: command.geometry.capture_tier(),
                                 args: draw.args,
                                 visible: true,
                             },
@@ -892,6 +896,22 @@ pub(super) fn record<'w>(
                     sample.counted_commands += u64::from(count);
                 }
             }
+        }
+        #[cfg(feature = "render-debug")]
+        if let Some(receipt) = pass.submitted_geometry() {
+            // The CPU-packed arguments are immutable for this call. Visible
+            // members are the exact inputs of pack(), before adjacent spans merge.
+            receipt.draws.extend(run.members.iter().filter(|(_, group)| group.visible).map(|(&entity, group)| {
+                let member = &scene.members[&entity];
+                let (owner, lod) = group.product;
+                bevy_render::render_phase::SubmittedMesh {
+                    entity, source: member.source, emitted: member.target, owner,
+                    rows: group.args.first_instance..group.args.first_instance + group.args.instance_count,
+                    index_count: group.args.index_count, vertex_count: 0, generation: None, lod,
+                    group_bounds: None,
+                }
+            }));
+            receipt.cpu_packed_commands += run.commands.len() as u64;
         }
         if let Some(recorded) = recorded.as_mut() {
             let (submission, count_offset) = match run.draws {

@@ -20,6 +20,9 @@ sample image to inspect its exact position, normal and albedo.
   [Overview publication](overview/README.md)
 - [edit.rs](edit.rs) defines live edit state and phases. [live.rs](live.rs)
   captures current editor input and prepares replacement page groups.
+- [diagnostics.rs](diagnostics.rs) observes admitted near and overview allocations
+  for a requested frame. The draw join uses the current page entity and mesh
+  handle, since multiple pages can share a patch topology.
 - [retention.rs](retention.rs) parks prepared near pages with their reusable
   grass fields. [recovery.rs](recovery.rs) revokes device-specific readiness
   and readmits the current source after device replacement. Overview proposal

@@ -163,6 +163,39 @@ effective quality settings. Compare ordinary pass paths and elapsed times
 with matching native scopes, and report additional replay/readback costs
 separately. A missing timestamp leaves that cost unknown.
 
+### Open-world submissions and terrain
+
+Use **Compare open-world tiles** to snapshot the active viewport camera.
+Select an individual channel from **View** for a scrollable table. The
+directional table offers a physical cascade selector. The sidecar includes
+all observed draw groups, actual mesh handles and row ranges, depth source
+frames, and page bindings. Include **Final frame** or **Linear depth** in a
+command-line batch to keep ordinary image context from the same frame.
+
+| Channel | Scope |
+| --- | --- |
+| `main-lod` | Actual opaque and G-buffer mesh commands in the selected main view. Rows identify the source binding, emitted mesh, known resident tiers, and regional lease frontier and generation. |
+| `shadow-lod` | Current directional caster draws and private forest proxy products, indexed by light, physical atlas layer and cascade. Retained or restored layers carry the source render frame. A depth seed identifies its generation and groups separately from current residual raster. |
+| `reflection-lod` | Geometry of the linked native mirror, its projection and reciprocal link generation. A current export must issue before the selected eye's capture and match the receiver's export binding. SSR samples the main view. A private compact donor has separate ownership and does not provide these mirror receipts. |
+| `terrain-residency` | Coarse, fine and overview allocations in the selected room. The table distinguishes active binding, hidden binding, reusable unbound allocations, and pending near work. A raster receipt requires the submitted entity and mesh to match the page's extracted binding. |
+
+Rows represent admitted commands without pixel coverage. A counted main-view
+run supplies the GPU argument count, compacted instance rows and index
+references from its actual indirect arguments. The reader copies the recorded
+draw ranges into one bounded staging buffer and verifies each command against
+its source job. The counted row span addresses the compacted output, while a
+direct row span addresses that command's bound instance buffer. Budget-excluded,
+failed and ambiguous copies carry reasons.
+Generic stock GPU-preprocessed indirect and uninstrumented custom commands
+can appear in pass totals without an attributed mesh row. A directional or
+terrain owner can have zero current submitted rows. An inactive source,
+retained result and unavailable producer are reported independently.
+
+A request temporarily enables collection at the ordinary draw call sites.
+Comparison tiles share this request without issuing geometry replays.
+The frame JSON's open-world report holds the detailed tables. PNGs carry their
+summaries and the common camera and capture metadata.
+
 ## Verification
 
 The [RTGI Wall](../../../../../docs/lighting/validation/gi/WALL.md) pack
@@ -172,6 +205,19 @@ provides a deferred receiver in and out of the volume. At 1280×720, sample
 Keep the source, pose, raster settings and coverage active for a matched
 normal/muted pair. The existing pre-DLAA HDR probe can check the exposed
 indirect-light difference in separate captures.
+
+For a mixed native capture of the current installed viewport use:
+
+```text
+Game.exe --headless --editor-browse --render-debug Screenshots/OpenWorld --render-debug-modes final,depth,main-lod,shadow-lod,reflection-lod,terrain-residency
+```
+
+At a planar-water control, verify the reciprocal generation and source frame
+in the linked export, then compare the main and mirror commands by authored
+mesh and physical handle. At a terrain control, join the active page's entity
+and mesh to the native main pass and inspect ordinary depth. Keep authored
+camera pose, mounted content, cache recipe and effective quality fixed when
+comparing a diagnostic request to an ordinary screenshot.
 
 Run [verify_render_diagnostics.py](../../../../../tools/verify_render_diagnostics.py)
 with the feature-enabled Game binary and a packed Portal Lab install. The

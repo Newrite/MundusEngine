@@ -232,6 +232,8 @@ fn render<'w, P: StaticDeferredPhase>(
             }
             let pipeline = pipeline?.1?;
             let instances = model.range.end - model.range.start;
+            #[cfg(feature = "render-debug")]
+            let observed_range = pass.submitted_geometry().map(|_| model.range.clone());
             let issued = geometry.draw_ready_indexed(pass, model.range, |pass| {
                 pass.set_item_pipeline(cached, pipeline);
                 pass.set_bind_group(0, bindings.group, &bindings.offsets[..bindings.count]);
@@ -240,9 +242,16 @@ fn render<'w, P: StaticDeferredPhase>(
                 pass.set_bind_group(3, material, &[]);
             });
             if issued && !pass.is_diagnostic_replay() {
-                let (_, count, _) = geometry
+                let (submitted_mesh, count, _) = geometry
                     .indexed_submission()
                     .expect("issued indexed geometry");
+                #[cfg(feature = "render-debug")]
+                if let Some(rows) = observed_range {
+                    DrawMesh::record_geometry(pass, entity, source, submitted_mesh,
+                        "deferred_direct", rows, count, 0, None);
+                }
+                #[cfg(not(feature = "render-debug"))]
+                let _ = submitted_mesh;
                 sources
                     .models
                     .observe_primary::<P>(Some(view), entity, count, instances);

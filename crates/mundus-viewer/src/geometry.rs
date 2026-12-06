@@ -773,6 +773,21 @@ impl MeshStream {
             .map(|loaded| loaded.mesh.id())
     }
 
+    #[cfg(feature = "render-debug")]
+    pub(crate) fn diagnostic_mesh_tiers(
+        &self,
+    ) -> impl Iterator<Item = (AssetId<Mesh>, &str, usize, u64)> {
+        self.live.values()
+            .chain(self.retained.values().map(|detail| &detail.loaded))
+            .chain(self.shadow.loaded.values().map(|entry| &entry.loaded))
+            .chain(self.forest.iter().flat_map(|forest| forest.loaded.values()))
+            .map(|loaded| {
+                let allocation = loaded.allocation;
+                (loaded.mesh.id(), self.asset(allocation.tier.slot).id.as_str(),
+                    allocation.tier.level, allocation.generation)
+            })
+    }
+
     /// Confirmed logical tiers for a one-shot join against the actual shadow draw.
     pub(crate) fn shadow_capture_tiers(
         &self,

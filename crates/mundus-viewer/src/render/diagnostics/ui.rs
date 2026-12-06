@@ -10,6 +10,7 @@ enum View {
     SurfaceTiles,
     LightingTiles,
     GeometryTiles,
+    WorldTiles,
 }
 
 impl View {
@@ -21,6 +22,7 @@ impl View {
             Self::SurfaceTiles => &Mode::SURFACE,
             Self::LightingTiles => &Mode::LIGHTING,
             Self::GeometryTiles => &Mode::GEOMETRY,
+            Self::WorldTiles => &Mode::WORLD,
         }
     }
 }
@@ -32,6 +34,7 @@ pub(crate) struct ViewMenu {
     displayed: Option<(u64, DepthRange)>,
     next_refresh: Instant,
     last_pixel: Option<UVec2>,
+    shadow_cascade: Option<u32>,
 }
 
 impl Default for ViewMenu {
@@ -43,6 +46,7 @@ impl Default for ViewMenu {
             displayed: None,
             next_refresh: Instant::now(),
             last_pixel: None,
+            shadow_cascade: None,
         }
     }
 }
@@ -74,6 +78,8 @@ impl ViewMenu {
                 View::GeometryTiles,
                 "Compare geometry tiles",
             );
+            let world = ui.selectable_value(&mut self.view, View::WorldTiles, "Compare open-world tiles");
+            note("world-tiles", &world, ui.clip_rect());
             if self.view != previous {
                 self.reset(diagnostics);
                 ui.close();
@@ -121,6 +127,7 @@ impl ViewMenu {
         self.displayed = None;
         self.images.clear();
         self.last_pixel = None;
+        self.shadow_cascade = None;
         self.next_refresh = Instant::now();
     }
 
@@ -150,6 +157,13 @@ impl ViewMenu {
         let frame = diagnostics.latest.as_ref().filter(|frame| {
             frame.size() == size && modes.iter().all(|&mode| frame.plane(mode).is_some())
         });
+        if let View::Channel(mode) = self.view
+            && mode.world()
+            && let Some(frame) = frame
+        {
+            self.draw_world_table(context, viewport, frame, mode);
+            return;
+        }
         let painter = context
             .layer_painter(egui::LayerId::background())
             .with_clip_rect(viewport);
@@ -163,7 +177,7 @@ impl ViewMenu {
             if let Some(frame) = frame {
                 if self.displayed != Some((frame.request, self.depth_range)) {
                     self.images.clear();
-                    self.images.extend(modes.iter().filter_map(|&mode| {
+                    self.images.extend(modes.iter().filter(|mode| !mode.world()).filter_map(|&mode| {
                         let plane = frame.plane(mode)?;
                         let rgba = capture::visualize(frame, plane, self.depth_range);
                         let image = egui::ColorImage::from_rgba_unmultiplied(
@@ -191,6 +205,11 @@ impl ViewMenu {
                     if plane.availability.status != Status::Ready {
                         lines.push(status_text(plane.availability));
                     }
+                    if mode.world() && let Some(report) = &frame.world {
+                        let visible_lines = (tile.height() / 16.).floor() as usize;
+                        lines.extend(report.lines(mode).iter().filter(|line| !line.starts_with("  "))
+                            .take(visible_lines.saturating_sub(lines.len())).cloned());
+                    }
                     if let Some(key) = plane
                         .geometry
                         .as_ref()
@@ -201,7 +220,7 @@ impl ViewMenu {
                     if let Some(generation) = plane.gi.and_then(|gi| gi.runtime_generation) {
                         lines.push(format!("Bound runtime GI generation {generation}"));
                     }
-                    if let Some(pixel) = context.pointer_hover_pos().and_then(|pointer| {
+                    if !mode.world() && let Some(pixel) = context.pointer_hover_pos().and_then(|pointer| {
                         if context.any_popup_open()
                             || context
                                 .layer_id_at(pointer)
@@ -227,12 +246,71 @@ impl ViewMenu {
                             lines.push(key);
                         }
                     }
-                    annotate(&painter, tile, &lines);
+                    annotate(&painter.with_clip_rect(tile), tile, &lines);
                 }
             } else {
                 annotate(&painter, tile, &[format!("{title} · Pending")]);
             }
         }
+    }
+    fn draw_world_table(
+        &mut self,
+        context: &egui::Context,
+        viewport: egui::Rect,
+        frame: &Frame,
+        mode: Mode,
+    ) {
+        let Some((report, plane)) = frame.world.as_ref().zip(frame.plane(mode)) else { return };
+        let details = report.lines(mode);
+        let cascades = if mode == Mode::ShadowLod { report.cascades() } else { Default::default() };
+        if self.shadow_cascade.is_some_and(|cascade| !cascades.contains(&cascade)) {
+            self.shadow_cascade = None;
+        }
+        egui::Area::new(egui::Id::new("open-world diagnostic frame"))
+            .fixed_pos(viewport.min)
+            .order(egui::Order::Middle)
+            .show(context, |ui| {
+                ui.set_clip_rect(viewport);
+                egui::Frame::new().fill(egui::Color32::from_rgb(25, 34, 42))
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.set_width((viewport.width() - 24.).max(0.));
+                        ui.set_min_height((viewport.height() - 24.).max(0.));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.heading(mode.label());
+                            ui.label(format!("{} · frame {}", frame.camera.name, frame.frame));
+                        });
+                        if plane.availability.status != Status::Ready {
+                            ui.label(status_text(plane.availability));
+                        }
+                        if !cascades.is_empty() {
+                            egui::ComboBox::from_id_salt("physical directional cascade")
+                                .selected_text(self.shadow_cascade.map_or_else(|| "All cascades".into(), |cascade| format!("Cascade {cascade}")))
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.shadow_cascade, None, "All cascades");
+                                    for cascade in cascades {
+                                        ui.selectable_value(&mut self.shadow_cascade, Some(cascade), format!("Cascade {cascade}"));
+                                    }
+                                });
+                        }
+                        for line in details.iter().filter(|line| !line.starts_with("  ")).take(8) {
+                            ui.label(line);
+                        }
+                        ui.separator();
+                        let count = report.detail_count(mode, self.shadow_cascade);
+                        let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+                        egui::ScrollArea::vertical()
+                            .id_salt((mode.code(), self.shadow_cascade))
+                            .show_rows(ui, row_height, count, |ui, rows| {
+                                for i in rows {
+                                    if let Some(row) = report.detail_row(mode, self.shadow_cascade, i) {
+                                        ui.add(egui::Label::new(egui::RichText::new(&row).monospace()).truncate())
+                                            .on_hover_text(row);
+                                    }
+                                }
+                            });
+                    });
+            });
     }
 }
 

@@ -868,6 +868,11 @@ impl<'a> CompactDraw<'a> {
             && self.pipeline.id() == other.pipeline.id() && core::ptr::eq(self.allocation, other.allocation)
     }
 
+    #[cfg(feature = "render-debug")]
+    pub(super) fn product_tier(&self) -> CompactShadowProductTier {
+        self.tier
+    }
+
     pub(super) fn indices(&self) -> u32 {
         self.allocation.indices
     }

@@ -29,6 +29,10 @@ mod draw;
 mod draw_outcomes;
 mod draw_state;
 mod rangefinder;
+#[cfg(feature = "render-debug")]
+mod submitted_geometry;
+#[cfg(feature = "render-debug")]
+pub use submitted_geometry::*;
 
 use bevy_app::{App, Plugin};
 use bevy_derive::{Deref, DerefMut};

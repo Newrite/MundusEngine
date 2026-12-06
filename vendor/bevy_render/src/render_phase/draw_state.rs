@@ -195,6 +195,8 @@ pub struct TrackedRenderPass<'a> {
     draw_census: Option<Box<DrawCommandCensus>>,
     phase_draws_complete: Option<bool>,
     geometry_receipts: Option<Vec<MeshDrawReceipt>>,
+    #[cfg(feature = "render-debug")]
+    submitted_geometry: Option<super::GeometryPassReceipt>,
     pipeline_binding: PipelineBinding<CachedRenderPipelineId, &'a RenderPipeline>,
     draw_replay: Option<DrawReplay<'a>>,
     pipeline_override: Option<(RenderPipelineId, &'a RenderPipeline)>,
@@ -243,6 +245,8 @@ impl<'a> TrackedRenderPass<'a> {
             draw_census: None,
             phase_draws_complete: None,
             geometry_receipts: None,
+            #[cfg(feature = "render-debug")]
+            submitted_geometry: None,
             pipeline_binding: PipelineBinding::Immediate,
             draw_replay: None,
             pipeline_override: None,
@@ -330,6 +334,29 @@ impl<'a> TrackedRenderPass<'a> {
 
     pub fn take_mesh_draw_receipts(&mut self) -> Option<Vec<MeshDrawReceipt>> {
         self.geometry_receipts.take()
+    }
+
+    #[cfg(feature = "render-debug")]
+    pub fn observe_geometry(&mut self, receipt: super::GeometryPassReceipt) {
+        self.draw_census.get_or_insert_with(Box::default);
+        self.submitted_geometry = Some(receipt);
+    }
+
+    #[cfg(feature = "render-debug")]
+    pub fn submitted_geometry(&mut self) -> Option<&mut super::GeometryPassReceipt> {
+        self.submitted_geometry.as_mut()
+    }
+
+    #[cfg(feature = "render-debug")]
+    pub fn take_submitted_geometry(&mut self) -> Option<super::GeometryPassReceipt> {
+        let mut receipt = self.submitted_geometry.take()?;
+        receipt.commands = self.draw_census().map(|counts| [
+            counts.draws,
+            counts.direct_draws,
+            counts.direct_index_references,
+            counts.direct_vertex_references,
+        ]);
+        Some(receipt)
     }
 
     /// Read the current counters without changing an outer observer's lifetime.

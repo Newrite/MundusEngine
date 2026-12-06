@@ -265,6 +265,12 @@ fn run_deferred_prepass_system(
     if census {
         render_pass.start_draw_census();
     }
+    #[cfg(feature = "render-debug")]
+    let geometry = world.get_resource::<bevy_render::render_phase::SubmittedGeometry>();
+    #[cfg(feature = "render-debug")]
+    if let Some(geometry) = geometry {
+        geometry.start_camera(&mut render_pass, view_entity, extracted_view.retained_view_entity, label);
+    }
     let record_started = census.then(bevy_platform::time::Instant::now);
     // Statistics queries cannot nest. The proof run is separate from pass timing.
     let mut pass_span = probe
@@ -324,6 +330,10 @@ fn run_deferred_prepass_system(
         span.end(&mut render_pass);
     }
     drop(pass_span);
+    #[cfg(feature = "render-debug")]
+    if let Some(geometry) = geometry {
+        geometry.finish_pass(&mut render_pass);
+    }
     if census && let Some(counts) = render_pass.end_draw_census() {
         let record_us = record_started.expect("census record timer").elapsed().as_micros() as u64;
         let frame = world

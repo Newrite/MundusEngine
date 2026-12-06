@@ -72,6 +72,12 @@ pub fn main_opaque_pass_3d(
         occlusion_query_set: None,
         multiview_mask: None,
     });
+    #[cfg(feature = "render-debug")]
+    let geometry = world.get_resource::<bevy_render::render_phase::SubmittedGeometry>();
+    #[cfg(feature = "render-debug")]
+    if let Some(geometry) = geometry {
+        geometry.start_camera(&mut render_pass, view_entity, extracted_view.retained_view_entity, "opaque_color");
+    }
     let pass_span = diagnostics.pass_span(&mut render_pass, "main_opaque_pass_3d");
 
     if let Some(viewport) =
@@ -94,6 +100,11 @@ pub fn main_opaque_pass_3d(
         if let Err(err) = alpha_mask_phase.render(&mut render_pass, world, view_entity) {
             error!("Error encountered while rendering the alpha mask phase {err:?}");
         }
+    }
+
+    #[cfg(feature = "render-debug")]
+    if let Some(geometry) = geometry {
+        geometry.finish_pass(&mut render_pass);
     }
 
     if let (Some(skybox_pipeline), Some(SkyboxBindGroup(skybox_bind_group))) =

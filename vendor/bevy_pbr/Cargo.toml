@@ -49,7 +49,7 @@ path = "../bevy_render"
 path = "../bevy_core_pipeline"
 
 [features]
-render-debug = ["bevy_render/render-debug"]
+render-debug = ["bevy_render/render-debug", "bevy_core_pipeline/render-debug"]
 area_light_luts = [
     "bevy_image/ktx2",
     "bevy_image/zstd",

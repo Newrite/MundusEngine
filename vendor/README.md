@@ -20,6 +20,13 @@ ordinary coverage receipts to the primary passes.
 [Geometry channels](../crates/mundus-viewer/src/render/diagnostics/README.md#geometry-channels).
 
 
+An open-world diagnostic request observes the ordinary opaque, deferred,
+directional and linked mirror passes. The collector records native draws and
+selected geometry after their binding checks. It copies bounded counted
+arguments only on request, then qualifies the receipt after submission.
+The optional feature adds copy-source usage to the existing static scene
+argument buffers. [Open-world channels](../crates/mundus-viewer/src/render/diagnostics/README.md#open-world-submissions-and-terrain).
+
 The PBR `bevy_core_pipeline::gbuffer_work=debug` census compares the prepared
 stock and selected color draw ranges against the counted indirect run key.
 It reports observed selection events and known model rows without changing

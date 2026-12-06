@@ -41,6 +41,8 @@ use bevy_render::{
         ViewUniforms, prepare_view_uniforms,
     },
 };
+#[cfg(feature = "render-debug")]
+use bevy_render::sync_world::MainEntity;
 use std::collections::VecDeque;
 
 /// Attach to an HDR camera with sampleable single-sample depth.
@@ -908,6 +910,10 @@ fn clear_planar(views: Query<(&SnapshotTexture, &PlanarWaterCapture, Option<&Ext
 }
 
 fn capture(
+    #[cfg(feature = "render-debug")]
+    observation: Option<Res<bevy_render::render_phase::SubmittedGeometry>>,
+    #[cfg(feature = "render-debug")]
+    receivers: Query<(&MainEntity, &PlanarWaterReceiver, &PlanarBinding)>,
     view: ViewQuery<(
         &ViewTarget,
         &ViewDepthStencilTexture,
@@ -925,6 +931,8 @@ fn capture(
     mask: Res<ViewBinnedRenderPhases<AlphaMask3d>>,
     mut ctx: RenderContext,
 ) {
+    #[cfg(feature = "render-debug")]
+    let entity = view.entity();
     let (target, depth, snapshot, offset, settings, mirror, view, camera) = view.into_inner();
     let temporal = snapshot
         .history
@@ -1007,6 +1015,23 @@ fn capture(
     }
     span.end(&mut pass);
     drop(pass);
+    #[cfg(feature = "render-debug")]
+    if let Some((observation, mirror)) = observation.as_deref().zip(mirror)
+        && observation.mirror(view.retained_view_entity.main_entity)
+    {
+        let link = mirror.0;
+        observation.record_reflection(bevy_render::render_phase::ReflectionExportReceipt {
+            view: entity,
+            camera: view.retained_view_entity.main_entity,
+            generation: link.revision,
+            drew: ready.is_some(),
+            bound_by_eye: receivers.iter().any(|(eye, receiver, binding)| {
+                eye.id() == link.eye && receiver.0 == link && binding.references_export(link, snapshot)
+            }),
+            world_from_view: view.world_from_view.to_matrix().to_cols_array_2d(),
+            clip_from_view: view.clip_from_view.to_cols_array_2d(),
+        });
+    }
     // Both draw and uniform copy stay on the graphics queue. The next draw
     // sees the exact viewport, jitter and exposure which produced its texture.
     if settings.is_some()

@@ -2705,6 +2705,26 @@ impl<P: PhaseItem> RenderCommand<P> for DrawLeaseRows {
         let observe = !pass.is_diagnostic_replay();
         let mut draw = |bit: u32, r: &Range<u32>| {
             pass.draw_indexed(b.indices.clone(), b.base_vertex, r.clone());
+            #[cfg(feature = "render-debug")]
+            if let Some(receipt) = pass.submitted_geometry() {
+                receipt.draws.push(bevy_render::render_phase::SubmittedMesh {
+                    entity: item.main_entity(),
+                    source: b.mesh_id,
+                    emitted: b.mesh_id,
+                    owner: match (active.packet.is_authoritative_regional(), bit == 4) {
+                        (true, true) => "regional_lease_parent",
+                        (true, false) => "regional_lease_child",
+                        (false, true) => "lease_parent",
+                        (false, false) => "lease_child",
+                    },
+                    rows: r.clone(),
+                    index_count: b.indices.end - b.indices.start,
+                    vertex_count: 0,
+                    generation: Some(active.packet.generation().get()),
+                    lod: None,
+                    group_bounds: None,
+                });
+            }
             if observe {
                 c.mask.fetch_or(1 << bit, Ordering::Relaxed);
                 c.count.fetch_add(1, Ordering::Relaxed);

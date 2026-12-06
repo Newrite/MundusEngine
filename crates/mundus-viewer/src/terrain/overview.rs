@@ -466,6 +466,33 @@ impl Overview {
         }
     }
 
+    #[cfg(feature = "render-debug")]
+    pub(super) fn diagnostic_generation(&self, space: &str) -> Option<u64> {
+        self.rooms.get(space)?.1.published_generation
+    }
+
+    #[cfg(feature = "render-debug")]
+    pub(super) fn diagnostic_pages(&self, space: &str, out: &mut Vec<super::diagnostics::Page>) {
+        use super::diagnostics::{Address, Page, Residency};
+        let Some((_, cut)) = self.rooms.get(space) else { return };
+        let resident = cut.assets.values()
+            .chain(cut.dormant_root.iter())
+            .chain(cut.dormant.values());
+        for allocation in resident {
+            let ticket = &allocation.ticket;
+            let [level, x, z, stitch_mask] = tile_fields(&ticket.key);
+            let residency = match allocation.entity {
+                Some(entity) => Residency::Bound(entity, true),
+                None => Residency::Resident,
+            };
+            out.push(Page::resident(
+                Address { kind: "overview", coord: [x, z], level: Some(level), stitch_mask },
+                residency, &allocation.buffer, ticket.generation, ticket.edit_epoch, ticket.cost.gpu,
+                ticket.digest,
+            ));
+        }
+    }
+
     pub(super) fn shadow_witnesses(
         &self,
         space: &str,

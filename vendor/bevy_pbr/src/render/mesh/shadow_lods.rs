@@ -123,6 +123,18 @@ impl<'a> RigidShadowDraw<'a> {
 
     pub(crate) fn mesh_id(&self) -> AssetId<Mesh> { self.id }
 
+    #[cfg(feature = "render-debug")]
+    pub(crate) fn capture_tier(&self) -> (&'static str, Option<usize>) {
+        match &self.indices {
+            RigidShadowIndices::Stock(_) => ("stock", None),
+            RigidShadowIndices::Paired(_) => ("paired_cards", None),
+            RigidShadowIndices::Compact(compact) => match compact.product_tier() {
+                super::CompactShadowProductTier::Authored(level) => ("compact_authored", Some(level)),
+                super::CompactShadowProductTier::Generated => ("compact_generated", None),
+            },
+        }
+    }
+
     pub(crate) fn directional_draw(
         &self,
         stock_pipeline: CachedRenderPipelineId,

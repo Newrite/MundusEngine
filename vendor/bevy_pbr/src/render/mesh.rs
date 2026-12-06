@@ -5406,6 +5406,36 @@ impl DrawMesh {
         ShadowDrawGeometry::get(planar.target, meshes, allocator)
     }
 
+    #[cfg(feature = "render-debug")]
+    fn record_geometry(
+        pass: &mut TrackedRenderPass,
+        entity: MainEntity,
+        source: AssetId<Mesh>,
+        emitted: AssetId<Mesh>,
+        owner: &'static str,
+        rows: core::ops::Range<u32>,
+        index_count: u32,
+        vertex_count: u32,
+        lod: Option<usize>,
+    ) {
+        if let Some(receipt) = pass.submitted_geometry()
+            && !rows.is_empty()
+        {
+            receipt.draws.push(bevy_render::render_phase::SubmittedMesh {
+                entity,
+                source,
+                emitted,
+                owner,
+                rows,
+                index_count,
+                vertex_count,
+                generation: None,
+                lod,
+                group_bounds: None,
+            });
+        }
+    }
+
     #[inline]
     fn render_geometry<'w, P: PhaseItem>(
         item: &P,
@@ -5526,9 +5556,13 @@ impl DrawMesh {
             };
             let mut draw = |bit, span: core::ops::Range<u32>| {
                 let instances = span.end - span.start;
-                if !geometry.draw_ready_indexed(pass, span, |_| {}) {
+                if !geometry.draw_ready_indexed(pass, span.clone(), |_| {}) {
                     return false;
                 }
+                #[cfg(feature = "render-debug")]
+                Self::record_geometry(pass, item.main_entity(), mesh_asset_id, submitted_mesh,
+                    if frontier == StaticMeshRangeFrontier::Parent { "range_parent" } else { "range_child" },
+                    span.clone(), count, 0, tier.and_then(submitted_authored_lod));
                 if require_static_rows { submitted_static(submitted_mesh, count, instances, tier); }
                 if !pass.is_diagnostic_replay() {
                     static_instances.record_partition_draw::<P>(item.main_entity(), bit, instances, count);
@@ -5550,6 +5584,14 @@ impl DrawMesh {
             && geometry.draw_ready_indexed(pass, instances.clone(), |_| {})
         {
             if !selected && let Some((submitted_mesh, count, tier)) = geometry.indexed_submission() {
+                #[cfg(feature = "render-debug")]
+                Self::record_geometry(pass, item.main_entity(), mesh_asset_id, submitted_mesh,
+                    match tier {
+                        Some(CompactShadowProductTier::Generated) => "compact_generated",
+                        Some(CompactShadowProductTier::Authored(_)) => "compact_authored",
+                        None if geometry.paired.is_some() => "paired_cards",
+                        None => "retained_range",
+                    }, instances.clone(), count, 0, tier.and_then(submitted_authored_lod));
                 geometry.record_independent_caster(
                     pass, item.main_entity(), mesh_asset_id, count, instances.end - instances.start,
                 );
@@ -5578,6 +5620,14 @@ impl DrawMesh {
         }
         if let Some(compact) = &geometry.compact {
             compact.draw(pass, item.batch_range().clone());
+            #[cfg(feature = "render-debug")]
+            if let Some((emitted, count, tier)) = geometry.indexed_submission() {
+                Self::record_geometry(pass, item.main_entity(), mesh_asset_id, emitted,
+                    if matches!(tier, Some(CompactShadowProductTier::Generated)) {
+                        "compact_generated"
+                    } else { "compact_authored" }, item.batch_range().clone(), count, 0,
+                    tier.and_then(submitted_authored_lod));
+            }
             #[cfg(feature = "render-debug")]
             record_selected(pass);
             return RenderCommandResult::Success;
@@ -5616,6 +5666,9 @@ impl DrawMesh {
                             vertices.start as i32,
                             batch_range.clone(),
                         );
+                        #[cfg(feature = "render-debug")]
+                        Self::record_geometry(pass, item.main_entity(), mesh_asset_id, geometry.id,
+                            "stock_direct", batch_range.clone(), *count, 0, None);
                         if !selected && !pass.is_diagnostic_replay() {
                             static_instances.observe_primary::<P>(range_eye, item.main_entity(), *count, batch_range.end - batch_range.start);
                         }
@@ -5649,6 +5702,10 @@ impl DrawMesh {
                             return RenderCommandResult::Skip;
                         };
 
+                        #[cfg(feature = "render-debug")]
+                        if let Some(geometry) = pass.submitted_geometry() {
+                            geometry.unsupported_indirect_calls += 1;
+                        }
                         // Calculate the location of the indirect parameters
                         // within the buffer.
                         let indirect_parameters_offset = indirect_parameters_range.start as u64
@@ -5688,6 +5745,9 @@ impl DrawMesh {
                 PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_) => {
                     let elements = vertices.end - vertices.start;
                     pass.draw(vertices, batch_range.clone());
+                    #[cfg(feature = "render-debug")]
+                    Self::record_geometry(pass, item.main_entity(), mesh_asset_id, geometry.id,
+                        "stock_direct", batch_range.clone(), 0, elements, None);
                     if require_static_rows {
                         submitted_static(geometry.id, elements, batch_range.end - batch_range.start, None);
                     }
@@ -5732,6 +5792,10 @@ impl DrawMesh {
                     // number of batches from the appropriate position in the
                     // batch sets buffer. Otherwise, supply the size of the
                     // batch set.
+                    #[cfg(feature = "render-debug")]
+                    if let Some(geometry) = pass.submitted_geometry() {
+                        geometry.unsupported_indirect_calls += 1;
+                    }
                     match batch_set_index {
                         Some(batch_set_index) => {
                             let count_offset =
@@ -5857,5 +5921,14 @@ mod tests {
             // Check for equality.
             assert_eq!(test_zero_positions, reference_zero_positions);
         }
+    }
+}
+
+
+#[cfg(feature = "render-debug")]
+fn submitted_authored_lod(tier: CompactShadowProductTier) -> Option<usize> {
+    match tier {
+        CompactShadowProductTier::Authored(level) => Some(level),
+        CompactShadowProductTier::Generated => None,
     }
 }

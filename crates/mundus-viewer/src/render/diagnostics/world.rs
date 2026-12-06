@@ -1,0 +1,1019 @@
+//! Joins request-scoped render command receipts to extracted stream ownership.
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    ops::Range,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use bevy::{
+    pbr::{OpaqueSnapshot, PlanarWaterReceiver},
+    render::{
+        render_phase::{
+            CountedGeometry, CountedGeometryJob, GeometryConsumer, GeometryPassReceipt,
+            GeometryPassState, ReflectionExportReceipt, SubmittedGeometry, SubmittedMesh,
+        },
+        renderer::RenderContext,
+    },
+};
+
+use super::{Availability, Mode, Status, World};
+use crate::{
+    config::ExteriorView,
+    geometry::{MeshStream, handle_text},
+    terrain::{TerrainStream, diagnostics::Snapshot},
+};
+
+pub(super) struct Inputs {
+    tiers: HashMap<bevy::asset::AssetId<bevy::prelude::Mesh>, Tier>,
+    terrain: Option<Snapshot>,
+    reflection: Reflection,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct Tier {
+    asset: String,
+    level: usize,
+    generation: u64,
+}
+
+#[derive(Default, serde::Serialize)]
+struct Reflection {
+    screen_configured: bool,
+    screen_input_revision: Option<u64>,
+    planar_configured: bool,
+    awaiting_mirror: bool,
+    compact_configured: bool,
+    linked_mirror: Option<u64>,
+    linked_revision: Option<u64>,
+    export: Option<Export>,
+}
+
+#[derive(serde::Serialize)]
+struct Export {
+    render_view: u64,
+    camera: u64,
+    generation: u64,
+    capture_frame: u32,
+    source_render_frame: Option<u32>,
+    issued: bool,
+    bound_by_eye: bool,
+    world_from_view: [[f32; 4]; 4],
+    clip_from_view: [[f32; 4]; 4],
+}
+
+impl Inputs {
+    pub(super) fn extract(
+        main: &World,
+        modes: &[Mode],
+        eye: bevy::prelude::Entity,
+        space: &str,
+    ) -> Option<Self> {
+        if !modes.iter().any(|mode| mode.world()) {
+            return None;
+        }
+        let terrain = modes
+            .contains(&Mode::TerrainResidency)
+            .then(|| main.resource::<TerrainStream>().diagnostic_pages(space));
+        let tiers = main
+            .resource::<MeshStream>()
+            .diagnostic_mesh_tiers()
+            .map(|(id, asset, level, generation)| {
+                (
+                    id,
+                    Tier {
+                        asset: asset.into(),
+                        level,
+                        generation,
+                    },
+                )
+            })
+            .collect();
+        let water = main
+            .get_resource::<ExteriorView>()
+            .and_then(|exterior| exterior.water);
+        let link = main
+            .get::<PlanarWaterReceiver>(eye)
+            .map(|receiver| receiver.0);
+        let reflection = Reflection {
+            screen_configured: water.is_some_and(|water| water.screen_reflections),
+            screen_input_revision: main
+                .get::<OpaqueSnapshot>(eye)
+                .map(|snapshot| snapshot.space_revision),
+            planar_configured: water.is_some_and(|water| water.planar_height_meters.is_some()),
+            awaiting_mirror: main
+                .get_resource::<crate::render::water::Mirror>()
+                .is_some_and(|state| state.diagnostic_preparing()),
+            compact_configured: water.is_some_and(|water| water.compact_planar.is_some()),
+            linked_mirror: link.map(|link| link.mirror.to_bits()),
+            linked_revision: link.map(|link| link.revision),
+            export: None,
+        };
+        Some(Self {
+            tiers,
+            terrain,
+            reflection,
+        })
+    }
+
+    pub(super) fn observer(&self, eye: bevy::prelude::Entity, modes: &[Mode]) -> SubmittedGeometry {
+        SubmittedGeometry::new(
+            eye,
+            self.reflection
+                .linked_mirror
+                .map(bevy::prelude::Entity::from_bits),
+            modes.contains(&Mode::MainLod)
+                || modes.contains(&Mode::TerrainResidency)
+                || modes.contains(&Mode::ShadowLod),
+            modes.contains(&Mode::ShadowLod),
+            modes.contains(&Mode::ReflectionLod),
+        )
+    }
+
+    fn mesh(&self, draw: SubmittedMesh) -> Mesh {
+        let source = self.tiers.get(&draw.source);
+        let emitted = self.tiers.get(&draw.emitted);
+        let level = match draw.owner {
+            "compact_generated" | "paired_cards" => None,
+            _ => draw.lod.or_else(|| emitted.map(|tier| tier.level)),
+        };
+        Mesh {
+            entity: draw.entity.id().to_bits(),
+            source: handle_text(draw.source),
+            emitted: handle_text(draw.emitted),
+            authored_source: source.cloned(),
+            authored_emitted: emitted.cloned(),
+            owner: draw.owner,
+            level,
+            generation: draw.generation,
+            rows: draw.rows,
+            group_bounds: draw.group_bounds,
+            index_count: draw.index_count,
+            vertex_count: draw.vertex_count,
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct Mesh {
+    entity: u64,
+    source: String,
+    emitted: String,
+    authored_source: Option<Tier>,
+    authored_emitted: Option<Tier>,
+    owner: &'static str,
+    level: Option<usize>,
+    generation: Option<u64>,
+    rows: Range<u32>,
+    group_bounds: Option<[[f32; 3]; 2]>,
+    index_count: u32,
+    vertex_count: u32,
+}
+
+impl Mesh {
+    fn replacement(&self) -> bool {
+        self.source != self.emitted
+            || self.owner.starts_with("regional_")
+            || matches!(
+                self.owner,
+                "paired_cards" | "compact_generated" | "forest_shadow_queue" | "forest_shadow_cut"
+            )
+    }
+
+    fn indices(&self) -> u64 {
+        u64::from(self.index_count) * u64::from(self.rows.end - self.rows.start)
+    }
+
+    fn name(&self) -> &str {
+        self.authored_source.as_ref().map_or_else(
+            || {
+                self.authored_emitted
+                    .as_ref()
+                    .map_or(self.owner, |tier| &tier.asset)
+            },
+            |tier| &tier.asset,
+        )
+    }
+
+    fn line(&self) -> String {
+        let mut tier = self
+            .level
+            .map_or_else(|| self.owner.to_owned(), |tier| format!("LOD {tier}"));
+        if let Some(generation) = self.generation {
+            tier.push_str(&format!(" · {} generation {generation}", self.owner));
+        }
+        let source = self.authored_source.as_ref().map_or_else(
+            || self.source.clone(),
+            |tier| format!("LOD {} / {}", tier.level, self.source),
+        );
+        format!(
+            "{} · entity {} · {} → {} / {} · {} rows · {} indices each",
+            self.name(),
+            self.entity,
+            source,
+            tier,
+            self.emitted,
+            self.rows.end - self.rows.start,
+            self.index_count,
+        )
+    }
+}
+
+#[derive(serde::Serialize)]
+struct Pass {
+    consumer: &'static str,
+    render_view: u64,
+    owner: u64,
+    viewing_camera: u64,
+    pass: &'static str,
+    cascade: Option<u32>,
+    atlas_layer: Option<u32>,
+    atlas: Option<String>,
+    state: &'static str,
+    source_render_frame: Option<u32>,
+    depth_seed_generation: Option<u64>,
+    depth_seed_groups: Option<usize>,
+    tracked_commands: Option<Commands>,
+    cpu_packed_commands: u64,
+    unsupported_stock_indirect_calls: u64,
+    counted_runs: Vec<CountedRun>,
+    draws: Vec<Mesh>,
+    proxies: Vec<Proxy>,
+}
+
+#[derive(serde::Serialize)]
+struct Proxy {
+    owner: &'static str,
+    fingerprint: String,
+    indices: u32,
+    covered_sources: Option<usize>,
+}
+
+#[derive(serde::Serialize)]
+struct Commands {
+    draws_or_indirect_calls: u64,
+    direct_draws: u64,
+    direct_index_references: u64,
+    direct_vertex_references: u64,
+}
+
+#[derive(serde::Serialize)]
+struct CountedRun {
+    status: &'static str,
+    offered_commands: u32,
+    gpu_commands: Option<u32>,
+    gpu_rows: Option<u64>,
+    gpu_index_references: Option<u64>,
+    unmatched_commands: u32,
+}
+
+#[derive(serde::Serialize)]
+struct TerrainSubmission {
+    page: usize,
+    pass: &'static str,
+    index_references: u64,
+}
+
+#[derive(serde::Serialize)]
+struct Disagreement {
+    cascade: u32,
+    distinct_actors: usize,
+    entity: u64,
+    main_mesh: String,
+    shadow_mesh: String,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct Report {
+    frame: u32,
+    coverage: [&'static str; 4],
+    passes: Vec<Pass>,
+    reflection: Reflection,
+    terrain: Option<Snapshot>,
+    terrain_submissions: Vec<TerrainSubmission>,
+    main_shadow_disagreements: Vec<Disagreement>,
+    #[serde(skip)]
+    summaries: [Vec<String>; 4],
+}
+
+impl Report {
+    pub(super) fn availability(&self, mode: Mode) -> Availability {
+        let has_pass = self.passes.iter().any(|pass| matches_mode(pass, mode));
+        match mode {
+            Mode::MainLod if !has_pass => {
+                Availability::pending("main opaque geometry pass unavailable")
+            }
+            Mode::ShadowLod if !has_pass => Availability::new(
+                Status::Disabled,
+                Some("no directional map layer reported for this camera"),
+            ),
+            Mode::ReflectionLod => {
+                let reflection = &self.reflection;
+                match reflection.export.as_ref() {
+                    Some(export) if export.issued && export.bound_by_eye && has_pass => {
+                        Availability::READY
+                    }
+                    Some(_) => {
+                        Availability::pending("linked mirror export or opaque phase is preparing")
+                    }
+                    None if reflection.compact_configured => Availability::unsupported(
+                        "compact planar donor has no native mirror geometry receipt",
+                    ),
+                    None if reflection.linked_mirror.is_some() => {
+                        Availability::pending("linked mirror had no export before main capture")
+                    }
+                    None if reflection.awaiting_mirror => {
+                        Availability::pending("mirror source residency or target is preparing")
+                    }
+                    None if reflection.planar_configured => Availability::new(
+                        Status::Disabled,
+                        Some("no active linked mirror for this camera"),
+                    ),
+                    None if reflection.screen_configured => Availability::unsupported(
+                        "screen-space reflection samples the main view and has no separate geometry",
+                    ),
+                    None => {
+                        Availability::new(Status::Disabled, Some("reflection geometry disabled"))
+                    }
+                }
+            }
+            Mode::TerrainResidency
+                if self
+                    .terrain
+                    .as_ref()
+                    .is_some_and(|terrain| terrain.device_recovering) =>
+            {
+                Availability::pending("terrain residency is recovering on this device")
+            }
+            Mode::TerrainResidency
+                if self
+                    .terrain
+                    .as_ref()
+                    .is_none_or(|terrain| !terrain.room_exists) =>
+            {
+                Availability::new(
+                    Status::Disabled,
+                    Some("this room has no terrain page stream"),
+                )
+            }
+            _ => Availability::READY,
+        }
+    }
+
+    pub(super) fn source_frame(&self, mode: Mode) -> Option<u32> {
+        if self.availability(mode).status != Status::Ready {
+            return None;
+        }
+        if mode == Mode::ReflectionLod {
+            return self.reflection.export.as_ref()?.source_render_frame;
+        }
+        self.passes
+            .iter()
+            .filter(|pass| matches_mode(pass, mode))
+            .any(|pass| pass.source_render_frame == Some(self.frame))
+            .then_some(self.frame)
+    }
+
+    pub(super) fn lines(&self, mode: Mode) -> &[String] {
+        Mode::WORLD
+            .iter()
+            .position(|&world| world == mode)
+            .map_or(&[], |index| &self.summaries[index])
+    }
+
+    fn summarize(&self, mode: Mode) -> Vec<String> {
+        match mode {
+            Mode::TerrainResidency => {
+                let Some(terrain) = &self.terrain else {
+                    return Vec::new();
+                };
+                let counts = ["coarse", "fine", "overview"].map(|kind| {
+                    terrain
+                        .pages
+                        .iter()
+                        .filter(|page| page.address.kind == kind)
+                        .count()
+                });
+                let bound = terrain
+                    .pages
+                    .iter()
+                    .filter(|page| page.entity.is_some())
+                    .count();
+                let submitted_pages: BTreeSet<_> = self
+                    .terrain_submissions
+                    .iter()
+                    .map(|draw| draw.page)
+                    .collect();
+                let indices: u64 = self
+                    .terrain_submissions
+                    .iter()
+                    .map(|draw| draw.index_references)
+                    .sum();
+                let mut lines = vec![
+                    format!(
+                        "{} coarse · {} fine · {} overview allocations",
+                        counts[0], counts[1], counts[2]
+                    ),
+                    format!(
+                        "{bound} bound · {} unbound · {} submitted to main eye",
+                        terrain.pages.len() - bound,
+                        submitted_pages.len()
+                    ),
+                    format!(
+                        "{indices} submitted index references · {} pending near jobs",
+                        terrain.pending_pages.len()
+                    ),
+                ];
+                if let Some(page) = submitted_pages.first().and_then(|i| terrain.pages.get(*i)) {
+                    lines.push(format!(
+                        "{} {:?} · generation {} · mesh {}",
+                        page.address.kind, page.address.coord, page.generation, page.mesh
+                    ));
+                }
+                lines
+            }
+            Mode::MainLod | Mode::ShadowLod | Mode::ReflectionLod => {
+                let mut lines = Vec::new();
+                if mode == Mode::ShadowLod {
+                    if let Some(example) = self.main_shadow_disagreements.first() {
+                        lines.push(format!(
+                            "C{} · {} shared actors submit different meshes",
+                            example.cascade, example.distinct_actors
+                        ));
+                        lines.push(format!(
+                            "  Entity {} · main {} · shadow {}",
+                            example.entity, example.main_mesh, example.shadow_mesh
+                        ));
+                    }
+                }
+                if mode == Mode::ReflectionLod {
+                    let reflection = &self.reflection;
+                    if reflection.screen_configured {
+                        lines.push("SSR uses main-view geometry".to_owned());
+                    }
+                    if let Some(export) = &reflection.export {
+                        lines.push(format!(
+                            "Mirror {} · link generation {} · {}",
+                            export.camera,
+                            export.generation,
+                            if export.bound_by_eye {
+                                "bound"
+                            } else {
+                                "unbound"
+                            }
+                        ));
+                    }
+                }
+                for pass in self.passes.iter().filter(|pass| matches_mode(pass, mode)) {
+                    let label = match (pass.cascade, pass.atlas_layer) {
+                        (Some(cascade), Some(layer)) => format!("C{cascade} · layer {layer}"),
+                        _ => pass.pass.to_owned(),
+                    };
+                    if matches!(pass.state, "retained" | "restored") {
+                        lines.push(format!(
+                            "{label} · {} from frame {}",
+                            pass.state,
+                            pass.source_render_frame.unwrap_or_default()
+                        ));
+                        continue;
+                    }
+                    let groups = pass.draws.len();
+                    let replacements = pass.draws.iter().filter(|draw| draw.replacement()).count();
+                    let indices = pass.draws.iter().map(Mesh::indices).sum::<u64>()
+                        + pass
+                            .proxies
+                            .iter()
+                            .map(|proxy| u64::from(proxy.indices))
+                            .sum::<u64>();
+                    if !pass.proxies.is_empty() {
+                        lines.push(format!("{label} · {} canopy products", pass.proxies.len()));
+                    }
+                    if groups != 0 || mode == Mode::ShadowLod {
+                        lines.push(format!("{label} · {groups} groups · {replacements} replacements · {indices} indices"));
+                    }
+                    if let Some(witness) = pass.draws.iter().find(|draw| draw.replacement()) {
+                        lines.push(format!("  {}", witness.line()));
+                    }
+                    if pass.unsupported_stock_indirect_calls > 0
+                        || pass.counted_runs.iter().any(|run| run.status != "mapped")
+                    {
+                        lines.push("  Some indirect geometry has no exact receipt".into());
+                    }
+                }
+                lines
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn detail_passes(&self, mode: Mode, cascade: Option<u32>) -> impl Iterator<Item = &Pass> {
+        self.passes.iter().filter(move |pass| {
+            matches_mode(pass, mode) && cascade.is_none_or(|cascade| pass.cascade == Some(cascade))
+        })
+    }
+
+    pub(super) fn detail_count(&self, mode: Mode, cascade: Option<u32>) -> usize {
+        if mode == Mode::TerrainResidency {
+            return self
+                .terrain
+                .as_ref()
+                .map_or(0, |terrain| terrain.pages.len());
+        }
+        self.detail_passes(mode, cascade)
+            .map(|pass| pass.draws.len() + pass.proxies.len())
+            .sum()
+    }
+
+    pub(super) fn detail_row(
+        &self,
+        mode: Mode,
+        cascade: Option<u32>,
+        mut i: usize,
+    ) -> Option<String> {
+        if mode == Mode::TerrainResidency {
+            let page = self.terrain.as_ref()?.pages.get(i)?;
+            let submitted = self
+                .terrain_submissions
+                .binary_search_by_key(&i, |draw| draw.page)
+                .is_ok();
+            let [x, z] = page.address.coord;
+            let name = page.address.level.map_or_else(
+                || page.address.kind.to_owned(),
+                |level| format!("overview L{level}"),
+            );
+            return Some(format!(
+                "{name} ({x}, {z}) · generation {} · {} · mesh {} · {}",
+                page.generation,
+                page.state,
+                page.mesh,
+                if submitted {
+                    "submitted"
+                } else {
+                    "no observed draw"
+                }
+            ));
+        }
+        for pass in self.detail_passes(mode, cascade) {
+            if let Some(draw) = pass.draws.get(i) {
+                let name = pass
+                    .cascade
+                    .map_or(pass.pass.to_owned(), |cascade| format!("C{cascade}"));
+                return Some(format!("{name}   {}", draw.line()));
+            }
+            i -= pass.draws.len();
+            if let Some(proxy) = pass.proxies.get(i) {
+                return Some(format!(
+                    "C{} · {} · {} indices · {}",
+                    pass.cascade.unwrap_or_default(),
+                    proxy.owner,
+                    proxy.indices,
+                    proxy.fingerprint
+                ));
+            }
+            i -= pass.proxies.len();
+        }
+        None
+    }
+
+    pub(super) fn cascades(&self) -> BTreeSet<u32> {
+        self.passes.iter().filter_map(|pass| pass.cascade).collect()
+    }
+}
+
+fn matches_mode(pass: &Pass, mode: Mode) -> bool {
+    match mode {
+        Mode::MainLod | Mode::TerrainResidency => pass.consumer == "main",
+        Mode::ShadowLod => pass.consumer == "directional",
+        Mode::ReflectionLod => pass.consumer == "planar",
+        _ => false,
+    }
+}
+
+// One auxiliary mapping for the admitted ranges. The maximum is diagnostic
+// readback memory, unrelated to the render scene's device or streaming limits.
+const MAX_COUNTED_COPY: u64 = 16 * 1024 * 1024;
+const ARG_WORDS: usize = 5;
+type Mapping = Arc<Mutex<Option<Result<Vec<u32>, ()>>>>;
+
+pub(super) struct Pending {
+    inputs: Inputs,
+    frame: u32,
+    passes: Vec<GeometryPassReceipt>,
+    reflection: Option<ReflectionExportReceipt>,
+    counted: Vec<RunCopy>,
+    map: Option<Mapping>,
+    completion: Arc<AtomicBool>,
+}
+
+struct RunCopy {
+    pass: usize,
+    offset: Option<usize>,
+    run: CountedGeometry,
+}
+
+impl Pending {
+    pub(super) fn begin(
+        inputs: Inputs,
+        capture: &SubmittedGeometry,
+        frame: u32,
+        ctx: &mut RenderContext,
+    ) -> Self {
+        let (mut passes, reflection) = capture.take();
+        let mut bytes = 0;
+        let mut counted = Vec::new();
+        let limit = MAX_COUNTED_COPY.min(ctx.render_device().limits().max_buffer_size);
+        for (pass, receipt) in passes.iter_mut().enumerate() {
+            for run in receipt.counted.drain(..) {
+                let size = 4 + u64::from(run.max_commands) * ARG_WORDS as u64 * 4;
+                let offset = (bytes + size <= limit).then(|| {
+                    let offset = bytes;
+                    bytes += size;
+                    (offset / 4) as usize
+                });
+                counted.push(RunCopy { pass, offset, run });
+            }
+        }
+        let map = if bytes > 0 {
+            let buffer = ctx.render_device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("open-world counted geometry readback"),
+                size: bytes,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let encoder = ctx.command_encoder();
+            for copy in &counted {
+                let Some(offset) = copy.offset.map(|offset| offset as u64 * 4) else {
+                    continue;
+                };
+                encoder.copy_buffer_to_buffer(&copy.run.count, 0, &buffer, offset, Some(4));
+                encoder.copy_buffer_to_buffer(
+                    &copy.run.args,
+                    0,
+                    &buffer,
+                    offset + 4,
+                    Some(u64::from(copy.run.max_commands) * ARG_WORDS as u64 * 4),
+                );
+            }
+            let map = Arc::new(Mutex::new(None));
+            let complete = Arc::clone(&map);
+            let back = buffer.clone();
+            encoder.map_buffer_on_submit(&buffer, wgpu::MapMode::Read, .., move |result| {
+                let words = result.map_err(|_| ()).and_then(|_| {
+                    let mapped = back.slice(..).get_mapped_range().map_err(|_| ())?;
+                    Ok(mapped
+                        .chunks_exact(4)
+                        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+                        .collect())
+                });
+                if words.is_ok() {
+                    back.unmap();
+                }
+                *complete.lock().unwrap() = Some(words);
+            });
+            Some(map)
+        } else {
+            None
+        };
+        let completion = Arc::new(AtomicBool::new(false));
+        let completed = Arc::clone(&completion);
+        ctx.command_encoder().on_submitted_work_done(move || {
+            completed.store(true, Ordering::Release);
+        });
+        Self {
+            inputs,
+            frame,
+            passes,
+            reflection,
+            counted,
+            map,
+            completion,
+        }
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        self.completion.load(Ordering::Acquire)
+            && self
+                .map
+                .as_ref()
+                .is_none_or(|state| state.lock().unwrap().is_some())
+    }
+
+    pub(super) fn finish(mut self) -> Report {
+        let words = self
+            .map
+            .and_then(|state| state.lock().unwrap().take())
+            .and_then(Result::ok);
+        let mut counted = BTreeMap::<usize, Vec<CountedRun>>::new();
+        for copy in self.counted {
+            let offset = copy.offset;
+            let (summary, draws) = resolve_counted(copy.run, offset, words.as_deref());
+            counted.entry(copy.pass).or_default().push(summary);
+            self.passes[copy.pass].draws.extend(draws);
+        }
+        let mut passes = self
+            .passes
+            .into_iter()
+            .enumerate()
+            .map(|(i, pass)| {
+                let (state, source_render_frame, seed) = match pass.state {
+                    GeometryPassState::Raster => ("raster", Some(self.frame), None),
+                    GeometryPassState::ClearOnly => ("clear_only", None, None),
+                    GeometryPassState::Retained { source_frame } => {
+                        ("retained", Some(source_frame), None)
+                    }
+                    GeometryPassState::Restored { source_frame } => {
+                        ("restored", Some(source_frame), None)
+                    }
+                    GeometryPassState::RasterWithDepthSeed {
+                        generation,
+                        covered_groups,
+                    } => (
+                        "seed_and_residual_raster",
+                        Some(self.frame),
+                        Some((generation, covered_groups)),
+                    ),
+                };
+                let view = pass.view;
+                let retained = view.retained;
+                let (consumer, cascade) = match view.consumer {
+                    GeometryConsumer::Main => ("main", None),
+                    GeometryConsumer::Planar => ("planar", None),
+                    GeometryConsumer::Directional => ("directional", Some(retained.subview_index)),
+                };
+                let mut draws: Vec<_> = pass
+                    .draws
+                    .into_iter()
+                    .map(|draw| self.inputs.mesh(draw))
+                    .collect();
+                draws.sort_unstable_by_key(|draw| (draw.entity, draw.rows.start, draw.rows.end));
+                Pass {
+                    consumer,
+                    render_view: view.view.to_bits(),
+                    pass: view.pass,
+                    cascade,
+                    state,
+                    source_render_frame,
+                    viewing_camera: retained
+                        .auxiliary_entity
+                        .unwrap_or(retained.main_entity)
+                        .id()
+                        .to_bits(),
+                    owner: retained.main_entity.id().to_bits(),
+                    atlas_layer: pass.physical_layer,
+                    atlas: pass.atlas,
+                    depth_seed_generation: seed.map(|(generation, _)| generation),
+                    depth_seed_groups: seed.map(|(_, groups)| groups),
+                    tracked_commands: pass.commands.map(
+                        |[
+                            draws_or_indirect_calls,
+                            direct_draws,
+                            direct_index_references,
+                            direct_vertex_references,
+                        ]| Commands {
+                            draws_or_indirect_calls,
+                            direct_draws,
+                            direct_index_references,
+                            direct_vertex_references,
+                        },
+                    ),
+                    cpu_packed_commands: pass.cpu_packed_commands,
+                    unsupported_stock_indirect_calls: pass.unsupported_indirect_calls,
+                    counted_runs: counted.remove(&i).unwrap_or_default(),
+                    proxies: pass
+                        .proxies
+                        .into_iter()
+                        .map(|proxy| Proxy {
+                            owner: proxy.owner,
+                            fingerprint: proxy
+                                .fingerprint
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect(),
+                            indices: proxy.indices,
+                            covered_sources: proxy.covered_sources,
+                        })
+                        .collect(),
+                    draws,
+                }
+            })
+            .collect::<Vec<_>>();
+        passes.sort_unstable_by_key(|pass| (pass.consumer, pass.cascade, pass.pass, pass.owner));
+
+        let mut terrain_submissions = Vec::new();
+        if let Some(terrain) = &self.inputs.terrain {
+            let bound: HashMap<_, _> = terrain
+                .pages
+                .iter()
+                .enumerate()
+                .filter_map(|(i, page)| Some(((page.entity?, page.mesh.as_str()), i)))
+                .collect();
+            for pass in passes.iter().filter(|pass| pass.consumer == "main") {
+                terrain_submissions.extend(pass.draws.iter().filter_map(|draw| {
+                    let &page = bound.get(&(draw.entity, draw.emitted.as_str()))?;
+                    Some(TerrainSubmission {
+                        page,
+                        pass: pass.pass,
+                        index_references: draw.indices(),
+                    })
+                }));
+            }
+            terrain_submissions.sort_unstable_by_key(|draw| (draw.page, draw.pass));
+        }
+        let mut reflection = self.inputs.reflection;
+        reflection.export = self
+            .reflection
+            .filter(|export| {
+                reflection.linked_mirror == Some(export.camera.id().to_bits())
+                    && reflection.linked_revision == Some(export.generation)
+            })
+            .map(|export| Export {
+                render_view: export.view.to_bits(),
+                camera: export.camera.id().to_bits(),
+                generation: export.generation,
+                capture_frame: self.frame,
+                source_render_frame: export.drew.then_some(self.frame),
+                issued: export.drew,
+                bound_by_eye: export.bound_by_eye,
+                world_from_view: export.world_from_view,
+                clip_from_view: export.clip_from_view,
+            });
+        let main_shadow_disagreements = compare_casters(&passes, self.frame);
+        let mut report = Report {
+            frame: self.frame,
+            coverage: [
+                "Main and mirror receipts cover observed opaque and G-buffer mesh commands.",
+                "Directional receipts describe current raster, proven retained depth, or residual raster after a seed. Point and spot views are outside this channel.",
+                "Known draw groups can coalesce into one native command. Generic stock GPU-preprocessed indirect and custom draws can contribute work without a mesh receipt.",
+                "Submission and residency do not establish visibility at a pixel. Terrain rows join the captured entity and exact mesh binding.",
+            ],
+            passes,
+            reflection,
+            terrain: self.inputs.terrain,
+            terrain_submissions,
+            main_shadow_disagreements,
+            summaries: Default::default(),
+        };
+        report.summaries = Mode::WORLD.map(|mode| report.summarize(mode));
+        report
+    }
+}
+
+fn compare_casters(passes: &[Pass], frame: u32) -> Vec<Disagreement> {
+    let mut primary: HashMap<u64, Option<&str>> = HashMap::new();
+    for draw in passes
+        .iter()
+        .filter(|pass| pass.consumer == "main")
+        .flat_map(|pass| &pass.draws)
+    {
+        primary
+            .entry(draw.entity)
+            .and_modify(|mesh| {
+                if *mesh != Some(draw.emitted.as_str()) {
+                    *mesh = None;
+                }
+            })
+            .or_insert(Some(&draw.emitted));
+    }
+
+    passes
+        .iter()
+        .filter_map(|pass| {
+            let cascade = pass.cascade?;
+            if pass.source_render_frame != Some(frame) {
+                return None;
+            }
+            let mut seen = BTreeSet::new();
+            let mut pairs = pass.draws.iter().filter_map(|draw| {
+                let main = primary.get(&draw.entity).copied().flatten()?;
+                (draw.emitted != main && seen.insert(draw.entity)).then_some((main, draw))
+            });
+            let (main, draw) = pairs.next()?;
+            Some(Disagreement {
+                cascade,
+                distinct_actors: 1 + pairs.count(),
+                entity: draw.entity,
+                main_mesh: main.to_owned(),
+                shadow_mesh: draw.emitted.clone(),
+            })
+        })
+        .collect()
+}
+
+fn resolve_counted(
+    run: CountedGeometry,
+    offset: Option<usize>,
+    words: Option<&[u32]>,
+) -> (CountedRun, Vec<SubmittedMesh>) {
+    let mut result = CountedRun {
+        status: "copy_budget",
+        offered_commands: run.max_commands,
+        gpu_commands: None,
+        gpu_rows: None,
+        gpu_index_references: None,
+        unmatched_commands: 0,
+    };
+    let Some(offset) = offset else {
+        return (result, Vec::new());
+    };
+    let Some(words) = words else {
+        result.status = "map_failed";
+        return (result, Vec::new());
+    };
+    let Some((&commands, args)) = words.get(offset..).and_then(|words| words.split_first()) else {
+        result.status = "invalid_arguments";
+        return (result, Vec::new());
+    };
+    let commands = commands.min(run.max_commands);
+    let Some(args) = args.get(..commands as usize * ARG_WORDS) else {
+        result.status = "invalid_arguments";
+        return (result, Vec::new());
+    };
+    let (emitted, rows, indices, unmatched) = join_commands(run.jobs, args);
+    result.status = if unmatched == 0 {
+        "mapped"
+    } else {
+        "unmatched_arguments"
+    };
+    result.gpu_commands = Some(commands);
+    result.gpu_rows = Some(rows);
+    result.gpu_index_references = Some(indices);
+    result.unmatched_commands = unmatched;
+    (result, emitted)
+}
+
+fn join_commands(
+    jobs: Vec<CountedGeometryJob>,
+    args: &[u32],
+) -> (Vec<SubmittedMesh>, u64, u64, u32) {
+    // Each job owns a disjoint compacted output interval within this run. The
+    // renderer uses its start as first_instance. Verify the geometry arguments
+    // as well before attaching the GPU-culled row count to a source entity.
+    let mut jobs_by_args = HashMap::new();
+    for job in jobs {
+        let key = (
+            job.draw.rows.start,
+            job.first_index,
+            job.base_vertex,
+            job.draw.index_count,
+        );
+        jobs_by_args
+            .entry(key)
+            .and_modify(|previous| *previous = None)
+            .or_insert(Some(job));
+    }
+    let mut emitted = Vec::with_capacity(args.len() / ARG_WORDS);
+    let (mut rows, mut indices, mut unmatched) = (0, 0, 0);
+    for command in args.chunks_exact(ARG_WORDS) {
+        let [count, instances, first, base, row] = <[u32; ARG_WORDS]>::try_from(command).unwrap();
+        rows += u64::from(instances);
+        indices += u64::from(count) * u64::from(instances);
+        let job = jobs_by_args
+            .remove(&(row, first, base as i32, count))
+            .flatten()
+            .filter(|job| (1..=job.draw.rows.end - row).contains(&instances));
+        if let Some(mut job) = job {
+            job.draw.rows.end = row + instances;
+            emitted.push(job.draw);
+        } else {
+            unmatched += 1;
+        }
+    }
+    (emitted, rows, indices, unmatched)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::prelude::{AssetId, Entity};
+
+    fn job(start: u32, end: u32) -> CountedGeometryJob {
+        CountedGeometryJob {
+            first_index: 84,
+            base_vertex: -12,
+            draw: SubmittedMesh {
+                entity: Entity::PLACEHOLDER.into(),
+                source: AssetId::default(),
+                emitted: AssetId::default(),
+                owner: "static_scene_counted",
+                rows: start..end,
+                index_count: 600,
+                vertex_count: 0,
+                generation: None,
+                lod: None,
+                group_bounds: None,
+            },
+        }
+    }
+
+    #[test]
+    fn counted_receipts_use_compacted_rows_and_reject_mismatched_geometry() {
+        let args = [600, 3, 84, -12i32 as u32, 90, 618, 5, 84, -12i32 as u32, 12];
+        let (emitted, rows, indices, unmatched) =
+            join_commands(vec![job(12, 20), job(90, 100), job(263, 300)], &args);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].rows, 90..93);
+        assert_eq!((rows, indices, unmatched), (8, 4890, 1));
+    }
+}

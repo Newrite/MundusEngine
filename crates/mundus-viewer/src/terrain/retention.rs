@@ -46,6 +46,11 @@ impl<K: Ord + Copy, V> ParkedPages<K, V> {
         let (_, key) = self.oldest()?;
         self.remove(&key)
     }
+    #[cfg(feature = "render-debug")]
+    pub(super) fn values(&self) -> impl Iterator<Item = &V> {
+        self.values.values().map(|(_, value)| value)
+    }
+
     pub(super) fn into_values(self) -> impl Iterator<Item = V> {
         self.values.into_values().map(|(_, v)| v)
     }

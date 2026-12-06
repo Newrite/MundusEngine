@@ -1150,5 +1150,21 @@ impl<'w> PreparedDraw<'w> {
         pass.set_vertex_buffer(0, self.vertex.slice(self.vertex_offset..));
         pass.set_index_buffer(self.index.slice(..), self.index_format);
         pass.draw_indexed(self.indices.clone(), 0, self.instances.clone());
+        #[cfg(feature = "render-debug")]
+        if let Some(receipt) = pass.submitted_geometry() {
+            let model = self.source_model;
+            receipt.draws.push(bevy_render::render_phase::SubmittedMesh {
+                entity: model.storage,
+                source: model.source.mesh,
+                emitted: model.source.mesh,
+                owner: "forest_shadow_cut",
+                rows: self.instances.clone(),
+                index_count: self.indices.end - self.indices.start,
+                vertex_count: 0,
+                generation: None,
+                lod: None,
+                group_bounds: None,
+            });
+        }
     }
 }

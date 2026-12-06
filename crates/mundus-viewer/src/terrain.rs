@@ -1,3 +1,5 @@
+#[cfg(feature = "render-debug")]
+pub(crate) mod diagnostics;
 mod bootstrap;
 mod cover;
 pub(crate) mod edit;

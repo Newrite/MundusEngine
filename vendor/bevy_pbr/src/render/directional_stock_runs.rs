@@ -216,6 +216,8 @@ struct Issued {
     commands: u64,
     merged: u64,
     index_references: u64,
+    #[cfg(feature = "render-debug")]
+    members: Vec<bevy_render::render_phase::SubmittedMesh>,
 }
 
 impl Issued {
@@ -244,6 +246,10 @@ impl Issued {
             self.commands += 1;
             self.merged += u64::from(sources > 1);
             self.index_references += references;
+        }
+        #[cfg(feature = "render-debug")]
+        if let Some(receipt) = pass.submitted_geometry() {
+            receipt.draws.append(&mut self.members);
         }
     }
 }
@@ -303,6 +309,17 @@ pub(crate) fn render_directional_stock_runs<'w>(
                 item.main_entity(), command.source, rows.end - rows.start,
             ) {
                 pass.record_mesh_draw(receipt);
+            }
+            #[cfg(feature = "render-debug")]
+            if pass.submitted_geometry().is_some() {
+                let (owner, lod) = command.geometry.capture_tier();
+                issued.members.push(bevy_render::render_phase::SubmittedMesh {
+                    entity: item.main_entity(), source: command.source,
+                    emitted: command.geometry.mesh_id(), owner,
+                    rows: rows.clone(), index_count: command.geometry.index_count(), vertex_count: 0,
+                    generation: None, lod,
+                    group_bounds: None,
+                });
             }
             runs.push(command.model.id(), rows, command, Command::same);
             ControlFlow::Continue(false)

@@ -215,6 +215,8 @@ fn handoff_view_supported(main: &World, view: DirectionalShadowView) -> bool {
 pub struct LateDirectionalShadowRefinement;
 
 struct Draw {
+    #[cfg(feature = "render-debug")]
+    mesh: AssetId<Mesh>,
     pipeline_id: CachedRenderPipelineId,
     pipeline: RenderPipeline,
     model: BindGroup,
@@ -240,6 +242,8 @@ struct CanopyAdmission {
 }
 
 struct CanopyDraw {
+    #[cfg(feature = "render-debug")]
+    fingerprint: [u8; 32],
     pipeline_id: CachedRenderPipelineId,
     pipeline: RenderPipeline,
     resident: Arc<canopy::Resident>,
@@ -425,6 +429,15 @@ impl RegionalView {
                 pass.set_vertex_buffer(0, resident.buffer.slice(..resident.index_offset));
                 pass.set_index_buffer(resident.buffer.slice(resident.index_offset..), IndexFormat::Uint32);
                 pass.draw_indexed(0..resident.index_count, 0, 0..1);
+                #[cfg(feature = "render-debug")]
+                if let Some(receipt) = pass.submitted_geometry() {
+                    receipt.proxies.push(bevy_render::render_phase::SubmittedProxy {
+                        owner: "regional_directional_canopy",
+                        fingerprint: draw.fingerprint,
+                        indices: resident.index_count,
+                        covered_sources: Some(draw.excluded.len()),
+                    });
+                }
             }
         });
     }
@@ -954,6 +967,8 @@ impl QueuedDirectionalForest {
                             asset_id: member.source.mesh.untyped(),
                         },
                         draws: SelectionDraws::Canopy(CanopyDraw {
+                            #[cfg(feature = "render-debug")]
+                            fingerprint: offer.fingerprint(),
                             pipeline_id,
                             pipeline: pipeline.clone(),
                             resident,
@@ -1285,6 +1300,8 @@ impl QueuedDirectionalForest {
                                     .checked_add(u64::from(count) * instances.len() as u64)?;
                             }
                             draws.push(Draw {
+                                #[cfg(feature = "render-debug")]
+                                mesh: model.source.mesh,
                                 pipeline_id,
                                 pipeline: pipeline.clone(),
                                 model: group_binding,
@@ -1495,6 +1512,15 @@ impl RenderCommand<Shadow> for DrawQueuedDirectionalForest {
                     IndexFormat::Uint32,
                 );
                 pass.draw_indexed(0..resident.index_count, 0, 0..1);
+                #[cfg(feature = "render-debug")]
+                if let Some(receipt) = pass.submitted_geometry() {
+                    receipt.proxies.push(bevy_render::render_phase::SubmittedProxy {
+                        owner: "directional_canopy",
+                        fingerprint: draw.fingerprint,
+                        indices: resident.index_count,
+                        covered_sources: None,
+                    });
+                }
             }
             SelectionDraws::Forest(draws) => {
                 for draw in draws {
@@ -1506,6 +1532,21 @@ impl RenderCommand<Shadow> for DrawQueuedDirectionalForest {
                     pass.set_vertex_buffer(0, draw.vertex.slice(draw.vertex_offset..));
                     pass.set_index_buffer(draw.index.slice(..), draw.format);
                     pass.draw_indexed(draw.indices.clone(), 0, draw.instances.clone());
+                    #[cfg(feature = "render-debug")]
+                    if let Some(receipt) = pass.submitted_geometry() {
+                        receipt.draws.push(bevy_render::render_phase::SubmittedMesh {
+                            entity: item.main_entity(),
+                            source: draw.mesh,
+                            emitted: draw.mesh,
+                            owner: "forest_shadow_queue",
+                            rows: draw.instances.clone(),
+                            index_count: draw.indices.end - draw.indices.start,
+                            vertex_count: 0,
+                            generation: None,
+                            lod: None,
+                            group_bounds: None,
+                        });
+                    }
                 }
             }
         });

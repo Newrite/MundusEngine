@@ -1328,6 +1328,8 @@ impl PendingDirectionalView {
 
 #[derive(SystemParam)]
 pub struct DirectionalCadencePreparation<'w, 's> {
+    #[cfg(feature = "render-debug")]
+    geometry: Option<Res<'w, bevy_render::render_phase::SubmittedGeometry>>,
     policy: Option<Res<'w, DirectionalCascadeCadence>>,
     caster_content: Option<Res<'w, DirectionalCasterContent>>,
     cameras: directional_cadence::Cameras<'w, 's>,
@@ -1428,6 +1430,8 @@ pub fn prepare_lights(
     ),
 ) {
     let DirectionalCadencePreparation {
+        #[cfg(feature = "render-debug")]
+        geometry,
         policy, caster_content, cameras: cadence_cameras, dirty: mut dirty_shadows,
         mut camera_lights, claims: mut directional_claims,
     } = cadence_inputs;
@@ -2414,6 +2418,17 @@ pub fn prepare_lights(
                     gpu.clip_from_world = Mat4::from_cols_array(&write.producer.clip_from_world.map(f32::from_bits));
                     gpu.texel_size = write.sampling.texel_size;
                     gpu.depth_offset = write.sampling.dir_to_light * f32::from_bits(write.producer.depth_bias);
+                    #[cfg(feature = "render-debug")]
+                    if let Some(capture) = geometry.as_deref().filter(|capture| capture.directional(retained)) {
+                        use bevy_render::render_phase::{GeometryConsumer, GeometryPassReceipt, GeometryPassState, GeometryView};
+                        let mut receipt = GeometryPassReceipt::new(
+                            GeometryView { consumer: GeometryConsumer::Directional, view: claim.view, retained, pass: "directional_cadence" },
+                            GeometryPassState::Retained { source_frame: write.producer.frame },
+                        );
+                        receipt.physical_layer = Some(claim.layer);
+                        receipt.atlas = Some(format!("{:?}", write.producer.stock_texture));
+                        capture.record_pass(receipt);
+                    }
                     camera.views.retain(|&view| view != claim.view);
                     commands.entity(claim.view).remove::<(
                         ShadowView, DirectionalShadowLayer, DirectionalDepthSampling, LightEntity, ExtractedView, Frustum,
@@ -4159,6 +4174,24 @@ fn view_shadow_pass<const IS_LATE: bool>(
         history.begin_write(layer.stock_texture, layer.layer, candidate)
             .map(|ticket| (ticket, check_content))
     });
+    #[cfg(feature = "render-debug")]
+    let geometry = world.get_resource::<bevy_render::render_phase::SubmittedGeometry>()
+        .filter(|capture| capture.directional(extracted_light_view.retained_view_entity))
+        .zip(world.get::<DirectionalShadowLayer>(view_light_entity));
+    #[cfg(feature = "render-debug")]
+    let receipt_for = |state| {
+        use bevy_render::render_phase::{GeometryConsumer, GeometryPassReceipt, GeometryView};
+        let (_, layer) = geometry?;
+        let mut receipt = GeometryPassReceipt::new(GeometryView {
+            consumer: GeometryConsumer::Directional,
+            view: view_light_entity,
+            retained: extracted_light_view.retained_view_entity,
+            pass: if IS_LATE { "directional_late" } else { "directional_early" },
+        }, state);
+        receipt.physical_layer = Some(layer.layer);
+        receipt.atlas = Some(format!("{:?}", layer.stock_texture));
+        Some(receipt)
+    };
     if let Some(candidate) = &retention
         && stock_observation.is_none()
         && !world.contains_resource::<ShadowLayerDrawProbe>()
@@ -4170,8 +4203,16 @@ fn view_shadow_pass<const IS_LATE: bool>(
                     .as_ref()
                     .is_some_and(|(view, _)| *view == view_light_entity)
             })
-        && candidate.restore(ctx)
+        && let Some(source_frame) = candidate.restore(ctx)
     {
+        #[cfg(feature = "render-debug")]
+        if let Some((capture, _)) = geometry
+            && let Some(receipt) = receipt_for(bevy_render::render_phase::GeometryPassState::Restored { source_frame })
+        {
+            capture.record_pass(receipt);
+        }
+        #[cfg(not(feature = "render-debug"))]
+        let _ = source_frame;
         return false;
     }
 
@@ -4304,6 +4345,12 @@ fn view_shadow_pass<const IS_LATE: bool>(
         Footprint::Full => {}
         Footprint::ClearOnly if observed_view.is_some() => {}
         Footprint::ClearOnly => {
+            #[cfg(feature = "render-debug")]
+            if let Some((capture, _)) = geometry
+                && let Some(receipt) = receipt_for(bevy_render::render_phase::GeometryPassState::ClearOnly)
+            {
+                capture.record_pass(receipt);
+            }
             if let Some(span) = pass_span { span.end(&mut render_pass); }
             return false;
         }
@@ -4334,6 +4381,21 @@ fn view_shadow_pass<const IS_LATE: bool>(
         || lattice.is_some() || measure_forest || measure_directional;
     if measure_commands {
         render_pass.start_draw_census();
+    }
+    #[cfg(feature = "render-debug")]
+    {
+        use bevy_render::render_phase::GeometryPassState;
+        let state = match (static_depth, footprint) {
+            (Some((seed, generation)), _) => GeometryPassState::RasterWithDepthSeed {
+                generation: generation.revision.get(),
+                covered_groups: seed.covered.len(),
+            },
+            (_, Footprint::ClearOnly) => GeometryPassState::ClearOnly,
+            _ => GeometryPassState::Raster,
+        };
+        if let Some(receipt) = receipt_for(state) {
+            render_pass.observe_geometry(receipt);
+        }
     }
     let check_history = history_write.as_ref().is_some_and(|(_, check)| *check);
     let opaque_policy = (!IS_LATE && !observe_items && static_depth.is_none())
@@ -4517,6 +4579,10 @@ fn view_shadow_pass<const IS_LATE: bool>(
             .finish_fragment_segments()
             .map(|counts| (view, finish, counts))
     });
+    #[cfg(feature = "render-debug")]
+    if let Some((capture, _)) = geometry {
+        capture.finish_pass(&mut render_pass);
+    }
     let counts = measure_commands
         .then(|| render_pass.end_draw_census())
         .flatten();

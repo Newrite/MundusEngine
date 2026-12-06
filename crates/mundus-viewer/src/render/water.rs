@@ -135,6 +135,11 @@ pub(crate) struct ForestCapture {
 }
 
 impl Mirror {
+    #[cfg(feature = "render-debug")]
+    pub(super) fn diagnostic_preparing(&self) -> bool {
+        self.request.is_some() && self.owner.is_none() && !self.budget_denied
+    }
+
     fn new(memory: Account, forest_hlod: bool) -> Self {
         Self {
             request: None,

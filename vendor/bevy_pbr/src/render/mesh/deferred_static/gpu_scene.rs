@@ -1394,7 +1394,8 @@ impl RunGpu {
             device,
             "static scene draws",
             u64::from(capacity) * ARG_BYTES,
-            BufferUsages::STORAGE | BufferUsages::INDIRECT,
+            BufferUsages::STORAGE | BufferUsages::INDIRECT
+                | if cfg!(feature = "render-debug") { BufferUsages::COPY_SRC } else { BufferUsages::empty() },
         );
         let counts = buffer(
             device,
@@ -1925,6 +1926,37 @@ pub(super) fn draw<'w, P: StaticDeferredPhase>(
                     0,
                     run.members.len() as u32,
                 );
+                #[cfg(feature = "render-debug")]
+                if let Some(receipt) = pass.submitted_geometry() {
+                    use bevy_render::render_phase::{CountedGeometry, CountedGeometryJob, SubmittedMesh};
+
+                    receipt.counted.push(CountedGeometry {
+                        max_commands: run.members.len() as u32,
+                        args: gpu.args.clone(),
+                        count: gpu.counts.clone(),
+                        jobs: run.members.iter().map(|entity| {
+                            let member = &scene.members[entity];
+                            let slot = member.slot.expect("member owns a run job");
+                            let job = run.jobs[slot.index as usize];
+                            CountedGeometryJob {
+                                first_index: job.first_index,
+                                base_vertex: job.base_vertex,
+                                draw: SubmittedMesh {
+                                    entity: *entity,
+                                    source: member.queued.source,
+                                    emitted: slot.emitted,
+                                    owner: "static_scene_counted",
+                                    rows: job.first_row..job.first_row + job.row_count,
+                                    index_count: job.index_count,
+                                    vertex_count: 0,
+                                    generation: None,
+                                    lod: None,
+                                    group_bounds: (job.test_group != 0).then_some([job.group_center, job.group_half_extents]),
+                                },
+                            }
+                        }).collect(),
+                    });
+                }
             } else {
                 for entity in run.members.iter().filter(|entity| visible(entity)) {
                     let slot = scene.members[entity].slot.expect("member owns a run job");
@@ -1935,6 +1967,10 @@ pub(super) fn draw<'w, P: StaticDeferredPhase>(
                         job.base_vertex,
                         job.first_row..job.first_row + job.row_count,
                     );
+                    #[cfg(feature = "render-debug")]
+                    DrawMesh::record_geometry(pass, *entity, scene.members[entity].queued.source,
+                        slot.emitted, "static_scene_direct",
+                        job.first_row..job.first_row + job.row_count, job.index_count, 0, None);
                 }
             }
         }

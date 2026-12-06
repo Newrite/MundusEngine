@@ -49,6 +49,7 @@ path = "../bevy_render"
 path = "../bevy_pbr"
 
 [features]
+render-debug = ["bevy_render/render-debug"]
 tonemapping_luts = [
     "bevy_image/ktx2",
     "bevy_image/zstd",

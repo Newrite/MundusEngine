@@ -394,20 +394,20 @@ impl Candidate<'_> {
         admitted
     }
 
-    pub fn restore(&self, ctx: &mut RenderContext) -> bool {
+    pub fn restore(&self, ctx: &mut RenderContext) -> Option<u32> {
         let mut bank = self.owner.bank.lock().unwrap();
         let Some(layer) = &bank.layers[self.slot] else {
-            return false;
+            return None;
         };
         if layer.stamp.as_ref() != Some(&self.stamp)
             || layer.captured == 0
             || layer.complete.load(Ordering::Acquire) < layer.captured
         {
-            return false;
+            return None;
         }
         let produced = layer.stamp.as_ref().unwrap().producer.0.frame;
         if !self.admit_copy(&mut bank) {
-            return false;
+            return None;
         }
         bank.layers[self.slot].as_mut().unwrap().copy(
             ctx,
@@ -417,7 +417,7 @@ impl Candidate<'_> {
         );
         bank.counts.restores[self.slot] += 1;
         bank.counts.last_restore[self.slot] = Some((produced, self.frame));
-        true
+        Some(produced)
     }
 
     pub fn capture(

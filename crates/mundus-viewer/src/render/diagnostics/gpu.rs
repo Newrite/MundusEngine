@@ -117,6 +117,7 @@ pub(super) struct ExtractedRequest {
     id_enabled: bool,
     ao: AoSource,
     aperture: Option<Aperture>,
+    world: Option<world::Inputs>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -133,6 +134,7 @@ pub(super) struct Readback {
     pub frame: Frame,
     pub timing: Option<super::geometry_timing::Pending>,
     maps: Vec<(usize, Mapping)>,
+    world: Option<world::Pending>,
 }
 
 fn has_request(exchange: Res<Exchange>) -> bool {
@@ -155,6 +157,7 @@ fn prepare_deferred(world: &mut World) {
 }
 
 fn exchange(world: &mut World) {
+    world.remove_resource::<bevy::render::render_phase::SubmittedGeometry>();
     if world.contains_resource::<DeferredFrameDiagnostic>() {
         world.remove_resource::<DeferredFrameDiagnostic>();
     }
@@ -163,6 +166,7 @@ fn exchange(world: &mut World) {
         exchange.request = None;
         let available = exchange.in_flight.as_ref().is_some_and(|readback| {
             readback.maps.iter().all(|(_, map)| map.lock().expect("GPU callback does not unwind").is_some())
+                && readback.world.as_ref().is_none_or(|world| world.ready())
                 && readback.timing.as_ref().is_none_or(|timing| timing.ready())
         });
         if available && let Some(mut readback) = exchange.in_flight.take() {
@@ -177,6 +181,16 @@ fn exchange(world: &mut World) {
                 }
             }
             readback.frame.timing = readback.timing.map(|timing| timing.finish());
+            if let Some(pending) = readback.world {
+                let report = pending.finish();
+                for plane in &mut readback.frame.planes {
+                    if plane.mode.world() {
+                        plane.availability = report.availability(plane.mode);
+                        plane.source_frame = report.source_frame(plane.mode);
+                    }
+                }
+                readback.frame.world = Some(report);
+            }
             let mut diagnostics = main.resource_mut::<Diagnostics>();
             if diagnostics.request.as_ref().is_some_and(|request| request.id == readback.frame.request) {
                 diagnostics.latest = Some(readback.frame);
@@ -220,7 +234,8 @@ fn exchange(world: &mut World) {
                         if key.is_none() && draws.is_empty() && !pending { return None; }
                         Some(geometry::Selection { key, draws: draws.to_vec(), pending })
                     }).flatten();
-                exchange.request = Some(ExtractedRequest { request, eye, space, placement, id_enabled, ao, aperture, selection, timing });
+                let world = world::Inputs::extract(&main, &request.modes, eye, &space);
+                exchange.request = Some(ExtractedRequest { request, eye, space, placement, id_enabled, ao, aperture, selection, timing, world });
             }
         }
         let ao_view = exchange.request.as_ref().filter(|request| {
@@ -232,6 +247,12 @@ fn exchange(world: &mut World) {
             world.remove_resource::<AmbientOcclusionDiagnostic>();
         }
     });
+    if let Some(request) = world.resource::<Exchange>().request.as_ref()
+        && let Some(inputs) = request.world.as_ref()
+    {
+        let geometry = inputs.observer(request.eye, &request.request.modes);
+        world.insert_resource(geometry);
+    }
 }
 
 type DiagnosticView = (
@@ -631,6 +652,7 @@ fn read_frame(
     deferred_receipt: Option<Res<DeferredFrameDiagnostic>>,
     publication: Option<Res<crate::rtgi::Published>>,
     geometry_outputs: Res<geometry::Outputs>,
+    submitted_geometry: Option<Res<bevy::render::render_phase::SubmittedGeometry>>,
     mut ctx: RenderContext,
 ) {
     let Some(request) = exchange.request.as_ref() else {
@@ -746,12 +768,14 @@ fn read_frame(
             placement: request.placement,
             planes: Vec::new(),
             timing: None,
+            world: None,
         },
         maps: Vec::new(),
+        world: None,
         timing: request.timing.then(|| super::geometry_timing::Pending::new(frame.0, request.eye)),
     };
     let mut modes = request.request.modes.clone();
-    if request.id_enabled && !modes.contains(&Mode::Id) {
+    if request.id_enabled && modes.iter().any(|mode| !mode.world()) && !modes.contains(&Mode::Id) {
         modes.push(Mode::Id);
     }
     let mut geometry = geometry_outputs.take();
@@ -766,6 +790,11 @@ fn read_frame(
             geometry: None,
             words: Vec::new(),
         };
+        if mode.world() {
+            plane.availability = Availability::pending("open-world observer has no current receipt");
+            out.frame.planes.push(plane);
+            continue;
+        }
         let mut raster = None;
         let source = if mode.geometry().is_some() {
             if let Some(index) = geometry.iter().position(|(source, _)| *source == mode) {
@@ -815,6 +844,11 @@ fn read_frame(
                 "render diagnostic prepass scope proof");
         }
         out.frame.planes.push(plane);
+    }
+    if let Some(inputs) = exchange.request.as_mut().and_then(|request| request.world.take())
+        && let Some(geometry) = submitted_geometry
+    {
+        out.world = Some(world::Pending::begin(inputs, &geometry, frame.0, &mut ctx));
     }
     exchange.in_flight = Some(out);
     exchange.request = None;
