@@ -34,6 +34,7 @@ pub(crate) struct Continuation {
     pub pose: Pose,
     pub edit: Option<PendingEdit>,
     pub proof_step: usize,
+    pub records: super::records::Carry,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -126,6 +127,7 @@ pub(crate) struct Mode {
     folder: Option<PathBuf>,
     id: Option<PackageId>,
     order: Vec<PackageId>,
+    records_revision: u64,
     catalogue: Vec<(PathBuf, Result<InstalledPackage, String>)>,
     picker: Option<Picker>,
     saving: Option<Saving>,
@@ -151,6 +153,7 @@ impl Mode {
             folder,
             id,
             order,
+            records_revision: 0,
             catalogue: Vec::new(),
             picker: None,
             saving: None,
@@ -224,12 +227,13 @@ impl Mode {
             .picker
             .as_mut()
             .ok_or("Open the active mod picker first.")?;
-        if (picker.edit.is_none() && workspace.dirty())
+        if (picker.edit.is_none() && workspace.active_dirty())
             || terrain.is_some_and(PackageTerrainEditor::dirty)
         {
             picker.confirm = Some(destination);
         } else {
-            self.prepare(destination, workspace, pilot)?;
+            let reload = matches!(destination, Destination::Reload(_));
+            self.prepare(destination, workspace, pilot, reload)?;
         }
         Ok(())
     }
@@ -239,6 +243,7 @@ impl Mode {
         destination: Destination,
         workspace: &Workspace,
         pilot: &Pilot,
+        discard_records: bool,
     ) -> Result<(), String> {
         self.disk
             .check_current()
@@ -250,6 +255,7 @@ impl Mode {
         let pose = pilot.pose;
         let edit = self.picker.as_ref().and_then(|picker| picker.edit.clone());
         let proof_step = self.proof_step;
+        let records = workspace.carry(discard_records)?;
         self.status = Some("Opening active mod…".into());
         self.preparing = Some(IoTaskPool::get().spawn(async move {
             let open = || -> io::Result<Continuation> {
@@ -263,13 +269,21 @@ impl Mode {
                     Destination::ReadOnly => None,
                 };
                 let mut candidate = selection.profile.clone();
+                for extra in &records.folders {
+                    if !candidate.packages.contains(extra) {
+                        candidate.packages.push(extra.clone());
+                    }
+                }
                 if let Some(folder) = &folder
                     && !candidate.packages.contains(folder)
                 {
                     candidate.packages.push(folder.clone());
                 }
                 let candidate = root.select_profile(selection.name.clone(), candidate)?;
-                crate::records_host::validate_installed_selection(&candidate)?;
+                crate::records_host::validate_installed_continuation(
+                    &candidate,
+                    Some(&records.checkpoint),
+                )?;
                 disk.check_current()?;
                 Ok(Continuation {
                     draft: selection,
@@ -279,6 +293,7 @@ impl Mode {
                     pose,
                     edit,
                     proof_step,
+                    records,
                 })
             };
             open().map_err(|error| error.to_string())
@@ -330,6 +345,16 @@ pub(crate) fn poll(
     mut stream: ResMut<Stream>,
     mut exit: MessageWriter<AppExit>,
 ) {
+    if mode.records_revision != workspace.revision() {
+        let visible = workspace.visible();
+        let snapshot = visible.snapshot();
+        mode.order = snapshot
+            .load_order()
+            .iter()
+            .filter_map(|&id| snapshot.package(id).cloned())
+            .collect();
+        mode.records_revision = workspace.revision();
+    }
     if let Some(edit) = mode.resume.take() {
         match edit {
             PendingEdit::Brush {
@@ -357,13 +382,13 @@ pub(crate) fn poll(
     {
         let result = match saving {
             Saving::Applied(destination) => (|| {
-                if workspace.has_field_draft() {
+                if workspace.active_field_draft() {
                     return Err(format!(
                         "Apply the edited field before switching. {}",
                         workspace.status()
                     ));
                 }
-                if workspace.has_applied_changes() {
+                if workspace.active_dirty() {
                     workspace.save()?;
                 }
                 if let Some(terrain) = terrain.as_deref_mut()
@@ -375,10 +400,12 @@ pub(crate) fn poll(
                 Ok(())
             })(),
             Saving::Published(destination) => {
-                if workspace.dirty() || terrain.as_ref().is_some_and(|terrain| terrain.dirty()) {
+                if workspace.active_dirty()
+                    || terrain.as_ref().is_some_and(|terrain| terrain.dirty())
+                {
                     Err("A save failed. Resolve the error in Records or Terrain before switching, or discard the pending edits.".into())
                 } else {
-                    mode.prepare(destination, &workspace, &pilot)
+                    mode.prepare(destination, &workspace, &pilot, false)
                 }
             }
         };
@@ -412,6 +439,7 @@ enum Action {
     Create,
     Save,
     Discard,
+    Keep,
 }
 
 pub(crate) fn panel(
@@ -448,7 +476,7 @@ pub(crate) fn panel(
                     });
                 }
                 _ => {
-                    ui.strong("Read only");
+                    ui.strong("No active mod");
                 }
             }
             if ui
@@ -485,7 +513,13 @@ pub(crate) fn panel(
                         if workspace.has_target() && ui.button("Save changes and switch").clicked() {
                             action = Some(Action::Save);
                         }
-                        if ui.button("Discard changes and switch").clicked() {
+                        if terrain.as_ref().is_none_or(|terrain| !terrain.dirty())
+                            && !matches!(picker.confirm, Some(Destination::Reload(_)))
+                            && ui.button("Keep Records drafts and switch").clicked()
+                        {
+                            action = Some(Action::Keep);
+                        }
+                        if ui.button("Discard active changes and switch").clicked() {
                             action = Some(Action::Discard);
                         }
                     } else {
@@ -589,13 +623,18 @@ impl Mode {
                 )
             }
             Action::Save => self.save_and_switch(workspace, index),
-            Action::Discard => {
+            switching @ (Action::Discard | Action::Keep) => {
                 let destination = self
                     .picker
                     .as_mut()
                     .and_then(|picker| picker.confirm.take())
                     .ok_or("No pending mod change.")?;
-                self.prepare(destination, workspace, pilot)
+                self.prepare(
+                    destination,
+                    workspace,
+                    pilot,
+                    matches!(switching, Action::Discard),
+                )
             }
         }
     }

@@ -2,10 +2,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bevy_egui::egui;
 use mundus_records::{
-    COMPONENTS_FIELD, Field, FieldKind, Lookup, PackageId, RecordKey, SchemaKind,
+    COMPONENTS_FIELD, Field, FieldKind, Lookup, PackageId, RecordKey, SchemaId, SchemaKind,
     storage::{RecordStore, RecordVersion},
 };
 use serde_json::Value;
+
+use super::{
+    UiAction,
+    commands::{CellEdit, ColumnAccess, CopyKind},
+    draft::{FieldDraft, FieldPath},
+};
 
 pub(super) struct Table {
     pub(super) columns: Vec<Column>,
@@ -24,6 +30,8 @@ struct Row {
     kind: &'static str,
     cells: Vec<String>,
     different: bool,
+    field: Option<FieldPath>,
+    editable_cells: Vec<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -126,10 +134,12 @@ impl Table {
                     })
                     .collect(),
                 different,
+                field: None,
+                editable_cells: Vec::new(),
             });
         }
         for field in &schema.fields {
-            table.rows.push(field_row(field, &bodies, false, store));
+            table.rows.push(field_row(field, &bodies, None, store));
         }
 
         let mut components: BTreeSet<&str> = match &schema.kind {
@@ -172,7 +182,9 @@ impl Table {
                 store,
             ));
             for field in &component.fields {
-                table.rows.push(field_row(field, &bodies, true, store));
+                table
+                    .rows
+                    .push(field_row(field, &bodies, Some(&component.id), store));
             }
         }
         table
@@ -190,15 +202,18 @@ impl Table {
         &self,
         context: &egui::Context,
         key: &RecordKey,
-        detail: &super::RecordDetail,
+        versions: &[RecordVersion],
         viewed: Option<&PackageId>,
         differences_only: &mut bool,
         width: f32,
         height: f32,
-        draft: bool,
-    ) -> (bool, Option<PackageId>) {
+        access: &BTreeMap<PackageId, ColumnAccess>,
+        selected: Option<&CellEdit>,
+        mut input: Option<&mut FieldDraft>,
+        busy: bool,
+    ) -> (bool, Option<UiAction>) {
         let mut close = false;
-        let mut view = None;
+        let mut action = None;
         egui::Area::new(egui::Id::new("record comparison"))
             .fade_in(false)
             .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8., -8.))
@@ -215,7 +230,7 @@ impl Table {
                     });
                     ui.separator();
                     let column_width =
-                        ((width - 195.) / self.columns.len().max(1) as f32 - 9.).clamp(138., 260.);
+                        ((width - 195.) / self.columns.len().max(1) as f32 - 9.).clamp(108., 260.);
                     egui::ScrollArea::both()
                         .id_salt(key)
                         .max_height(height)
@@ -234,7 +249,9 @@ impl Table {
                                         let label =
                                             selectable_column(ui, column, selected, column_width);
                                         if label.clicked() {
-                                            view = Some(column.provider.clone());
+                                            action = Some(UiAction::ViewVersion(
+                                                column.provider.clone(),
+                                            ));
                                         }
                                     }
                                     ui.end_row();
@@ -243,7 +260,7 @@ impl Table {
                                         let label = column.version.map_or_else(
                                             || "No operation".to_owned(),
                                             |index| {
-                                                let operation = &detail.versions[index].operation;
+                                                let operation = &versions[index].operation;
                                                 format!(
                                                     "{:?} · schema v{}",
                                                     operation.op, operation.version
@@ -255,12 +272,17 @@ impl Table {
                                     ui.end_row();
                                     table_cell(ui, "Profile", 182., true);
                                     for column in &self.columns {
-                                        let label = match (column.active, column.effective, draft) {
+                                        let dirty = access
+                                            .get(&column.provider)
+                                            .is_some_and(|access| access.dirty);
+                                        let label = match (column.active, column.effective, dirty) {
                                             (true, true, true) => "Active draft · Effective",
                                             (true, true, false) => "Active · Effective",
                                             (true, false, true) => "Active draft",
                                             (true, false, false) => "Active",
-                                            (false, true, _) => "Effective",
+                                            (false, true, true) => "Draft · Effective",
+                                            (false, true, false) => "Effective",
+                                            (false, false, true) => "Draft",
                                             _ => "",
                                         };
                                         table_cell(ui, label, column_width, true);
@@ -273,8 +295,67 @@ impl Table {
                                     {
                                         let label = format!("{} · {}", row.label, row.kind);
                                         table_cell(ui, &label, 182., row.kind == "component");
-                                        for cell in &row.cells {
-                                            table_cell(ui, cell, column_width, false);
+                                        for (index, value) in row.cells.iter().enumerate() {
+                                            let column = &self.columns[index];
+                                            let path = row
+                                                .field
+                                                .as_ref()
+                                                .filter(|_| row.editable_cells[index]);
+                                            let is_selected = path.zip(selected).is_some_and(
+                                                |(path, selected)| {
+                                                    selected.key == *key
+                                                        && selected.package == column.provider
+                                                        && selected.field == *path
+                                                },
+                                            );
+                                            if is_selected && let Some(input) = input.as_deref_mut()
+                                            {
+                                                ui.push_id(
+                                                    (&column.provider, &row.label, "cell editor"),
+                                                    |ui| {
+                                                        ui.allocate_ui_with_layout(
+                                                            [column_width, 18.].into(),
+                                                            egui::Layout::left_to_right(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.spacing_mut().text_edit_width =
+                                                                    (column_width - 47.).max(40.);
+                                                                ui.add_enabled_ui(!busy, |ui| {
+                                                                    input.show_input(ui, false)
+                                                                });
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                            } else if let Some(path) = path {
+                                                let writable = access
+                                                    .get(&column.provider)
+                                                    .is_some_and(|access| access.writable);
+                                                let response = ui
+                                                    .add_sized(
+                                                        [column_width, 18.],
+                                                        egui::Button::selectable(
+                                                            is_selected,
+                                                            value,
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(if writable {
+                                                        "Edit this package's field"
+                                                    } else {
+                                                        "Select a field for copying"
+                                                    });
+                                                if response.clicked() && !busy {
+                                                    action = Some(UiAction::SelectCell(CellEdit {
+                                                        key: key.clone(),
+                                                        package: column.provider.clone(),
+                                                        field: path.clone(),
+                                                    }));
+                                                }
+                                            } else {
+                                                table_cell(ui, value, column_width, false);
+                                            }
                                         }
                                         ui.end_row();
                                     }
@@ -294,7 +375,7 @@ impl Table {
                         let provenance = column.version.map_or_else(
                             || "No operation".into(),
                             |index| {
-                                let version = &detail.versions[index];
+                                let version = &versions[index];
                                 let filename = std::path::Path::new(version.source.as_ref())
                                     .file_name()
                                     .and_then(|name| name.to_str())
@@ -302,18 +383,47 @@ impl Table {
                                 format!("release {} · {filename}", version.release)
                             },
                         );
-                        let hint = column.version.map_or(provenance.as_str(), |index| {
-                            detail.versions[index].source.as_ref()
-                        });
+                        let hint = column
+                            .version
+                            .map_or(provenance.as_str(), |index| versions[index].source.as_ref());
                         ui.add(
                             egui::Label::new(format!("Viewing {} · {provenance}", column.provider))
                                 .truncate(),
                         )
                         .on_hover_text(hint);
+                        if column
+                            .version
+                            .is_some_and(|index| versions[index].operation.value.is_some())
+                        {
+                            ui.add_enabled_ui(!busy, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    if let Some(cell) =
+                                        selected.filter(|cell| cell.package == column.provider)
+                                    {
+                                        ui.label(format!(
+                                            "{} · {}",
+                                            cell.package, cell.field.field
+                                        ));
+                                        if input.is_some() && ui.button("Apply draft").clicked() {
+                                            action = Some(UiAction::ApplyCell);
+                                        }
+                                        if ui.button("Copy field…").clicked() {
+                                            action = Some(UiAction::OpenCopy(CopyKind::Field));
+                                        }
+                                    }
+                                    if ui.button("Copy as override…").clicked() {
+                                        action = Some(UiAction::OpenCopy(CopyKind::Override));
+                                    }
+                                    if ui.button("Copy as new record…").clicked() {
+                                        action = Some(UiAction::OpenCopy(CopyKind::NewRecord));
+                                    }
+                                });
+                            });
+                        }
                     }
                 });
             });
-        (close, view)
+        (close, action)
     }
 }
 
@@ -344,7 +454,12 @@ fn table_cell(ui: &mut egui::Ui, value: &str, width: f32, strong: bool) {
         .on_hover_text(value);
 }
 
-fn field_row(field: &Field, bodies: &[Cell<'_>], indented: bool, store: &RecordStore) -> Row {
+fn field_row(
+    field: &Field,
+    bodies: &[Cell<'_>],
+    component: Option<&SchemaId>,
+    store: &RecordStore,
+) -> Row {
     let values: Vec<_> = bodies
         .iter()
         .map(|body| match body {
@@ -354,12 +469,21 @@ fn field_row(field: &Field, bodies: &[Cell<'_>], indented: bool, store: &RecordS
             other => *other,
         })
         .collect();
-    let name = if indented {
+    let name = if component.is_some() {
         format!("  {}", field.name)
     } else {
         field.name.to_string()
     };
-    Row::new(name, field.kind.label(), &values, Some(field), store)
+    let mut row = Row::new(name, field.kind.label(), &values, Some(field), store);
+    row.field = Some(FieldPath {
+        component: component.cloned(),
+        field: field.name.to_string(),
+    });
+    row.editable_cells = values
+        .iter()
+        .map(|value| matches!(value, Cell::Value(_) | Cell::Omitted))
+        .collect();
+    row
 }
 
 impl Row {
@@ -381,6 +505,8 @@ impl Row {
             kind,
             cells: cells.iter().map(|cell| cell.label(field, store)).collect(),
             different,
+            field: None,
+            editable_cells: Vec::new(),
         }
     }
 }

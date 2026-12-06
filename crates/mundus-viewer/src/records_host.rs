@@ -12,7 +12,7 @@ use std::{
 
 use mundus_cook::{
     placement_input::EffectivePlacements,
-    records::installation::{InstalledProfile, ModTarget},
+    records::installation::{InstalledProfile, ModTarget, RecordsCheckpoint},
     resources,
 };
 use mundus_records::{
@@ -213,6 +213,8 @@ pub(super) struct Inputs<'a> {
     pub installed_records: Option<(RecordStore, u128)>,
     pub installed_owners: Option<&'a Providers>,
     pub mod_target: Option<(Arc<ModTarget>, WritablePackage)>,
+    pub authoring_targets: Option<editor::records::InstalledTargets>,
+    pub carry: Option<editor::records::Carry>,
     pub browse: bool,
     pub placements: EffectivePlacements,
     pub terrain_roots: BTreeSet<RecordKey>,
@@ -231,6 +233,13 @@ pub(super) struct Inputs<'a> {
 
 /// Check a selector draft through the installed Game's resource and native catalogue path.
 pub(super) fn validate_installed_selection(profile: &InstalledProfile) -> io::Result<()> {
+    validate_installed_continuation(profile, None)
+}
+
+pub(super) fn validate_installed_continuation(
+    profile: &InstalledProfile,
+    carry: Option<&RecordsCheckpoint>,
+) -> io::Result<()> {
     let portable_cache = profile.root.checked_path(Path::new("Cache"))?;
     let config_path = profile
         .profile
@@ -243,7 +252,14 @@ pub(super) fn validate_installed_selection(profile: &InstalledProfile) -> io::Re
         .map_err(|error| io::Error::other(error.to_string()))?;
     let budget = crate::startup::host_budget(settings.memory);
     let started = Instant::now();
-    let prepared = profile.open_with_budget(None, budget)?;
+    let prepared = if carry.is_some() {
+        profile.open_editor_with_budget(None, budget)?
+    } else {
+        profile.open_with_budget(None, budget)?
+    };
+    if let Some(carry) = carry {
+        prepared.records_receipts.check_checkpoint(carry)?;
+    }
     let catalog_open_us = started.elapsed().as_micros();
     let assets = Arc::new(Vfs::new(prepared.asset_mounts));
     let graph = mundus_cook::spatial_graph::project(
@@ -262,6 +278,8 @@ pub(super) fn validate_installed_selection(profile: &InstalledProfile) -> io::Re
             installed_records: Some((prepared.records, catalog_open_us)),
             installed_owners: Some(&prepared.asset_owners),
             mod_target: None,
+            authoring_targets: None,
+            carry: None,
             browse: false,
             placements: prepared.placements,
             terrain_roots,
@@ -291,6 +309,8 @@ pub(super) fn open(
         installed_records,
         installed_owners,
         mod_target,
+        authoring_targets,
+        carry,
         browse,
         placements,
         terrain_roots,
@@ -393,6 +413,10 @@ pub(super) fn open(
         } else {
             editor::records::Workspace::viewing(base, assets.clone())
         };
+        editor.configure_installed(authoring_targets);
+        if let Some(carry) = carry {
+            editor.restore(carry).map_err(io::Error::other)?;
+        }
         let visible = editor.visible();
         let resources = Arc::new(prepare_resources(
             &resource_source,

@@ -1,14 +1,16 @@
 //! Headless route through the same command handlers as the active mod UI.
 use std::{
+    collections::BTreeSet,
     error::Error,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use bevy::{app::AppExit, prelude::*, render::view::screenshot::ScreenshotCaptured};
-use mundus_records::{Lookup, PackageId, RecordKey, TerrainLayerKey};
+use mundus_records::{Lookup, PackageId, RecordKey, SchemaId, TerrainLayerKey};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -17,7 +19,10 @@ use super::{
     Workspace,
 };
 use crate::{
-    editor::{records::UiAction, terrain::dispatch_brush},
+    editor::{
+        records::{CellEdit, CopyDestination, CopyKind, FieldPath, UiAction},
+        terrain::dispatch_brush,
+    },
     records_host::SessionRecords,
 };
 
@@ -48,6 +53,38 @@ enum Step {
         field: String,
         value: Value,
     },
+    Cell {
+        key: RecordKey,
+        package: PackageId,
+        field: String,
+        component: Option<SchemaId>,
+    },
+    CellValue {
+        value: Option<Value>,
+    },
+    ApplyCell,
+    Copy {
+        kind: CopyKind,
+        package: PackageId,
+        folder: Option<String>,
+        first_source: Option<PackageId>,
+    },
+    OpenSave,
+    ChooseSave {
+        packages: BTreeSet<PackageId>,
+    },
+    SaveSelected {
+        packages: BTreeSet<PackageId>,
+    },
+    SaveOutcome {
+        package: PackageId,
+        error: Option<String>,
+    },
+    Undo,
+    Redo,
+    Keep,
+    RememberWorld,
+    ReusedWorld,
     ApplyDraft,
     Inspector {
         key: RecordKey,
@@ -120,6 +157,34 @@ enum Step {
     },
 }
 
+type ResidentDraw = (Entity, AssetId<Mesh>, AssetId<StandardMaterial>);
+type ResidentGroup = (Entity, Option<AssetId<Mesh>>, u32);
+
+struct RenderWitness {
+    world: Arc<mundus_world::NativeWorld>,
+    draws: Vec<ResidentDraw>,
+    groups: Vec<ResidentGroup>,
+}
+
+impl RenderWitness {
+    fn observe(index: &SceneIndex, stream: &Stream, space: &str) -> Result<Self, String> {
+        let draws = ["sculpture-west", "obelisk"]
+            .into_iter()
+            .map(|name| {
+                let draw = stream
+                    .mesh_placement(space, name)
+                    .ok_or_else(|| format!("{name} has no resident proof draw"))?;
+                Ok((draw.entity, draw.mesh, draw.material))
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(Self {
+            world: index.0.clone(),
+            draws,
+            groups: stream.startup_static_groups(space).collect(),
+        })
+    }
+}
+
 #[derive(Resource)]
 struct Proof {
     dir: PathBuf,
@@ -127,6 +192,7 @@ struct Proof {
     started: Instant,
     captured: Option<Result<(), String>>,
     requested: bool,
+    baseline: Option<RenderWitness>,
 }
 
 pub(crate) fn install(app: &mut App, dir: PathBuf) -> Result<(), Box<dyn Error>> {
@@ -140,6 +206,7 @@ pub(crate) fn install(app: &mut App, dir: PathBuf) -> Result<(), Box<dyn Error>>
         started: Instant::now(),
         captured: None,
         requested: false,
+        baseline: None,
     })
     .add_systems(
         Update,
@@ -195,6 +262,7 @@ fn run(
     mode.proof_step += 1;
     let mut captured = proof.captured.take();
     let mut requested = proof.requested;
+    let mut baseline = proof.baseline.take();
     let result = execute(
         &proof.steps[step],
         &proof.dir,
@@ -208,9 +276,11 @@ fn run(
         &mut commands,
         &mut captured,
         &mut requested,
+        &mut baseline,
     );
     proof.captured = captured;
     proof.requested = requested;
+    proof.baseline = baseline;
     match result {
         Ok(true) => {}
         Ok(false) => mode.proof_step -= 1,
@@ -235,6 +305,7 @@ fn execute(
     commands: &mut Commands,
     captured: &mut Option<Result<(), String>>,
     requested: &mut bool,
+    baseline: &mut Option<RenderWitness>,
 ) -> Result<bool, String> {
     let operation = match step {
         Step::OpenPicker => Some(Action::Open),
@@ -242,6 +313,7 @@ fn execute(
         Step::Existing { folder } => Some(Action::Choose(Destination::Existing(folder.clone()))),
         Step::Reload { folder } => Some(Action::Choose(Destination::Reload(folder.clone()))),
         Step::Discard => Some(Action::Discard),
+        Step::Keep => Some(Action::Keep),
         Step::SaveAndSwitch => Some(Action::Save),
         Step::Create { folder, id } => {
             let picker = mode.picker.as_mut().ok_or("The picker is closed")?;
@@ -299,6 +371,94 @@ fn execute(
             append(
                 dir,
                 json!({"comparison": key, "viewed": viewed, "columns": found}),
+            )?;
+        }
+        Step::Cell {
+            key,
+            package,
+            field,
+            component,
+        } => {
+            if !workspace.selection_ready(key)? {
+                return Ok(false);
+            }
+            workspace.dispatch(
+                UiAction::SelectCell(CellEdit {
+                    key: key.clone(),
+                    package: package.clone(),
+                    field: FieldPath {
+                        field: field.clone(),
+                        component: component.clone(),
+                    },
+                }),
+                index,
+                Some(mode),
+            )?;
+        }
+        Step::CellValue { value } => workspace
+            .cell_input()
+            .ok_or("No writable cell selected")?
+            .set(value.as_ref())?,
+        Step::ApplyCell => workspace.dispatch(UiAction::ApplyCell, index, Some(mode))?,
+        Step::Copy {
+            kind,
+            package,
+            folder,
+            first_source,
+        } => {
+            workspace.dispatch(UiAction::OpenCopy(*kind), index, Some(mode))?;
+            let destination = if let Some(folder) = folder {
+                CopyDestination::New {
+                    package: package.clone(),
+                    folder: folder.clone(),
+                }
+            } else {
+                CopyDestination::Existing {
+                    package: package.clone(),
+                    first_source: first_source.clone(),
+                }
+            };
+            workspace.dispatch(UiAction::Copy(destination), index, Some(mode))?;
+        }
+        Step::OpenSave => workspace.dispatch(UiAction::OpenSave, index, Some(mode))?,
+        Step::ChooseSave { packages } => workspace.choose_save_packages(packages.clone())?,
+        Step::SaveSelected { packages } => {
+            workspace.choose_save_packages(packages.clone())?;
+            workspace.dispatch(UiAction::SaveSelected, index, Some(mode))?;
+        }
+        Step::SaveOutcome { package, error } => {
+            let actual = workspace
+                .save_outcome(package)
+                .ok_or("No save result for selected package")?;
+            match (actual, error) {
+                (Ok(()), None) => append(dir, json!({"saved":package}))?,
+                (Err(actual), Some(expected)) if actual.contains(expected) => {
+                    append(dir, json!({"failed":package,"reason":actual}))?
+                }
+                _ => return Err(format!("Expected {package} {error:?}; got {actual:?}")),
+            }
+        }
+        Step::Undo => workspace.dispatch(UiAction::Undo, index, Some(mode))?,
+        Step::Redo => workspace.dispatch(UiAction::Redo, index, Some(mode))?,
+        Step::RememberWorld => {
+            *baseline = Some(RenderWitness::observe(index, stream, &pilot.space)?)
+        }
+        Step::ReusedWorld => {
+            let observed = RenderWitness::observe(index, stream, &pilot.space)?;
+            let baseline = baseline.as_ref().ok_or("No initial render witness")?;
+            if !Arc::ptr_eq(&baseline.world, &observed.world)
+                || baseline.draws != observed.draws
+                || baseline.groups != observed.groups
+            {
+                return Err(
+                    "The Records edit changed admitted world resources or static draws".into(),
+                );
+            }
+            append(
+                dir,
+                json!({"reused_world":true, "space":pilot.space,
+                "draws":format!("{:?}", observed.draws), "static_groups":observed.groups.len(),
+                "color_pages_published":stream.startup_color_pages_published(&pilot.space)}),
             )?;
         }
         Step::SetField { key, field, value } => {

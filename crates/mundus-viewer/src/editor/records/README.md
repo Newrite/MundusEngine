@@ -10,11 +10,23 @@ no operation, the inspector identifies the effective source and offers
 **Apply first override** after a field changes. **Compare** opens the selected
 record in a wide table below the viewport. It lists contributing packages in
 resolved load order and includes an empty active-mod column when applicable.
-Selecting a column changes the comparison view. The inspector retains its
-edit source and draft. **Differences only** compares authored Put values,
-including field and component presence. Operations and profile status stay
-visible. Remove has no body. A historical reference shows its stored key even
-when that target is now removed.
+Click a field in a writable Put to edit that package's value. **Apply draft**
+validates it and updates the comparison. The table and inspector share the
+draft for the same package and record. The inspector and world tools keep
+writing to the active mod. Switching records retains unapplied field edits.
+The active mod picker can carry Records drafts and history through a target
+change. **Differences only** compares authored Put values, including field
+and component presence. Remove has no body.
+
+Select a cell and use **Copy field** to transfer its authored value or
+absence. An existing destination Put supplies the other fields and
+components. For a first override choose a full starting version explicitly.
+**Copy as override** retains the record key. **Copy as new record** assigns
+the next key of the destination package. Both show the source and allow
+creating a named mod. A copy can use a version with draft changes. The
+destination keeps its declared dependencies and adds those needed by its
+operations. Creating a mod adds it to the Editor comparison. Enabling it in
+Game requires a separate profile edit.
 
 The Records workspace reads version bodies for the selected key from the
 accepted editing snapshot. Each asynchronous selection owns its result, and
@@ -29,13 +41,17 @@ operations retain their authored presence. An accepted Material change
 replaces affected room bindings through ordinary render readiness. A weapon
 edit updates the Records snapshot without preparing geometry or surfaces.
 
-**Save mod** checks the profile and package predecessor and atomically
-publishes the Records file declared by the active mod. The installed writer
-checks terrain section receipts without resolving placements or rematerializing
-terrain for a Records edit. **Save records** uses the direct authoring layer
-for a detached world. Saving keeps value-edit history and closes history
-across a local key allocation now reserved by the published ledger. Game
-and Editor resolve the saved package in its original profile position.
+**Save packages** lists drafts, paths and publication results. Apply pending
+field input before saving that package. Select the packages to publish.
+Each selected MREC is written atomically to the path in its manifest, and
+other drafts remain open. The writer checks accepted file receipts and
+validates each candidate in the saved Game profile. A dependency on another
+package's new key requires its published definition. A failed package stays
+selected for retry. The installed writer checks terrain section receipts
+without resolving placements or rematerializing terrain for a Records edit.
+**Save records** uses the direct authoring layer for a detached world.
+Saving keeps value-edit history and closes history across a local key
+allocation now reserved by the published ledger.
 
 ## KDL import and export
 

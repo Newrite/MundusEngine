@@ -516,3 +516,43 @@ fn record_body_keeps_json_nesting_and_nonfinite_guards() {
     assert!(value::strict(nested(128).as_bytes()).is_err());
     assert!(value::strict(b"[1e1000]").is_err());
 }
+
+#[test]
+fn preview_keeps_two_packages_in_their_original_positions() {
+    let registry = registry();
+    let (base, number, _) = base();
+    let overlay = |id: &str, value| {
+        let mut document = PackageDocument::empty(id.parse().unwrap());
+        document.requires.insert(base.id.clone(), 1);
+        document
+            .records
+            .push(put(number.clone(), TARGET, json!({"number": value})));
+        document
+    };
+    let early = overlay("test.early", 20);
+    let late = overlay("test.late", 30);
+    let sources = [&base, &early, &late].map(|document| {
+        (
+            document.id.to_string(),
+            format::encode_document(document, &registry).unwrap(),
+        )
+    });
+    let store = RecordStore::from_packed_for_editing(sources.into())
+        .unwrap()
+        .with_writable_source(&overlay("test.late", 31), Arc::from("late"))
+        .unwrap()
+        .with_writable_source(&overlay("test.early", 21), Arc::from("early"))
+        .unwrap();
+    let versions = store.record_versions(&number).unwrap();
+    assert_eq!(
+        versions
+            .iter()
+            .map(|version| &version.operation.value)
+            .collect::<Vec<_>>(),
+        [
+            &Some(json!({"number": 41})),
+            &Some(json!({"number": 21})),
+            &Some(json!({"number": 31}))
+        ]
+    );
+}

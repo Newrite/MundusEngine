@@ -195,6 +195,11 @@ fn run(
             return Err("An Editor continuation requires --editor-browse".into());
         }
         let mut selected = continuation.draft.clone();
+        for folder in &continuation.records.folders {
+            if !selected.profile.packages.contains(folder) {
+                selected.profile.packages.push(folder.clone());
+            }
+        }
         if let Some(folder) = &continuation.folder
             && !selected.profile.packages.contains(folder)
         {
@@ -422,6 +427,7 @@ fn run(
     let mut installed_records = None;
     let mut installed_owners = None;
     let mut installed_writable = None;
+    let mut installed_record_targets = None;
     let mut editor_target = None;
     let mut installed_placements = Default::default();
     let mut installed_terrain = mundus_cook::terrain_input::EffectiveTerrain::default();
@@ -431,10 +437,12 @@ fn run(
         let open_profile = |alive: &std::sync::atomic::AtomicBool| {
             let current = || alive.load(std::sync::atomic::Ordering::Acquire);
             startup::require_current(current)?;
-            let prepared = profile.open_with_budget(
-                target_directory.as_deref(),
-                startup::host_budget(settings.memory),
-            )?;
+            let budget = startup::host_budget(settings.memory);
+            let prepared = if editor_browse {
+                profile.open_editor_with_budget(target_directory.as_deref(), budget)?
+            } else {
+                profile.open_with_budget(target_directory.as_deref(), budget)?
+            };
             startup::require_current(current)?;
             Ok(prepared)
         };
@@ -457,6 +465,19 @@ fn run(
             .collect();
         installed_records = Some((prepared.records, start.elapsed().as_micros()));
         installed_owners = Some(prepared.asset_owners);
+        if let Some(continuation) = &continuation {
+            prepared
+                .records_receipts
+                .check_checkpoint(&continuation.records.checkpoint)?;
+        }
+        if let Some(disk) = disk_profile.as_ref() {
+            installed_record_targets = Some(editor::records::InstalledTargets::new(
+                disk.clone(),
+                profile.clone(),
+                prepared.record_targets,
+                prepared.records_receipts,
+            ));
+        }
         installed_placements = prepared.placements;
         installed_terrain = prepared.terrain;
         installed_terrain_editor = prepared.terrain_editor;
@@ -569,6 +590,10 @@ fn run(
                 installed_records,
                 installed_owners: installed_owners.as_ref(),
                 mod_target: editor_target.clone().zip(installed_writable),
+                authoring_targets: installed_record_targets,
+                carry: continuation
+                    .as_ref()
+                    .map(|continuation| continuation.records.clone()),
                 browse: editor_browse,
                 placements: installed_placements,
                 terrain_roots,

@@ -28,7 +28,7 @@ pub const REQUIRED_PACKAGES: [&str; 2] = ["Data/Core", "Data/Game"];
 
 mod authoring;
 mod profiles;
-pub use authoring::ModTarget;
+pub use authoring::{ModTarget, RecordTarget, RecordsCheckpoint, RecordsReceipts};
 pub use profiles::{InstalledPackage, ProfileDraft};
 pub const MANIFEST: &str = "Manifest.json";
 pub const MANIFEST_VERSION: u32 = 2;
@@ -83,6 +83,8 @@ pub struct PreparedProfile {
     pub terrain: EffectiveTerrain,
     pub terrain_receipts: Vec<TerrainSectionReceipt>,
     pub terrain_editor: Option<TerrainEditorInput>,
+    pub record_targets: BTreeMap<PackageId, RecordTarget>,
+    pub records_receipts: RecordsReceipts,
 }
 
 #[derive(Clone, Debug)]
@@ -428,6 +430,8 @@ impl PackageManifest {
 struct ProfileFiles {
     inputs: PackedInputs,
     manifests: BTreeMap<String, PackageManifest>,
+    record_targets: BTreeMap<PackageId, RecordTarget>,
+    inputs_receipts: BTreeMap<PathBuf, authoring::PackageReceipts>,
     assets: BTreeMap<PackageId, Vec<PathBuf>>,
     placements: BTreeMap<PackageId, PackagePlacementInput>,
     terrain: BTreeMap<PackageId, PackageTerrainInput>,
@@ -452,6 +456,9 @@ impl ProfileFiles {
                 }
                 if let Some(package) = self.terrain.get_mut(&metadata.id) {
                     package.requires = metadata.requires.clone();
+                }
+                if let Some(target) = self.record_targets.get_mut(&metadata.id) {
+                    target.requires.clone_from(&metadata.requires);
                 }
                 if let Some(editor) = self.terrain_editor.as_mut()
                     && editor.package == metadata.id
@@ -537,6 +544,7 @@ impl InstalledProfile {
         &self,
         exclude: Option<&Path>,
         writable: Option<&Path>,
+        editor: bool,
     ) -> io::Result<ProfileFiles> {
         let mut files = ProfileFiles::default();
         let writable = writable
@@ -566,6 +574,28 @@ impl InstalledProfile {
                     receipt,
                     manifest.requires.clone().unwrap_or_default(),
                 ));
+            }
+            let fingerprint = (editor || writing)
+                .then(|| {
+                    records.as_ref().and_then(|(_, bytes, synthetic)| {
+                        (!synthetic).then(|| ResourceFingerprint::from_bytes(bytes))
+                    })
+                })
+                .flatten();
+            if editor {
+                files.inputs_receipts.insert(
+                    dir.clone(),
+                    authoring::PackageReceipts {
+                        manifest: receipt,
+                        records: fingerprint,
+                    },
+                );
+                if dir.starts_with(self.root.0.join("Data/Mods")) {
+                    files.record_targets.insert(
+                        manifest.id.clone(),
+                        RecordTarget::new(dir.clone(), &manifest, receipt, fingerprint),
+                    );
+                }
             }
             let dirs = manifest
                 .assets
@@ -607,10 +637,9 @@ impl InstalledProfile {
                 continue;
             };
             if writing && !synthetic {
-                let fingerprint = ResourceFingerprint::from_bytes(&bytes);
-                files.writable_predecessor = Some(fingerprint);
+                files.writable_predecessor = fingerprint;
                 if let Some(editor) = &mut files.terrain_editor {
-                    editor.records = Some(fingerprint);
+                    editor.records = fingerprint;
                 }
             }
             let name = records.display().to_string();
@@ -625,7 +654,7 @@ impl InstalledProfile {
     pub fn packed_inputs(&self, exclude: Option<&Path>) -> io::Result<PackedInputs> {
         let ProfileFiles {
             inputs, manifests, ..
-        } = self.read_profile_files(exclude, None)?;
+        } = self.read_profile_files(exclude, None, false)?;
         for input in &inputs {
             let InstalledInput::Records(name, bytes) = input else {
                 continue;
@@ -648,7 +677,15 @@ impl InstalledProfile {
         writable: Option<&Path>,
         host_budget: u64,
     ) -> io::Result<PreparedProfile> {
-        self.open_selected(writable, None, host_budget)
+        self.open_selected(writable, None, host_budget, writable.is_some())
+    }
+
+    pub fn open_editor_with_budget(
+        &self,
+        writable: Option<&Path>,
+        host_budget: u64,
+    ) -> io::Result<PreparedProfile> {
+        self.open_selected(writable, None, host_budget, true)
     }
 
     /// Validate a proposed cooker source in place of exactly one declared
@@ -660,7 +697,12 @@ impl InstalledProfile {
         mount: Mount,
     ) -> io::Result<PreparedProfile> {
         let path = self.root.checked_path(asset_path)?;
-        self.open_selected(writable, Some((&path, mount)), crate::cli_host_budget())
+        self.open_selected(
+            writable,
+            Some((&path, mount)),
+            crate::cli_host_budget(),
+            writable.is_some(),
+        )
     }
 
     fn open_selected(
@@ -668,14 +710,17 @@ impl InstalledProfile {
         writable: Option<&Path>,
         asset_override: Option<(&Path, Mount)>,
         host_budget: u64,
+        editor: bool,
     ) -> io::Result<PreparedProfile> {
-        let mut files = self.read_profile_files(None, writable)?;
+        let mut files = self.read_profile_files(None, writable, editor)?;
         let records = files.open_records()?;
         let ProfileFiles {
             mut assets,
             placements,
             terrain,
             mut terrain_editor,
+            record_targets,
+            inputs_receipts,
             writable_predecessor,
             ..
         } = files;
@@ -730,6 +775,14 @@ impl InstalledProfile {
             terrain_editor.as_mut(),
             host_budget,
         )?;
+        let records_receipts = RecordsReceipts::new(
+            inputs_receipts,
+            if editor {
+                authoring::admitted_terrain(&asset_owners, &terrain_receipts)
+            } else {
+                BTreeMap::new()
+            },
+        );
         Ok(PreparedProfile {
             records,
             writable_predecessor,
@@ -741,6 +794,8 @@ impl InstalledProfile {
             terrain,
             terrain_receipts,
             terrain_editor,
+            record_targets,
+            records_receipts,
         })
     }
 }

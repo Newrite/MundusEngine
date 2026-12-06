@@ -112,3 +112,11 @@ python -B tools/capture_editor_pick_lifecycle.py artifacts/picking-lifecycle --i
 ### Windowed checks
 
 Use the Windows desktop for physical Alt-click, foreground and focus checks, physical F10, and actual frame presentation measurements with [PresentMon](presentmon_capture.py). The picking tools require `--interactive` for desktop input and foreground checks. The Records proof uses `native --interactive-f10` for the Game card. The pinned terrain contact and VBAO launchers accept `-Interactive` when an explicitly requested comparison needs a window target.
+
+
+[Installed Records editing verification](verify_installed_records_editing.py)
+installs Portal Lab and drives the Editor's headless commands for selective
+package saves, field transfer, a separate patch and a new record. It records
+Game weapon lookups, MREC exports, file hashes, publication failures, and
+editor captures. Pass a release binary directory with `--binaries` and a new
+artifact directory with `--output`.

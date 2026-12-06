@@ -87,11 +87,256 @@ pub struct ModTarget {
     disk: ProfileDraft,
     session: InstalledProfile,
     directory: PathBuf,
-    records_baseline: [u8; 32],
-    terrain_baseline: Vec<TerrainPredecessor>,
+    records_receipts: RecordsReceipts,
     registry: Arc<Registry>,
     source: Mutex<TerrainEditorInput>,
     first_records: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct PackageReceipts {
+    pub(super) manifest: ResourceFingerprint,
+    pub(super) records: Option<ResourceFingerprint>,
+}
+
+/// Expected installed inputs, shared by every writer in this session.
+#[derive(Clone)]
+pub struct RecordsReceipts(Arc<Mutex<InputReceipts>>);
+
+type TerrainReceipts = BTreeMap<PackageId, BTreeMap<TerrainSectionMount, ResourceFingerprint>>;
+
+struct InputReceipts {
+    packages: BTreeMap<PathBuf, PackageReceipts>,
+    terrain: TerrainReceipts,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct RecordsCheckpoint(Vec<(PathBuf, Receipt, Option<Receipt>)>);
+
+impl RecordsReceipts {
+    pub(super) fn new(
+        packages: BTreeMap<PathBuf, PackageReceipts>,
+        terrain: TerrainReceipts,
+    ) -> Self {
+        Self(Arc::new(Mutex::new(InputReceipts { packages, terrain })))
+    }
+
+    pub fn checkpoint(&self, discard: Option<&Path>) -> io::Result<RecordsCheckpoint> {
+        let inputs = self
+            .0
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        Ok(RecordsCheckpoint(
+            inputs
+                .packages
+                .iter()
+                .filter(|(path, _)| Some(path.as_path()) != discard)
+                .map(|(path, receipts)| {
+                    (
+                        path.clone(),
+                        key(receipts.manifest),
+                        receipts.records.map(key),
+                    )
+                })
+                .collect(),
+        ))
+    }
+
+    pub fn check_checkpoint(&self, checkpoint: &RecordsCheckpoint) -> io::Result<()> {
+        let inputs = self
+            .0
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        for (path, manifest, records) in &checkpoint.0 {
+            if let Some(current) = inputs.packages.get(path)
+                && (key(current.manifest) != *manifest || current.records.map(key) != *records)
+            {
+                return Err(at(
+                    path,
+                    "an opened package changed on disk; reload it before switching with drafts",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check(&self, files: &ProfileFiles, root: &GameRoot) -> io::Result<()> {
+        let expected = self
+            .0
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        for (path, receipt) in &files.inputs_receipts {
+            if expected
+                .packages
+                .get(path)
+                .is_some_and(|expected| expected != receipt)
+            {
+                return Err(at(
+                    path,
+                    "an opened package changed on disk; reopen the Editor before saving",
+                ));
+            }
+        }
+        for (provider, expected) in &expected.terrain {
+            let Some(terrain) = files.terrain.get(provider) else {
+                continue;
+            };
+            let mut mounts = BTreeMap::<_, Vfs>::new();
+            for section in &terrain.sections {
+                let mount = match mounts.entry(section.mount) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let path = files.assets[provider].get(section.mount).ok_or_else(|| {
+                            invalid(format!(
+                                "{provider}: undeclared terrain mount {}",
+                                section.mount
+                            ))
+                        })?;
+                        entry.insert(Vfs::new(vec![crate::installed_assets::open_source(
+                            root, path,
+                        )?]))
+                    }
+                };
+                if expected.get(section).copied() != Some(terrain_predecessor(mount, &section.key)?)
+                {
+                    return Err(invalid(format!(
+                        "{provider}: terrain section {} changed on disk",
+                        section.key
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn admit(&self, target: &RecordTarget) -> io::Result<()> {
+        self.0
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .packages
+            .entry(target.directory.clone())
+            .or_insert(PackageReceipts {
+                manifest: target.manifest,
+                records: target.records,
+            });
+        Ok(())
+    }
+
+    fn check_additional_targets(&self, files: &ProfileFiles) -> io::Result<()> {
+        let expected = self
+            .0
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        for (path, receipt) in &expected.packages {
+            if files.inputs_receipts.contains_key(path) {
+                continue;
+            }
+            let (_, manifest, records) = profile_package(path, false)?;
+            let records = records.map(|(_, bytes, _)| ResourceFingerprint::from_bytes(&bytes));
+            if manifest != receipt.manifest || records != receipt.records {
+                return Err(at(
+                    path,
+                    "an opened package changed on disk; reopen the Editor before saving",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn update(&self, path: &Path, source: &TerrainEditorInput, terrain: bool) -> io::Result<()> {
+        let mut current = self
+            .0
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        current.packages.insert(
+            path.to_owned(),
+            PackageReceipts {
+                manifest: source.manifest,
+                records: source.records,
+            },
+        );
+        if terrain {
+            current.terrain.insert(
+                source.package.clone(),
+                source.receipts.iter().cloned().collect(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The manifest and Records predecessor admitted with the installed Editor cut.
+#[derive(Clone, Debug)]
+pub struct RecordTarget {
+    directory: PathBuf,
+    records_path: PathBuf,
+    id: PackageId,
+    pub(super) requires: BTreeMap<PackageId, u32>,
+    manifest: ResourceFingerprint,
+    records: Option<ResourceFingerprint>,
+}
+
+impl RecordTarget {
+    pub(super) fn new(
+        directory: PathBuf,
+        manifest: &PackageManifest,
+        receipt: ResourceFingerprint,
+        records: Option<ResourceFingerprint>,
+    ) -> Self {
+        let records_path = directory.join(
+            manifest
+                .records
+                .as_deref()
+                .unwrap_or(Path::new(WRITABLE_RECORDS)),
+        );
+        Self {
+            directory,
+            records_path,
+            id: manifest.id.clone(),
+            requires: manifest.requires.clone().unwrap_or_default(),
+            manifest: receipt,
+            records,
+        }
+    }
+
+    pub fn records_path(&self) -> &Path {
+        &self.records_path
+    }
+
+    pub fn requires(&self) -> &BTreeMap<PackageId, u32> {
+        &self.requires
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub fn open(
+        &self,
+        disk: ProfileDraft,
+        session: InstalledProfile,
+        registry: Arc<Registry>,
+        records_receipts: RecordsReceipts,
+    ) -> io::Result<(ModTarget, WritablePackage)> {
+        let directory = session.root.mod_directory(&self.directory)?;
+        let mut source =
+            TerrainEditorInput::new(self.id.clone(), self.manifest, self.requires.clone());
+        source.records = self.records;
+        let (writable, first_records) = ModTarget::open_writable(&directory, &source, &registry)?;
+        source.requires.clone_from(&writable.document().requires);
+        Ok((
+            ModTarget {
+                disk,
+                session,
+                directory,
+                records_receipts,
+                registry,
+                source: Mutex::new(source),
+                first_records,
+            },
+            writable,
+        ))
+    }
 }
 
 impl GameRoot {
@@ -111,6 +356,13 @@ impl GameRoot {
             Err(error) => return Err(error),
         }
         Ok(path)
+    }
+
+    pub fn create_record_target(&self, folder: &Path, id: PackageId) -> io::Result<RecordTarget> {
+        let directory = self.create_author_mod(folder, id)?;
+        let (manifest, receipt, records) = profile_package(&directory, false)?;
+        let records = records.map(|(_, bytes, _)| ResourceFingerprint::from_bytes(&bytes));
+        Ok(RecordTarget::new(directory, &manifest, receipt, records))
     }
 
     /// The new explicit author package starts with a valid empty Records file.
@@ -244,7 +496,28 @@ impl ModTarget {
             .ok_or_else(|| invalid("missing target predecessor"))?;
         let records = &prepared.records;
         let directory = session.root.mod_directory(directory)?;
-        let (manifest, receipt) = PackageManifest::read_with_receipt(&directory)?;
+        let (writable, first_records) =
+            Self::open_writable(&directory, &source, records.registry())?;
+        Ok((
+            Self {
+                disk,
+                session,
+                directory,
+                records_receipts: prepared.records_receipts.clone(),
+                registry: records.shared_registry(),
+                source: Mutex::new(source),
+                first_records,
+            },
+            writable,
+        ))
+    }
+
+    fn open_writable(
+        directory: &Path,
+        source: &TerrainEditorInput,
+        registry: &Registry,
+    ) -> io::Result<(WritablePackage, Option<PathBuf>)> {
+        let (manifest, receipt) = PackageManifest::read_with_receipt(directory)?;
         if receipt != source.manifest || manifest.id != source.package {
             return Err(invalid(
                 "the target manifest changed while opening the Editor",
@@ -260,33 +533,13 @@ impl ModTarget {
         let writable = if let Some(path) = &first_records {
             WritablePackage::unpublished(confined(&directory, path)?, empty)
         } else {
-            WritablePackage::open_at(
-                manifest.records_path(&directory)?,
-                empty,
-                records.registry(),
-            )
-            .map_err(io::Error::other)?
+            WritablePackage::open_at(manifest.records_path(directory)?, empty, registry)
+                .map_err(io::Error::other)?
         };
         if writable.predecessor() != source.records {
             return Err(invalid("target Records changed while opening the Editor"));
         }
-        let records_baseline = records
-            .stamp_excluding_package_payload(&manifest.id)
-            .map_err(io::Error::other)?;
-        let terrain_baseline = other_terrain(prepared, &manifest.id);
-        Ok((
-            Self {
-                disk,
-                session,
-                directory,
-                records_baseline,
-                terrain_baseline,
-                registry: records.shared_registry(),
-                source: Mutex::new(source),
-                first_records,
-            },
-            writable,
-        ))
+        Ok((writable, first_records))
     }
 
     pub fn first_records(&self) -> Option<&Path> {
@@ -315,7 +568,12 @@ impl ModTarget {
             .map_err(|error| io::Error::other(error.to_string()))?;
         let _profile = self.disk.lock_current()?;
         let _package = self.lock()?;
-        let (mut manifest, previous) = self.check_inputs(&source)?;
+        let (mut manifest, previous) = self.check_target(&source)?;
+        let current = self
+            .session
+            .read_profile_files(None, Some(&self.directory), true)?;
+        self.records_receipts.check(&current, &self.session.root)?;
+        self.records_receipts.check_additional_targets(&current)?;
         let had_records = manifest.records.is_some();
         if !had_records {
             manifest.records = self.first_records.clone();
@@ -353,6 +611,7 @@ impl ModTarget {
             manifest_changed = true;
         }
         manifest.validate_packed(&meta)?;
+        self.validate_record_publication(&manifest, &publication, &document, writer, current)?;
         self.publish_records(
             &path,
             &source,
@@ -367,7 +626,63 @@ impl ModTarget {
         })?;
         source.requires = meta.requires;
         source.records = Some(ResourceFingerprint::from_bytes(publication.bytes()));
+        self.records_receipts
+            .update(&self.directory, &source, false)?;
         Ok(publication.into_saved())
+    }
+
+    fn validate_record_publication(
+        &self,
+        manifest: &PackageManifest,
+        publication: &WritablePublication,
+        document: &PackageDocument,
+        predecessor: &WritablePackage,
+        current: ProfileFiles,
+    ) -> io::Result<()> {
+        // Use the profile Game will read. A disabled author package is appended
+        // just for validation so its dependencies must already be published.
+        let validation = || {
+            let path = manifest
+                .records_path(&self.directory)?
+                .display()
+                .to_string();
+            let disk = self.disk.installed();
+            let mut files = if self.session.profile.packages == disk.profile.packages {
+                current
+            } else {
+                let candidate = disk.read_profile_files(None, Some(&self.directory), true)?;
+                self.records_receipts
+                    .check(&candidate, &self.session.root)?;
+                candidate
+            };
+            let input = files
+                .inputs
+                .iter_mut()
+                .find(|input| match input {
+                    InstalledInput::Records(name, _) => name == &path,
+                    InstalledInput::Assets(package) => package.id == document.id,
+                })
+                .ok_or_else(|| invalid("Records target missing from publication cut"))?;
+            *input = InstalledInput::Records(path.clone(), publication.bytes().to_vec());
+            files.manifests.insert(path, manifest.clone());
+            let cut = files.open_records()?;
+            for operation in &document.records {
+                let prior = &predecessor.document().records;
+                let before = prior
+                    .binary_search_by(|row| row.key.cmp(&operation.key))
+                    .ok()
+                    .map(|index| &prior[index]);
+                if before != Some(operation) {
+                    cut.validate_version(&operation.key, &document.id)
+                        .map_err(io::Error::other)?;
+                }
+            }
+            Ok::<_, io::Error>(())
+        };
+        validation().map_err(|error| invalid(format!(
+            "Cannot publish {} in the saved Game profile. Save any required definitions first. {error}",
+            document.id,
+        )))
     }
 
     pub fn save_terrain(&self, section: &TerrainSection) -> io::Result<TerrainEditorInput> {
@@ -416,6 +731,7 @@ impl ModTarget {
             self.publish_manifest(staged, source.manifest)?;
             next.manifest = ResourceFingerprint::from_bytes(&bytes);
         }
+        self.records_receipts.update(&self.directory, &next, true)?;
         *source = next.clone();
         Ok(next)
     }
@@ -496,7 +812,7 @@ impl ModTarget {
         lock_package_writer(&self.directory)
     }
 
-    fn check_inputs(
+    fn check_target(
         &self,
         source: &TerrainEditorInput,
     ) -> io::Result<(PackageManifest, Option<Vec<u8>>)> {
@@ -534,74 +850,23 @@ impl ModTarget {
                 )));
             }
         }
-        // A save checks the accepted inputs. Folding spatial operations and
-        // materializing effective terrain again cannot strengthen these receipts.
-        let mut current = self
-            .session
-            .read_profile_files(None, Some(&self.directory))?;
-        let records = current.open_records()?;
-        if records
-            .stamp_excluding_package_payload(&source.package)
-            .map_err(io::Error::other)?
-            != self.records_baseline
-        {
-            return Err(invalid(
-                "the opened Records baseline changed on disk; reopen the Editor before saving",
-            ));
-        }
-        let terrain = self.current_terrain_receipts(&current, &records, &source.package)?;
-        if terrain != self.terrain_baseline {
-            return Err(invalid(
-                "the opened Terrain baseline changed on disk; reopen the Editor before saving",
-            ));
-        }
-        self.disk.check_current()?;
         Ok((manifest, previous))
     }
 
-    fn current_terrain_receipts(
+    fn check_inputs(
         &self,
-        files: &ProfileFiles,
-        records: &RecordStore,
-        target: &PackageId,
-    ) -> io::Result<Vec<TerrainPredecessor>> {
-        let snapshot = records.snapshot();
-        let mut receipts = Vec::new();
-        for provider in snapshot
-            .load_order()
-            .iter()
-            .filter_map(|&id| snapshot.package(id))
-        {
-            if provider == target {
-                continue;
-            }
-            let Some(terrain) = files.terrain.get(provider) else {
-                continue;
-            };
-            let mut mounts = BTreeMap::<_, Vfs>::new();
-            for section in &terrain.sections {
-                let mount = match mounts.entry(section.mount) {
-                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        let path = files.assets[provider].get(section.mount).ok_or_else(|| {
-                            invalid(format!(
-                                "{provider}: undeclared terrain mount {}",
-                                section.mount
-                            ))
-                        })?;
-                        let mount = crate::installed_assets::open_source(&self.session.root, path)?;
-                        entry.insert(Vfs::new(vec![mount]))
-                    }
-                };
-                receipts.push(TerrainPredecessor {
-                    package: provider.clone(),
-                    mount: section.mount,
-                    key: section.key.clone(),
-                    fingerprint: terrain_predecessor(mount, &section.key)?,
-                });
-            }
-        }
-        Ok(receipts)
+        source: &TerrainEditorInput,
+    ) -> io::Result<(PackageManifest, Option<Vec<u8>>)> {
+        let (manifest, previous) = self.check_target(source)?;
+        // A save checks the accepted inputs. Folding spatial operations and
+        // materializing effective terrain again cannot strengthen these receipts.
+        let current = self
+            .session
+            .read_profile_files(None, Some(&self.directory), true)?;
+        self.records_receipts.check(&current, &self.session.root)?;
+        self.records_receipts.check_additional_targets(&current)?;
+        self.disk.check_current()?;
+        Ok((manifest, previous))
     }
 }
 
@@ -614,40 +879,30 @@ fn terrain_predecessor(assets: &Vfs, key: &str) -> io::Result<ResourceFingerprin
     Ok(receipt)
 }
 
-#[derive(PartialEq)]
-struct TerrainPredecessor {
-    package: PackageId,
-    mount: usize,
-    key: String,
-    fingerprint: ResourceFingerprint,
-}
-
-fn other_terrain(profile: &PreparedProfile, target: &PackageId) -> Vec<TerrainPredecessor> {
-    let mut owners: Vec<_> = profile
-        .asset_owners
+pub(super) fn admitted_terrain(
+    assets: &BTreeMap<PackageId, Range<usize>>,
+    receipts: &[TerrainSectionReceipt],
+) -> TerrainReceipts {
+    let mut owners: Vec<_> = assets
         .iter()
         .filter(|(_, range)| !range.is_empty())
         .collect();
     owners.sort_unstable_by_key(|(_, range)| range.start);
-    profile
-        .terrain_receipts
-        .iter()
-        .filter_map(|receipt| {
-            let index = owners.partition_point(|(_, range)| range.end <= receipt.mount);
-            let (package, range) = owners
-                .get(index)
-                .expect("accepted terrain receipt has an asset mount");
-            if *package == target {
-                return None;
-            }
-            Some(TerrainPredecessor {
-                package: (*package).clone(),
+    let mut expected = TerrainReceipts::new();
+    for receipt in receipts {
+        let index = owners.partition_point(|(_, range)| range.end <= receipt.mount);
+        let (package, range) = owners
+            .get(index)
+            .expect("accepted terrain receipt has an asset mount");
+        expected.entry((*package).clone()).or_default().insert(
+            TerrainSectionMount {
                 mount: receipt.mount - range.start,
                 key: receipt.key.clone(),
-                fingerprint: receipt.fingerprint,
-            })
-        })
-        .collect()
+            },
+            receipt.fingerprint,
+        );
+    }
+    expected
 }
 
 pub(crate) fn lock_package_writer(directory: &Path) -> io::Result<fs::File> {

@@ -9,8 +9,7 @@ use serde_json::{Map, Value};
 pub(super) struct RecordDetail {
     pub(super) versions: Vec<RecordVersion>,
     source: Option<usize>,
-    pub(super) fields: Option<Vec<FieldDraft>>,
-    pub(super) components: Vec<ComponentDraft>,
+    pub(super) draft: DraftFields,
     pub(super) references: Vec<DeclaredReference>,
 }
 
@@ -33,32 +32,17 @@ impl RecordDetail {
         let mut detail = Self {
             versions,
             source,
-            fields: None,
-            components: Vec::new(),
+            draft: DraftFields::default(),
             references: Vec::new(),
         };
         let Some(version) = source.map(|source| &detail.versions[source]) else {
             return Ok(detail);
         };
         let operation = &version.operation;
-        let Some(body) = &operation.value else {
+        if operation.value.is_none() {
             return Ok(detail);
-        };
-        let registry = store.registry();
-        let (_, schema) = registry
-            .require(operation.schema.as_str(), operation.version)
-            .map_err(|error| error.to_string())?;
-        detail.fields = Some(drafts(&schema.fields, body));
-        if let Some(components) = body.get(COMPONENTS_FIELD).and_then(Value::as_object) {
-            for (id, body) in components {
-                let schema = registry.get(id).expect("accepted component");
-                detail.components.push(ComponentDraft {
-                    id: schema.id.clone(),
-                    version: schema.version,
-                    fields: drafts(&schema.fields, body),
-                });
-            }
         }
+        detail.draft = DraftFields::new(operation, store.registry())?;
         let snapshot = store.snapshot();
         if let Some(candidate) = snapshot
             .packed_key(key)
@@ -90,13 +74,133 @@ impl RecordDetail {
     }
 
     pub(super) fn changed(&self) -> bool {
+        self.draft.changed()
+    }
+
+    pub(super) fn draft_value(&self) -> Result<Value, String> {
+        self.draft.value()
+    }
+
+    pub(super) fn draft_operation(&self) -> Result<OperationDocument, String> {
+        self.draft
+            .operation(&self.source().ok_or("Record missing")?.operation)
+    }
+
+    pub(super) fn set_field(&mut self, name: &str, value: &Value) -> Result<(), String> {
+        self.draft
+            .field_mut(&FieldPath {
+                component: None,
+                field: name.into(),
+            })?
+            .set(Some(value))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(in crate::editor) struct FieldPath {
+    pub(in crate::editor) component: Option<SchemaId>,
+    pub(in crate::editor) field: String,
+}
+
+impl FieldPath {
+    fn body<'a>(&self, body: &'a Value) -> Option<&'a Value> {
+        match &self.component {
+            Some(component) => body.get(COMPONENTS_FIELD)?.get(component.as_str()),
+            None => Some(body),
+        }
+    }
+
+    pub(super) fn copy(
+        &self,
+        source: &OperationDocument,
+        target: &mut OperationDocument,
+    ) -> Result<(), String> {
+        if source.schema != target.schema || source.version != target.version {
+            return Err(format!(
+                "Field {} has an incompatible destination schema",
+                self.field
+            ));
+        }
+        let source = source.value.as_ref().ok_or("Remove has no fields")?;
+        let source = self.body(source).ok_or("The source omits this component")?;
+        let value = source.get(&self.field).cloned();
+        let body = target.value.as_mut().ok_or("Remove has no fields")?;
+        let body = match &self.component {
+            Some(component) => body
+                .get_mut(COMPONENTS_FIELD)
+                .and_then(|values| values.get_mut(component.as_str()))
+                .ok_or(
+                    "The destination omits this component. Copy the full version to include it.",
+                )?,
+            None => body,
+        };
+        let fields = body.as_object_mut().ok_or("Record has no field object")?;
+        if let Some(value) = value {
+            fields.insert(self.field.clone(), value);
+        } else {
+            fields.remove(&self.field);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DraftFields {
+    pub(super) fields: Option<Vec<FieldDraft>>,
+    pub(super) components: Vec<ComponentDraft>,
+}
+
+impl DraftFields {
+    pub(super) fn new(operation: &OperationDocument, registry: &Registry) -> Result<Self, String> {
+        let Some(body) = &operation.value else {
+            return Ok(Self::default());
+        };
+        let (_, schema) = registry
+            .require(operation.schema.as_str(), operation.version)
+            .map_err(|error| error.to_string())?;
+        let mut detail = Self {
+            fields: Some(drafts(&schema.fields, body)),
+            components: Vec::new(),
+        };
+        if let Some(components) = body.get(COMPONENTS_FIELD).and_then(Value::as_object) {
+            for (id, body) in components {
+                let schema = registry.get(id).expect("accepted component");
+                detail.components.push(ComponentDraft {
+                    id: schema.id.clone(),
+                    version: schema.version,
+                    fields: drafts(&schema.fields, body),
+                });
+            }
+        }
+        Ok(detail)
+    }
+
+    pub(super) fn field_mut(&mut self, path: &FieldPath) -> Result<&mut FieldDraft, String> {
+        let fields = match &path.component {
+            Some(component) => self
+                .components
+                .iter_mut()
+                .find(|draft| &draft.id == component)
+                .map(|component| &mut component.fields),
+            None => self.fields.as_mut(),
+        };
+        fields
+            .and_then(|fields| {
+                fields
+                    .iter_mut()
+                    .find(|field| field.field.name.as_ref() == path.field)
+            })
+            .ok_or_else(|| format!("Record has no field {}", path.field))
+    }
+
+    pub(super) fn changed(&self) -> bool {
         self.fields
             .as_ref()
             .is_some_and(|fields| fields.iter().any(FieldDraft::changed))
             || self.components.iter().any(ComponentDraft::changed)
     }
 
-    pub(super) fn draft_value(&self) -> Result<Value, String> {
+    fn value(&self) -> Result<Value, String> {
         let fields = self
             .fields
             .as_ref()
@@ -115,27 +219,15 @@ impl RecordDetail {
         Ok(Value::Object(object))
     }
 
-    pub(super) fn draft_operation(&self) -> Result<OperationDocument, String> {
-        let mut operation = self.source().ok_or("Record missing")?.operation.clone();
-        if operation.op == Operation::Put {
-            operation.value = Some(self.draft_value()?);
+    pub(super) fn operation(
+        &self,
+        starting: &OperationDocument,
+    ) -> Result<OperationDocument, String> {
+        let mut operation = starting.clone();
+        if operation.op == Operation::Put && self.changed() {
+            operation.value = Some(self.value()?);
         }
         Ok(operation)
-    }
-
-    pub(super) fn set_field(&mut self, name: &str, value: &Value) -> Result<(), String> {
-        let field = self
-            .fields
-            .as_mut()
-            .and_then(|fields| {
-                fields
-                    .iter_mut()
-                    .find(|field| field.field.name.as_ref() == name)
-            })
-            .ok_or_else(|| format!("Record has no field {name}"))?;
-        field.included = true;
-        field.text = field_text(&field.field.kind, value);
-        Ok(())
     }
 }
 
@@ -176,9 +268,10 @@ fn field_values(fields: &[FieldDraft]) -> Result<Map<String, Value>, String> {
     Ok(object)
 }
 
-pub(super) struct FieldDraft {
+pub(in crate::editor) struct FieldDraft {
     field: Field,
     before: Option<Value>,
+    initial_text: String,
     text: String,
     included: bool,
 }
@@ -193,12 +286,16 @@ impl FieldDraft {
         Self {
             field,
             before: current,
+            initial_text: text.clone(),
             text,
             included,
         }
     }
 
     fn value(&self) -> Result<Option<Value>, String> {
+        if !self.changed() {
+            return Ok(self.before.clone());
+        }
         if !self.included {
             return Ok(None);
         }
@@ -211,13 +308,31 @@ impl FieldDraft {
     }
 
     pub(super) fn changed(&self) -> bool {
-        self.value().ok().is_none_or(|value| value != self.before)
+        let included = self.before.is_some() || !self.field.optional;
+        self.included != included || (self.included && self.text != self.initial_text)
+    }
+
+    pub(in crate::editor) fn set(&mut self, value: Option<&Value>) -> Result<(), String> {
+        if value.is_none() && !self.field.optional {
+            return Err(format!("{} is required", self.field.name));
+        }
+        self.included = value.is_some();
+        if let Some(value) = value {
+            self.text = field_text(&self.field.kind, value);
+        }
+        Ok(())
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui) {
+        self.show_input(ui, true);
+    }
+
+    pub(super) fn show_input(&mut self, ui: &mut egui::Ui, show_label: bool) {
         ui.push_id(self.field.id, |ui| {
             ui.horizontal(|ui| {
-                ui.label(self.field.name.as_ref());
+                if show_label {
+                    ui.label(self.field.name.as_ref());
+                }
                 if self.field.optional {
                     ui.checkbox(&mut self.included, "Set");
                     if !self.included
@@ -258,6 +373,49 @@ impl FieldDraft {
                 }
             }
         });
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(super) struct FieldInput {
+    path: FieldPath,
+    text: String,
+    included: bool,
+}
+
+impl DraftFields {
+    pub(super) fn inputs(&self) -> Vec<FieldInput> {
+        let inputs = |component: Option<&SchemaId>, fields: &[FieldDraft]| {
+            fields
+                .iter()
+                .filter(|field| field.changed())
+                .map(|field| FieldInput {
+                    path: FieldPath {
+                        component: component.cloned(),
+                        field: field.field.name.to_string(),
+                    },
+                    text: field.text.clone(),
+                    included: field.included,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut result = self
+            .fields
+            .as_deref()
+            .map_or_else(Vec::new, |fields| inputs(None, fields));
+        for component in &self.components {
+            result.extend(inputs(Some(&component.id), &component.fields));
+        }
+        result
+    }
+
+    pub(super) fn restore_inputs(&mut self, inputs: &[FieldInput]) -> Result<(), String> {
+        for input in inputs {
+            let field = self.field_mut(&input.path)?;
+            field.text.clone_from(&input.text);
+            field.included = input.included;
+        }
+        Ok(())
     }
 }
 
@@ -366,5 +524,39 @@ mod tests {
         assert!(draft.value().unwrap_err().starts_with("damage"));
         assert!(draft.changed());
         assert_eq!(draft.before, Some(value));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn operation(body: Value) -> OperationDocument {
+        OperationDocument {
+            key: "test.base:0x1".parse().unwrap(),
+            schema: "test.record".parse().unwrap(),
+            version: 1,
+            editor_id: None,
+            op: Operation::Put,
+            value: Some(body),
+        }
+    }
+
+    #[test]
+    fn copying_an_optional_field_preserves_presence_and_the_rest_of_the_destination() {
+        let absent = operation(json!({"amount": 1}));
+        let explicit = operation(json!({"amount": 2, "enabled": true}));
+        let body = json!({"amount": 3, "$components": {"test.extra": {"other": 4}}});
+        let mut destination = operation(body.clone());
+        let field = FieldPath {
+            component: None,
+            field: "enabled".into(),
+        };
+        field.copy(&explicit, &mut destination).unwrap();
+        assert_eq!(destination.value.as_ref().unwrap()["enabled"], true);
+        field.copy(&absent, &mut destination).unwrap();
+        assert_eq!(destination.value, Some(body));
     }
 }

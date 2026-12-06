@@ -105,7 +105,7 @@ fn invalid(message: impl Into<String>) -> StorageError {
     StorageError::Invalid(message.into())
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct PackageDocument {
     pub version: u32,
     pub id: PackageId,
@@ -117,7 +117,7 @@ pub struct PackageDocument {
     pub records: Vec<OperationDocument>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct OperationDocument {
     pub key: RecordKey,
     pub schema: SchemaId,
@@ -607,7 +607,6 @@ pub struct RecordStore {
     profile: Arc<Profile>,
     stamp: [u8; 32],
     catalog_bytes: u64,
-    writable: Option<usize>,
     timings: OpenTimings,
     authored_mounts: Arc<BTreeMap<PackageId, usize>>,
 }
@@ -666,7 +665,7 @@ impl RecordStore {
         } else {
             OpenMode::Runtime
         };
-        Self::resolve(inputs, None, mode)
+        Self::resolve(inputs, mode)
     }
 
     pub fn open(vfs: &Vfs, registry: &Registry) -> Result<Option<Self>, StorageError> {
@@ -683,7 +682,7 @@ impl RecordStore {
     pub fn validate_authoring(text: &str, registry: &Registry) -> Result<(), StorageError> {
         let source = Source::Authored(AUTHORING_KEY.into(), text.as_bytes().to_vec(), None);
         let inputs = Inputs::decode(vec![source], registry)?.with_seeded_core()?;
-        Self::resolve(inputs, None, OpenMode::Runtime)?;
+        Self::resolve(inputs, OpenMode::Runtime)?;
         Ok(())
     }
 
@@ -702,14 +701,10 @@ impl RecordStore {
         if inputs.layers.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Self::resolve(inputs, None, mode)?))
+        Ok(Some(Self::resolve(inputs, mode)?))
     }
 
-    fn resolve(
-        inputs: Inputs,
-        writable: Option<usize>,
-        mode: OpenMode,
-    ) -> Result<Self, StorageError> {
+    fn resolve(inputs: Inputs, mode: OpenMode) -> Result<Self, StorageError> {
         let resolve_start = Instant::now();
         let snapshot = Snapshot::resolve(
             inputs.layers.iter().map(|layer| &layer.package),
@@ -779,7 +774,6 @@ impl RecordStore {
             profile: Arc::new(inputs.profile),
             stamp,
             catalog_bytes: inputs.catalog_bytes,
-            writable,
             authored_mounts: Arc::new(authored_mounts),
             timings: OpenTimings {
                 open_and_decode: inputs.open_and_decode,
@@ -1020,6 +1014,14 @@ impl RecordStore {
         document: &PackageDocument,
         source: Arc<str>,
     ) -> Result<Self, StorageError> {
+        self.with_writable_sources([(document, source)])
+    }
+
+    /// Build one accepted snapshot from a group of identified authoring layers.
+    pub fn with_writable_sources<'a>(
+        &self,
+        sources: impl IntoIterator<Item = (&'a PackageDocument, Arc<str>)>,
+    ) -> Result<Self, StorageError> {
         let mut layers = self
             .source_layers
             .as_ref()
@@ -1027,25 +1029,17 @@ impl RecordStore {
                 invalid("open the profile for editing before applying a writable package")
             })?
             .to_vec();
-        let previous = self
-            .writable
-            .or_else(|| layers.iter().position(|old| old.package.id == document.id));
-        let mut layer = writable_layer(document, &self.registry, source)?;
-        let slot = if let Some(index) = previous {
-            if layer.package.id != layers[index].package.id {
-                return Err(invalid(
-                    "the writable records package changed its PackageId",
-                ));
+        for (document, source) in sources {
+            let mut layer = writable_layer(document, &self.registry, source)?;
+            if let Some(index) = layers.iter().position(|old| old.package.id == document.id) {
+                Arc::get_mut(&mut layer)
+                    .expect("new writable layer")
+                    .authored_mount = layers[index].authored_mount;
+                layers[index] = layer;
+            } else {
+                layers.push(layer);
             }
-            Arc::get_mut(&mut layer)
-                .expect("new writable layer")
-                .authored_mount = layers[index].authored_mount;
-            layers[index] = layer;
-            index
-        } else {
-            layers.push(layer);
-            layers.len() - 1
-        };
+        }
         let inputs = Inputs {
             layers,
             profile: self.profile.as_ref().clone(),
@@ -1053,7 +1047,7 @@ impl RecordStore {
             registry: self.registry.as_ref().clone(),
             open_and_decode: Duration::ZERO,
         };
-        Self::resolve(inputs, Some(slot), OpenMode::Editor)
+        Self::resolve(inputs, OpenMode::Editor)
     }
 
     /// Borrow an effective definition by its persistent key without I/O or parsing.

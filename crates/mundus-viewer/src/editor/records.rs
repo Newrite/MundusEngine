@@ -1,11 +1,20 @@
-use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use bevy::{
     prelude::*,
     tasks::{IoTaskPool, Task, block_on, poll_once},
 };
 use bevy_egui::{EguiContexts, egui};
-use mundus_cook::{records::installation::ModTarget, resources::PreparedResources};
+use mundus_cook::{
+    records::installation::{
+        InstalledProfile, ModTarget, ProfileDraft, RecordTarget, RecordsReceipts,
+    },
+    resources::PreparedResources,
+};
 use mundus_records::{
     COMPONENTS_FIELD, Lookup, Operation, PackageId, PlacementKey, RecordKey, Registry, SchemaKind,
     authoring,
@@ -24,24 +33,34 @@ use crate::{
     texture::TextureStream,
 };
 
+mod carry;
+mod commands;
 mod comparison;
 mod draft;
 pub(crate) mod proof;
 #[cfg(test)]
 mod tests;
-use draft::RecordDetail;
+pub(crate) use carry::Carry;
+use commands::CopyCommand;
+pub(super) use commands::{CellEdit, CopyDestination, CopyKind};
+pub(super) use draft::FieldPath;
+use draft::{DraftFields, RecordDetail};
 
 #[derive(Resource)]
 pub(crate) struct Workspace {
     base: Arc<RecordStore>,
     visible: Arc<RecordStore>,
     registry: Arc<Registry>,
-    writable: Option<Arc<WritablePackage>>,
-    installed: Option<Arc<ModTarget>>,
+    active: Option<PackageId>,
+    packages: BTreeMap<PackageId, PackageEdit>,
+    installed: Option<InstalledTargets>,
+    save_selection: Option<SaveSelection>,
+    copy_command: Option<CopyCommand>,
+    cell: Option<CellEdit>,
+    field_drafts: BTreeMap<(Option<PackageId>, RecordKey), DraftFields>,
     assets: Arc<Vfs>,
     resource_inputs: Option<ResourceInputs>,
     open_profile: Arc<dyn Fn() -> Result<Arc<RecordStore>, StorageError> + Send + Sync>,
-    document: Option<Arc<PackageDocument>>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     generation: u64,
@@ -60,6 +79,71 @@ pub(crate) struct Workspace {
     dirty: bool,
 }
 
+#[derive(Clone)]
+struct PackageEdit {
+    writable: Arc<WritablePackage>,
+    target: Option<Arc<ModTarget>>,
+    document: Arc<PackageDocument>,
+    dirty: bool,
+}
+
+impl PackageEdit {
+    fn new(writable: WritablePackage, target: Option<Arc<ModTarget>>) -> Self {
+        Self {
+            document: Arc::new(writable.document().clone()),
+            writable: Arc::new(writable),
+            target,
+            dirty: false,
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        self.dirty
+    }
+
+    fn set_document(&mut self, document: PackageDocument) {
+        self.dirty = document != *self.writable.document();
+        self.document = Arc::new(document);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct InstalledTargets {
+    disk: ProfileDraft,
+    session: InstalledProfile,
+    available: Arc<BTreeMap<PackageId, RecordTarget>>,
+    receipts: RecordsReceipts,
+    retained_folders: Vec<PathBuf>,
+}
+
+impl InstalledTargets {
+    pub(crate) fn new(
+        disk: ProfileDraft,
+        session: InstalledProfile,
+        available: BTreeMap<PackageId, RecordTarget>,
+        receipts: RecordsReceipts,
+    ) -> Self {
+        Self {
+            disk,
+            session,
+            available: Arc::new(available),
+            receipts,
+            retained_folders: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct SaveSelection {
+    selected: BTreeSet<PackageId>,
+    results: BTreeMap<PackageId, Result<(), String>>,
+}
+
+struct SaveResult {
+    package: PackageId,
+    result: Result<WritablePackage, String>,
+}
+
 struct Selection {
     key: RecordKey,
     pending: Option<Task<Result<(RecordDetail, comparison::Table), String>>>,
@@ -74,9 +158,12 @@ struct PlacementSelection {
     provider: PackageId,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Edit {
+    package: PackageId,
     after: OperationDocument,
     before: Option<OperationDocument>,
+    allocate: bool,
 }
 
 enum Action {
@@ -87,11 +174,11 @@ enum Action {
 
 struct Preview {
     action: Action,
-    document: Arc<PackageDocument>,
+    selected_before: Option<RecordKey>,
+    package: PackageEdit,
     visible: Arc<RecordStore>,
     surfaces: Option<Arc<NativeWorld>>,
     resources: Option<(Arc<PreparedResources>, Arc<ResourceBindings>)>,
-    dirty: bool,
 }
 
 struct Finished {
@@ -112,7 +199,7 @@ pub(crate) struct ResourceInputs {
 
 enum Work {
     Preview(Box<Preview>),
-    Save(Arc<WritablePackage>),
+    Save(Vec<SaveResult>),
 }
 
 impl Workspace {
@@ -135,8 +222,7 @@ impl Workspace {
         let mut workspace = Self::viewing(base, assets);
         workspace.visible = visible;
         workspace.registry = registry;
-        workspace.document = Some(Arc::new(writable.document().clone()));
-        workspace.writable = Some(Arc::new(writable));
+        workspace.set_initial_target(writable, None);
         workspace.open_profile = Arc::new(open_profile);
         workspace
     }
@@ -148,9 +234,7 @@ impl Workspace {
         assets: Arc<Vfs>,
     ) -> Self {
         let mut workspace = Self::viewing(base, assets);
-        workspace.document = Some(Arc::new(writable.document().clone()));
-        workspace.writable = Some(Arc::new(writable));
-        workspace.installed = Some(target);
+        workspace.set_initial_target(writable, Some(target));
         workspace
     }
 
@@ -159,9 +243,13 @@ impl Workspace {
             registry: base.shared_registry(),
             visible: base.clone(),
             base,
-            document: None,
-            writable: None,
+            active: None,
+            packages: BTreeMap::new(),
             installed: None,
+            save_selection: None,
+            copy_command: None,
+            cell: None,
+            field_drafts: BTreeMap::new(),
             assets,
             resource_inputs: None,
             open_profile: Arc::new(|| {
@@ -190,10 +278,36 @@ impl Workspace {
         self.visible.clone()
     }
 
+    pub(crate) fn configure_installed(&mut self, installed: Option<InstalledTargets>) {
+        self.installed = installed;
+    }
+
+    fn set_initial_target(&mut self, writable: WritablePackage, target: Option<Arc<ModTarget>>) {
+        let id = writable.document().id.clone();
+        self.active = Some(id.clone());
+        self.packages.insert(id, PackageEdit::new(writable, target));
+    }
+
     pub(crate) fn target_id(&self) -> Option<PackageId> {
-        self.writable
-            .as_ref()
-            .map(|writable| writable.document().id.clone())
+        self.active.clone()
+    }
+
+    fn active_package(&self) -> Option<&PackageEdit> {
+        self.active.as_ref().and_then(|id| self.packages.get(id))
+    }
+
+    fn can_write(&self, id: &PackageId) -> bool {
+        self.packages.contains_key(id)
+            || self
+                .installed
+                .as_ref()
+                .is_some_and(|targets| targets.available.contains_key(id))
+    }
+
+    fn is_record_dirty(&self, id: &PackageId, key: &RecordKey) -> bool {
+        self.packages.get(id).is_some_and(|edit| {
+            operation_for(&edit.document, key) != operation_for(edit.writable.document(), key)
+        })
     }
 
     pub(super) fn selected_key(&self) -> Option<RecordKey> {
@@ -202,15 +316,44 @@ impl Workspace {
             .map(|selection| selection.key.clone())
     }
 
-    pub(super) fn dirty(&self) -> bool {
-        self.dirty || self.has_field_draft()
+    pub(super) fn active_dirty(&self) -> bool {
+        self.active_package().is_some_and(PackageEdit::dirty) || self.active_field_draft()
+    }
+
+    pub(super) fn active_field_draft(&self) -> bool {
+        self.field_drafts
+            .iter()
+            .any(|((id, _), fields)| id == &self.active && fields.changed())
+            || self
+                .selection
+                .as_ref()
+                .and_then(|selection| selection.detail.as_ref())
+                .is_some_and(RecordDetail::changed)
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.generation
     }
 
     pub(super) fn has_field_draft(&self) -> bool {
-        self.selection
-            .as_ref()
-            .and_then(|selection| selection.detail.as_ref())
-            .is_some_and(RecordDetail::changed)
+        self.field_drafts.values().any(DraftFields::changed)
+            || self
+                .selection
+                .as_ref()
+                .and_then(|selection| selection.detail.as_ref())
+                .is_some_and(RecordDetail::changed)
+    }
+
+    fn stash_inspector(&mut self) {
+        if let Some(selection) = &mut self.selection
+            && let Some(detail) = &mut selection.detail
+        {
+            let identity = (self.active.clone(), selection.key.clone());
+            let draft = std::mem::take(&mut detail.draft);
+            if draft.changed() {
+                self.field_drafts.insert(identity, draft);
+            }
+        }
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -218,12 +361,12 @@ impl Workspace {
     }
 
     pub(super) fn has_target(&self) -> bool {
-        self.writable.is_some()
+        self.active.is_some()
     }
 
     fn document(&self) -> Result<&Arc<PackageDocument>, String> {
-        self.document
-            .as_ref()
+        self.active_package()
+            .map(|package| &package.document)
             .ok_or_else(|| "Choose an active mod first".into())
     }
 
@@ -246,25 +389,21 @@ impl Workspace {
     }
 
     pub(crate) fn select(&mut self, key: RecordKey) {
+        self.stash_inspector();
+        self.field_drafts.retain(|_, draft| draft.changed());
         if self.selected_key().as_ref() != Some(&key) {
             self.comparison_open = false;
             self.viewed_version = None;
+            self.cell = None;
         }
         self.key_input = key.to_string();
         self.search_matches.clear();
         let store = self.visible.clone();
         let requested = key.clone();
         let target = self.target_id();
-        let applied_draft = self.dirty
-            && self
-                .writable
-                .as_ref()
-                .zip(self.document.as_ref())
-                .is_some_and(|(saved, document)| {
-                    let operation = operation_for(document, &key);
-                    let before = operation_for(saved.document(), &key);
-                    operation != before
-                });
+        let applied_draft = target
+            .as_ref()
+            .is_some_and(|id| self.is_record_dirty(id, &key));
         let pending = IoTaskPool::get().spawn(async move {
             let detail = RecordDetail::open(&store, &requested, target.as_ref())?;
             let comparison = comparison::Table::new(&store, &detail.versions, target.as_ref());
@@ -322,9 +461,36 @@ impl Workspace {
         index: &SceneIndex,
         after: OperationDocument,
     ) -> Result<(), String> {
-        let document = self.document()?;
-        let before = operation_for(document, &after.key).cloned();
-        match self.visible.snapshot().outcome(&after.key) {
+        let target = self.target_id().ok_or("Choose an active mod first")?;
+        self.preview_operation_for(index, target, after)
+    }
+
+    fn preview_operation_for(
+        &mut self,
+        index: &SceneIndex,
+        package: PackageId,
+        after: OperationDocument,
+    ) -> Result<(), String> {
+        if !self.can_write(&package) {
+            return Err(format!("{package} is read only"));
+        }
+        self.prepare(
+            index,
+            Action::Apply(Box::new(Edit {
+                package,
+                before: None,
+                after,
+                allocate: false,
+            })),
+        )
+    }
+
+    fn validate_operation(
+        visible: &RecordStore,
+        document: &PackageDocument,
+        after: &OperationDocument,
+    ) -> Result<(), String> {
+        match visible.snapshot().outcome(&after.key) {
             Lookup::Found(winner) | Lookup::Removed(winner) if winner.schema != after.schema => {
                 return Err(format!(
                     "{} is already published as {}",
@@ -349,7 +515,7 @@ impl Workspace {
                 "Removing a definition owned by this package requires retiring its key".into(),
             );
         }
-        self.prepare(index, Action::Apply(Box::new(Edit { before, after })))
+        Ok(())
     }
 
     pub(super) fn new_template(&self) -> Result<String, String> {
@@ -372,7 +538,7 @@ impl Workspace {
         }))
     }
 
-    fn prepare(&mut self, index: &SceneIndex, action: Action) -> Result<(), String> {
+    fn prepare(&mut self, index: &SceneIndex, mut action: Action) -> Result<(), String> {
         if self.transaction.is_some() {
             return Err("A records transaction is in progress".into());
         }
@@ -409,25 +575,43 @@ impl Workspace {
         let resource_change = matches!(edit.after.schema.as_ref(), IMAGE_SCHEMA | MODEL_SCHEMA);
         let next = next.cloned();
         let operation = next.as_ref().map(|op| op.op);
-        let current = self.document()?.clone();
-        let writable = self
-            .writable
-            .clone()
-            .expect("document has a writable package");
-        let installed_source = self
-            .installed
-            .as_ref()
-            .map(|_| Arc::<str>::from(writable.path().display().to_string()));
-        let base = self.base.clone();
+        let target = edit.package.clone();
+        let package = self.packages.get(&target).cloned();
+        let installed = self.installed.clone();
+        let base = self.visible.clone();
         let registry = self.registry.clone();
         let assets = self.assets.clone();
         let resource_inputs = self.resource_inputs.clone();
         let world = index.0.clone();
         let generation = self.generation;
+        let selected_before = self.selected_key();
         self.status = "Preparing record preview".into();
         self.transaction = Some(IoTaskPool::get().spawn(async move {
             let result = (|| {
-                let mut document = (*current).clone();
+                let mut package = match package {
+                    Some(package) => package,
+                    None => {
+                        let installed = installed.ok_or("Choose an active mod first")?;
+                        let entry = installed.available.get(&target).ok_or("Destination is read only")?;
+                        let (writer, writable) = entry.open(installed.disk, installed.session, registry.clone(), installed.receipts)
+                            .map_err(|error| error.to_string())?;
+                        PackageEdit::new(writable, Some(Arc::new(writer)))
+                    }
+                };
+                let mut next = next;
+                if let Action::Apply(edit) = &mut action {
+                    if edit.allocate {
+                        if package.document.ledger.exhausted() {
+                            return Err(format!("{} has exhausted its local ID range", package.document.id));
+                        }
+                        edit.after.key = RecordKey::new(target.clone(), package.document.ledger.next());
+                        next = Some(edit.after.clone());
+                    }
+                    Self::validate_operation(&base, &package.document, &edit.after)?;
+                    edit.before = operation_for(&package.document, &edit.after.key).cloned();
+                }
+                let key = next.as_ref().map_or(key, |operation| operation.key.clone());
+                let mut document = (*package.document).clone();
                 if key.origin() == &document.id
                     && key.local() == document.ledger.next()
                     && !document.ledger.exhausted()
@@ -435,70 +619,31 @@ impl Workspace {
                 {
                     document.allocate_key().map_err(|error| error.to_string())?;
                 }
-                let mut requires = writable.document().requires.clone();
+                let mut requires = package.writable.document().requires.clone();
                 document.records.retain(|entry| entry.key != key);
                 document.records.extend(next);
                 document.records.sort_by(|a, b| a.key.cmp(&b.key));
                 for entry in &document.records {
-                    let references = entry
-                        .value
-                        .as_ref()
-                        .map(|value| {
-                            registry.references(entry.schema.as_ref(), entry.version, value)
-                        })
-                        .transpose()
-                        .map_err(|error| error.to_string())?
-                        .unwrap_or_default();
-                    let schema = registry
-                        .get(entry.schema.as_ref())
-                        .ok_or_else(|| format!("Unknown schema {}", entry.schema))?;
-                    let components = entry
-                        .value
-                        .as_ref()
-                        .and_then(|value| value.get(COMPONENTS_FIELD))
-                        .and_then(Value::as_object)
-                        .into_iter()
-                        .flat_map(|components| components.keys())
-                        .filter_map(|component| registry.get(component));
-                    let mut schemas: Vec<_> = std::iter::once(schema).chain(components).collect();
-                    let mut visited = BTreeSet::new();
-                    let mut owners = BTreeSet::new();
-                    while let Some(schema) = schemas.pop() {
-                        if visited.insert(&schema.id) {
-                            owners.insert(&schema.owner);
-                            schemas.extend(
-                                schema
-                                    .referenced_types()
-                                    .into_iter()
-                                    .filter_map(|id| registry.get(id.as_ref())),
-                            );
-                        }
-                    }
-                    for origin in std::iter::once(entry.key.origin())
-                        .chain(references.iter().map(|reference| reference.target.origin()))
-                        .chain(owners)
-                        .filter(|origin| *origin != &document.id)
-                    {
-                        let release = base.package_release(origin).ok_or_else(|| {
-                            format!("Record {key} requires unavailable package {origin}")
-                        })?;
-                        requires.entry(origin.clone()).or_insert(release);
+                    for (id, release) in commands::required_packages(&base, &document.id, entry)? {
+                        requires.entry(id).or_insert(release);
                     }
                 }
                 document.requires = requires;
                 let visible = Arc::new(
-                    if let Some(source) = installed_source {
-                        base.with_writable_source(&document, source)
+                    if package.target.is_some() {
+                        base.with_writable_source(&document, Arc::from(package.writable.path().display().to_string()))
                     } else {
                         base.with_writable(&document, &registry)
                     }.map_err(|error| error.to_string())?,
                 );
                 for entry in &document.records {
-                    if operation_for(writable.document(), &entry.key) != Some(entry) {
+                    if operation_for(package.writable.document(), &entry.key) != Some(entry) {
                         visible.validate_version(&entry.key, &document.id).map_err(|error| error.to_string())?;
                     }
                 }
-                let resources = if resource_change
+                let effective_change = (resource_change || surface_change) &&
+                    effective_record_changed(&base, &visible, &key).map_err(|error| error.to_string())?;
+                let resources = if resource_change && effective_change
                     && let Some(inputs) = &resource_inputs
                 {
                     trace!(target: "mundus_record_edit", %key, "prepare registered resources");
@@ -517,7 +662,7 @@ impl Workspace {
                 } else {
                     None
                 };
-                let surfaces = if surface_change {
+                let surfaces = if surface_change && effective_change {
                     trace!(target: "mundus_record_edit", %key, "prepare record surfaces");
                     let default_bindings = ResourceBindings::default();
                     let bindings = resources.as_ref().map(|(_, bindings)| bindings.as_ref())
@@ -549,14 +694,14 @@ impl Workspace {
                         Some(next)
                     }
                 } else { None };
-                let dirty = document != *writable.document();
+                package.set_document(document);
                 Ok(Work::Preview(Box::new(Preview {
                     action,
-                    document: Arc::new(document),
+                    selected_before,
+                    package,
                     visible,
                     surfaces,
                     resources,
-                    dirty,
                 })))
             })();
             Finished { generation, result }
@@ -565,35 +710,75 @@ impl Workspace {
     }
 
     pub(super) fn save(&mut self) -> Result<(), String> {
+        let target = self.target_id().ok_or("Choose an active mod first")?;
+        self.save_packages(BTreeSet::from([target]))
+    }
+
+    fn unapplied_packages(&self) -> BTreeSet<PackageId> {
+        let mut packages: BTreeSet<_> = self
+            .field_drafts
+            .iter()
+            .filter(|(_, draft)| draft.changed())
+            .filter_map(|((id, _), _)| id.clone())
+            .collect();
+        if let Some(id) = &self.active
+            && self
+                .selection
+                .as_ref()
+                .and_then(|selection| selection.detail.as_ref())
+                .is_some_and(RecordDetail::changed)
+        {
+            packages.insert(id.clone());
+        }
+        packages
+    }
+
+    fn save_packages(&mut self, selected: BTreeSet<PackageId>) -> Result<(), String> {
         if self.transaction.is_some() {
             return Err("A records transaction is in progress".into());
         }
-        let document = self.document()?.clone();
-        let writable = self
-            .writable
-            .clone()
-            .expect("document has a writable package");
-        let target = self.installed.clone();
         let registry = self.registry.clone();
         let open_profile = self.open_profile.clone();
-        let predecessor = self
-            .base
-            .stamp_excluding_package_payload(&document.id)
-            .map_err(|error| error.to_string())?;
+        let base = self.base.clone();
+        let unapplied = self.unapplied_packages();
+        let snapshot = self.visible.snapshot();
+        let packages: Vec<_> = snapshot
+            .load_order()
+            .iter()
+            .filter_map(|&symbol| snapshot.package(symbol))
+            .filter(|id| selected.contains(*id))
+            .filter_map(|id| {
+                let pending = self
+                    .packages
+                    .get(id)
+                    .filter(|package| package.dirty())
+                    .cloned();
+                (pending.is_some() || unapplied.contains(id)).then(|| (id.clone(), pending))
+            })
+            .collect();
+        if packages.is_empty() {
+            return Err("Select at least one package with applied changes".into());
+        }
         let generation = self.generation;
         self.status = "Saving record edits".into();
         self.transaction = Some(IoTaskPool::get().spawn(async move {
-            let result = (|| {
-                if let Some(target) = target {
-                    trace!(target: "mundus_record_edit", package = %document.id, "publish installed records");
-                    let saved = target
-                        .save_records(&writable, &document, &registry)
-                        .map_err(|error| error.to_string())?;
-                    return Ok(Work::Save(Arc::new(saved)));
+            let results = packages.into_iter().map(|(package_id, package)| {
+                if unapplied.contains(&package_id) {
+                    return SaveResult {
+                        package: package_id,
+                        result: Err("Apply the unapplied field edits before saving this package".into()),
+                    };
                 }
-                let mut writable = (*writable).clone();
-                writable
-                    .save_checked(&document, &registry, || {
+                let package = package.expect("selected applied package");
+                let document = package.document;
+                let save = || {
+                    if let Some(target) = package.target {
+                        trace!(target: "mundus_record_edit", package = %document.id, "publish installed records");
+                        return target.save_records(&package.writable, &document, &registry);
+                    }
+                    let mut writable = (*package.writable).clone();
+                    let predecessor = base.stamp_excluding_package_payload(&document.id)?;
+                    writable.save_checked(&document, &registry, || {
                         let current = open_profile().map_err(|error| {
                             StorageError::Invalid(format!("Open records baseline · {error}"))
                         })?;
@@ -603,11 +788,12 @@ impl Workspace {
                             ));
                         }
                         Ok(())
-                    })
-                    .map_err(|error| error.to_string())?;
-                Ok(Work::Save(Arc::new(writable)))
-            })();
-            Finished { generation, result }
+                    })?;
+                    Ok(writable)
+                };
+                SaveResult { package: package_id, result: save().map_err(|error| error.to_string()) }
+            }).collect();
+            Finished { generation, result: Ok(Work::Save(results)) }
         }));
         Ok(())
     }
@@ -631,7 +817,13 @@ impl Workspace {
         };
         selection.pending = None;
         match result {
-            Ok((detail, comparison)) => {
+            Ok((mut detail, comparison)) => {
+                if let Some(draft) = self
+                    .field_drafts
+                    .remove(&(self.active.clone(), selection.key.clone()))
+                {
+                    detail.draft = draft;
+                }
                 if self.comparison_open
                     && self.viewed_version.as_ref().is_none_or(|provider| {
                         !comparison
@@ -650,13 +842,20 @@ impl Workspace {
     }
 
     fn finish_preview(&mut self, preview: Preview) {
+        let current = self.selected_key();
         let selected = match &preview.action {
-            Action::Apply(edit) => Some(edit.after.key.clone()),
-            _ => self
-                .selection
-                .as_ref()
-                .map(|selection| selection.key.clone()),
+            Action::Apply(edit) if current == preview.selected_before => {
+                Some(edit.after.key.clone())
+            }
+            _ => current,
         };
+        self.stash_inspector();
+        if let Action::Apply(edit) = &preview.action {
+            self.field_drafts
+                .remove(&(Some(edit.package.clone()), edit.after.key.clone()));
+            // The no-target inspector draft is used only while choosing the first active mod.
+            self.field_drafts.remove(&(None, edit.after.key.clone()));
+        }
         match preview.action {
             Action::Apply(edit) => {
                 self.undo.push(*edit);
@@ -674,7 +873,8 @@ impl Workspace {
             }
         }
         self.generation += 1;
-        self.document = Some(preview.document);
+        let owner = preview.package.document.id.clone();
+        self.packages.insert(owner, preview.package);
         self.visible = preview.visible;
         if let Some((resources, bindings)) = preview.resources
             && let Some(inputs) = &mut self.resource_inputs
@@ -682,7 +882,7 @@ impl Workspace {
             inputs.bindings = bindings;
             inputs.resources = resources;
         }
-        self.dirty = preview.dirty;
+        self.dirty = self.packages.values().any(PackageEdit::dirty);
         self.status = if self.dirty {
             "Record preview applied · unsaved changes".into()
         } else {
@@ -699,23 +899,70 @@ impl Workspace {
         }
     }
 
-    fn finish_save(&mut self, writable: Arc<WritablePackage>) {
-        let owner = &writable.document().id;
-        let introduces_key =
-            |edit: &Edit| edit.before.is_none() && edit.after.key.origin() == owner;
-        if let Some(position) = self.undo.iter().rposition(introduces_key) {
-            self.undo.drain(..=position);
+    fn finish_save(&mut self, results: Vec<SaveResult>) {
+        let mut saved = 0;
+        let mut failed = 0;
+        for outcome in results {
+            let id = outcome.package;
+            let result = match outcome.result {
+                Ok(writable) => {
+                    let introduces_key = |edit: &Edit| {
+                        edit.package == id
+                            && edit.before.is_none()
+                            && edit.after.key.origin() == &id
+                    };
+                    if let Some(position) = self.undo.iter().rposition(introduces_key) {
+                        let mut position = position + 1;
+                        self.undo.retain(|edit| {
+                            let keep = edit.package != id || position == 0;
+                            position = position.saturating_sub(1);
+                            keep
+                        });
+                    }
+                    if let Some(position) = self.redo.iter().rposition(introduces_key) {
+                        let mut position = position + 1;
+                        self.redo.retain(|edit| {
+                            let keep = edit.package != id || position == 0;
+                            position = position.saturating_sub(1);
+                            keep
+                        });
+                    }
+                    let package = self
+                        .packages
+                        .get_mut(&id)
+                        .expect("known publication target");
+                    package.document = Arc::new(writable.document().clone());
+                    package.writable = Arc::new(writable);
+                    package.dirty = false;
+                    if self.active.as_ref() == Some(&id)
+                        && let Some(selection) = &mut self.selection
+                    {
+                        selection.applied_draft = false;
+                    }
+                    saved += 1;
+                    Ok(())
+                }
+                Err(error) => {
+                    failed += 1;
+                    Err(error)
+                }
+            };
+            if let Some(selection) = &mut self.save_selection {
+                if result.is_ok() {
+                    selection.selected.remove(&id);
+                }
+                selection.results.insert(id, result.clone());
+            }
+            if let Err(error) = result {
+                self.status = error;
+            }
         }
-        if let Some(position) = self.redo.iter().rposition(introduces_key) {
-            self.redo.drain(..=position);
+        self.dirty = self.packages.values().any(PackageEdit::dirty);
+        if failed == 0 {
+            self.status = "Saved record edits".into();
+        } else if saved > 0 {
+            self.status = format!("Saved {saved} · failed {failed} · {}", self.status);
         }
-        self.document = Some(Arc::new(writable.document().clone()));
-        self.writable = Some(writable);
-        self.dirty = false;
-        if let Some(selection) = &mut self.selection {
-            selection.applied_draft = false;
-        }
-        self.status = "Saved record edits".into();
     }
 }
 
@@ -785,6 +1032,12 @@ pub(super) enum UiAction {
     OpenRecord(String),
     Compare,
     ViewVersion(PackageId),
+    SelectCell(CellEdit),
+    ApplyCell,
+    OpenCopy(commands::CopyKind),
+    Copy(commands::CopyDestination),
+    OpenSave,
+    SaveSelected,
     Apply(Result<OperationDocument, String>),
     Export(Result<OperationDocument, String>),
     Template,
@@ -927,17 +1180,16 @@ pub(crate) fn panel(
         });
         let busy =
             workspace.transaction.is_some() || mod_mode.as_ref().is_some_and(|mode| mode.editing());
-        if let Some(writable) = &workspace.writable {
+        if let Some(package) = workspace.active_package() {
+            let writable = &package.writable;
             ui.label(format!("Writing to {}", writable.document().id));
-            if let Some(document) = &workspace.document {
-                for (id, release) in &document.requires {
-                    if !writable.document().requires.contains_key(id) {
-                        ui.label(format!("Adds dependency · {id} release {release}"));
-                    }
+            for (id, release) in &package.document.requires {
+                if !writable.document().requires.contains_key(id) {
+                    ui.label(format!("Adds dependency · {id} release {release}"));
                 }
             }
-            if workspace
-                .installed
+            if package
+                .target
                 .as_ref()
                 .and_then(|target| target.first_records())
                 .is_some()
@@ -1001,9 +1253,11 @@ pub(crate) fn panel(
             }
             if ui
                 .add_enabled(
-                    !busy && workspace.dirty,
+                    !busy
+                        && (workspace.dirty
+                            || (workspace.has_field_draft() && workspace.installed.is_some())),
                     egui::Button::new(if workspace.installed.is_some() {
-                        "Save mod"
+                        "Save packages…"
                     } else {
                         "Save records"
                     }),
@@ -1018,32 +1272,55 @@ pub(crate) fn panel(
         }
     });
     if workspace.comparison_open {
+        let busy = workspace.busy() || mod_mode.as_ref().is_some_and(|mode| mode.editing());
+        let access = workspace.comparison_access();
         let Workspace {
+            active,
             selection,
             viewed_version,
             differences_only,
+            cell,
+            field_drafts,
             ..
         } = &mut *workspace;
         if let Some(selection) = selection
-            && let (Some(detail), Some(comparison)) = (&selection.detail, &selection.comparison)
+            && let (Some(detail), Some(comparison)) = (&mut selection.detail, &selection.comparison)
         {
             let available = (viewport.width() - width - 49.).max(250.);
-            let (close, view) = comparison.show(
+            let mut field = cell.as_ref().and_then(|cell| {
+                let draft = if active.as_ref() == Some(&cell.package) {
+                    &mut detail.draft
+                } else {
+                    field_drafts.get_mut(&(Some(cell.package.clone()), cell.key.clone()))?
+                };
+                draft.field_mut(&cell.field).ok()
+            });
+            let (close, command) = comparison.show(
                 context,
                 &selection.key,
-                detail,
+                &detail.versions,
                 viewed_version.as_ref(),
                 differences_only,
                 available,
                 (viewport.height() * 0.30).clamp(95., 300.),
-                selection.applied_draft,
+                &access,
+                cell.as_ref(),
+                field.as_deref_mut(),
+                busy,
             );
             if close {
                 workspace.comparison_open = false;
-            } else if let Some(provider) = view {
-                action = Some(UiAction::ViewVersion(provider));
+            }
+            if command.is_some() {
+                action = command;
             }
         }
+    }
+    if let Some(command) = workspace.show_copy(context) {
+        action = Some(command);
+    }
+    if let Some(command) = workspace.show_save(context) {
+        action = Some(command);
     }
     if let Some(action) = action {
         let result = workspace.dispatch(action, &index, mod_mode.as_deref_mut());
@@ -1090,8 +1367,28 @@ impl Workspace {
                 {
                     return Err(format!("{provider} is not in this comparison"));
                 }
+                if self.viewed_version.as_ref() != Some(&provider) {
+                    self.cell = None;
+                }
                 self.viewed_version = Some(provider);
                 Ok(())
+            }
+            UiAction::SelectCell(cell) => self.select_cell(cell),
+            UiAction::ApplyCell => self.apply_cell(index),
+            UiAction::OpenCopy(kind) => self.open_copy(kind),
+            UiAction::Copy(destination) => self.copy(index, destination),
+            UiAction::OpenSave => {
+                self.open_save();
+                Ok(())
+            }
+            UiAction::SaveSelected => {
+                let selected = self
+                    .save_selection
+                    .as_ref()
+                    .ok_or("Open the Save packages dialog first")?
+                    .selected
+                    .clone();
+                self.save_packages(selected)
             }
             UiAction::Apply(operation) => {
                 let operation = operation?;
@@ -1188,10 +1485,6 @@ impl Workspace {
             self.dispatch(UiAction::Apply(detail.draft_operation()), index, None)?;
         }
         Ok(())
-    }
-
-    pub(super) fn has_applied_changes(&self) -> bool {
-        self.dirty
     }
 
     pub(super) fn observed_record(
@@ -1323,9 +1616,43 @@ impl Workspace {
             .flatten()
     }
 
+    pub(super) fn choose_save_packages(
+        &mut self,
+        packages: BTreeSet<PackageId>,
+    ) -> Result<(), String> {
+        self.save_selection
+            .as_mut()
+            .ok_or("Open the Save packages dialog first")?
+            .selected = packages;
+        Ok(())
+    }
+
+    pub(super) fn save_outcome(&self, id: &PackageId) -> Option<&Result<(), String>> {
+        self.save_selection.as_ref()?.results.get(id)
+    }
+
     pub(super) fn status(&self) -> &str {
         &self.status
     }
+}
+
+fn effective_record_changed(
+    before: &RecordStore,
+    after: &RecordStore,
+    key: &RecordKey,
+) -> Result<bool, StorageError> {
+    let before_snapshot = before.snapshot();
+    let after_snapshot = after.snapshot();
+    Ok(
+        match (before_snapshot.outcome(key), after_snapshot.outcome(key)) {
+            (Lookup::Found(old), Lookup::Found(new)) => {
+                before_snapshot.package(old.provider) != after_snapshot.package(new.provider)
+                    || before.body_fingerprint(old)? != after.body_fingerprint(new)?
+            }
+            (Lookup::Missing | Lookup::Removed(_), Lookup::Missing | Lookup::Removed(_)) => false,
+            _ => true,
+        },
+    )
 }
 
 fn operation_for<'a>(
@@ -1489,14 +1816,14 @@ fn show_detail(
     }
     let edited = detail.changed();
     ui.add_enabled_ui(!busy, |ui| {
-        if let Some(fields) = &mut detail.fields {
+        if let Some(fields) = &mut detail.draft.fields {
             for field in fields {
                 field.show(ui);
             }
         }
-        if !detail.components.is_empty() {
+        if !detail.draft.components.is_empty() {
             ui.collapsing("Inline components", |ui| {
-                for component in &mut detail.components {
+                for component in &mut detail.draft.components {
                     component.show(ui);
                 }
             });
