@@ -1,6 +1,8 @@
 //! Bind the winning package operations to physical rows of the accepted world.
-use crate::placement_input::{EffectivePlacements, PlacementPut, ResolvedPlacement};
-use mundus_records::{PlacementKey, SpaceKey};
+use crate::placement_input::{
+    EffectivePlacements, PlacementHistory, PlacementPut, ResolvedPlacement,
+};
+use mundus_records::{PlacementKey, RecordKey, SpaceKey, storage::RecordStore};
 use mundus_world::{
     KeyedPlacementBinding, NativeWorld, Placement, PlacementPageId, PlacementProjection,
     RecordBase, WorldError, WorldIndex, placement_overrides::PlacementOverride,
@@ -31,9 +33,9 @@ pub fn extend_record_bases(
     let names: BTreeSet<_> = header
         .record_bases
         .iter()
-        .map(|base| base.id.as_str())
+        .map(|base| base.id.clone())
         .collect();
-    let mut additional = BTreeMap::new();
+    let mut additional = BTreeSet::new();
     for (key, row) in &placements.rows {
         let Some(put) = &row.put else { continue };
         if !rooms.contains_key(&row.space) || existing.contains(&put.definition) {
@@ -45,27 +47,68 @@ pub fn extend_record_bases(
                 put.definition
             )));
         }
-        if let std::collections::btree_map::Entry::Vacant(slot) = additional.entry(&put.definition)
-        {
-            let id = format!(
-                "base-{}-{:08x}",
-                put.definition.origin().as_str().replace('.', "_"),
-                put.definition.local().get()
-            );
-            if names.contains(id.as_str()) {
-                return Err(WorldError::Invalid(format!(
-                    "authored base {id} collides with generated binding for {}",
-                    put.definition
-                )));
-            }
-            slot.insert(RecordBase {
-                id,
-                definition: put.definition.clone(),
-                origin: None,
-            });
-        }
+        additional.insert(put.definition.clone());
     }
-    header.record_bases.extend(additional.into_values());
+    append_base_bindings(header, names, additional)
+}
+
+/// Historical versions may use alias-free definitions with no winning
+/// placement. Give those definitions ordinary catalogue bindings in Editor.
+pub(crate) fn extend_preview_bases(
+    header: &mut WorldIndex,
+    records: &RecordStore,
+    history: &PlacementHistory,
+    rooms: &BTreeMap<SpaceKey, String>,
+) -> Result<(), WorldError> {
+    let existing: BTreeSet<_> = header
+        .record_bases
+        .iter()
+        .map(|base| &base.definition)
+        .collect();
+    let names = header
+        .record_bases
+        .iter()
+        .map(|base| base.id.clone())
+        .collect();
+    let additional: BTreeSet<_> = history
+        .puts()
+        .filter(|(space, put)| {
+            rooms.contains_key(*space)
+                && put.base_alias.is_none()
+                && !existing.contains(&put.definition)
+        })
+        .map(|(_, put)| put.definition.clone())
+        .collect();
+    let additional = additional.into_iter().filter(|key| {
+        records
+            .view_typed::<mundus_world::records_native::ObjectDefinition<'_>>(key)
+            .is_ok_and(|object| object.is_some())
+    });
+    append_base_bindings(header, names, additional)
+}
+
+fn append_base_bindings(
+    header: &mut WorldIndex,
+    names: BTreeSet<String>,
+    additional: impl IntoIterator<Item = RecordKey>,
+) -> Result<(), WorldError> {
+    for definition in additional {
+        let id = format!(
+            "base-{}-{:08x}",
+            definition.origin().as_str().replace('.', "_"),
+            definition.local().get()
+        );
+        if names.contains(&id) {
+            return Err(WorldError::Invalid(format!(
+                "authored base {id} collides with generated binding for {definition}"
+            )));
+        }
+        header.record_bases.push(RecordBase {
+            id,
+            definition,
+            origin: None,
+        });
+    }
     Ok(())
 }
 
@@ -152,7 +195,7 @@ fn project_one(
     }))
 }
 
-fn base_alias(world: &NativeWorld, put: &PlacementPut) -> Result<String, WorldError> {
+pub fn base_alias(world: &NativeWorld, put: &PlacementPut) -> Result<String, WorldError> {
     if let Some(alias) = &put.base_alias {
         if world
             .base_slot(alias)

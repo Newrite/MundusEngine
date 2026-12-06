@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use super::comparison::table_cell;
 
+mod edit;
+pub(in crate::editor) use edit::Command as EditCommand;
+pub(in crate::editor) use edit::pointer::{Event as PointerEvent, Viewport as PointerViewport};
+
 use crate::{
     editor::mod_target::proof::{Widget, Widgets},
     memory::Memory,
@@ -22,6 +26,8 @@ pub(crate) struct Carry {
     key: Option<PlacementKey>,
     pub(super) affected_only: bool,
     compare: bool,
+    #[serde(default)]
+    edit: edit::Carry,
 }
 
 pub(super) struct Browser {
@@ -31,6 +37,7 @@ pub(super) struct Browser {
     selection_message: Option<String>,
     lookup: Option<Lookup>,
     revision: u64,
+    pub(super) edit: edit::Edit,
 }
 
 enum Lookup {
@@ -44,12 +51,14 @@ pub(super) enum Action {
     Select(PlacementKey),
     Compare,
     OpenBase(PackageId),
+    Edit(EditCommand),
 }
 
 impl Browser {
     pub(super) fn new(history: PlacementHistory, carry: Option<Carry>) -> Self {
-        let state = carry.unwrap_or_default();
-        Self {
+        let mut state = carry.unwrap_or_default();
+        let edits = std::mem::take(&mut state.edit);
+        let mut browser = Self {
             input: state
                 .key
                 .as_ref()
@@ -60,11 +69,17 @@ impl Browser {
             state,
             selection_message: None,
             revision: 0,
-        }
+            edit: edit::Edit::default(),
+        };
+        browser.edit.carry = edits;
+        browser.restore_edits();
+        browser
     }
 
     pub(super) fn carry(&self) -> Carry {
-        self.state.clone()
+        let mut state = self.state.clone();
+        state.edit = self.edit.carry.clone();
+        state
     }
 
     pub(super) fn revision(&self) -> u64 {
@@ -72,6 +87,9 @@ impl Browser {
     }
 
     pub(super) fn select(&mut self, key: PlacementKey) {
+        if self.state.key.as_ref() != Some(&key) {
+            self.leave_preview();
+        }
         self.revision = self.revision.wrapping_add(1);
         self.input = key.to_string();
         self.state.key = Some(key);
@@ -80,6 +98,7 @@ impl Browser {
     }
 
     pub(super) fn select_local(&mut self) {
+        self.leave_preview();
         self.revision = self.revision.wrapping_add(1);
         self.state.key = None;
         self.state.compare = false;
@@ -137,6 +156,7 @@ impl Browser {
             },
             Action::Select(key) => self.select(key),
             Action::Compare => self.state.compare = true,
+            Action::Edit(_) => unreachable!("Edit commands use scene context"),
             Action::OpenBase(provider) => {
                 let version = self
                     .entry()?
@@ -176,6 +196,7 @@ impl Browser {
             "owner": key.origin(),
             "active": active,
             "active_operation": operation_label(active_version),
+            "placement_dirty": active.is_some_and(|active| self.edited(active)),
             "winner": versions.last().map(|version| &version.provider),
             "entry": entry,
             "order": self.history.order(),
@@ -301,6 +322,11 @@ impl Browser {
                 if compare.clicked() {
                     action = Some(Action::Compare);
                 }
+            }
+            if let Some(active) = active
+                && let Some(edit) = self.show_edit_controls(ui, active, world)
+            {
+                action = Some(Action::Edit(edit));
             }
             ui.separator();
         }

@@ -550,6 +550,7 @@ pub(super) struct PageRoom {
     environment: Option<Arc<crate::rtgi::environment::Environment>>,
     pub resident: BTreeMap<PlacementPageId, PageDraws>,
     packed_surface_revisions: BTreeMap<PlacementPageId, u64>,
+    editor_exclusion: Option<(PlacementPageId, Arc<str>)>,
     retained_donors: BTreeMap<PlacementPageId, RetainedDonorPage>,
     pub announced_view: Option<RoomView>,
     pub(super) main_ready_once: bool,
@@ -850,6 +851,7 @@ enum PageInput {
         source: Arc<PlacementPages>,
         section: PackedPreparation,
         anchor: Option<Entity>,
+        excluded: Option<Arc<str>>,
     },
     Authoring {
         rows: Vec<Placement>,
@@ -1101,6 +1103,38 @@ impl PageRoom {
         }
     }
 
+    pub(super) fn set_editor_exclusion(
+        &mut self,
+        next: Option<(PlacementPageId, Arc<str>)>,
+        revision: u64,
+    ) {
+        if self.editor_exclusion == next {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.editor_exclusion, next);
+        for (page, _) in previous.iter().chain(&self.editor_exclusion) {
+            self.packed_surface_revisions.insert(*page, revision);
+            self.spatial.changed(*page);
+            self.retained_donors.remove(page);
+        }
+        self.advance_shadow_revision();
+    }
+
+    pub(super) fn editor_exclusion_ready(&self, id: PlacementPageId, row: &str) -> bool {
+        self.editor_exclusion
+            .as_ref()
+            .is_some_and(|(page, selected)| {
+                *page == id
+                    && selected.as_ref() == row
+                    && self.resident.get(&id).is_none_or(|draws| {
+                        let Some(index) = self.source.index_of(id) else {
+                            return true;
+                        };
+                        draws.revision == self.descriptor(index).revision
+                    })
+            })
+    }
+
     pub(super) fn change_record_surfaces(
         &mut self,
         bases: &BTreeSet<usize>,
@@ -1201,6 +1235,7 @@ impl PageRoom {
             environment: prepared.environment,
             resident: BTreeMap::new(),
             packed_surface_revisions: BTreeMap::new(),
+            editor_exclusion: None,
             retained_donors: BTreeMap::new(),
             announced_view: None,
             main_ready_once: false,
@@ -2055,8 +2090,13 @@ impl PageRoom {
         let input = match &self.source {
             PageSource::Packed(source) => {
                 let incumbent = self.resident.get(&page.id);
-                let section = if incumbent
-                    .is_some_and(|incumbent| incumbent.revision != page.revision)
+                let excluded = self
+                    .editor_exclusion
+                    .as_ref()
+                    .filter(|(id, _)| *id == page.id)
+                    .map(|(_, row)| row.clone());
+                let section = if excluded.is_some()
+                    || incumbent.is_some_and(|incumbent| incumbent.revision != page.revision)
                 {
                     PackedPreparation::Whole
                 } else if let Some(incumbent) = incumbent
@@ -2078,6 +2118,7 @@ impl PageRoom {
                     source: source.clone(),
                     section,
                     anchor: incumbent.map(|page| page.draws.root),
+                    excluded,
                 }
             }
             PageSource::Authoring(catalog) => {
@@ -2912,6 +2953,7 @@ fn prepare_page(
                 source,
                 section,
                 anchor,
+                excluded,
             } => {
                 let owner = Arc::downgrade(&source);
                 let (records, section, packed_input) = match section {
@@ -2928,7 +2970,15 @@ fn prepare_page(
                         )
                     }
                     section => (
-                        source.read_page(id).map_err(|error| error.to_string()),
+                        source
+                            .read_page(id)
+                            .map(|mut records| {
+                                if let Some(excluded) = excluded.as_deref() {
+                                    records.retain(|row| row.id != excluded);
+                                }
+                                records
+                            })
+                            .map_err(|error| error.to_string()),
                         PackedPublication::Whole,
                         Some((source, section)),
                     ),

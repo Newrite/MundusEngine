@@ -28,6 +28,7 @@ pub const REQUIRED_PACKAGES: [&str; 2] = ["Data/Core", "Data/Game"];
 
 mod authoring;
 mod profiles;
+pub use authoring::placements::PlacementSave;
 pub use authoring::{ModTarget, RecordTarget, RecordsCheckpoint, RecordsReceipts};
 pub use profiles::{InstalledPackage, ProfileDraft};
 pub const MANIFEST: &str = "Manifest.json";
@@ -786,6 +787,11 @@ impl InstalledProfile {
             inputs_receipts,
             if editor {
                 authoring::admitted_terrain(&asset_owners, &terrain_receipts)
+            } else {
+                BTreeMap::new()
+            },
+            if editor {
+                authoring::placements::admitted(&asset_owners, &placement_receipts)
             } else {
                 BTreeMap::new()
             },

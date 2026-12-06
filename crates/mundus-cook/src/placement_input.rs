@@ -70,7 +70,7 @@ pub struct PlacementVersion {
     pub operation: PlacementOperation,
 }
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum PlacementOperation {
     Put { space: SpaceKey, put: PlacementPut },
@@ -103,6 +103,16 @@ impl PlacementHistory {
 
     pub fn affected(&self, package: &PackageId) -> &[PlacementKey] {
         self.by_package.get(package).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn puts(&self) -> impl Iterator<Item = (&SpaceKey, &PlacementPut)> {
+        self.entries
+            .values()
+            .flat_map(|entry| &entry.versions)
+            .filter_map(|version| match &version.operation {
+                PlacementOperation::Put { space, put } => Some((space, put)),
+                PlacementOperation::Remove => None,
+            })
     }
 
     fn push(&mut self, key: &PlacementKey, row: &ResolvedPlacement) -> u64 {
@@ -153,7 +163,7 @@ pub struct SourcePlacement {
     pub id: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct PlacementPut {
     pub definition: RecordKey,
     pub pose: Pose,
@@ -248,7 +258,56 @@ pub(crate) fn resolve(
     asset_mounts: &[Mount],
     asset_owners: &BTreeMap<PackageId, Range<usize>>,
     budget: u64,
+    history: Option<&mut PlacementHistory>,
+) -> io::Result<(EffectivePlacements, Vec<PlacementSectionReceipt>)> {
+    resolve_sections(
+        records,
+        packages,
+        asset_mounts,
+        asset_owners,
+        budget,
+        history,
+        None,
+    )
+}
+
+pub(crate) struct PlacementEditInput<'a> {
+    pub provider: &'a PackageId,
+    pub section: &'a PlacementSectionMount,
+    pub mount: &'a Mount,
+    pub key: &'a PlacementKey,
+}
+
+type ValidateEdit<'a> = dyn Fn(&RecordStore, &ResolvedPlacement) -> io::Result<()> + 'a;
+
+pub(crate) fn resolve_for_authoring(
+    records: &RecordStore,
+    packages: &BTreeMap<PackageId, PackagePlacementInput>,
+    asset_mounts: &[Mount],
+    asset_owners: &BTreeMap<PackageId, Range<usize>>,
+    budget: u64,
+    edit: PlacementEditInput<'_>,
+    validate: impl Fn(&RecordStore, &ResolvedPlacement) -> io::Result<()>,
+) -> io::Result<(EffectivePlacements, Vec<PlacementSectionReceipt>)> {
+    resolve_sections(
+        records,
+        packages,
+        asset_mounts,
+        asset_owners,
+        budget,
+        None,
+        Some((edit, &validate)),
+    )
+}
+
+fn resolve_sections(
+    records: &RecordStore,
+    packages: &BTreeMap<PackageId, PackagePlacementInput>,
+    asset_mounts: &[Mount],
+    asset_owners: &BTreeMap<PackageId, Range<usize>>,
+    budget: u64,
     mut history: Option<&mut PlacementHistory>,
+    authoring: Option<(PlacementEditInput<'_>, &ValidateEdit<'_>)>,
 ) -> io::Result<(EffectivePlacements, Vec<PlacementSectionReceipt>)> {
     let mut resolved = EffectivePlacements::default();
     let mut resident_bytes = 0_u64;
@@ -277,7 +336,10 @@ pub(crate) fn resolve(
                     "placement section selects an undeclared package mount",
                 ))
             })?;
-            let reader = Vfs::new(vec![mount.clone()]);
+            let edited = authoring
+                .as_ref()
+                .filter(|(edit, _)| edit.provider == provider && edit.section == descriptor);
+            let reader = Vfs::new(vec![edited.map_or(mount, |(edit, _)| edit.mount).clone()]);
             let available = budget.saturating_sub(resident_bytes.saturating_add(seen_bytes));
             let fingerprint =
                 visit_section(&reader, &descriptor.key, available, |raw, working_bytes| {
@@ -296,6 +358,9 @@ pub(crate) fn resolve(
                         return Err(invalid(format!("duplicate placement operation for {key}")));
                     }
                     seen_bytes = seen_bytes.saturating_add(key_bytes(key));
+                    let edited_key = edited
+                        .filter(|(edit, _)| edit.key == key)
+                        .map(|(edit, validate)| (edit.key, *validate));
                     resolved.apply(
                         records,
                         package,
@@ -304,6 +369,11 @@ pub(crate) fn resolve(
                         &mut resident_bytes,
                         history.as_deref_mut(),
                     )?;
+                    if let Some((key, validate)) = edited_key {
+                        let row = &resolved.rows[key];
+                        validate_references(records, key, row)?;
+                        validate(records, row)?;
+                    }
                     if resident_bytes
                         .saturating_add(seen_bytes)
                         .saturating_add(working_bytes)
@@ -345,18 +415,8 @@ fn visit_section(
     mut operation: impl FnMut(&RawValue, u64) -> io::Result<()>,
 ) -> io::Result<ResourceFingerprint> {
     let len = vfs.resource_len(key)?;
-    let range = 0..len;
-    let read_bound =
-        Vfs::range_read_memory_bound(range.clone(), len).expect("complete resource range");
-    if read_bound
-        .output_bytes
-        .saturating_add(read_bound.verification_scratch_bytes)
-        > available
-    {
-        return Err(invalid("placement section exceeds available read memory"));
-    }
-    let read = vfs.read_range_exact_measured(key, range, len)?;
-    let section: Section<'_> = serde_json::from_slice(&read.bytes).map_err(invalid)?;
+    let bytes = read_section(vfs, key, len, available)?;
+    let section: Section<'_> = serde_json::from_slice(&bytes).map_err(invalid)?;
     if section.version != 2 {
         return Err(invalid(format!(
             "unsupported placement section version {}",
@@ -384,8 +444,95 @@ fn visit_section(
         // The range read has checked the bytes against this mounted entry.
         Ok(vfs.resource_fingerprint(key, 0)?.fingerprint)
     } else {
-        Ok(ResourceFingerprint::from_bytes(&read.bytes))
+        Ok(ResourceFingerprint::from_bytes(&bytes))
     }
+}
+
+pub(crate) fn read_section(vfs: &Vfs, key: &str, len: u64, available: u64) -> io::Result<Vec<u8>> {
+    let range = 0..len;
+    let bound = Vfs::range_read_memory_bound(range.clone(), len).expect("complete resource range");
+    if bound
+        .output_bytes
+        .saturating_add(bound.verification_scratch_bytes)
+        > available
+    {
+        return Err(invalid("placement section exceeds available read memory"));
+    }
+    Ok(vfs.read_range_exact_measured(key, range, len)?.bytes)
+}
+
+pub(crate) fn section_contains(
+    vfs: &Vfs,
+    section: &str,
+    key: &PlacementKey,
+    available: u64,
+) -> io::Result<bool> {
+    let mut found = false;
+    visit_section(vfs, section, available, |raw, _| {
+        if SectionRow::decode(raw)?.key() == key {
+            if found {
+                return Err(invalid(format!("duplicate placement operation for {key}")));
+            }
+            found = true;
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+#[derive(Serialize)]
+struct WritableSection<'a> {
+    version: u32,
+    operations: Vec<&'a RawValue>,
+}
+
+pub(crate) fn replace_section_row(
+    bytes: &[u8],
+    key: &PlacementKey,
+    change: Option<&PlacementOperation>,
+) -> io::Result<Vec<u8>> {
+    let section: Section<'_> = serde_json::from_slice(bytes).map_err(invalid)?;
+    let mut operations: Vec<&RawValue> =
+        serde_json::from_str(section.operations.get()).map_err(invalid)?;
+    let mut existing = None;
+    for (index, raw) in operations.iter().enumerate() {
+        let row = SectionRow::decode(raw)?;
+        if row.key() == key && existing.replace((index, row)).is_some() {
+            return Err(invalid(format!("duplicate placement operation for {key}")));
+        }
+    }
+    let source = match &existing {
+        Some((_, SectionRow::Put(row))) => row.source.as_ref(),
+        _ => None,
+    };
+    let new = change
+        .map(|change| match change {
+            PlacementOperation::Put { space, put } => {
+                serde_json::value::to_raw_value(&serde_json::json!({
+                    "op": "put", "key": key, "space": space, "definition": put.definition,
+                    "pose": put.pose, "marker": put.marker, "baseAlias": put.base_alias,
+                    "origin": put.origin, "source": source,
+                }))
+            }
+            PlacementOperation::Remove => serde_json::value::to_raw_value(&serde_json::json!({
+                "op": "remove", "key": key,
+            })),
+        })
+        .transpose()
+        .map_err(invalid)?;
+    match (existing, new.as_deref()) {
+        (Some((index, _)), Some(row)) => operations[index] = row,
+        (Some((index, _)), None) => {
+            operations.remove(index);
+        }
+        (None, Some(row)) => operations.push(row),
+        (None, None) => return Err(invalid(format!("no placement override for {key}"))),
+    }
+    serde_json::to_vec(&WritableSection {
+        version: section.version,
+        operations,
+    })
+    .map_err(invalid)
 }
 
 struct VisitRows<F>(F);
@@ -528,17 +675,7 @@ impl EffectivePlacements {
     fn validate_winners(&self, records: &RecordStore) -> io::Result<()> {
         let mut sources = BTreeMap::new();
         for (key, row) in &self.rows {
-            for space in
-                std::iter::once(&row.space).chain(row.original.iter().map(|source| &source.space))
-            {
-                if !matches!(records.snapshot().outcome(space.as_record_key()), Lookup::Found(w) if w.schema.as_str() == mundus_world::records_native::spatial::SPACE_SCHEMA)
-                {
-                    return Err(invalid(format!(
-                        "placement {key} from {} references missing, removed or wrong-type Space {space}",
-                        row.provider
-                    )));
-                }
-            }
+            validate_references(records, key, row)?;
             if let Some(source) = &row.original
                 && let Some(previous) = sources.insert(source, key)
             {
@@ -547,26 +684,44 @@ impl EffectivePlacements {
                     source.space, source.id
                 )));
             }
-            if let Some(put) = &row.put {
-                match records.view_typed::<ObjectDefinition<'_>>(&put.definition) {
-                    Ok(Some(_)) => {}
-                    Ok(None) => {
-                        return Err(invalid(format!(
-                            "{key} from {} references missing or removed ObjectDefinition {}",
-                            row.provider, put.definition
-                        )));
-                    }
-                    Err(error) => {
-                        return Err(invalid(format!(
-                            "{key} from {} references invalid ObjectDefinition {}: {error}",
-                            row.provider, put.definition
-                        )));
-                    }
-                }
-            }
         }
         Ok(())
     }
+}
+
+fn validate_references(
+    records: &RecordStore,
+    key: &PlacementKey,
+    row: &ResolvedPlacement,
+) -> io::Result<()> {
+    for space in std::iter::once(&row.space).chain(row.original.iter().map(|source| &source.space))
+    {
+        if !matches!(records.snapshot().outcome(space.as_record_key()), Lookup::Found(w) if w.schema.as_str() == mundus_world::records_native::spatial::SPACE_SCHEMA)
+        {
+            return Err(invalid(format!(
+                "placement {key} from {} references missing, removed or wrong-type Space {space}",
+                row.provider
+            )));
+        }
+    }
+    if let Some(put) = &row.put {
+        match records.view_typed::<ObjectDefinition<'_>>(&put.definition) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(invalid(format!(
+                    "{key} from {} references missing or removed ObjectDefinition {}",
+                    row.provider, put.definition
+                )));
+            }
+            Err(error) => {
+                return Err(invalid(format!(
+                    "{key} from {} references invalid ObjectDefinition {}: {error}",
+                    row.provider, put.definition
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn require_origin(

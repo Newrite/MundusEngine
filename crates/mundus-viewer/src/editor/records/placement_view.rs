@@ -1,0 +1,181 @@
+//! Bind the active edit to the current installed room and egui viewport.
+use bevy::prelude::*;
+use bevy_egui::{EguiContexts, egui};
+use serde_json::{Value, json};
+
+use super::{
+    Workspace,
+    placements::{PointerEvent, PointerViewport},
+};
+use crate::{Pilot, SceneIndex, render::MainEye, stream::Stream, transform};
+
+#[derive(Resource)]
+pub(crate) struct HostGrant(pub u64);
+
+#[derive(Resource, Default)]
+pub(crate) struct PlacementPointer {
+    pub(in crate::editor) awaiting: bool,
+    pub(in crate::editor) scale: f32,
+    pub(in crate::editor) physical_handle: Option<Vec2>,
+    pub(in crate::editor) observation: Option<Value>,
+    pub(in crate::editor) accepted: Option<bool>,
+}
+
+pub(crate) fn update_placement_preview(
+    mut commands: Commands,
+    mut workspace: ResMut<Workspace>,
+    mut pilot: ResMut<Pilot>,
+    mut stream: ResMut<Stream>,
+    index: Res<SceneIndex>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut transforms: Query<&mut Transform>,
+    mut shown: Local<Option<(String, String, String)>>,
+) {
+    let active = workspace.active.clone();
+    let Some(browser) = &mut workspace.placement_browser else {
+        return;
+    };
+    browser.restore_navigation(&mut pilot);
+    let preview = match browser.preview(active.as_ref(), &index.0) {
+        Ok(preview) => preview,
+        Err(error) => {
+            workspace.status = error;
+            None
+        }
+    };
+    stream.set_placement_exclusion(
+        preview
+            .as_ref()
+            .and_then(|preview| preview.exclusion.clone()),
+    );
+    let Some(preview) = preview else {
+        *shown = None;
+        stream.clear_placement_preview(&mut commands);
+        return;
+    };
+    let next = (
+        preview.room.clone(),
+        preview.record.id.clone(),
+        preview.record.base.clone(),
+    );
+    if shown.as_ref() != Some(&next) {
+        stream.clear_placement_preview(&mut commands);
+        *shown = Some(next);
+    }
+    if !stream.placement_exclusion_ready(&preview.room) {
+        return;
+    }
+    if let Some(root) = stream.placement_preview_root(&preview.room) {
+        if let Ok(mut current) = transforms.get_mut(root) {
+            current.set_if_neq(transform(preview.record.pose));
+        }
+    } else if let Err(error) = stream.spawn_placement_preview(
+        &preview.room,
+        preview.record,
+        &index,
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+    ) {
+        workspace.status = error;
+    }
+}
+
+pub(crate) fn placement_pointer(
+    mut contexts: EguiContexts,
+    mut workspace: ResMut<Workspace>,
+    mut pointer: ResMut<PlacementPointer>,
+    pilot: Res<Pilot>,
+    index: Res<SceneIndex>,
+    stream: Res<Stream>,
+    eye: Query<(&Camera, &GlobalTransform), With<MainEye>>,
+    proof: Option<Res<crate::editor::mod_target::proof::Proof>>,
+) -> Result {
+    pointer.physical_handle = None;
+    pointer.observation = None;
+    let active = workspace.active.clone();
+    let Some(browser) = &mut workspace.placement_browser else {
+        return Ok(());
+    };
+    let Ok(Some(preview)) = browser.preview(active.as_ref(), &index.0) else {
+        return Ok(());
+    };
+    if preview.room != pilot.space {
+        return Ok(());
+    }
+    let Ok((camera, global)) = eye.single() else {
+        return Ok(());
+    };
+    let view = PointerViewport {
+        camera,
+        view: global,
+    };
+    let context = contexts.ctx_mut()?;
+    let scale = context.pixels_per_point();
+    let ready = stream.ready(&preview.room) && stream.placement_preview_binding(&preview.room);
+    let owns_pointer = context.is_pointer_over_egui() || context.egui_wants_pointer_input();
+    let events = context.input(|state| state.events.clone());
+    for event in events {
+        let physical = |position: egui::Pos2| Vec2::new(position.x, position.y) * scale;
+        let sample = match event {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers,
+            } => {
+                if pressed
+                    && (owns_pointer
+                        || modifiers.alt
+                        || context.input(|state| state.pointer.secondary_down()))
+                {
+                    if pointer.awaiting {
+                        pointer.accepted = Some(false);
+                    }
+                    continue;
+                }
+                if pressed {
+                    PointerEvent::Press(physical(pos))
+                } else {
+                    PointerEvent::Release(physical(pos))
+                }
+            }
+            egui::Event::PointerMoved(pos) if browser.moving_placement() => {
+                PointerEvent::Move(physical(pos))
+            }
+            egui::Event::WindowFocused(false)
+            | egui::Event::PointerGone
+            | egui::Event::Key {
+                key: egui::Key::Escape,
+                pressed: true,
+                ..
+            } => PointerEvent::Cancel,
+            _ => continue,
+        };
+        let accepted = browser.pointer(&view, sample, scale, ready)?;
+        if pointer.awaiting {
+            pointer.accepted = Some(accepted);
+        }
+    }
+    if let Ok(Some(preview)) = browser.preview(active.as_ref(), &index.0) {
+        let physical = view.physical(preview.record.pose.translation.into());
+        browser.paint_handle(
+            context,
+            physical.unwrap_or(Vec2::splat(-1.)),
+            &preview,
+            ready,
+        );
+        if proof.is_some() {
+            pointer.scale = scale;
+            pointer.physical_handle = physical.filter(|_| ready);
+            pointer.observation = Some(json!({
+                "key": preview.key, "target": preview.target, "source": preview.source,
+                "room": preview.room, "pose": preview.record.pose, "base": preview.record.base,
+                "ready": ready, "dragging": browser.moving_placement(),
+                "handle": pointer.physical_handle,
+            }));
+        }
+    }
+    Ok(())
+}

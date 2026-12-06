@@ -2,7 +2,7 @@
 
 use std::{cell::Cell, collections::BTreeMap, io, ops::Range, sync::Arc};
 
-use crate::placement_input::EffectivePlacements;
+use crate::placement_input::{EffectivePlacements, PlacementHistory};
 use mundus_records::{PackageId, PortalKey, SpaceKey, WorldKey, storage::RecordStore};
 use mundus_vfs::Vfs;
 use mundus_world::{
@@ -24,6 +24,18 @@ pub fn project(
     key: &WorldKey,
     placements: &EffectivePlacements,
     host_grant: u64,
+) -> Result<PreparedSpatialGraph, WorldError> {
+    project_with_placement_history(assets, owners, store, key, placements, host_grant, None)
+}
+
+pub fn project_with_placement_history(
+    assets: &Vfs,
+    owners: &BTreeMap<PackageId, Range<usize>>,
+    store: &RecordStore,
+    key: &WorldKey,
+    placements: &EffectivePlacements,
+    host_grant: u64,
+    history: Option<&PlacementHistory>,
 ) -> Result<PreparedSpatialGraph, WorldError> {
     let definitions = SpatialDefinitions::read(store)?;
     let world = definitions
@@ -125,6 +137,9 @@ pub fn project(
         ..source_header.as_ref().clone()
     };
     crate::placement_projection::extend_record_bases(&mut projected, placements, &rooms)?;
+    if let Some(history) = history {
+        crate::placement_projection::extend_preview_bases(&mut projected, store, history, &rooms)?;
+    }
     let header = if projected == *source_header {
         Arc::clone(&source_header)
     } else {

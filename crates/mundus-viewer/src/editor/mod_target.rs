@@ -35,6 +35,8 @@ pub(crate) struct Continuation {
     pub edit: Option<PendingEdit>,
     pub proof_step: usize,
     pub records: super::records::Carry,
+    pub open_portals: bool,
+    pub placement_refresh: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -233,7 +235,7 @@ impl Mode {
             picker.confirm = Some(destination);
         } else {
             let reload = matches!(destination, Destination::Reload(_));
-            self.prepare(destination, workspace, pilot, reload)?;
+            self.prepare(destination, workspace, pilot, reload, false)?;
         }
         Ok(())
     }
@@ -244,6 +246,7 @@ impl Mode {
         workspace: &Workspace,
         pilot: &Pilot,
         discard_records: bool,
+        placement_refresh: bool,
     ) -> Result<(), String> {
         self.disk
             .check_current()
@@ -253,9 +256,20 @@ impl Mode {
         let key = workspace.selected_key();
         let space = pilot.space.clone();
         let pose = pilot.pose;
+        let open_portals = pilot.open;
         let edit = self.picker.as_ref().and_then(|picker| picker.edit.clone());
         let proof_step = self.proof_step;
-        let records = workspace.carry(discard_records)?;
+        let mut records = workspace.carry(discard_records)?;
+        if let Destination::Reload(folder) = &destination
+            && placement_refresh
+            && workspace.placement_rebase()
+        {
+            let directory = self
+                .root()
+                .package_dir(folder)
+                .map_err(|error| error.to_string())?;
+            records.checkpoint.allow_manifest_change(&directory);
+        }
         self.status = Some("Opening active mod…".into());
         self.preparing = Some(IoTaskPool::get().spawn(async move {
             let open = || -> io::Result<Continuation> {
@@ -294,6 +308,8 @@ impl Mode {
                     edit,
                     proof_step,
                     records,
+                    open_portals,
+                    placement_refresh,
                 })
             };
             open().map_err(|error| error.to_string())
@@ -405,10 +421,19 @@ pub(crate) fn poll(
                 {
                     Err("A save failed. Resolve the error in Records or Terrain before switching, or discard the pending edits.".into())
                 } else {
-                    mode.prepare(destination, &workspace, &pilot, false)
+                    mode.prepare(destination, &workspace, &pilot, false, false)
                 }
             }
         };
+        mode.report(result);
+    }
+    if !mode.editing()
+        && !workspace.busy()
+        && !terrain.as_ref().is_some_and(|terrain| terrain.busy())
+        && workspace.placement_refresh().is_some()
+        && let Some(folder) = mode.folder.clone()
+    {
+        let result = mode.prepare(Destination::Reload(folder), &workspace, &pilot, false, true);
         mode.report(result);
     }
     if let Some(result) = mode
@@ -634,6 +659,7 @@ impl Mode {
                     workspace,
                     pilot,
                     matches!(switching, Action::Discard),
+                    false,
                 )
             }
         }

@@ -130,3 +130,9 @@ The reproducible [G:4 verification](../tools/verify_stable_placement_move.py) ex
 & "$root/Game.exe" --lookup-placement-key mundus.base:0x4
 & "$root/Game.exe" --editor Data/Mods/Editor --lookup-placement-key mundus.base:0x4
 ```
+
+### Edit placement poses in the installed Editor
+
+In `Game.exe --editor-browse`, choose an active mod and Alt-click an instance, enter its PlacementKey, or choose it from Browse placements. **Show [mod] in scene** opens that mod's Put in its own room. If the mod has no operation, choose which published Put supplies the first override. The preview labels the target, key and room. Drag the circular handle to translate in the camera plane. Use the inspector's XYZ and XYZW controls for exact translation and rotation, then choose **Apply pose**. Escape cancels a drag. **Undo placement** and **Redo placement** work on completed changes.
+
+**Save placement** writes the displayed draft to the active package, preserving its section slot and other operations. The Editor reopens the accepted projection and keeps its selection and Records drafts. **Return to profile view** restores the previous camera and load-order result. If the package changes externally, **Reload Placement, keep drafts** rereads the published revision so you can review and retry. A Remove has no pose. **Remove from world** authors a Remove for a foreign key. **Drop override from active mod** removes that package's operation and reveals whichever remaining version wins. The origin package must retain its Put.

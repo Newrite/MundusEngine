@@ -419,8 +419,12 @@ fn run(
     if let Some(pixel) = pick_pixels.iter().find(|pixel| !pixel.cmplt(size).all()) {
         return Err(format!("--pick-pixel {pixel} is outside the {size} viewport").into());
     }
+    let replay_fixture = continuation
+        .as_ref()
+        .is_none_or(|entry| !entry.placement_refresh);
     let fixture = capture_spawn_fixture
         .as_deref()
+        .filter(|_| replay_fixture)
         .map(spawn_capture::Fixture::read)
         .transpose()?;
     timeline.enter(startup::Stage::EffectiveContent);
@@ -549,13 +553,14 @@ fn run(
         let project = |alive: &std::sync::atomic::AtomicBool| {
             let current = || alive.load(std::sync::atomic::Ordering::Acquire);
             startup::require_current(current)?;
-            let graph = mundus_cook::spatial_graph::project(
+            let graph = mundus_cook::spatial_graph::project_with_placement_history(
                 &vfs,
                 installed_owners.as_ref().expect("installed asset owners"),
                 &installed_records.as_ref().expect("installed Records").0,
                 &profile.profile.world,
                 &installed_placements,
                 startup::host_budget(settings.memory),
+                placement_history.as_ref(),
             )?;
             startup::require_current(current)?;
             Ok(graph)
@@ -1432,15 +1437,20 @@ fn run(
                     .and_then(spawn_capture::Fixture::initial_pose)
             })
             .unwrap_or(index.spawn.pose),
-        open: edit_route.is_none()
-            && package_terrain_route.is_none()
-            && flight_route.is_none()
-            && large_edit_route.is_none()
-            && authoring_route.is_none()
-            && ray_editor_evidence.is_none()
-            && ray_sun_evidence.is_none()
-            && local_shadow_motion_evidence.is_none()
-            && lighting_profile_evidence.is_none(),
+        open: continuation.as_ref().map_or_else(
+            || {
+                edit_route.is_none()
+                    && package_terrain_route.is_none()
+                    && flight_route.is_none()
+                    && large_edit_route.is_none()
+                    && authoring_route.is_none()
+                    && ray_editor_evidence.is_none()
+                    && ray_sun_evidence.is_none()
+                    && local_shadow_motion_evidence.is_none()
+                    && lighting_profile_evidence.is_none()
+            },
+            |entry| entry.open_portals,
+        ),
         crossings: 0,
         blocked: 0,
     })
@@ -1503,7 +1513,7 @@ fn run(
         }
         app.add_plugins(ScheduleRunnerPlugin::run_loop(std::time::Duration::ZERO));
     }
-    let pick_after_capture_ready = !pick_pixels.is_empty();
+    let pick_after_capture_ready = replay_fixture && !pick_pixels.is_empty();
     if pick_after_capture_ready {
         app.insert_resource(editor::viewport_pick::ScriptedPicks::new(pick_pixels));
     }
@@ -1785,6 +1795,21 @@ fn run(
                     workspace.select(key);
                 }
                 app.insert_resource(next_editor.clone())
+                    .insert_resource(editor::records::HostGrant(startup::host_budget(
+                        settings.memory,
+                    )))
+                    .init_resource::<editor::records::PlacementPointer>()
+                    .add_systems(
+                        Update,
+                        editor::records::update_placement_preview
+                            .after(editor::records::poll)
+                            .before(stream::stream_spaces)
+                            .before(editor::mod_target::poll),
+                    )
+                    .add_systems(
+                        EguiPrimaryContextPass,
+                        editor::records::placement_pointer.after(editor::mod_target::panel),
+                    )
                     .insert_resource(editor::mod_target::Mode::new(
                         disk_profile.expect("installed editor disk profile"),
                         selection,

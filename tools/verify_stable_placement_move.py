@@ -187,11 +187,13 @@ def write_b_section(check, installation, form, authored, section, label):
 
 
 def lookup(check, installation, form, phase, editor=False, *, queries=QUERIES,
-           expected_rooms=(COURTYARD, OBSERVATORY), graph=False):
+           expected_rooms=(COURTYARD, OBSERVATORY), graph=False, profile=None):
     name = f"{form}-{phase}-lookup-{'editor' if editor else 'game'}"
     print(f"Lookup {name}", flush=True)
     args = [installation / "Game.exe",
             *(arg for key in queries for arg in ("--lookup-placement-key", key))]
+    if profile:
+        args += ["--profile", profile]
     if graph:
         args += ["--lookup-world"]
     if editor:

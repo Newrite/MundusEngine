@@ -313,10 +313,15 @@ pub fn fly(
     mouse: Res<AccumulatedMouseMotion>,
     gui: Option<Res<EguiWantsInput>>,
     route: Option<Res<Route>>,
+    placement_editor: Option<Res<crate::editor::records::Workspace>>,
     mut pilot: ResMut<Pilot>,
     mut motion: ResMut<Motion>,
 ) {
-    if route.is_some() {
+    if route.is_some()
+        || placement_editor
+            .as_ref()
+            .is_some_and(|editor| editor.placement_pointer_captured())
+    {
         return;
     }
     let mut eye = transform(pilot.pose);

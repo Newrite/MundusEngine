@@ -414,3 +414,83 @@ impl Fixture {
         self.profile(mods).open(None).err().unwrap().to_string()
     }
 }
+
+#[test]
+fn editor_saves_early_placement_in_its_original_loose_or_packed_section() {
+    use crate::records::installation::ProfileDraft;
+
+    for packed in [false, true] {
+        let fixture = Fixture::new();
+        let mut a = put(COURTYARD, None);
+        a["marker"] = json!("inspectable");
+        a["baseAlias"] = json!("obelisk");
+        a["origin"] = json!("authored in A");
+        fixture.overlay("mod.a", a, true, packed);
+        fixture.overlay("mod.b", put(OBSERVATORY, None), true, !packed);
+        let profile = fixture.profile(&["mod.a", "mod.b"]);
+        let prepared = profile
+            .open_editor_with_budget(None, u64::MAX, true)
+            .unwrap();
+        let package: PackageId = "mod.a".parse().unwrap();
+        let key = KEY.parse().unwrap();
+        let history = prepared.placement_history.as_ref().unwrap();
+        let mut replacement = history.entry(&key).unwrap().versions[1].operation.clone();
+        let PlacementOperation::Put { put, .. } = &mut replacement else {
+            panic!("expected early Put")
+        };
+        put.pose.translation[0] = 2.0;
+        let target = &prepared.record_targets[&package];
+        let (target, _) = target
+            .open(
+                ProfileDraft::open(&fixture.root, "Default").unwrap(),
+                profile.clone(),
+                prepared.records.shared_registry(),
+                prepared.records_receipts.clone(),
+            )
+            .unwrap();
+        let before = fs::read(target.directory().join(MANIFEST)).unwrap();
+        let bad = {
+            let mut bad = replacement.clone();
+            let PlacementOperation::Put { put, .. } = &mut bad else {
+                unreachable!()
+            };
+            put.definition = "mundus.base:0xff".parse().unwrap();
+            bad
+        };
+        assert!(
+            target
+                .save_placement(&key, Some(&bad), u64::MAX, |_, _| Ok(()))
+                .is_err()
+        );
+        let written = target
+            .save_placement(&key, Some(&replacement), u64::MAX, |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(written.section.key, SECTION);
+        assert_eq!(written.section.mount, 0);
+        assert_eq!(fs::read(target.directory().join(MANIFEST)).unwrap(), before);
+        let reopened = profile
+            .open_editor_with_budget(None, u64::MAX, true)
+            .unwrap();
+        assert_eq!(reopened.placements.rows[&key].provider.as_str(), "mod.b");
+        assert_eq!(
+            reopened
+                .placement_history
+                .unwrap()
+                .entry(&key)
+                .unwrap()
+                .versions[1]
+                .operation,
+            replacement,
+        );
+        fs::write(
+            target.directory().join(MANIFEST),
+            [before, b"\n".to_vec()].concat(),
+        )
+        .unwrap();
+        assert!(
+            target
+                .save_placement(&key, None, u64::MAX, |_, _| Ok(()))
+                .is_err()
+        );
+    }
+}

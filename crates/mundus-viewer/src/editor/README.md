@@ -16,6 +16,11 @@ commands, and the separate writable user layer. [World editor model](../../../mu
   window and opens Records directly from an authored Put. Its history and
   affected-by-active-mod list read the accepted placement index. The selected
   world's locator supplies the effective result independently of room residency.
+  [Placement preview](records/placement_view.rs) binds a transient singleton
+  through the room's normal mesh and material owners. Entering and leaving
+  the preview changes only the relevant resident page's selected row. Pointer
+  samples move the preview draw, and the Placement inspector publishes a
+  confirmed draft separately through the active mod's native section.
 - [Active mod](mod_target.rs) holds the named disk profile, Editor draft and selected package. Records and Terrain use the same installed publication target.
 - [Installed terrain](terrain.rs) edits the profile's accepted terrain field
   with raise/lower, smoothing, paint, undo and redo. Save terrain publishes the

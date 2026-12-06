@@ -8,6 +8,8 @@ use mundus_vfs::Vfs;
 
 use super::*;
 
+pub(super) mod placements;
+
 const MOD_LOCK: &str = ".terrain.lock";
 const RECORDS_TRANSACTION: &str = ".records-transaction.json";
 const MOD_STAGING: &str = "Data/.EditorModStaging";
@@ -108,17 +110,31 @@ type TerrainReceipts = BTreeMap<PackageId, BTreeMap<TerrainSectionMount, Resourc
 struct InputReceipts {
     packages: BTreeMap<PathBuf, PackageReceipts>,
     terrain: TerrainReceipts,
+    placements: placements::PlacementReceipts,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct RecordsCheckpoint(Vec<(PathBuf, Receipt, Option<Receipt>)>);
+pub struct RecordsCheckpoint(Vec<(PathBuf, Option<Receipt>, Option<Receipt>)>);
+
+impl RecordsCheckpoint {
+    pub fn allow_manifest_change(&mut self, directory: &Path) {
+        if let Some((_, manifest, _)) = self.0.iter_mut().find(|(path, _, _)| path == directory) {
+            *manifest = None;
+        }
+    }
+}
 
 impl RecordsReceipts {
     pub(super) fn new(
         packages: BTreeMap<PathBuf, PackageReceipts>,
         terrain: TerrainReceipts,
+        placements: placements::PlacementReceipts,
     ) -> Self {
-        Self(Arc::new(Mutex::new(InputReceipts { packages, terrain })))
+        Self(Arc::new(Mutex::new(InputReceipts {
+            packages,
+            terrain,
+            placements,
+        })))
     }
 
     pub fn checkpoint(&self, discard: Option<&Path>) -> io::Result<RecordsCheckpoint> {
@@ -134,7 +150,7 @@ impl RecordsReceipts {
                 .map(|(path, receipts)| {
                     (
                         path.clone(),
-                        key(receipts.manifest),
+                        Some(key(receipts.manifest)),
                         receipts.records.map(key),
                     )
                 })
@@ -149,7 +165,8 @@ impl RecordsReceipts {
             .map_err(|error| io::Error::other(error.to_string()))?;
         for (path, manifest, records) in &checkpoint.0 {
             if let Some(current) = inputs.packages.get(path)
-                && (key(current.manifest) != *manifest || current.records.map(key) != *records)
+                && (manifest.is_some_and(|manifest| key(current.manifest) != manifest)
+                    || current.records.map(key) != *records)
             {
                 return Err(at(
                     path,

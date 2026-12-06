@@ -21,7 +21,10 @@ use super::{
 };
 use crate::{
     editor::{
-        records::{CellEdit, CopyDestination, FieldPath, UiAction},
+        records::{
+            CellEdit, CopyDestination, EditCommand, FieldPath, HostGrant, PlacementPointer,
+            UiAction,
+        },
         terrain::dispatch_brush,
     },
     records_host::SessionRecords,
@@ -42,6 +45,25 @@ enum Step {
     ObservePlacement {
         key: PlacementKey,
         expected: Value,
+    },
+    PlacementEdit {
+        command: PlacementCommand,
+    },
+    PlacementPointer {
+        event: GestureEvent,
+        #[serde(default)]
+        delta: [f32; 2],
+    },
+    ObservePlacementPreview {
+        name: String,
+        expected: Value,
+    },
+    PlacementStatus {
+        contains: String,
+    },
+    ObserveNavigation {
+        name: String,
+        room: String,
     },
     PlacementCounters {
         phase: String,
@@ -170,6 +192,45 @@ enum Step {
     },
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum PlacementCommand {
+    Open { source: PackageId },
+    Profile,
+    ApplyPose { pose: mundus_world::Pose },
+    Remove,
+    Drop,
+    Undo,
+    Redo,
+    Save,
+    Reload,
+}
+
+impl From<PlacementCommand> for EditCommand {
+    fn from(command: PlacementCommand) -> Self {
+        match command {
+            PlacementCommand::Open { source } => Self::Open(source),
+            PlacementCommand::Profile => Self::Profile,
+            PlacementCommand::ApplyPose { pose } => Self::ApplyPose(pose),
+            PlacementCommand::Remove => Self::Remove,
+            PlacementCommand::Drop => Self::Drop,
+            PlacementCommand::Undo => Self::Undo,
+            PlacementCommand::Redo => Self::Redo,
+            PlacementCommand::Save => Self::Save,
+            PlacementCommand::Reload => Self::Reload,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GestureEvent {
+    Press,
+    Move,
+    Release,
+    Cancel,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::editor) enum Widget {
@@ -278,6 +339,8 @@ pub(crate) struct Proof {
     requested: bool,
     baseline: Option<RenderWitness>,
     click: Option<Click>,
+    gesture_anchor: Option<Vec2>,
+    pointer_pending: bool,
     finish_with_spawn_capture: bool,
     pub(crate) complete: bool,
 }
@@ -299,6 +362,8 @@ pub(crate) fn install(
         requested: false,
         baseline: None,
         click: None,
+        gesture_anchor: None,
+        pointer_pending: false,
         finish_with_spawn_capture,
         complete: false,
     })
@@ -329,7 +394,9 @@ fn run(
     mut stream: ResMut<Stream>,
     index: Res<SceneIndex>,
     records: Res<SessionRecords>,
-    pilot: Res<Pilot>,
+    mut pilot: ResMut<Pilot>,
+    pointer: Option<ResMut<PlacementPointer>>,
+    budget: Option<Res<HostGrant>>,
     widgets: Res<Widgets>,
     mut input: Query<&mut EguiInput, With<PrimaryEguiContext>>,
     mut exit: MessageWriter<AppExit>,
@@ -359,6 +426,26 @@ fn run(
         proof.complete = true;
         if !proof.finish_with_spawn_capture {
             exit.write(AppExit::Success);
+        }
+        return;
+    }
+    if let Some(result) = placement_step(
+        &mut proof,
+        step,
+        &mut workspace,
+        &mut pilot,
+        &index,
+        pointer,
+        budget,
+        input.single_mut().ok(),
+    ) {
+        match result {
+            Ok(true) => mode.proof_step += 1,
+            Ok(false) => {}
+            Err(error) => {
+                let _ = append(&proof.dir, json!({"error":error,"step":step}));
+                exit.write(AppExit::error());
+            }
         }
         return;
     }
@@ -409,6 +496,131 @@ fn run(
             exit.write(AppExit::error());
         }
     }
+}
+
+fn placement_step(
+    proof: &mut Proof,
+    step: usize,
+    workspace: &mut Workspace,
+    pilot: &mut Pilot,
+    index: &SceneIndex,
+    pointer: Option<ResMut<PlacementPointer>>,
+    budget: Option<Res<HostGrant>>,
+    input: Option<Mut<EguiInput>>,
+) -> Option<Result<bool, String>> {
+    let step = &proof.steps[step];
+    let is_placement = matches!(
+        step,
+        Step::PlacementEdit { .. }
+            | Step::PlacementPointer { .. }
+            | Step::ObservePlacementPreview { .. }
+            | Step::PlacementStatus { .. }
+            | Step::ObserveNavigation { .. }
+    );
+    let run = || -> Result<bool, String> {
+        match step {
+            Step::PlacementEdit { command } => {
+                workspace.placement_edit(
+                    command.clone().into(),
+                    pilot,
+                    index,
+                    budget.ok_or("Missing placement host grant")?.0,
+                )?;
+            }
+            Step::ObservePlacementPreview { name, expected } => {
+                let pointer = pointer.ok_or("Missing placement viewport")?;
+                let Some(observation) = pointer
+                    .observation
+                    .as_ref()
+                    .filter(|value| value["ready"] == true)
+                else {
+                    return Ok(false);
+                };
+                if !contains(observation, expected) {
+                    return Err(format!("Expected {expected}; got {observation}"));
+                }
+                append(
+                    &proof.dir,
+                    json!({"preview": name, "value": observation, "camera": pilot.pose}),
+                )?;
+            }
+            Step::PlacementPointer { event, delta } => {
+                let mut pointer = pointer.ok_or("Missing placement viewport")?;
+                if proof.pointer_pending {
+                    let Some(accepted) = pointer.accepted.take() else {
+                        return Ok(false);
+                    };
+                    if !accepted {
+                        return Err("The viewport ignored a scripted pointer sample".into());
+                    }
+                    proof.pointer_pending = false;
+                    pointer.awaiting = false;
+                    append(
+                        &proof.dir,
+                        json!({"pointer_delta": delta, "accepted": accepted, "observation": pointer.observation}),
+                    )?;
+                    return Ok(true);
+                }
+                if matches!(event, GestureEvent::Press) {
+                    proof.gesture_anchor = pointer.physical_handle;
+                }
+                let Some(anchor) = proof.gesture_anchor else {
+                    return Ok(false);
+                };
+                let point = (anchor + Vec2::from_array(*delta)) / pointer.scale;
+                let position = egui::pos2(point.x, point.y);
+                let mut input = input.ok_or("Missing egui viewport input")?;
+                let events = &mut input.0.events;
+                match event {
+                    GestureEvent::Press | GestureEvent::Release => {
+                        let pressed = matches!(event, GestureEvent::Press);
+                        if pressed {
+                            events.push(egui::Event::PointerMoved(position));
+                        }
+                        events.push(egui::Event::PointerButton {
+                            pos: position,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                    GestureEvent::Move => events.push(egui::Event::PointerMoved(position)),
+                    GestureEvent::Cancel => events.push(egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }),
+                }
+                pointer.accepted = None;
+                pointer.awaiting = true;
+                proof.pointer_pending = true;
+                return Ok(false);
+            }
+            Step::PlacementStatus { contains } => {
+                let status = workspace.placement_status().unwrap_or_default();
+                if !status.contains(contains) {
+                    return Err(format!(
+                        "Expected placement status containing {contains}; got {status}"
+                    ));
+                }
+                append(&proof.dir, json!({"placement_status": status}))?;
+            }
+            Step::ObserveNavigation { name, room } => {
+                if &pilot.space != room {
+                    return Err(format!("Expected camera in {room}; got {}", pilot.space));
+                }
+                append(
+                    &proof.dir,
+                    json!({"navigation": name, "room": room, "pose": pilot.pose, "open": pilot.open}),
+                )?;
+            }
+            _ => unreachable!(),
+        }
+        Ok(true)
+    };
+    is_placement.then(run)
 }
 
 #[allow(clippy::too_many_arguments)]

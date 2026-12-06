@@ -96,6 +96,8 @@ mod records_materials;
 pub(crate) use records_materials::apply_record_surfaces;
 pub(crate) mod forest_projection;
 pub(crate) mod forest_source;
+mod placement_edit;
+pub(crate) use placement_edit::PlacementExclusion;
 mod packed_picking;
 #[cfg(test)]
 pub(crate) mod placement_page_tests;
@@ -715,6 +717,8 @@ enum LoadedRoom {
 pub struct Stream {
     package_terrain: BTreeMap<String, crate::terrain::PackageTerrainBinding>,
     packed_editor_picking: bool,
+    editing_draw: Option<(String, Entity)>,
+    editing_exclusion: Option<PlacementExclusion>,
     pub(crate) ray_draw_allowance: Duration,
     pub(crate) ray_spot_id: Option<String>,
     pub(crate) ray_environment: Option<crate::rtgi::environment::EnvironmentBudget>,
@@ -1211,6 +1215,8 @@ impl Stream {
             placement_demand_changes: default(),
             failed: HashMap::new(),
             rebuild_record_rooms: BTreeSet::new(),
+            editing_draw: None,
+            editing_exclusion: None,
             edit_epoch: 0,
             terrain_changes: BTreeMap::new(),
             revision: 0,
@@ -5270,6 +5276,16 @@ pub fn stream_spaces(
                             pages: room.page_source.map(PageRoom::new),
                             direct_surface_bases: result.direct_surface_bases,
                         };
+                        let mut room = room;
+                        if let Some(exclusion) = stream.editing_exclusion.as_ref()
+                            && exclusion.space == load.space
+                            && let Some(pages) = room.pages.as_mut()
+                        {
+                            pages.set_editor_exclusion(
+                                Some((exclusion.page, exclusion.id.clone())),
+                                stream.edit_epoch,
+                            );
+                        }
                         if let Some(previous) = stream.resident.insert(load.space.clone(), room) {
                             stream.release_room(&load.space, previous, &mut commands);
                         }

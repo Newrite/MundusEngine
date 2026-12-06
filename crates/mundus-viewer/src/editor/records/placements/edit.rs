@@ -1,0 +1,728 @@
+//! Session-local authoring state for one stable placement at a time.
+use std::sync::Arc;
+
+use bevy::prelude::*;
+use bevy::tasks::{IoTaskPool, Task, block_on, poll_once};
+use bevy_egui::egui;
+use mundus_cook::placement_input::{PlacementOperation, PlacementPut};
+use mundus_cook::records::installation::{ModTarget, PlacementSave};
+use mundus_records::{PackageId, PlacementKey, SpaceKey};
+use mundus_world::{KeyedPlacementLookupOutcome, NativeWorld, Placement, Pose};
+use serde::{Deserialize, Serialize};
+
+use super::{Browser, Lookup, space_label};
+use crate::{Pilot, SceneIndex, pose, stream::PlacementExclusion};
+
+pub(in crate::editor::records) mod pointer;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(in crate::editor) struct Carry {
+    drafts: Vec<Draft>,
+    view: Option<View>,
+    pub(super) rebase: bool,
+}
+
+impl Carry {
+    pub(in crate::editor) fn rebase(&self) -> bool {
+        self.rebase
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Draft {
+    target: PackageId,
+    key: PlacementKey,
+    baseline: Option<PlacementOperation>,
+    current: Option<PlacementOperation>,
+    source: Option<PackageId>,
+    undo: Vec<Option<PlacementOperation>>,
+    redo: Vec<Option<PlacementOperation>>,
+    blocked: bool,
+}
+
+impl Draft {
+    fn changed(&self) -> bool {
+        self.baseline != self.current
+    }
+
+    fn set(&mut self, next: Option<PlacementOperation>) {
+        if next != self.current {
+            self.undo.push(std::mem::replace(&mut self.current, next));
+            self.redo.clear();
+        }
+    }
+
+    fn undo(&mut self) {
+        if let Some(previous) = self.undo.pop() {
+            self.redo
+                .push(std::mem::replace(&mut self.current, previous));
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.current, next));
+        }
+    }
+
+    fn rebase(
+        &mut self,
+        baseline: Option<PlacementOperation>,
+        source: Option<&PlacementOperation>,
+    ) {
+        let current_put = baseline.as_ref().or(source);
+        self.blocked = matches!(self.current, Some(PlacementOperation::Put { .. }))
+            && !matches!(current_put, Some(PlacementOperation::Put { .. }));
+        let rebase = |operation: &mut Option<PlacementOperation>| {
+            if *operation == self.baseline {
+                operation.clone_from(&baseline);
+            } else if let Some(PlacementOperation::Put { put, .. }) = operation
+                && let Some(PlacementOperation::Put { space, put: base }) = current_put
+            {
+                let pose = put.pose;
+                *operation = Some(PlacementOperation::Put {
+                    space: space.clone(),
+                    put: PlacementPut {
+                        pose,
+                        ..base.clone()
+                    },
+                });
+            }
+        };
+        rebase(&mut self.current);
+        self.undo.iter_mut().chain(&mut self.redo).for_each(rebase);
+        self.baseline = baseline;
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Navigation {
+    space: String,
+    pose: Pose,
+    open: bool,
+}
+
+impl Navigation {
+    fn capture(pilot: &Pilot) -> Self {
+        Self {
+            space: pilot.space.clone(),
+            pose: pilot.pose,
+            open: pilot.open,
+        }
+    }
+
+    fn restore(&self, pilot: &mut Pilot) {
+        pilot.space.clone_from(&self.space);
+        pilot.pose = self.pose;
+        pilot.open = self.open;
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct View {
+    target: PackageId,
+    key: PlacementKey,
+    source: PackageId,
+    previous: Navigation,
+}
+
+#[derive(Clone)]
+pub(in crate::editor) enum Command {
+    Open(PackageId),
+    Profile,
+    ApplyPose(Pose),
+    Remove,
+    Drop,
+    Undo,
+    Redo,
+    Save,
+    Reload,
+}
+
+#[derive(Default)]
+pub(in crate::editor::records) struct Edit {
+    pub(in crate::editor::records) carry: Carry,
+    drag: Option<pointer::Drag>,
+    pub(super) number_pose: Option<Pose>,
+    pub(in crate::editor::records) status: Option<String>,
+    save: Option<Saving>,
+    pub(in crate::editor::records) refresh: bool,
+    exit: Option<Navigation>,
+}
+
+struct Saving {
+    target: PackageId,
+    key: PlacementKey,
+    task: Task<Result<PlacementSave, String>>,
+}
+
+pub(in crate::editor::records) struct Preview {
+    pub(in crate::editor::records) key: PlacementKey,
+    pub(in crate::editor::records) target: PackageId,
+    pub(in crate::editor::records) source: PackageId,
+    pub(in crate::editor::records) room: String,
+    pub(in crate::editor::records) space: SpaceKey,
+    pub(in crate::editor::records) record: Placement,
+    pub(in crate::editor::records) exclusion: Option<PlacementExclusion>,
+}
+
+impl Browser {
+    fn published(&self, key: &PlacementKey, provider: &PackageId) -> Option<&PlacementOperation> {
+        self.history
+            .entry(key)?
+            .versions
+            .iter()
+            .find(|version| &version.provider == provider)
+            .map(|version| &version.operation)
+    }
+
+    fn draft(&self, target: &PackageId) -> Option<&Draft> {
+        let key = self.state.key.as_ref()?;
+        self.edit
+            .carry
+            .drafts
+            .iter()
+            .find(|draft| &draft.key == key && &draft.target == target)
+    }
+
+    pub(in crate::editor::records) fn edited(&self, target: &PackageId) -> bool {
+        self.draft(target).is_some_and(Draft::changed)
+    }
+
+    fn operation(&self, target: &PackageId) -> Option<&PlacementOperation> {
+        if let Some(draft) = self.draft(target) {
+            draft.current.as_ref()
+        } else {
+            self.published(self.state.key.as_ref()?, target)
+        }
+    }
+
+    fn change(
+        &mut self,
+        target: &PackageId,
+        change: Option<PlacementOperation>,
+        source: Option<PackageId>,
+    ) -> Result<(), String> {
+        let key = self
+            .state
+            .key
+            .clone()
+            .ok_or("Select a placement key first.")?;
+        let baseline = self.published(&key, target).cloned();
+        let drafts = &mut self.edit.carry.drafts;
+        let draft = match drafts
+            .iter()
+            .position(|draft| draft.key == key && &draft.target == target)
+        {
+            Some(index) => &mut drafts[index],
+            None => {
+                let index = drafts.len();
+                drafts.push(Draft {
+                    target: target.clone(),
+                    key,
+                    current: baseline.clone(),
+                    baseline,
+                    source: None,
+                    undo: Vec::new(),
+                    redo: Vec::new(),
+                    blocked: false,
+                });
+                &mut drafts[index]
+            }
+        };
+        if source.is_some() {
+            draft.source = source;
+        }
+        draft.blocked = false;
+        draft.set(change);
+        Ok(())
+    }
+
+    pub(super) fn restore_edits(&mut self) {
+        if !std::mem::take(&mut self.edit.carry.rebase) {
+            return;
+        }
+        let mut drafts = std::mem::take(&mut self.edit.carry.drafts);
+        for draft in &mut drafts {
+            let baseline = self.published(&draft.key, &draft.target).cloned();
+            let source = draft
+                .source
+                .as_ref()
+                .and_then(|id| self.published(&draft.key, id));
+            draft.rebase(baseline, source);
+        }
+        self.edit.carry.drafts = drafts;
+        self.edit.status =
+            Some("Placement reloaded. Review the retained draft before saving.".into());
+    }
+
+    fn current_put(&self, view: &View) -> Option<(&SpaceKey, &PlacementPut)> {
+        let operation = self
+            .operation(&view.target)
+            .or_else(|| self.published(&view.key, &view.source))?;
+        match operation {
+            PlacementOperation::Put { space, put } => Some((space, put)),
+            PlacementOperation::Remove => None,
+        }
+    }
+
+    pub(in crate::editor::records) fn preview(
+        &self,
+        active: Option<&PackageId>,
+        world: &NativeWorld,
+    ) -> Result<Option<Preview>, String> {
+        let Some(view) = self.edit.carry.view.as_ref().filter(|view| {
+            active == Some(&view.target) && self.state.key.as_ref() == Some(&view.key)
+        }) else {
+            return Ok(None);
+        };
+        let Some((space, put)) = self.current_put(view) else {
+            return Ok(None);
+        };
+        let room = world
+            .space_id(space)
+            .ok_or("The version's space is outside this world.")?;
+        let base = mundus_cook::placement_projection::base_alias(world, put)
+            .map_err(|error| error.to_string())?;
+        let exclusion = match &self.lookup {
+            Some(Lookup::Complete(Ok(reply))) => match &reply.outcome {
+                KeyedPlacementLookupOutcome::Found {
+                    room,
+                    placement,
+                    page,
+                    ..
+                } => Some(PlacementExclusion {
+                    space: room.clone(),
+                    page: *page,
+                    id: Arc::from(placement.id.as_str()),
+                }),
+                _ => None,
+            },
+            _ => return Ok(None),
+        };
+        Ok(Some(Preview {
+            key: view.key.clone(),
+            target: view.target.clone(),
+            source: view.source.clone(),
+            room: room.to_owned(),
+            space: space.clone(),
+            exclusion,
+            record: Placement {
+                id: format!(
+                    "placement-preview-{}-{:08x}",
+                    view.key.origin().as_str().replace('.', "_"),
+                    view.key.local().get()
+                ),
+                base,
+                pose: self
+                    .edit
+                    .drag
+                    .as_ref()
+                    .map_or(put.pose, |drag| drag.current),
+                marker: put.marker,
+                origin: put.origin.clone(),
+            },
+        }))
+    }
+
+    pub(super) fn leave_preview(&mut self) {
+        self.edit.cancel_drag();
+        self.edit.number_pose = None;
+        if let Some(view) = self.edit.carry.view.take() {
+            self.edit.exit = Some(view.previous);
+        }
+    }
+
+    pub(in crate::editor::records) fn restore_navigation(&mut self, pilot: &mut Pilot) {
+        if let Some(previous) = self.edit.exit.take() {
+            previous.restore(pilot);
+        }
+    }
+
+    pub(in crate::editor) fn editing_placement(&self) -> bool {
+        self.edit.save.is_some()
+    }
+
+    pub(in crate::editor) fn moving_placement(&self) -> bool {
+        self.edit.drag.is_some()
+    }
+
+    pub(in crate::editor::records) fn edit_command(
+        &mut self,
+        command: Command,
+        target: &PackageId,
+        writer: Option<Arc<ModTarget>>,
+        pilot: &mut Pilot,
+        index: &SceneIndex,
+        budget: u64,
+    ) -> Result<(), String> {
+        if self.edit.save.is_some() {
+            return Err("Placement save in progress.".into());
+        }
+        let key = self.state.key.clone().ok_or("Select a placement first.")?;
+        match command {
+            Command::Open(source) => {
+                let view =
+                    View {
+                        target: target.clone(),
+                        key,
+                        source,
+                        previous: self.edit.carry.view.as_ref().map_or_else(
+                            || Navigation::capture(pilot),
+                            |view| view.previous.clone(),
+                        ),
+                    };
+                let (space, put) = self
+                    .current_put(&view)
+                    .ok_or("The selected operation has no pose.")?;
+                let room = index
+                    .0
+                    .space_id(space)
+                    .ok_or("The version's space is outside this world.")?;
+                let base = mundus_cook::placement_projection::base_alias(&index.0, put)
+                    .map_err(|error| error.to_string())?;
+                let record = Placement {
+                    id: "placement-preview".into(),
+                    base,
+                    pose: put.pose,
+                    marker: put.marker,
+                    origin: put.origin.clone(),
+                };
+                let (center, radius) = bounds(&index.0, room, &record)
+                    .map(|bounds| {
+                        let lo = Vec3::from_array(bounds.min);
+                        let hi = Vec3::from_array(bounds.max);
+                        ((lo + hi) * 0.5, lo.distance(hi) * 0.5)
+                    })
+                    .unwrap_or((Vec3::from_array(put.pose.translation), 1.));
+                let room_bounds = index.space(room).expect("accepted space").bounds;
+                let lo = Vec3::from_array(room_bounds.min) + Vec3::splat(0.1);
+                let hi = Vec3::from_array(room_bounds.max) - Vec3::splat(0.1);
+                let camera =
+                    center + Vec3::new(0.0, 0.33, 1.0).normalize() * (radius * 2.6).max(1.0);
+                let camera = if lo.cmple(hi).all() {
+                    camera.clamp(lo, hi)
+                } else {
+                    camera
+                };
+                pilot.space = room.to_owned();
+                pilot.pose = pose(Transform::from_translation(camera).looking_at(center, Vec3::Y));
+                self.state.compare = false;
+                self.edit.cancel_drag();
+                self.edit.number_pose = None;
+                self.edit.carry.view = Some(view);
+            }
+            Command::Profile => {
+                self.leave_preview();
+                self.restore_navigation(pilot);
+            }
+            Command::ApplyPose(pose) => {
+                if !pose.is_valid() {
+                    return Err(
+                        "Enter a finite translation and a unit quaternion in XYZW order.".into(),
+                    );
+                }
+                let view = self
+                    .edit
+                    .carry
+                    .view
+                    .as_ref()
+                    .filter(|view| &view.target == target)
+                    .ok_or("Show a placement version before editing its pose.")?;
+                let (space, put) = self
+                    .current_put(view)
+                    .ok_or("The selected operation has no pose.")?;
+                if pose == put.pose {
+                    return Ok(());
+                }
+                self.change(
+                    target,
+                    Some(PlacementOperation::Put {
+                        space: space.clone(),
+                        put: PlacementPut {
+                            pose,
+                            ..put.clone()
+                        },
+                    }),
+                    Some(view.source.clone()),
+                )?;
+                self.edit.number_pose = None;
+            }
+            Command::Remove | Command::Drop => {
+                if key.origin() == target {
+                    return Err("The owning package must keep its origin Put.".into());
+                }
+                if self.entry().is_none() {
+                    return Err("This key has no Placement origin declaration.".into());
+                }
+                let change =
+                    matches!(command, Command::Remove).then_some(PlacementOperation::Remove);
+                if change.is_none() && self.operation(target).is_none() {
+                    return Err("The active mod has no operation to drop.".into());
+                }
+                self.change(target, change, None)?;
+                self.leave_preview();
+                self.restore_navigation(pilot);
+            }
+            Command::Undo | Command::Redo => {
+                self.edit.cancel_drag();
+                self.edit.number_pose = None;
+                if let Some(draft) = self
+                    .edit
+                    .carry
+                    .drafts
+                    .iter_mut()
+                    .find(|draft| draft.key == key && &draft.target == target)
+                {
+                    if matches!(command, Command::Undo) {
+                        draft.undo();
+                    } else {
+                        draft.redo();
+                    }
+                }
+                if self.operation(target) == Some(&PlacementOperation::Remove) {
+                    self.leave_preview();
+                    self.restore_navigation(pilot);
+                }
+            }
+            Command::Save => {
+                let writer = writer.ok_or("Choose a writable active mod.")?;
+                let draft = self
+                    .draft(target)
+                    .filter(|draft| draft.changed())
+                    .ok_or("There is no placement edit to save.")?;
+                if draft.blocked {
+                    return Err("The authored Put changed to an operation without a pose. Undo the retained edit, then review the current history.".into());
+                }
+                let change = draft.current.clone();
+                let world = index.0.clone();
+                self.edit.status = Some("Saving Placement…".into());
+                let saved_key = key.clone();
+                let task = IoTaskPool::get().spawn(async move {
+                    writer
+                        .save_placement(&key, change.as_ref(), budget, |_, row| {
+                            if let Some(put) = &row.put
+                                && world.space_id(&row.space).is_some()
+                            {
+                                let base =
+                                    mundus_cook::placement_projection::base_alias(&world, put)
+                                        .map_err(std::io::Error::other)?;
+                                let placement = Placement {
+                                    id: key.to_string(),
+                                    base,
+                                    pose: put.pose,
+                                    marker: put.marker,
+                                    origin: put.origin.clone(),
+                                };
+                                let room = world.space_id(&row.space).expect("checked space");
+                                bounds(&world, room, &placement).map_err(std::io::Error::other)?;
+                            }
+                            Ok(())
+                        })
+                        .map_err(|error| error.to_string())
+                });
+                self.edit.save = Some(Saving {
+                    key: saved_key,
+                    target: target.clone(),
+                    task,
+                });
+            }
+            Command::Reload => {
+                self.edit.cancel_drag();
+                self.edit.carry.rebase = true;
+                self.edit.refresh = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::editor) fn poll_placement_save(&mut self) {
+        let Some(result) = self
+            .edit
+            .save
+            .as_mut()
+            .and_then(|save| block_on(poll_once(&mut save.task)))
+        else {
+            return;
+        };
+        let saving = self.edit.save.take().expect("completed placement save");
+        match result {
+            Ok(receipt) => {
+                if let Ok(json) = serde_json::to_string(&receipt) {
+                    println!("PLACEMENT_SAVE_RECEIPT {json}");
+                }
+                if let Some(draft) = self
+                    .edit
+                    .carry
+                    .drafts
+                    .iter_mut()
+                    .find(|draft| draft.target == saving.target && draft.key == saving.key)
+                {
+                    draft.baseline.clone_from(&draft.current);
+                }
+                self.edit.status =
+                    Some("Placement saved. Reopening its accepted projection…".into());
+                self.edit.refresh = true;
+            }
+            Err(error) => {
+                self.edit.status = Some(format!("Placement save failed · {error}"));
+            }
+        }
+    }
+
+    pub(super) fn show_edit_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        target: &PackageId,
+        world: &NativeWorld,
+    ) -> Option<Command> {
+        let entry = self.entry()?;
+        let mut command = None;
+        let operation = self.operation(target);
+        let busy = self.editing_placement();
+        if self.edit.carry.view.is_some() {
+            if ui.button("Return to profile view").clicked() {
+                command = Some(Command::Profile);
+            }
+            let view = self.edit.carry.view.as_ref().expect("checked preview");
+            if let Some((_, put)) = self.current_put(view) {
+                let pose = put.pose;
+                let value = self.edit.number_pose.get_or_insert(pose);
+                ui.horizontal(|ui| {
+                    ui.label("Translation XYZ");
+                    for axis in &mut value.translation {
+                        ui.add(egui::DragValue::new(axis).speed(0.05));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Rotation XYZW");
+                    for axis in &mut value.rotation {
+                        ui.add(egui::DragValue::new(axis).speed(0.005).max_decimals(8));
+                    }
+                });
+                if ui
+                    .add_enabled(!busy && pose != *value, egui::Button::new("Apply pose"))
+                    .clicked()
+                {
+                    command = Some(Command::ApplyPose(*value));
+                }
+            }
+        } else {
+            match operation {
+                Some(PlacementOperation::Put { .. }) => {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(format!("Show {target} in scene")))
+                        .clicked()
+                    {
+                        command = Some(Command::Open(target.clone()));
+                    }
+                }
+                Some(PlacementOperation::Remove) => {
+                    ui.label("Remove has no pose.");
+                }
+                None => {
+                    ui.menu_button("Choose source for first override…", |ui| {
+                        for version in &entry.versions {
+                            if let PlacementOperation::Put { space, .. } = &version.operation {
+                                let label =
+                                    format!("{} · {}", version.provider, space_label(world, space));
+                                if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
+                                    command = Some(Command::Open(version.provider.clone()));
+                                    ui.close();
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        let operation = self.operation(target);
+        if self
+            .state
+            .key
+            .as_ref()
+            .is_some_and(|key| key.origin() != target)
+        {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        !busy && operation != Some(&PlacementOperation::Remove),
+                        egui::Button::new("Remove from world"),
+                    )
+                    .clicked()
+                {
+                    command = Some(Command::Remove);
+                }
+                if ui
+                    .add_enabled(
+                        !busy && operation.is_some(),
+                        egui::Button::new("Drop override from active mod"),
+                    )
+                    .clicked()
+                {
+                    command = Some(Command::Drop);
+                }
+            });
+        }
+        let draft = self.draft(target);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !busy && draft.is_some_and(|draft| !draft.undo.is_empty()),
+                    egui::Button::new("Undo placement"),
+                )
+                .clicked()
+            {
+                command = Some(Command::Undo);
+            }
+            if ui
+                .add_enabled(
+                    !busy && draft.is_some_and(|draft| !draft.redo.is_empty()),
+                    egui::Button::new("Redo placement"),
+                )
+                .clicked()
+            {
+                command = Some(Command::Redo);
+            }
+            if ui
+                .add_enabled(
+                    !busy && draft.is_some_and(|draft| draft.changed() && !draft.blocked),
+                    egui::Button::new("Save placement"),
+                )
+                .clicked()
+            {
+                command = Some(Command::Save);
+            }
+        });
+        if draft.is_some_and(|draft| draft.blocked) {
+            ui.label(
+                "The reloaded operation has no source pose. Undo the retained edit to review it.",
+            );
+        }
+        if let Some(status) = &self.edit.status {
+            ui.label(status);
+        }
+        if !busy && ui.button("Reload Placement, keep drafts").clicked() {
+            command = Some(Command::Reload);
+        }
+        command
+    }
+}
+
+impl Edit {
+    pub(super) fn cancel_drag(&mut self) {
+        self.drag = None;
+    }
+}
+
+fn bounds(
+    world: &NativeWorld,
+    room: &str,
+    placement: &Placement,
+) -> Result<mundus_world::Bounds, mundus_world::WorldError> {
+    placement.bounds_in_space(
+        world.space(room).expect("accepted space"),
+        |key| world.base_slot(key).map(|slot| &world.render_bases()[slot]),
+        |key| world.mesh_slot(key).map(|slot| &world.meshes()[slot]),
+    )
+}

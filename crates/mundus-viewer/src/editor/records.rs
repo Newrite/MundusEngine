@@ -43,7 +43,12 @@ mod carry;
 mod commands;
 mod comparison;
 mod draft;
+mod placement_view;
 mod placements;
+pub(crate) use placement_view::{
+    HostGrant, PlacementPointer, placement_pointer, update_placement_preview,
+};
+pub(in crate::editor) use placements::EditCommand;
 pub(crate) mod proof;
 #[cfg(test)]
 mod tests;
@@ -366,6 +371,49 @@ impl Workspace {
 
     pub(super) fn busy(&self) -> bool {
         self.transaction.is_some()
+            || self
+                .placement_browser
+                .as_ref()
+                .is_some_and(placements::Browser::editing_placement)
+    }
+
+    pub(crate) fn placement_pointer_captured(&self) -> bool {
+        self.placement_browser
+            .as_ref()
+            .is_some_and(placements::Browser::moving_placement)
+    }
+
+    pub(in crate::editor) fn placement_rebase(&self) -> bool {
+        self.placement_browser
+            .as_ref()
+            .is_some_and(|browser| browser.edit.carry.rebase())
+    }
+
+    pub(in crate::editor) fn placement_refresh(&mut self) -> Option<bool> {
+        let browser = self.placement_browser.as_mut()?;
+        std::mem::take(&mut browser.edit.refresh).then_some(browser.edit.carry.rebase())
+    }
+
+    pub(in crate::editor) fn placement_status(&self) -> Option<&str> {
+        self.placement_browser.as_ref()?.edit.status.as_deref()
+    }
+
+    pub(in crate::editor) fn placement_edit(
+        &mut self,
+        command: placements::EditCommand,
+        pilot: &mut Pilot,
+        index: &SceneIndex,
+        budget: u64,
+    ) -> Result<(), String> {
+        let active = self.active.clone().ok_or("Choose a writable active mod.")?;
+        let writer = self
+            .active_package()
+            .and_then(|package| package.target.clone());
+        let browser = self
+            .placement_browser
+            .as_mut()
+            .ok_or("No installed Placement workspace.")?;
+        browser.edit_command(command, &active, writer, pilot, index, budget)
     }
 
     pub(super) fn has_target(&self) -> bool {
@@ -1073,6 +1121,9 @@ pub(crate) fn poll(
     if let Some(memory) = memory {
         workspace.poll_placement_lookup(&stream, &memory);
     }
+    if let Some(browser) = &mut workspace.placement_browser {
+        browser.poll_placement_save();
+    }
     let Some(finished) = workspace.take_transaction() else {
         return;
     };
@@ -1148,8 +1199,9 @@ pub(crate) fn panel(
     mut widgets: Option<ResMut<Widgets>>,
     editor: Option<Res<Editor>>,
     stream: Res<Stream>,
-    pilot: Res<Pilot>,
+    mut pilot: ResMut<Pilot>,
     index: Res<SceneIndex>,
+    budget: Option<Res<placement_view::HostGrant>>,
 ) -> Result {
     let Some(mut workspace) = workspace else {
         return Ok(());
@@ -1381,7 +1433,26 @@ pub(crate) fn panel(
     let compare_width = (viewport.width() - width - 49.).max(250.);
     let compare_height = (viewport.height() * 0.30).clamp(95., 300.);
     if let Some(command) = placement_action.take() {
-        workspace.dispatch_placement(command);
+        match command {
+            placements::Action::Edit(edit) => {
+                if mod_mode.as_ref().is_some_and(|mode| mode.editing()) || workspace.busy() {
+                    workspace.status = "Wait for the current edit or save to finish.".into();
+                } else {
+                    let result = workspace.placement_edit(
+                        edit,
+                        &mut pilot,
+                        &index,
+                        budget
+                            .as_ref()
+                            .map_or_else(mundus_cook::cli_host_budget, |budget| budget.0),
+                    );
+                    if let Err(error) = result {
+                        workspace.status = error;
+                    }
+                }
+            }
+            command => workspace.dispatch_placement(command),
+        }
     }
     if !workspace.comparison_open
         && let Some(browser) = &mut workspace.placement_browser
@@ -1447,7 +1518,26 @@ pub(crate) fn panel(
         action = Some(command);
     }
     if let Some(command) = placement_action {
-        workspace.dispatch_placement(command);
+        match command {
+            placements::Action::Edit(edit) => {
+                if mod_mode.as_ref().is_some_and(|mode| mode.editing()) || workspace.busy() {
+                    workspace.status = "Wait for the current edit or save to finish.".into();
+                } else {
+                    let result = workspace.placement_edit(
+                        edit,
+                        &mut pilot,
+                        &index,
+                        budget
+                            .as_ref()
+                            .map_or_else(mundus_cook::cli_host_budget, |budget| budget.0),
+                    );
+                    if let Err(error) = result {
+                        workspace.status = error;
+                    }
+                }
+            }
+            command => workspace.dispatch_placement(command),
+        }
     }
     if let Some(action) = action {
         let result = workspace.dispatch(action, &index, mod_mode.as_deref_mut());

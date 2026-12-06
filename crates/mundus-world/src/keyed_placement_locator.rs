@@ -50,6 +50,8 @@ pub enum KeyedPlacementLookupOutcome {
         provider: PackageId,
         placement: Placement,
         bounds: Bounds,
+        page: PlacementPageId,
+        row: usize,
     },
     Removed {
         provider: PackageId,
@@ -470,6 +472,8 @@ impl KeyedPlacementLocator {
                         provider,
                         placement,
                         bounds,
+                        page: address.page,
+                        row: address.row,
                     },
                     len,
                 )

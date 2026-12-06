@@ -55,6 +55,16 @@ source hashes for loose and packed profiles.
 python -B tools/verify_editor_placement_history.py artifacts/editor-placement-history
 ```
 
+The [installed Placement editing verifier](verify_editor_placement_edit.py)
+uses fresh loose and packed installations. It sends a press, moves and a
+release through the same viewport handler as a mouse, exercises Cancel,
+Undo and Redo, and compares author bytes, Game lookup addresses, effective
+page payloads and physical publication on covered and winning saves.
+
+```powershell
+python -B tools/verify_editor_placement_edit.py artifacts/editor-placement-edit
+```
+
 The [installed portal graph verifier](verify_installed_portal_graph.py) installs the [Gallery Annex package](../data/portal-lab-interior-mod/records/package.kdl) alongside an independent pose override. It checks the package's new Space, environment and Portal, then crosses the new edge in both directions in Game and Editor and uses the Editor viewport to select the original obelisk key. The proof compares physical page and locator changes against the stock observatory, checks that disabling the package restores the pose override, and selects the package's second World and header through the installed profile. Both installed hosts exercise fully loose and packed inputs on a Vulkan-capable Windows host.
 
 ```powershell

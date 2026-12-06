@@ -169,9 +169,11 @@ pub(crate) fn keyed_reply_record(reply: &KeyedPlacementLookup) -> Value {
             provider,
             placement,
             bounds,
+            page,
+            row,
         } => json!({
             "status": "found", "world": world, "room": room, "provider": provider,
-            "placement": placement, "bounds": bounds,
+            "placement": placement, "bounds": bounds, "page": page, "row": row,
         }),
         KeyedPlacementLookupOutcome::Removed { provider } => {
             json!({ "status": "removed", "provider": provider })
