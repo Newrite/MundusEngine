@@ -655,16 +655,26 @@ impl Browser {
             if let Some((_, put)) = self.current_put(view) {
                 let pose = put.pose;
                 let value = self.edit.number_pose.get_or_insert(pose);
-                ui.horizontal(|ui| {
-                    ui.label("Translation XYZ");
-                    for axis in &mut value.translation {
-                        ui.add(egui::DragValue::new(axis).speed(0.05));
+                ui.label("Position (m)");
+                ui.horizontal_wrapped(|ui| {
+                    for (axis, coordinate) in
+                        ["X ", "Y ", "Z "].into_iter().zip(&mut value.translation)
+                    {
+                        ui.add(egui::DragValue::new(coordinate).speed(0.05).prefix(axis));
                     }
                 });
-                ui.horizontal(|ui| {
-                    ui.label("Rotation XYZW");
-                    for axis in &mut value.rotation {
-                        ui.add(egui::DragValue::new(axis).speed(0.005).max_decimals(8));
+                ui.label("Rotation");
+                ui.horizontal_wrapped(|ui| {
+                    for (axis, coordinate) in ["X ", "Y ", "Z ", "W "]
+                        .into_iter()
+                        .zip(&mut value.rotation)
+                    {
+                        ui.add(
+                            egui::DragValue::new(coordinate)
+                                .speed(0.005)
+                                .max_decimals(8)
+                                .prefix(axis),
+                        );
                     }
                 });
                 if ui

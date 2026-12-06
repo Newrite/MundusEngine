@@ -311,6 +311,13 @@ impl Browser {
                 ui.label(format!("{} · {}", world.id, self.lookup_label()));
             }
             ui.separator();
+            if let Some(active) = active
+                && let Some(edit) =
+                    self.show_edit_controls(ui, active, world, widgets.as_deref_mut())
+            {
+                action = Some(Action::Edit(edit));
+            }
+            ui.separator();
         } else {
             ui.heading("Selection");
             ui.label("Alt + click a placement in the scene, or find it by key.");
@@ -391,12 +398,6 @@ impl Browser {
                 if compare.clicked() {
                     action = Some(Action::Compare);
                 }
-            }
-            if let Some(active) = active
-                && let Some(edit) =
-                    self.show_edit_controls(ui, active, world, widgets.as_deref_mut())
-            {
-                action = Some(Action::Edit(edit));
             }
             ui.separator();
         }

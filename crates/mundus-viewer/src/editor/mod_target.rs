@@ -511,12 +511,6 @@ pub(crate) fn panel(
                 }
             }
             ui.separator();
-            ui.strong(format!("Profile · {}", mode.draft.name));
-            if let Some(id) = &mode.id {
-                ui.strong(format!("Active mod · {id}"));
-            } else {
-                ui.strong("No active mod");
-            }
             if ui
                 .add_enabled(!mode.editing(), egui::Button::new("Choose active mod…"))
                 .clicked()
@@ -524,23 +518,42 @@ pub(crate) fn panel(
                 action = Some(Action::Open);
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!("In scene · {}", pilot.space));
-            if let (Some(folder), Some(id)) = (&mode.folder, &mode.id) {
-                ui.separator();
-                if let Some(position) = mode.order.iter().position(|package| package == id) {
-                    ui.label(format!("Mod {} of {}", position + 1, mode.order.len()));
-                }
-                ui.label(if mode.in_game(folder) {
+        let show_package_status = ui.available_width() >= 720.;
+        ui.horizontal(|ui| {
+            ui.strong(format!("In scene · {}", pilot.space));
+            ui.separator();
+            ui.label(format!("Profile · {}", mode.draft.name));
+            if let Some(id) = &mode.id {
+                ui.strong(format!("Active mod · {id}"));
+            } else {
+                ui.strong("No active mod");
+            }
+            if show_package_status
+                && ui.available_width() > 0.
+                && let (Some(folder), Some(id)) = (&mode.folder, &mode.id)
+            {
+                let game = if mode.in_game(folder) {
                     "Enabled in Game"
                 } else {
                     "Disabled in Game"
-                });
+                };
+                let status = mode
+                    .order
+                    .iter()
+                    .position(|package| package == id)
+                    .map_or_else(
+                        || game.to_owned(),
+                        |position| format!("Mod {} of {} · {game}", position + 1, mode.order.len()),
+                    );
+                ui.separator();
+                ui.add(egui::Label::new(&status).truncate())
+                    .on_hover_text(status);
             }
             if mode.picker.is_none()
                 && let Some(status) = &mode.status
             {
-                ui.label(status);
+                ui.add(egui::Label::new(status).truncate())
+                    .on_hover_text(status);
             }
         });
     });

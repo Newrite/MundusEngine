@@ -150,7 +150,14 @@ fn editor_rect(output: UVec2, pixels_per_point: f32) -> URect {
     let right_panel = (width * 0.30).clamp(280. * pixels_per_point, 390. * pixels_per_point);
     let right_panel =
         (right_panel.min(width * 0.52).round() as u32).min(output.x.saturating_sub(1));
-    let toolbar = (70. * pixels_per_point).min(height * 0.38).round() as u32;
+    let toolbar_points = if width < 540. * pixels_per_point {
+        96.
+    } else {
+        70.
+    };
+    let toolbar = (toolbar_points * pixels_per_point)
+        .min(height * 0.38)
+        .round() as u32;
     URect::from_corners(
         UVec2::new(0, toolbar),
         UVec2::new(output.x - right_panel, output.y),
@@ -170,6 +177,9 @@ mod tests {
         let resized = editor_rect(UVec2::new(1281, 841), 1.25);
         assert_eq!(resized.min, UVec2::new(0, 88));
         assert_eq!(resized.max, UVec2::new(897, 841));
+        let compact = editor_rect(UVec2::new(960, 600), 1.5);
+        assert_eq!(compact.min, UVec2::new(0, 105));
+        assert_eq!(compact.max, UVec2::new(540, 600));
         assert_eq!(editor_rect(UVec2::ONE, 2.0).size().y, 1);
     }
 

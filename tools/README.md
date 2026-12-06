@@ -78,7 +78,8 @@ The [installed workbench verifier](verify_editor_workbench.py) selects Portal
 Lab's winning B placement on the GPU, resizes the composed image at 125% egui
 scale, and checks the physical viewport boundaries. It uses the workbench
 buttons to open A, switch inspector tools, drag its handle, undo, redo, and
-return to B. The script saves no-HWND screenshots and checks world reuse.
+return to B. The script also captures the placement pose controls at 960×600
+and 150% scale. It saves no-HWND screenshots and checks world reuse.
 
 ```powershell
 python -B tools/verify_editor_workbench.py artifacts/editor-workbench --binaries target/release

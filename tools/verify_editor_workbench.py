@@ -18,6 +18,8 @@ from verify_stable_placement_move import (
 SMALL_OUTPUT = [1281, 841]
 SMALL_VIEWPORT = [[0, 88], [897, 841]]
 SMALL_PICK = [448, 464]
+COMPACT_OUTPUT = [960, 600]
+COMPACT_VIEWPORT = [[0, 105], [540, 600]]
 
 
 def state(name):
@@ -102,6 +104,12 @@ def main():
         click("return_profile"), navigation("end", OBSERVATORY),
         observe(KEY, "found", active=PACKAGE_A, winner=PACKAGE_B),
         state("returned"), shot("returned-b"),
+        step("resize_workbench", size=COMPACT_OUTPUT, zoom=1.5), state("compact-b"),
+        click("open_placement"), preview("compact-a", room=COURTYARD, target=PACKAGE_A),
+        state("compact-a"),
+        click("terrain"), state("compact-terrain"),
+        click("world"), state("compact-world"), shot("scaled-a"),
+        click("return_profile"), navigation("end-compact", OBSERVATORY),
     ])
     layout = phases(events, "workbench")
     assert layout["original"]["viewport"] == [list(VIEWPORT[:2]), list(VIEWPORT[2:])], layout
@@ -109,20 +117,31 @@ def main():
     assert layout["resized"]["viewport"] == SMALL_VIEWPORT, layout
     assert layout["resized"]["gui_viewport"] == [[0, 0], SMALL_OUTPUT], layout
     assert layout["resized"]["pixels_per_point"] == 1.25, layout
+    for name in ("compact-b", "compact-a"):
+        assert layout[name]["viewport"] == COMPACT_VIEWPORT, layout
+        assert layout[name]["gui_viewport"] == [[0, 0], COMPACT_OUTPUT], layout
+        assert layout[name]["pixels_per_point"] == 1.5, layout
+    assert layout["compact-terrain"]["tab"] == "Terrain", layout
+    assert layout["compact-world"]["tab"] == "World", layout
+    same_view(layout["compact-a"], layout["compact-terrain"])
+    same_view(layout["compact-a"], layout["compact-world"])
+    capture_pixels(proof, "scaled-a", COMPACT_OUTPUT)
     for key in ("room", "camera", "eye", "scene"):
         assert layout["original"][key] == layout["resized"][key], layout
     for name in ("terrain", "records", "changes", "world"):
         assert layout[name]["tab"].lower() == name, layout
         same_view(layout["initial-a"], layout[name])
     nav = phases(events, "navigation")
-    assert nav["start"]["pose"] == nav["end"]["pose"], nav
+    assert nav["start"]["pose"] == nav["end"]["pose"] == nav["end-compact"]["pose"], nav
     previews = {name: row["value"] for name, row in phases(events, "preview").items()}
     pose = {name: view["pose"] for name, view in previews.items()}
     handle_delta = np.array(previews["moved-a"]["handle"]) - previews["initial-a"]["handle"]
     assert np.allclose(handle_delta, [108, 0], atol=0.1), (handle_delta, previews)
     assert pose_bytes(pose["initial-a"]) == pose_bytes(POSE_A), pose
     assert pose["undo-a"] == pose["initial-a"] != pose["moved-a"] == pose["redo-a"], pose
-    assert pose["moved-a"] == pose["dragging-a"], pose
+    assert pose["moved-a"] == pose["dragging-a"] == pose["compact-a"], pose
+    for key in ("room", "camera", "eye", "scene"):
+        assert layout["returned"][key] == layout["compact-b"][key], layout
     picks = receipts(log.read_text(encoding="utf-8"), "VIEWPORT_PICK_RECEIPT")
     status = {tuple(row["pixel"]): row for row in picks}
     for pixel in (PROFILE_PICK, SMALL_PICK):
