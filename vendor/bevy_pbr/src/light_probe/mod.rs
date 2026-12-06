@@ -351,6 +351,16 @@ impl ViewCoverageProbe {
 }
 
 impl RenderViewLightProbes<IrradianceVolume> {
+    /// Count atlas slots that still participate in the view's shader lookup.
+    #[cfg(feature = "render-debug")]
+    pub fn active_irradiance_bindings(&self) -> usize {
+        self.binding_index_to_textures
+            .iter()
+            .zip(self.inactive_bindings)
+            .filter(|(_, inactive)| !inactive)
+            .count()
+    }
+
     fn coverage_indices(
         &self,
         entity: MainEntity,

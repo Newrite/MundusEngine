@@ -1,5 +1,6 @@
 //! Demand-driven diagnostic views of one submitted main-eye frame.
 mod capture;
+mod deferred;
 mod gpu;
 mod id_source;
 pub(crate) mod ui;
@@ -29,10 +30,41 @@ pub(crate) enum Mode {
     Depth,
     Id,
     Ao,
+    BaseColor,
+    Roughness,
+    Metallic,
+    GeometricNormal,
+    ShadingNormal,
+    Direct,
+    Indirect,
+    GiCoverage,
+    Shadow,
 }
 
 impl Mode {
-    pub(crate) const ALL: [Self; 4] = [Self::Final, Self::Depth, Self::Id, Self::Ao];
+    const DEFAULT: [Self; 4] = [Self::Final, Self::Depth, Self::Id, Self::Ao];
+    const SURFACE: [Self; 4] = [
+        Self::BaseColor,
+        Self::Roughness,
+        Self::Metallic,
+        Self::ShadingNormal,
+    ];
+    const LIGHTING: [Self; 4] = [Self::Direct, Self::Indirect, Self::GiCoverage, Self::Shadow];
+    pub(crate) const ALL: [Self; 13] = [
+        Self::Final,
+        Self::Depth,
+        Self::Id,
+        Self::Ao,
+        Self::BaseColor,
+        Self::Roughness,
+        Self::Metallic,
+        Self::GeometricNormal,
+        Self::ShadingNormal,
+        Self::Direct,
+        Self::Indirect,
+        Self::GiCoverage,
+        Self::Shadow,
+    ];
 
     pub(crate) fn code(self) -> &'static str {
         match self {
@@ -40,6 +72,15 @@ impl Mode {
             Self::Depth => "depth",
             Self::Id => "id",
             Self::Ao => "ao",
+            Self::BaseColor => "base-color",
+            Self::Roughness => "roughness",
+            Self::Metallic => "metallic",
+            Self::GeometricNormal => "geometric-normal",
+            Self::ShadingNormal => "shading-normal",
+            Self::Direct => "direct",
+            Self::Indirect => "indirect",
+            Self::GiCoverage => "gi-coverage",
+            Self::Shadow => "shadow",
         }
     }
 
@@ -49,6 +90,15 @@ impl Mode {
             Self::Depth => "Linear depth",
             Self::Id => "Instance ID",
             Self::Ao => "Ambient occlusion",
+            Self::BaseColor => "Base color",
+            Self::Roughness => "Perceptual roughness",
+            Self::Metallic => "Metallic",
+            Self::GeometricNormal => "Geometric normal (world)",
+            Self::ShadingNormal => "Shading normal (world)",
+            Self::Direct => "Direct surface light",
+            Self::Indirect => "Indirect surface light",
+            Self::GiCoverage => "Irradiance-volume coverage",
+            Self::Shadow => "Directional shadow visibility",
         }
     }
 
@@ -60,6 +110,29 @@ impl Mode {
                 "placement prepass R32Uint, with current main and prepass depth association"
             }
             Self::Ao => "resolved screen-space ambient visibility consumed by lighting",
+            Self::BaseColor => "effective deferred material base RGB decoded by lighting",
+            Self::Roughness => {
+                "effective deferred material perceptual roughness decoded by lighting"
+            }
+            Self::Metallic => "effective deferred material metallic factor decoded by lighting",
+            Self::GeometricNormal => {
+                "camera-facing face normal estimated from current deferred depth and a guarded pixel neighborhood"
+            }
+            Self::ShadingNormal => {
+                "normal used by deferred lighting, decoded from the current G-buffer"
+            }
+            Self::Direct => {
+                "material-weighted deferred PBR direct diffuse and specular contribution after visibility, before exposure"
+            }
+            Self::Indirect => {
+                "material-weighted deferred PBR indirect diffuse and specular accumulator before exposure, excluding packed lightmaps and post-lighting reflections"
+            }
+            Self::GiCoverage => {
+                "diffuse fallback replacement fraction returned by the real irradiance-volume sampler"
+            }
+            Self::Shadow => {
+                "visibility applied to the first directional light with shadow maps in the selected view's light order"
+            }
         }
     }
 
@@ -69,13 +142,68 @@ impl Mode {
             Self::Depth => "m",
             Self::Id => "uint32",
             Self::Ao => "visibility",
+            Self::Shadow => "visibility fraction",
+            Self::BaseColor => "linear RGB",
+            Self::Roughness | Self::Metallic | Self::GiCoverage => "fraction",
+            Self::GeometricNormal | Self::ShadingNormal => "world-space unit vector (X, Y, Z)",
+            Self::Direct | Self::Indirect => "scene-linear RGB before exposure (renderer units)",
         }
     }
 
     fn words(self) -> u64 {
         match self {
-            Self::Id => 2,
+            Self::Id | Self::Roughness | Self::Metallic | Self::GiCoverage => 2,
+            Self::Shadow => 6,
+            Self::BaseColor
+            | Self::ShadingNormal
+            | Self::GeometricNormal
+            | Self::Direct
+            | Self::Indirect => 4,
             _ => 1,
+        }
+    }
+
+    fn deferred(self) -> bool {
+        matches!(
+            self,
+            Self::BaseColor
+                | Self::Roughness
+                | Self::Metallic
+                | Self::GeometricNormal
+                | Self::ShadingNormal
+                | Self::Direct
+                | Self::Indirect
+                | Self::GiCoverage
+                | Self::Shadow
+        )
+    }
+
+    fn slot(self) -> Option<usize> {
+        match self {
+            Self::BaseColor => Some(0),
+            Self::Roughness => Some(1),
+            Self::Metallic => Some(2),
+            Self::ShadingNormal => Some(3),
+            Self::Direct => Some(4),
+            Self::Indirect => Some(5),
+            Self::GiCoverage => Some(6),
+            Self::Shadow => Some(7),
+            _ => None,
+        }
+    }
+
+    fn display_encoding(self) -> &'static str {
+        match self {
+            Self::Final | Self::BaseColor => "sRGB",
+            Self::Depth => "grayscale, near white and far black",
+            Self::Id => "categorical color",
+            Self::Ao | Self::Roughness | Self::Metallic | Self::GiCoverage | Self::Shadow => {
+                "linear grayscale"
+            }
+            Self::GeometricNormal | Self::ShadingNormal => "RGB = 0.5 + 0.5 * (X, Y, Z)",
+            Self::Direct | Self::Indirect => {
+                "sRGB of x/(1+x), where x is raw RGB times camera exposure"
+            }
         }
     }
 }
@@ -175,7 +303,7 @@ impl Launch {
     }
 
     fn modes(&self) -> &[Mode] {
-        self.modes.as_deref().unwrap_or(&Mode::ALL)
+        self.modes.as_deref().unwrap_or(&Mode::DEFAULT)
     }
 }
 
@@ -236,6 +364,7 @@ struct Plane {
     mode: Mode,
     availability: Availability,
     source_frame: Option<u32>,
+    gi: Option<deferred::GiReceipt>,
     words: Vec<u32>,
 }
 
@@ -250,6 +379,7 @@ struct CameraAtFrame {
     viewport_origin: [u32; 2],
     viewport_size: [u32; 2],
     main_pass_size: [u32; 2],
+    exposure: f32,
 }
 
 struct Frame {
@@ -302,6 +432,10 @@ impl Frame {
                 value: Some(Value::Id(value)),
             },
             Mode::Id => Sample::new(Value::Id(value)),
+            mode => deferred::sample(
+                mode,
+                &plane.words[index as usize..][..mode.words() as usize],
+            ),
         }
     }
 
@@ -327,6 +461,8 @@ enum Value {
     Color([u8; 4]),
     Scalar(f32),
     Id(u32),
+    Vector([f32; 3]),
+    Shadow(deferred::ShadowSample),
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -534,7 +670,12 @@ fn drive(
             .map(|request| request.modes.as_slice());
         let needs_id =
             modes.is_some_and(|modes| modes.contains(&Mode::Id)) && diagnostics.runtime_ids;
-        let needs_depth = needs_id || modes.is_some_and(|modes| modes.contains(&Mode::Depth));
+        let needs_depth = needs_id
+            || modes.is_some_and(|modes| {
+                modes
+                    .iter()
+                    .any(|mode| *mode == Mode::Depth || mode.deferred())
+            });
         let current = TextureUsages::from(camera.depth_texture_usages);
         if needs_depth
             && original.is_none()

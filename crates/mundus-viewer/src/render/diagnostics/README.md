@@ -38,6 +38,49 @@ of each unmodified image below its caption.
 | Instance ID | The existing unsigned 32-bit placement prepass. The current camera's forward and deferred prepass queues qualify the source. A raw tag is associated with a placement where the main and source depths agree and the tag is nonzero. Equal depth inside a rendered portal aperture leaves ownership unresolved and preserves the raw tag. Transparent surfaces and untagged draws do not provide their own placement IDs. The resident publication revision must still match when resolving a key. |
 | Ambient occlusion | The resolved pre-lighting ambient visibility read by the shading path. Zero visualizes as black and one as white. A resolve receipt identifies the frame that actually ran the producer. |
 
+### Surface and lighting channels
+
+Use **Compare surface tiles** for four G-buffer channels and **Compare lighting
+tiles** for the four lighting channels. Select either normal individually.
+Command-line batches can mix any channels on a single frame.
+
+| Channel | Control value |
+| --- | --- |
+| `base-color` | Linear RGB decoded by the current deferred shader. Lit colors are gamma-2.2 packed and quantized in the G-buffer. The unlit path decodes its effective color from RGB9E5. |
+| `roughness` | Quantized perceptual roughness in [0, 1], read before the BRDF remaps it. |
+| `metallic` | Quantized material metallic factor in [0, 1]. |
+| `shading-normal` | World-space unit normal decoded from the current G-buffer. It includes the effect of normal maps where the material writes them. |
+| `geometric-normal` | Camera-facing world-space face normal estimated from the selected opaque surface's reverse-Z depth. The center and four neighbors must pass depth, deferred ID and aperture checks. Opposite step lengths and independently reconstructed normals must agree. Discontinuities, unstable slopes and one-pixel borders can be uncovered. |
+| `direct` | RGB of the real PBR direct diffuse and specular accumulator after applied shadow visibility, before camera exposure. |
+| `indirect` | RGB of the real PBR indirect accumulator before exposure. It includes the sampled irradiance, ambient and environment terms used by this shader. Deferred lightmaps packed with emissive, transmission, separate SSR and later fog/composition are outside this accumulator. |
+| `gi-coverage` | Fraction in [0, 1] of the diffuse environment fallback replaced by the irradiance-volume sampler. This is aggregate shader coverage. If a current Mundus runtime publication matches the active probe in this view, the receipt also gives its generation, probe entity, slot and intensity. A zero value can coexist with a bound generation. |
+| `shadow` | Final receiving visibility used by PBR for the first shadow-map directional light in the selected view's GPU order. The sample identifies its zero-based light index, view-depth-selected primary cascade and next-cascade blend weight. Zero keeps only the primary cascade. Certified ray segments and beyond-range fallback have no cascade. Visibility includes contact modulation when this directional branch actually applies it. |
+
+Normal components encode as `0.5 + 0.5*N` in the PNG. The light maps visualize
+the exposure-scaled terms with `x/(1+x)` followed by sRGB encoding. Controls and
+the PNG receipt preserve raw values and record the display encoding. The
+directional map expresses visibility in grayscale, with cascade selection and
+visibility source in the control sample. Lights that only use point, spot or
+contact shadows do not provide this directional map.
+
+Standard deferred opaque and masked fragments supply these channels. Surface
+coverage requires the actual deferred lighting ID, matching current main
+opaque depth, and unambiguous ownership at a portal aperture. Sky, forward-only
+opaque writes, aperture ties and unlit PBR lighting are distinguished under
+the cursor. The map describes the opaque producer under any later transparent
+composition. A forward-only view reports the source as unsupported. An
+unconfigured irradiance-volume source reports disabled. Missing bound runtime
+data reports pending.
+
+The requested surface and lighting values are written by a temporary pipeline
+variant of the ordinary deferred light draw. The variant reuses its G-buffer,
+light, shadow and probe bindings. No mesh or lighting replay is needed. It
+writes only selected fields into a view-sized buffer after checking the actual
+deferred pass ID. The geometry channel uses the current depth directly.
+Unsupported device layout, storage size or failed specialization leave the
+ordinary light draw active. The ordinary pipeline and scene geometry are also
+used when a diagnostic request is absent.
+
 The CPU visualizations distinguish uncovered pixels from ready values. A
 nonready channel reports a reason, shows a status pattern, and carries no
 control value. Lighting settings govern whether AO runs. Diagnostics do not
@@ -56,6 +99,14 @@ buffers, enable the ID attachment, or prepare the diagnostic row tags.
 
 
 ## Verification
+
+The [RTGI Wall](../../../../../docs/lighting/validation/gi/WALL.md) pack
+provides a deferred receiver in and out of the volume. At 1280×720, sample
+`640,360` and `160,360` with
+`--render-debug-modes final,depth,base-color,geometric-normal,shading-normal,direct,indirect,gi-coverage,shadow`.
+Keep the source, pose, raster settings and coverage active for a matched
+normal/muted pair. The existing pre-DLAA HDR probe can check the exposed
+indirect-light difference in separate captures.
 
 Run [verify_render_diagnostics.py](../../../../../tools/verify_render_diagnostics.py)
 with the feature-enabled Game binary and a packed Portal Lab install. The

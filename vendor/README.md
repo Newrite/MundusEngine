@@ -6,6 +6,12 @@
 
 The five packages share [upstream revision `a0577b5c6a7b208719dd761c5c6a7a539e472a97`](https://github.com/bevyengine/bevy/tree/a0577b5c6a7b208719dd761c5c6a7a539e472a97). Each crate contains the package VCS metadata and upstream licenses.
 
+The optional deferred frame diagnostic specializes the existing lighting
+draw for one requesting camera. It records selected effective G-buffer and
+PBR accumulator values through a temporary storage binding. The same draw
+still produces ordinary lit color. The uninstrumented pipeline keeps the
+stock bindings and outputs.
+
 The PBR `bevy_core_pipeline::gbuffer_work=debug` census compares the prepared
 stock and selected color draw ranges against the counted indirect run key.
 It reports observed selection events and known model rows without changing

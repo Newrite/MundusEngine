@@ -7,6 +7,8 @@ enum View {
     Scene,
     Channel(Mode),
     Tiles,
+    SurfaceTiles,
+    LightingTiles,
 }
 
 impl View {
@@ -14,7 +16,9 @@ impl View {
         match self {
             Self::Scene => &[],
             Self::Channel(mode) => std::slice::from_ref(mode),
-            Self::Tiles => &Mode::ALL,
+            Self::Tiles => &Mode::DEFAULT,
+            Self::SurfaceTiles => &Mode::SURFACE,
+            Self::LightingTiles => &Mode::LIGHTING,
         }
     }
 }
@@ -52,10 +56,17 @@ impl ViewMenu {
             let previous = self.view;
             ui.selectable_value(&mut self.view, View::Scene, "Live scene");
             for mode in Mode::ALL {
-                ui.selectable_value(&mut self.view, View::Channel(mode), mode.label());
+                ui.selectable_value(&mut self.view, View::Channel(mode), mode.label())
+                    .on_hover_text(mode.source());
             }
             let tiles = ui.selectable_value(&mut self.view, View::Tiles, "Compare frame tiles");
             note("tiles", &tiles, ui.clip_rect());
+            ui.selectable_value(&mut self.view, View::SurfaceTiles, "Compare surface tiles");
+            ui.selectable_value(
+                &mut self.view,
+                View::LightingTiles,
+                "Compare lighting tiles",
+            );
             if self.view != previous {
                 self.reset(diagnostics);
                 ui.close();
@@ -173,6 +184,9 @@ impl ViewMenu {
                     if plane.availability.status != Status::Ready {
                         lines.push(status_text(plane.availability));
                     }
+                    if let Some(generation) = plane.gi.and_then(|gi| gi.runtime_generation) {
+                        lines.push(format!("Bound runtime GI generation {generation}"));
+                    }
                     if let Some(pixel) = context.pointer_hover_pos().and_then(|pointer| {
                         if context.any_popup_open()
                             || context
@@ -239,9 +253,30 @@ fn describe(mode: Mode, sample: Sample) -> String {
     let value = match sample.value {
         Some(Value::Color([r, g, b, a])) => format!("sRGB {r}, {g}, {b}, {a}"),
         Some(Value::Scalar(value)) if mode == Mode::Depth => format!("{value:.4} m"),
-        Some(Value::Scalar(value)) => format!("visibility {value:.5}"),
+        Some(Value::Scalar(value)) => format!("{value:.5} {}", mode.units()),
         Some(Value::Id(value)) => format!("ID {value}"),
-        None => return sample.availability.status.label().to_owned(),
+        Some(Value::Vector([x, y, z])) => format!("[{x:.5}, {y:.5}, {z:.5}] {}", mode.units()),
+        Some(Value::Shadow(shadow)) => {
+            let light = shadow.directional_light_index;
+            let source = match shadow.source {
+                deferred::ShadowSource::Cascade => {
+                    let index = shadow.cascade_index.unwrap_or_default();
+                    let mix = shadow.next_cascade_weight.unwrap_or_default();
+                    if mix > 0. {
+                        format!("C{index}, {:.1}% C{}", mix * 100., index + 1)
+                    } else {
+                        format!("C{index}")
+                    }
+                }
+                deferred::ShadowSource::CertifiedRaySegment => "certified ray segment".to_owned(),
+                deferred::ShadowSource::BeyondCascades => "beyond cascade range".to_owned(),
+            };
+            format!(
+                "{:.5} visibility · Light {light} · {source}",
+                shadow.visibility
+            )
+        }
+        None => return status_text(sample.availability),
     };
     if sample.availability.status == Status::Ready {
         value

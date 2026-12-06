@@ -32,6 +32,14 @@ use bevy_render::{GpuResourceAppExt, RenderStartup};
 use bevy_shader::Shader;
 use bevy_utils::default;
 
+#[cfg(feature = "render-debug")]
+mod diagnostic;
+#[cfg(feature = "render-debug")]
+pub use diagnostic::{DeferredDiagnosticError, DeferredDiagnosticOutput, DeferredFrameDiagnostic};
+#[cfg(feature = "render-debug")]
+#[doc(hidden)]
+pub use diagnostic::DiagnosticParam;
+
 pub struct DeferredPbrLightingPlugin;
 
 pub const DEFAULT_PBR_DEFERRED_LIGHTING_PASS_ID: u8 = 1;
@@ -145,6 +153,7 @@ pub fn deferred_lighting(
             CachedRenderPipelineId,
         )>,
     >,
+    #[cfg(feature = "render-debug")] diagnostic: diagnostic::DiagnosticParam,
     mut ctx: RenderContext,
 ) {
     let (
@@ -211,6 +220,14 @@ pub fn deferred_lighting(
         "deferred_lighting_layout_group_2",
         &pipeline_cache.get_bind_group_layout(&deferred_lighting_layout.bind_group_layout_2),
         &BindGroupEntries::single(deferred_lighting_pass_id_binding),
+    );
+
+    #[cfg(feature = "render-debug")]
+    let diagnostic_draw = diagnostic.prepare(
+        &ctx,
+        &pipeline_cache,
+        deferred_lighting_pipeline.pipeline_id,
+        frame.as_deref(),
     );
 
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
@@ -309,6 +326,11 @@ pub fn deferred_lighting(
             }
             render_pass.set_bind_group(0, &mesh_view_bind_group.main, on);
         }
+    }
+    #[cfg(feature = "render-debug")]
+    if let Some(draw) = &diagnostic_draw {
+        render_pass.set_render_pipeline(draw.pipeline);
+        render_pass.set_bind_group(3, &draw.group, &[]);
     }
     render_pass.draw(0..3, 0..1);
     pass_span.end(&mut render_pass);

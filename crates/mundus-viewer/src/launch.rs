@@ -808,9 +808,13 @@ pub(super) fn parse_args(
 pub(super) fn print_usage() {
     println!("{USAGE}");
     #[cfg(feature = "render-debug")]
-    println!(
-        "Use --render-debug DIR [--render-debug-modes final,depth,id,ao] [--render-debug-depth MIN,MAX] [--render-debug-pixel X,Y] to capture a settled main-eye frame. Pixels are relative to its physical viewport. Use --render-debug-runtime DIR to enable capture on F9 instead."
-    );
+    {
+        println!(
+            "Use --render-debug DIR [--render-debug-modes MODE,...] [--render-debug-depth MIN,MAX] [--render-debug-pixel X,Y] to capture a settled main-eye frame. Pixels are relative to its physical viewport. Use --render-debug-runtime DIR to enable capture on F9 instead."
+        );
+        let modes = crate::render::diagnostics::Mode::ALL.map(|mode| mode.code());
+        println!("Frame modes: {}", modes.join(", "));
+    }
     println!(
         r#"Use --local-shadow-motion-route OUTPUT_DIR --local-shadow-motion-fixture PATH with the native local-light motion world.
 The packed game reads placement startup policy from settings/packed-placements.json. --hlod-cache DIR overrides its private placement cache location.

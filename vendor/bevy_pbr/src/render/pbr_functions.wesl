@@ -386,6 +386,21 @@ fn calculate_contact_shadow_from_receiver_plane(
     return contact_shadow_visibility(&rm);
 }
 
+// Per-fragment values from the same evaluation that produces deferred color.
+@if(DEFERRED_FRAME_DIAGNOSTIC)
+struct DeferredLightingSample {
+    direct: vec3f,
+    indirect: vec3f,
+    gi: f32,
+    shadow: f32,
+    shadow_kind: u32,
+    light_index: u32,
+    cascade: u32,
+    cascade_overlap: f32,
+}
+@if(DEFERRED_FRAME_DIAGNOSTIC)
+var<private> deferred_lighting_sample: DeferredLightingSample;
+
 @if(!PREPASS_FRAGMENT)
 fn apply_pbr_lighting(
     in: pbr_types::PbrInput,
@@ -693,6 +708,25 @@ fn apply_pbr_lighting(
         light_contrib = shadows::cascade_debug_visualization(light_contrib, i, view_z);
         direct_light += light_contrib * shadow;
 
+        @if(DEFERRED_FRAME_DIAGNOSTIC) {
+            // The first shadow-map light in the actual per-view light order.
+            if deferred_lighting_sample.shadow_kind == 0u &&
+                    (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u &&
+                    ((*light).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
+                let cascade = shadows::get_cascade_index(i, view_z);
+                deferred_lighting_sample.shadow = shadow;
+                deferred_lighting_sample.light_index = i;
+                deferred_lighting_sample.cascade = cascade;
+                deferred_lighting_sample.shadow_kind = select(3u, 1u, cascade < (*light).num_cascades);
+                if certified_segment {
+                    deferred_lighting_sample.shadow_kind = 2u;
+                } else if cascade < (*light).num_cascades {
+                    deferred_lighting_sample.cascade_overlap =
+                        shadows::directional_cascade_overlap(i, cascade, view_z);
+                }
+            }
+        }
+
 @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
         // NOTE: We use the diffuse transmissive color, the second Lambertian lobe's calculated
         // world position, inverted normal and view vectors, and the following simplified
@@ -784,6 +818,8 @@ fn apply_pbr_lighting(
         );
         indirect_light += sample.rgb * diffuse_color * diffuse_occlusion;
         indirect_diffuse_coverage = sample.a;
+        @if(DEFERRED_FRAME_DIAGNOSTIC)
+        deferred_lighting_sample.gi = sample.a;
     }
 
     // Environment map light (indirect)
@@ -925,6 +961,11 @@ fn apply_pbr_lighting(
         transmitted_light *= transmittance;
     }
 }
+
+    @if(DEFERRED_FRAME_DIAGNOSTIC) {
+        deferred_lighting_sample.direct = direct_light;
+        deferred_lighting_sample.indirect = indirect_light;
+    }
 
     // Total light
     output_color = vec4<f32>(

@@ -2,6 +2,7 @@ struct Params {
     viewport: vec4<u32>,
     extents: vec4<u32>,
     clip_to_view: mat4x4<f32>,
+    world_from_view: mat4x4<f32>,
     color_space: vec4<u32>,
     world_from_clip: mat4x4<f32>,
     eye: vec4<f32>,
@@ -15,7 +16,10 @@ struct Params {
 @group(0) @binding(2) var float_source: texture_2d<f32>;
 @group(0) @binding(3) var main_depth: texture_depth_2d;
 @group(0) @binding(4) var prepass_depth: texture_depth_2d;
-@group(0) @binding(5) var placement_ids: texture_2d<u32>;
+// R32Uint tags for instance_id, R8Uint lighting pass IDs for deferred channels.
+@group(0) @binding(5) var uint_source: texture_2d<u32>;
+@group(0) @binding(6) var<storage, read> producer_words: array<u32>;
+@group(0) @binding(7) var<uniform> channel: vec4<u32>; // producer stride, offset, output words, lit-only
 
 fn index(pixel: vec2<u32>) -> u32 {
     return pixel.y * params.viewport.z + pixel.x;
@@ -109,7 +113,7 @@ fn instance_id(@builtin(global_invocation_id) id: vec3<u32>) {
     let texel = depth_pixel(id.xy);
     let main_z = textureLoad(main_depth, texel, 0);
     let prepass_z = textureLoad(prepass_depth, texel, 0);
-    let tag = textureLoad(placement_ids, texel, 0).x;
+    let tag = textureLoad(uint_source, texel, 0).x;
     let offset = index(id.xy) * 2u;
     samples[offset] = tag;
     var coverage = 0u;
@@ -124,4 +128,93 @@ fn ambient_visibility(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.viewport.zw) { return; }
     // The light shaders subtract the viewport origin before loading the resolved AO.
     samples[index(id.xy)] = bitcast<u32>(textureLoad(float_source, id.xy, 0).x);
+}
+
+
+
+// Qualification against the current main opaque surface, before transmission
+// and transparent composition. Status zero denotes a valid, possibly zero value.
+fn deferred_coverage(texel: vec2<u32>, pixel_depth: f32) -> u32 {
+    if pixel_depth <= 0.0 { return 1u; }
+    if textureLoad(uint_source, texel, 0).x == 0u { return 2u; }
+    if textureLoad(prepass_depth, texel, 0) != pixel_depth { return 3u; }
+    if aperture_covers_placement(texel, pixel_depth) { return 4u; }
+    return 0u;
+}
+
+@compute @workgroup_size(8, 8)
+fn deferred_channel(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= params.viewport.zw) { return; }
+    let texel = depth_pixel(id.xy);
+    let output = index(id.xy) * channel.z;
+    var status = deferred_coverage(texel, textureLoad(main_depth, texel, 0));
+    if status == 0u {
+        let local = texel - params.viewport.xy;
+        let source = (local.y * params.extents.x + local.x) * channel.x;
+        let marker = producer_words[source];
+        if marker == 0u {
+            status = 2u;
+        } else if marker == 1u && channel.w == 1u {
+            status = 5u;
+        } else if channel.z == 6u && producer_words[source + channel.y + 1u] == 0u {
+            status = 7u;
+        } else {
+            for (var k = 1u; k < channel.z; k++) {
+                samples[output + k] = producer_words[source + channel.y + k - 1u];
+            }
+        }
+    }
+    samples[output] = status;
+}
+
+fn view_point(texel: vec2<u32>, depth: f32) -> vec3f {
+    let homogeneous = params.clip_to_view * vec4(depth_ndc(texel), depth, 1.0);
+    return homogeneous.xyz / homogeneous.w;
+}
+
+@compute @workgroup_size(8, 8)
+fn geometric_normal(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= params.viewport.zw) { return; }
+    let output = index(id.xy) * 4u;
+    let texel = depth_pixel(id.xy);
+    let depth = textureLoad(main_depth, texel, 0);
+    let coverage = deferred_coverage(texel, depth);
+    samples[output] = coverage;
+    if coverage != 0u { return; }
+
+    samples[output] = 6u;
+    let local = texel - params.viewport.xy;
+    if any(local == vec2u(0)) || any(local + 1u >= params.extents.xy) { return; }
+    let neighbors = array(
+        texel + vec2u(1, 0), texel - vec2u(1, 0),
+        texel + vec2u(0, 1), texel - vec2u(0, 1),
+    );
+    let pass_id = textureLoad(uint_source, texel, 0).x;
+    let point = view_point(texel, depth);
+    var edges: array<vec3f, 4>;
+    for (var j = 0u; j < 4u; j++) {
+        let z = textureLoad(main_depth, neighbors[j], 0);
+        if deferred_coverage(neighbors[j], z) != 0u ||
+            textureLoad(uint_source, neighbors[j], 0).x != pass_id { return; }
+        edges[j] = view_point(neighbors[j], z) - point;
+    }
+    let length2 = vec4f(dot(edges[0], edges[0]), dot(edges[1], edges[1]),
+                        dot(edges[2], edges[2]), dot(edges[3], edges[3]));
+    // An extreme mismatch between opposite steps is characteristic of a depth
+    // discontinuity. Check independent half-neighborhood normals as well.
+    let plus = length2.xz;
+    let minus = length2.yw;
+    if !all(min(plus, minus) > vec2f(0)) ||
+        any(max(plus, minus) > 16.0 * min(plus, minus)) { return; }
+    let first = normalize(cross(edges[2], edges[0]));
+    let second = normalize(cross(edges[3], edges[1]));
+    if !(dot(first, second) >= 0.995) { return; }
+    let toward_eye = select(-point, vec3f(0, 0, 1), params.color_space.y != 0u);
+    let n = select(-first, first, dot(first, toward_eye) >= 0.0);
+    let world = normalize((params.world_from_view * vec4(n, 0.0)).xyz);
+    samples[output] = 0u;
+    let bits = bitcast<vec3u>(world);
+    samples[output + 1u] = bits.x;
+    samples[output + 2u] = bits.y;
+    samples[output + 3u] = bits.z;
 }

@@ -35,6 +35,39 @@ struct PbrDeferredLightingDepthId {
 @group(2) @binding(0)
 var<uniform> depth_id: PbrDeferredLightingDepthId;
 
+@if(DEFERRED_FRAME_DIAGNOSTIC)
+struct DiagnosticFrame {
+    rect: vec4u,
+    // Address zero is reserved for the coverage marker. A zero channel offset
+    // skips that write. The remaining members match DeferredDiagnosticParams.
+    offsets: array<vec4u, 2>,
+    stride: vec4u,
+}
+
+@if(DEFERRED_FRAME_DIAGNOSTIC)
+@group(3) @binding(0) var<uniform> diagnostic_frame: DiagnosticFrame;
+@if(DEFERRED_FRAME_DIAGNOSTIC)
+@group(3) @binding(1) var diagnostic_pass_ids: texture_2d<u32>;
+@if(DEFERRED_FRAME_DIAGNOSTIC)
+@group(3) @binding(2) var<storage, read_write> diagnostic_words: array<u32>;
+
+@if(DEFERRED_FRAME_DIAGNOSTIC)
+fn write_scalar(base: u32, at: u32, value: f32) {
+    if at != 0u {
+        diagnostic_words[base + at] = bitcast<u32>(value);
+    }
+}
+
+@if(DEFERRED_FRAME_DIAGNOSTIC)
+fn write_rgb(base: u32, at: u32, value: vec3f) {
+    if at != 0u {
+        let bits = bitcast<vec3u>(value);
+        diagnostic_words[base + at] = bits.x;
+        diagnostic_words[base + at + 1u] = bits.y;
+        diagnostic_words[base + at + 2u] = bits.z;
+    }
+}
+
 @vertex
 fn vertex(@builtin(vertex_index) vertex_index: u32) -> FullscreenVertexOutput {
     // See the full screen vertex shader for explanation above for how this works.
@@ -48,6 +81,15 @@ fn vertex(@builtin(vertex_index) vertex_index: u32) -> FullscreenVertexOutput {
 @fragment
 fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     var frag_coord = vec4(in.position.xy, 0.0, 0.0);
+
+    @if(DEFERRED_FRAME_DIAGNOSTIC) {
+        // Fragment storage writes may execute before the hardware depth test.
+        // Match the exact ID that the stock fullscreen draw tests in depth.
+        let id = textureLoad(diagnostic_pass_ids, vec2i(frag_coord.xy), 0).x;
+        if id != depth_id.depth_id {
+            discard;
+        }
+    }
 
     let deferred_data = textureLoad(deferred_prepass_texture, vec2<i32>(frag_coord.xy), 0);
 
@@ -80,6 +122,36 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         output_color = pbr_functions::apply_pbr_lighting(pbr_input);
     } else {
         output_color = pbr_input.material.base_color;
+    }
+
+    @if(DEFERRED_FRAME_DIAGNOSTIC) {
+        let pixel = vec2u(in.position.xy);
+        let at = pixel - diagnostic_frame.rect.xy;
+        if all(pixel >= diagnostic_frame.rect.xy) && all(at < diagnostic_frame.rect.zw) {
+            let base = (at.y * diagnostic_frame.rect.z + at.x) * diagnostic_frame.stride.x;
+            let lit = (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u;
+            diagnostic_words[base] = select(1u, 2u, lit);
+            let surface = diagnostic_frame.offsets[0];
+            write_rgb(base, surface.x, pbr_input.material.base_color.rgb);
+            write_scalar(base, surface.y, pbr_input.material.perceptual_roughness);
+            write_scalar(base, surface.z, pbr_input.material.metallic);
+            write_rgb(base, surface.w, pbr_input.N);
+            if lit {
+                let light = diagnostic_frame.offsets[1];
+                let sample = pbr_functions::deferred_lighting_sample;
+                write_rgb(base, light.x, sample.direct);
+                write_rgb(base, light.y, sample.indirect);
+                write_scalar(base, light.z, sample.gi);
+                if light.w != 0u {
+                    let shadow = base + light.w;
+                    diagnostic_words[shadow] = bitcast<u32>(sample.shadow);
+                    diagnostic_words[shadow + 1u] = sample.shadow_kind;
+                    diagnostic_words[shadow + 2u] = sample.light_index;
+                    diagnostic_words[shadow + 3u] = sample.cascade;
+                    diagnostic_words[shadow + 4u] = bitcast<u32>(sample.cascade_overlap);
+                }
+            }
+        }
     }
 
     output_color = pbr_functions::main_pass_post_lighting_processing(pbr_input, output_color);

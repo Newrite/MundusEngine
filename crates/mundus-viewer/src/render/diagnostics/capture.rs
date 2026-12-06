@@ -65,7 +65,10 @@ pub(super) fn write(
             .collect::<Vec<_>>();
         let range = match mode {
             Mode::Depth => Some([job.depth_range.near, job.depth_range.far]),
-            Mode::Ao => Some([0., 1.]),
+            Mode::Ao | Mode::Roughness | Mode::Metallic | Mode::GiCoverage | Mode::Shadow => {
+                Some([0., 1.])
+            }
+            Mode::GeometricNormal | Mode::ShadingNormal => Some([-1., 1.]),
             _ => None,
         };
         let receipt = serde_json::json!({
@@ -73,6 +76,8 @@ pub(super) fn write(
             "source": mode.source(),
             "units": mode.units(),
             "range": range,
+            "display_encoding": mode.display_encoding(),
+            "irradiance_volume": plane.gi,
             "image": filename,
             "source_render_frame": plane.source_frame,
             "availability": plane.availability,
@@ -226,8 +231,42 @@ pub(super) fn visualize(frame: &Frame, plane: &Plane, depth_range: DepthRange) -
             Mode::Id if plane.words[2 * index + 1] != 1 => uncovered(x, y),
             Mode::Id => Rgba(id_color(plane.words[2 * index])),
             Mode::Ao => gray(f32::from_bits(plane.words[index])),
+            mode => {
+                let start = index * mode.words() as usize;
+                match deferred::sample(mode, &plane.words[start..][..mode.words() as usize]).value {
+                    Some(Value::Scalar(value)) => gray(value),
+                    Some(Value::Shadow(value)) => gray(value.visibility),
+                    Some(Value::Vector(value)) => vector_color(mode, value, frame.camera.exposure),
+                    _ => uncovered(x, y),
+                }
+            }
         }
     })
+}
+
+fn vector_color(mode: Mode, vector: [f32; 3], exposure: f32) -> Rgba<u8> {
+    let light = matches!(mode, Mode::Direct | Mode::Indirect);
+    let normal = matches!(mode, Mode::ShadingNormal | Mode::GeometricNormal);
+    let rgb = vector.map(|component| {
+        let v = component.max(0.);
+        let intensity = if normal {
+            component.mul_add(0.5, 0.5)
+        } else {
+            let linear = if light {
+                let exposed = v * exposure;
+                exposed / (1. + exposed)
+            } else {
+                v.min(1.)
+            };
+            if linear <= 0.003_130_8 {
+                12.92 * linear
+            } else {
+                1.055 * linear.powf(1. / 2.4) - 0.055
+            }
+        };
+        (intensity.clamp(0., 1.) * 255.).round() as u8
+    });
+    Rgba([rgb[0], rgb[1], rgb[2], 255])
 }
 
 fn checked_target_pixel(pixel: UVec2, origin: [u32; 2]) -> Option<UVec2> {
@@ -274,6 +313,7 @@ mod tests {
                 viewport_origin: [10, 10],
                 viewport_size: [1, 1],
                 main_pass_size: [1, 1],
+                exposure: 1.,
             },
             placement: None,
             planes: Vec::new(),
@@ -282,6 +322,7 @@ mod tests {
             mode: Mode::Ao,
             availability: Availability::READY,
             source_frame: Some(frame.frame),
+            gi: None,
             words: vec![0],
         };
         let sample = frame.sample(&plane, UVec2::ZERO);

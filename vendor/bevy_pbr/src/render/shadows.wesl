@@ -287,6 +287,19 @@ fn sample_directional_cascade(
     );
 }
 
+fn directional_cascade_overlap(light_id: u32, cascade: u32, view_z: f32) -> f32 {
+    let light = &view_bindings::lights.directional_lights[light_id];
+    if cascade + 1u >= (*light).num_cascades {
+        return -1.0;
+    }
+    let far = (*light).cascades[cascade].far_bound;
+    let near = (1.0 - (*light).cascades_overlap_proportion) * far;
+    if -view_z < near {
+        return -1.0;
+    }
+    return (-view_z - near) / (far - near);
+}
+
 fn fetch_directional_shadow(
     light_id: u32,
     frag_position: vec4<f32>,
@@ -310,20 +323,16 @@ fn fetch_directional_shadow(
     );
 
     // Blend with the next cascade, if there is one.
-    let next_cascade_index = cascade_index + 1u;
-    if (next_cascade_index < (*light).num_cascades) {
-        let this_far_bound = (*light).cascades[cascade_index].far_bound;
-        let next_near_bound = (1.0 - (*light).cascades_overlap_proportion) * this_far_bound;
-        if (-view_z >= next_near_bound) {
-            let next_shadow = sample_directional_cascade(
-                light_id,
-                next_cascade_index,
-                frag_position,
-                surface_normal,
-                frag_coord_xy,
-            );
-            shadow = mix(shadow, next_shadow, (-view_z - next_near_bound) / (this_far_bound - next_near_bound));
-        }
+    let overlap = directional_cascade_overlap(light_id, cascade_index, view_z);
+    if overlap >= 0.0 {
+        let next_shadow = sample_directional_cascade(
+            light_id,
+            cascade_index + 1u,
+            frag_position,
+            surface_normal,
+            frag_coord_xy,
+        );
+        shadow = mix(shadow, next_shadow, overlap);
     }
     return shadow;
 }

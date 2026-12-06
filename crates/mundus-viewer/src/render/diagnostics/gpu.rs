@@ -10,9 +10,11 @@ use bevy::{
         prepass::{DeferredPrepass, PlacementIdPrepass, ViewPrepassTextures},
     },
     diagnostic::FrameCount,
+    light::IrradianceVolume,
+    pbr::{MeshViewBindGroup, RenderViewLightProbes},
     prelude::*,
     render::{
-        ExtractSchedule, MainWorld, RenderApp,
+        ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems,
         camera::{ExtractedCamera, TemporalJitter},
         diagnostic::RecordDiagnostics,
         render_resource::{PipelineCache, ShaderType, encase::UniformBuffer},
@@ -23,7 +25,10 @@ use bevy::{
         },
     },
 };
-use bevy_pbr::{AmbientOcclusionDiagnostic, ScreenSpaceAmbientOcclusionResources};
+use bevy_pbr::{
+    AmbientOcclusionDiagnostic, ScreenSpaceAmbientOcclusionResources,
+    deferred::{DeferredFrameDiagnostic, SkipDeferredLighting, deferred_lighting},
+};
 use wgpu::util::DeviceExt;
 
 use super::{id_source::IdSource, *};
@@ -34,9 +39,16 @@ pub(super) fn install(app: &mut App) {
         .init_resource::<Exchange>()
         .add_systems(ExtractSchedule, exchange)
         .add_systems(
+            Render,
+            prepare_deferred
+                .in_set(RenderSystems::PrepareResources)
+                .run_if(has_request),
+        )
+        .add_systems(
             Core3d,
             read_frame
                 .after(Core3dSystems::PostProcess)
+                .after(deferred_lighting)
                 .after(crate::render::selection_outline::SelectionOutlinePass)
                 .before(bevy_egui::render::egui_pass)
                 .run_if(has_request),
@@ -112,7 +124,18 @@ fn has_request(exchange: Res<Exchange>) -> bool {
     exchange.request.is_some()
 }
 
+fn prepare_deferred(world: &mut World) {
+    if let Some(request) = &world.resource::<Exchange>().request {
+        let eye = request.eye;
+        let layout = deferred::layout(&request.request.modes);
+        deferred::prepare(world, eye, layout);
+    }
+}
+
 fn exchange(world: &mut World) {
+    if world.contains_resource::<DeferredFrameDiagnostic>() {
+        world.remove_resource::<DeferredFrameDiagnostic>();
+    }
     world.resource_scope(|world, mut main: Mut<MainWorld>| {
         let mut exchange = world.resource_mut::<Exchange>();
         exchange.request = None;
@@ -186,6 +209,9 @@ type DiagnosticView = (
     Option<&'static ResolvedCompositingSpace>,
     Has<DeferredPrepass>,
     Has<ViewUniformOffset>,
+    Option<&'static RenderViewLightProbes<IrradianceVolume>>,
+    Option<&'static MeshViewBindGroup>,
+    Has<SkipDeferredLighting>,
 );
 
 #[derive(ShaderType)]
@@ -193,6 +219,7 @@ struct Params {
     viewport: UVec4,
     extents: UVec4,
     clip_to_view: Mat4,
+    world_from_view: Mat4,
     color_space: UVec4,
     world_from_clip: Mat4,
     eye: Vec4,
@@ -215,6 +242,13 @@ impl Pipelines {
                 source: wgpu::ShaderSource::Wgsl(include_str!("readback.wgsl").into()),
             })
         });
+        // The producer offset and arity are uniforms, so all of its channels
+        // share the compute module entry point and the exact bind group layout.
+        let mode = if mode.slot().is_some() {
+            Mode::BaseColor
+        } else {
+            mode
+        };
         self.modes.entry(mode).or_insert_with(|| {
             let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -241,6 +275,13 @@ impl Pipelines {
                 buffer(1, wgpu::BufferBindingType::Storage { read_only: false }),
             ];
             let depth = wgpu::TextureSampleType::Depth;
+            let mut add_deferred_depth = || {
+                entries.extend([
+                    texture(3, depth),
+                    texture(4, depth),
+                    texture(5, wgpu::TextureSampleType::Uint),
+                ]);
+            };
             let name = match mode {
                 Mode::Final | Mode::Ao => {
                     entries.push(texture(
@@ -258,12 +299,20 @@ impl Pipelines {
                     "linear_depth"
                 }
                 Mode::Id => {
-                    entries.extend([
-                        texture(3, depth),
-                        texture(4, depth),
-                        texture(5, wgpu::TextureSampleType::Uint),
-                    ]);
+                    add_deferred_depth();
                     "instance_id"
+                }
+                Mode::GeometricNormal => {
+                    add_deferred_depth();
+                    "geometric_normal"
+                }
+                _ => {
+                    add_deferred_depth();
+                    entries.extend([
+                        buffer(6, wgpu::BufferBindingType::Storage { read_only: true }),
+                        buffer(7, wgpu::BufferBindingType::Uniform),
+                    ]);
+                    "deferred_channel"
                 }
             };
             let inputs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -293,7 +342,13 @@ struct Inputs<'a> {
     prepass: Option<&'a ViewPrepassTextures>,
     ao: Option<&'a ScreenSpaceAmbientOcclusionResources>,
     ao_frame: Option<u32>,
-    placement_readiness: Result<(), Availability>,
+    prepass_readiness: Result<(), Availability>,
+    deferred: bool,
+    skip_deferred: bool,
+    diagnostic: Option<&'a DeferredFrameDiagnostic>,
+    publication: Option<&'a crate::rtgi::Published>,
+    probes: Option<&'a RenderViewLightProbes<IrradianceVolume>>,
+    mesh_bind_group: Option<&'a MeshViewBindGroup>,
     viewport: UVec4,
     main_size: UVec2,
 }
@@ -301,6 +356,15 @@ struct Inputs<'a> {
 struct Source<'a> {
     textures: Vec<(u32, &'a wgpu::TextureView)>,
     frame: u32,
+    producer: Option<Producer<'a>>,
+    gi: Option<deferred::GiReceipt>,
+}
+
+struct Producer<'a> {
+    words: &'a wgpu::Buffer,
+    stride: u32,
+    offset: u32,
+    light_only: bool,
 }
 
 impl<'a> Inputs<'a> {
@@ -330,6 +394,45 @@ impl<'a> Inputs<'a> {
             ))
     }
 
+    fn deferred_depth(&self) -> Result<Vec<(u32, &'a wgpu::TextureView)>, Availability> {
+        if !self.deferred || self.skip_deferred {
+            return Err(Availability::unsupported(
+                "selected camera does not run standard deferred PBR lighting",
+            ));
+        }
+        let prepass = self.prepass.ok_or(Availability::pending(
+            "deferred prepass attachments are not prepared",
+        ))?;
+        let ids = prepass
+            .deferred_lighting_pass_id
+            .as_ref()
+            .ok_or(Availability::unsupported(
+                "selected camera has no deferred lighting pass ID attachment",
+            ))?;
+        let depth = prepass.depth_only_view().ok_or(Availability::unsupported(
+            "selected camera has no deferred source depth",
+        ))?;
+        let size = UVec2::new(prepass.size.width, prepass.size.height);
+        if ids.texture.texture.sample_count() != 1
+            || !ids
+                .texture
+                .texture
+                .usage()
+                .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+            || !(self.viewport.xy() + self.main_size).cmple(size).all()
+        {
+            return Err(Availability::unsupported(
+                "deferred prepass is not sampleable at this viewport",
+            ));
+        }
+        self.prepass_readiness?;
+        Ok(vec![
+            (3, self.depth()?),
+            (4, depth),
+            (5, &ids.texture.default_view),
+        ])
+    }
+
     fn source(
         &self,
         request: &ExtractedRequest,
@@ -337,6 +440,8 @@ impl<'a> Inputs<'a> {
         frame: u32,
     ) -> Result<Source<'a>, Availability> {
         let mut source_frame = frame;
+        let mut producer = None;
+        let mut gi = None;
         let textures = match mode {
             Mode::Final => {
                 let texture = self.target.main_texture();
@@ -364,7 +469,7 @@ impl<'a> Inputs<'a> {
                 let ids = prepass.placement_id_view().ok_or(Availability::unsupported(
                     "device or current prepass layout cannot provide the placement ID attachment",
                 ))?;
-                self.placement_readiness?;
+                self.prepass_readiness?;
                 let depth = prepass.depth_only_view().ok_or(Availability::unsupported(
                     "placement tags have no matching source depth attachment",
                 ))?;
@@ -415,10 +520,45 @@ impl<'a> Inputs<'a> {
                 }
                 vec![(2, &*texture.default_view)]
             }
+            mode => {
+                let textures = self.deferred_depth()?;
+                if let Some(slot) = mode.slot() {
+                    let diagnostic = self.diagnostic.ok_or(Availability::pending(
+                        "instrumented deferred draw has not been prepared",
+                    ))?;
+                    let output = diagnostic
+                        .result
+                        .as_ref()
+                        .map_err(|error| deferred::producer_error(*error))?
+                        .as_ref()
+                        .filter(|output| output.frame == frame)
+                        .ok_or(Availability::pending(
+                            "instrumented deferred draw did not write this frame",
+                        ))?;
+                    if mode == Mode::GiCoverage {
+                        gi = Some(deferred::gi_receipt(
+                            request.eye,
+                            output.uses_irradiance_volumes,
+                            self.publication,
+                            self.probes,
+                            self.mesh_bind_group,
+                        )?);
+                    }
+                    producer = Some(Producer {
+                        words: &output.words,
+                        stride: diagnostic.stride,
+                        offset: diagnostic.offsets[slot],
+                        light_only: Mode::LIGHTING.contains(&mode),
+                    });
+                }
+                textures
+            }
         };
         Ok(Source {
             textures,
             frame: source_frame,
+            producer,
+            gi,
         })
     }
 }
@@ -432,6 +572,8 @@ fn read_frame(
     id_source: IdSource,
     unrelated_probe: Option<Res<UnrelatedShaderProbe>>,
     ao_receipt: Option<Res<AmbientOcclusionDiagnostic>>,
+    deferred_receipt: Option<Res<DeferredFrameDiagnostic>>,
+    publication: Option<Res<crate::rtgi::Published>>,
     mut ctx: RenderContext,
 ) {
     let Some(request) = exchange.request.as_ref() else {
@@ -449,6 +591,9 @@ fn read_frame(
         color_space,
         deferred,
         view_uniform,
+        probes,
+        mesh_bind_group,
+        skip_deferred,
     ) = view_query.into_inner();
     if view.retained_view_entity != RetainedViewEntity::new(request.eye.into(), None, 0) {
         return;
@@ -475,7 +620,15 @@ fn read_frame(
         ao_frame: ao_receipt
             .as_deref()
             .and_then(|receipt| receipt.encoded_frame),
-        placement_readiness: if request.id_enabled {
+        deferred,
+        skip_deferred,
+        diagnostic: deferred_receipt.as_deref(),
+        publication: publication.as_deref(),
+        probes,
+        mesh_bind_group,
+        prepass_readiness: if request.id_enabled
+            || request.request.modes.iter().any(|mode| mode.deferred())
+        {
             if view_uniform {
                 id_source.ready(&cache, &view.retained_view_entity, deferred)
             } else {
@@ -490,8 +643,7 @@ fn read_frame(
         main_size,
     };
     let aperture = request.aperture.filter(|aperture| {
-        request.id_enabled
-            && id_source.draws_aperture(&cache, &view.retained_view_entity, aperture.entity)
+        id_source.draws_aperture(&cache, &view.retained_view_entity, aperture.entity)
     });
     if request.id_enabled {
         debug!(render_frame = frame.0, visible = ?request.aperture, qualified = aperture.is_some(),
@@ -503,13 +655,14 @@ fn read_frame(
         viewport,
         extents: main_size.extend(target_size.x).extend(target_size.y),
         clip_to_view,
+        world_from_view,
         color_space: UVec4::new(
             match ResolvedCompositingSpace::space(color_space) {
                 Some(CompositingSpace::Srgb) => 1,
                 Some(CompositingSpace::Oklab) => 2,
                 _ => 0,
             },
-            0,
+            u32::from(view.clip_from_view.w_axis.w == 1.),
             0,
             0,
         ),
@@ -533,6 +686,7 @@ fn read_frame(
                 viewport_origin: viewport.xy().to_array(),
                 viewport_size: viewport.zw().to_array(),
                 main_pass_size: main_size.to_array(),
+                exposure: camera.exposure,
             },
             placement: request.placement,
             planes: Vec::new(),
@@ -550,6 +704,7 @@ fn read_frame(
             mode,
             availability: Availability::READY,
             source_frame: None,
+            gi: None,
             words: Vec::new(),
         };
         match inputs.source(request, mode, frame.0) {
@@ -564,6 +719,7 @@ fn read_frame(
                 Ok(map) => {
                     out.maps.push((index, map));
                     plane.source_frame = Some(source.frame);
+                    plane.gi = source.gi;
                 }
                 Err(availability) => plane.availability = availability,
             },
@@ -651,6 +807,32 @@ fn encode(
                 resource: wgpu::BindingResource::TextureView(view),
             }),
     );
+    let producer_params = source.producer.as_ref().map(|producer| {
+        let fields = [
+            producer.stride,
+            producer.offset,
+            mode.words() as u32,
+            u32::from(producer.light_only),
+        ];
+        let contents = fields.map(u32::to_le_bytes).concat();
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("deferred diagnostic channel"),
+            contents: &contents,
+            usage: wgpu::BufferUsages::UNIFORM,
+        })
+    });
+    if let (Some(producer), Some(producer_params)) = (&source.producer, &producer_params) {
+        entries.extend([
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: producer.words.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: producer_params.as_entire_binding(),
+            },
+        ]);
+    }
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("render diagnostic attachments"),
         layout: &pipeline.get_bind_group_layout(0),
