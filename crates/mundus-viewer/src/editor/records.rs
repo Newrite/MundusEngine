@@ -1794,23 +1794,44 @@ fn open_records_view(tab: &mut Tab, window: Option<&mut RecordsWindow>) {
     }
 }
 
-fn records_shortcut(context: &egui::Context, undo: bool, redo: bool) -> Option<UiAction> {
-    if context.egui_wants_keyboard_input() {
+fn records_shortcut(
+    context: &egui::Context,
+    text_focused_at_start: bool,
+    undo: bool,
+    redo: bool,
+) -> Option<UiAction> {
+    // TextEdit reads a copy of the input events and may release focus on Enter.
+    if text_focused_at_start || context.text_edit_focused() {
         return None;
     }
     context.input_mut(|input| {
-        use egui::{Key, Modifiers};
+        use egui::{Event, Key, Modifiers};
         if !input.focused {
             return None;
         }
-        if redo
-            && (input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
-                || input.consume_key(Modifiers::COMMAND, Key::Y))
-        {
-            return Some(UiAction::Redo);
-        }
-        if undo && input.consume_key(Modifiers::COMMAND, Key::Z) {
-            return Some(UiAction::Undo);
+        let shortcuts = [
+            (
+                Modifiers::COMMAND | Modifiers::SHIFT,
+                Key::Z,
+                redo.then_some(UiAction::Redo),
+            ),
+            (Modifiers::COMMAND, Key::Y, redo.then_some(UiAction::Redo)),
+            (Modifiers::COMMAND, Key::Z, undo.then_some(UiAction::Undo)),
+        ];
+        for (modifiers, key, action) in shortcuts {
+            let Some(action) = action else { continue };
+            let events_before = input.events.len();
+            input.events.retain(|event| {
+                !matches!(event, Event::Key {
+                    key: pressed_key,
+                    pressed: true,
+                    modifiers: pressed_modifiers,
+                    ..
+                } if *pressed_key == key && pressed_modifiers.matches_exact(modifiers))
+            });
+            if input.events.len() < events_before {
+                return Some(action);
+            }
         }
         None
     })
@@ -1851,6 +1872,7 @@ impl Workspace {
         index: &SceneIndex,
         mut widgets: Option<&mut Widgets>,
     ) {
+        let text_focused_at_start = context.text_edit_focused();
         let picker_open = mode.as_ref().is_some_and(|mode| mode.has_records_picker());
         let busy = self.busy() || mode.as_ref().is_some_and(|mode| mode.editing());
         let mut action = None;
@@ -1891,7 +1913,12 @@ impl Workspace {
             action = Some(copy);
         }
         if action.is_none() && !busy && !dialog_open && !context.any_popup_open() {
-            action = records_shortcut(context, !self.undo.is_empty(), !self.redo.is_empty());
+            action = records_shortcut(
+                context,
+                text_focused_at_start,
+                !self.undo.is_empty(),
+                !self.redo.is_empty(),
+            );
         }
         if let Some(action) = action {
             if matches!(action, UiAction::Save) {
