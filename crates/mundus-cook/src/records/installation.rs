@@ -14,7 +14,7 @@ use mundus_vfs::{Mount, ResourceFingerprint};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::placement_input::{
-    self, EffectivePlacements, PackagePlacementInput, PlacementSectionMount,
+    self, EffectivePlacements, PackagePlacementInput, PlacementHistory, PlacementSectionMount,
     PlacementSectionReceipt,
 };
 use crate::terrain_input::{
@@ -79,6 +79,7 @@ pub struct PreparedProfile {
     /// marks its package position relative to later file providers.
     pub asset_owners: BTreeMap<PackageId, Range<usize>>,
     pub placements: EffectivePlacements,
+    pub placement_history: Option<PlacementHistory>,
     pub placement_receipts: Vec<PlacementSectionReceipt>,
     pub terrain: EffectiveTerrain,
     pub terrain_receipts: Vec<TerrainSectionReceipt>,
@@ -677,15 +678,16 @@ impl InstalledProfile {
         writable: Option<&Path>,
         host_budget: u64,
     ) -> io::Result<PreparedProfile> {
-        self.open_selected(writable, None, host_budget, writable.is_some())
+        self.open_selected(writable, None, host_budget, writable.is_some(), false)
     }
 
     pub fn open_editor_with_budget(
         &self,
         writable: Option<&Path>,
         host_budget: u64,
+        capture_placement_history: bool,
     ) -> io::Result<PreparedProfile> {
-        self.open_selected(writable, None, host_budget, true)
+        self.open_selected(writable, None, host_budget, true, capture_placement_history)
     }
 
     /// Validate a proposed cooker source in place of exactly one declared
@@ -702,6 +704,7 @@ impl InstalledProfile {
             Some((&path, mount)),
             crate::cli_host_budget(),
             writable.is_some(),
+            false,
         )
     }
 
@@ -711,6 +714,7 @@ impl InstalledProfile {
         asset_override: Option<(&Path, Mount)>,
         host_budget: u64,
         editor: bool,
+        capture_placement_history: bool,
     ) -> io::Result<PreparedProfile> {
         let mut files = self.read_profile_files(None, writable, editor)?;
         let records = files.open_records()?;
@@ -756,6 +760,8 @@ impl InstalledProfile {
                 _ => crate::installed_assets::open(&self.root, path),
             })
             .collect::<io::Result<Vec<_>>>()?;
+        let mut placement_history =
+            capture_placement_history.then(|| PlacementHistory::new(snapshot));
         let (placements, placement_receipts) = if placements.is_empty() {
             (EffectivePlacements::default(), Vec::new())
         } else {
@@ -765,6 +771,7 @@ impl InstalledProfile {
                 &asset_mounts,
                 &asset_owners,
                 host_budget,
+                placement_history.as_mut(),
             )?
         };
         let (terrain, terrain_receipts) = terrain_input::resolve(
@@ -790,6 +797,7 @@ impl InstalledProfile {
             asset_paths,
             asset_owners,
             placements,
+            placement_history,
             placement_receipts,
             terrain,
             terrain_receipts,

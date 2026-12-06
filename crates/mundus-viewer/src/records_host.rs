@@ -253,7 +253,7 @@ pub(super) fn validate_installed_continuation(
     let budget = crate::startup::host_budget(settings.memory);
     let started = Instant::now();
     let prepared = if carry.is_some() {
-        profile.open_editor_with_budget(None, budget)?
+        profile.open_editor_with_budget(None, budget, false)?
     } else {
         profile.open_with_budget(None, budget)?
     };

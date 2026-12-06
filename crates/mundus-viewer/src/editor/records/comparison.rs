@@ -457,7 +457,7 @@ fn selectable_column(
     .on_hover_text(name)
 }
 
-fn table_cell(ui: &mut egui::Ui, value: &str, width: f32, strong: bool) {
+pub(super) fn table_cell(ui: &mut egui::Ui, value: &str, width: f32, strong: bool) {
     let text = if strong {
         egui::RichText::new(value).strong()
     } else {

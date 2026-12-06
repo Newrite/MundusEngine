@@ -12,7 +12,10 @@ commands, and the separate writable user layer. [World editor model](../../../mu
 - [Viewport picking](viewport_pick/README.md) resolves an Alt-click to an
   authored placement in the current room, including a member of an instanced draw.
 - [Records](records/README.md) edits native and game definitions in the mounted
-  records profile. Its writable package and history belong to the content editor.
+  records profile. The installed Editor's Placement inspector uses the same
+  window and opens Records directly from an authored Put. Its history and
+  affected-by-active-mod list read the accepted placement index. The selected
+  world's locator supplies the effective result independently of room residency.
 - [Active mod](mod_target.rs) holds the named disk profile, Editor draft and selected package. Records and Terrain use the same installed publication target.
 - [Installed terrain](terrain.rs) edits the profile's accepted terrain field
   with raise/lower, smoothing, paint, undo and redo. Save terrain publishes the

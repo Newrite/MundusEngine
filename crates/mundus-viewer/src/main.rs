@@ -430,6 +430,7 @@ fn run(
     let mut installed_record_targets = None;
     let mut editor_target = None;
     let mut installed_placements = Default::default();
+    let mut placement_history = None;
     let mut installed_terrain = mundus_cook::terrain_input::EffectiveTerrain::default();
     let mut installed_terrain_editor = None;
     let (mut vfs, mut authored_mounts) = if let Some(profile) = &installed {
@@ -439,7 +440,7 @@ fn run(
             startup::require_current(current)?;
             let budget = startup::host_budget(settings.memory);
             let prepared = if editor_browse {
-                profile.open_editor_with_budget(target_directory.as_deref(), budget)?
+                profile.open_editor_with_budget(target_directory.as_deref(), budget, true)?
             } else {
                 profile.open_with_budget(target_directory.as_deref(), budget)?
             };
@@ -479,6 +480,7 @@ fn run(
             ));
         }
         installed_placements = prepared.placements;
+        placement_history = prepared.placement_history;
         installed_terrain = prepared.terrain;
         installed_terrain_editor = prepared.terrain_editor;
         let mounts = prepared.asset_mounts;
@@ -957,7 +959,7 @@ fn run(
                         .map(|projection| placement_startup::KeyedStartupInputs {
                             projection,
                             memory: settings.memory,
-                            editor: user_dir.is_some(),
+                            editor: editor_browse || user_dir.is_some(),
                         });
                 let placements = placement_startup::Startup::prepare_game_with_keys(
                     vfs.clone(),
@@ -1759,6 +1761,14 @@ fn run(
         records.install_records(&mut app);
         if let Some(mut workspace) = records.editor {
             if editor_browse {
+                if let Some(history) = placement_history {
+                    workspace.install_placement_history(
+                        history,
+                        continuation
+                            .as_ref()
+                            .and_then(|entry| entry.records.placement.clone()),
+                    );
+                }
                 let snapshot = workspace.visible();
                 let snapshot = snapshot.snapshot();
                 let order = snapshot
@@ -1857,7 +1867,7 @@ fn run(
         }
     }
     if let Some(path) = editor_mod_proof {
-        editor::mod_target::proof::install(&mut app, path)?;
+        editor::mod_target::proof::install(&mut app, path, capture_spawn.is_some())?;
     }
     if let Some(output) = records_editor_proof {
         editor::records::proof::install(&mut app, output)?;
@@ -2053,6 +2063,7 @@ fn run(
             &mut app,
             key,
             settings.placement_page_read_bytes.get(),
+            editor_browse,
         )?;
     }
     if headless {

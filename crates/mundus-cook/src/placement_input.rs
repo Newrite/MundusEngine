@@ -7,7 +7,7 @@ use std::{
 };
 
 use mundus_records::{
-    IdLedger, Lookup, PackageId, PlacementKey, RecordKey, SpaceKey, storage::RecordStore,
+    IdLedger, Lookup, PackageId, PlacementKey, RecordKey, Snapshot, SpaceKey, storage::RecordStore,
 };
 use mundus_vfs::{Mount, ResourceFingerprint, Vfs};
 use mundus_world::{PlacementMarker, Pose, is_valid_id, records_native::ObjectDefinition};
@@ -49,6 +49,103 @@ pub struct ResolvedPlacement {
     pub put: Option<PlacementPut>,
 }
 
+/// Published operations from one accepted Editor session, in profile order.
+#[derive(Debug, Default)]
+pub struct PlacementHistory {
+    entries: BTreeMap<PlacementKey, PlacementHistoryEntry>,
+    by_package: BTreeMap<PackageId, Vec<PlacementKey>>,
+    keys: Vec<PlacementKey>,
+    order: Vec<PackageId>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlacementHistoryEntry {
+    pub source: Option<SourcePlacement>,
+    pub versions: Vec<PlacementVersion>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlacementVersion {
+    pub provider: PackageId,
+    pub operation: PlacementOperation,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum PlacementOperation {
+    Put { space: SpaceKey, put: PlacementPut },
+    Remove,
+}
+
+impl PlacementHistory {
+    pub(crate) fn new(snapshot: &Snapshot) -> Self {
+        Self {
+            order: snapshot
+                .load_order()
+                .iter()
+                .map(|&symbol| snapshot.package(symbol).expect("resolved package").clone())
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    pub fn order(&self) -> &[PackageId] {
+        &self.order
+    }
+
+    pub fn entry(&self, key: &PlacementKey) -> Option<&PlacementHistoryEntry> {
+        self.entries.get(key)
+    }
+
+    pub fn keys(&self) -> &[PlacementKey] {
+        &self.keys
+    }
+
+    pub fn affected(&self, package: &PackageId) -> &[PlacementKey] {
+        self.by_package.get(package).map_or(&[], Vec::as_slice)
+    }
+
+    fn push(&mut self, key: &PlacementKey, row: &ResolvedPlacement) -> u64 {
+        let mut entry_bytes = 0;
+        let entry = self.entries.entry(key.clone()).or_insert_with(|| {
+            entry_bytes = key_bytes(key);
+            PlacementHistoryEntry {
+                source: row.original.clone(),
+                versions: Vec::new(),
+            }
+        });
+        let operation = match &row.put {
+            Some(put) => PlacementOperation::Put {
+                space: row.space.clone(),
+                put: put.clone(),
+            },
+            None => PlacementOperation::Remove,
+        };
+        entry.versions.push(PlacementVersion {
+            provider: row.provider.clone(),
+            operation,
+        });
+        self.by_package
+            .entry(row.provider.clone())
+            .or_default()
+            .push(key.clone());
+
+        // Charge both reverse indices and conservatively bound growing vectors
+        // and owned values by the existing effective-row estimate.
+        row_bytes(key, row)
+            .saturating_add(key_bytes(key))
+            .saturating_add(entry_bytes)
+            .saturating_add((2 * row.provider.as_str().len()) as u64)
+    }
+
+    fn finish(&mut self) {
+        self.keys.extend(self.entries.keys().cloned());
+        for keys in self.by_package.values_mut() {
+            keys.sort_unstable();
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourcePlacement {
@@ -56,7 +153,7 @@ pub struct SourcePlacement {
     pub id: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PlacementPut {
     pub definition: RecordKey,
     pub pose: Pose,
@@ -151,6 +248,7 @@ pub(crate) fn resolve(
     asset_mounts: &[Mount],
     asset_owners: &BTreeMap<PackageId, Range<usize>>,
     budget: u64,
+    mut history: Option<&mut PlacementHistory>,
 ) -> io::Result<(EffectivePlacements, Vec<PlacementSectionReceipt>)> {
     let mut resolved = EffectivePlacements::default();
     let mut resident_bytes = 0_u64;
@@ -198,14 +296,21 @@ pub(crate) fn resolve(
                         return Err(invalid(format!("duplicate placement operation for {key}")));
                     }
                     seen_bytes = seen_bytes.saturating_add(key_bytes(key));
-                    resolved.apply(records, package, provider, operation, &mut resident_bytes)?;
+                    resolved.apply(
+                        records,
+                        package,
+                        provider,
+                        operation,
+                        &mut resident_bytes,
+                        history.as_deref_mut(),
+                    )?;
                     if resident_bytes
                         .saturating_add(seen_bytes)
                         .saturating_add(working_bytes)
                         > budget
                     {
                         return Err(invalid(
-                            "placement winners exceed available preparation memory",
+                            "accepted placement data exceed available preparation memory",
                         ));
                     }
                     Ok(())
@@ -227,6 +332,9 @@ pub(crate) fn resolve(
         }
     }
     resolved.validate_winners(records)?;
+    if let Some(history) = history {
+        history.finish();
+    }
     Ok((resolved, receipts))
 }
 
@@ -319,6 +427,7 @@ impl EffectivePlacements {
         provider: &PackageId,
         operation: SectionRow,
         resident_bytes: &mut u64,
+        history: Option<&mut PlacementHistory>,
     ) -> io::Result<()> {
         let key = operation.key();
         if !matches!(
@@ -406,6 +515,9 @@ impl EffectivePlacements {
             space,
             put,
         };
+        if let Some(history) = history {
+            *resident_bytes = resident_bytes.saturating_add(history.push(&key, &candidate));
+        }
         *resident_bytes = resident_bytes.saturating_add(row_bytes(&key, &candidate));
         if let Some(prior) = self.rows.insert(key.clone(), candidate) {
             *resident_bytes = resident_bytes.saturating_sub(row_bytes(&key, &prior));

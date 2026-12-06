@@ -1,0 +1,479 @@
+use bevy_egui::egui;
+use mundus_cook::placement_input::{
+    PlacementHistory, PlacementHistoryEntry, PlacementOperation, PlacementVersion,
+};
+use mundus_records::{PackageId, PlacementKey, RecordKey, Snapshot, SpaceKey};
+use mundus_world::{KeyedPlacementLookup, KeyedPlacementLookupOutcome, NativeWorld};
+use serde::{Deserialize, Serialize};
+
+use super::comparison::table_cell;
+
+use crate::{
+    editor::mod_target::proof::{Widget, Widgets},
+    memory::Memory,
+    stream::{
+        Stream,
+        placement_lookup::{KeyedPlacementLookupTicket, PlacementLookupError},
+    },
+};
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct Carry {
+    key: Option<PlacementKey>,
+    pub(super) affected_only: bool,
+    compare: bool,
+}
+
+pub(super) struct Browser {
+    history: PlacementHistory,
+    state: Carry,
+    input: String,
+    error: Option<String>,
+    lookup: Option<Lookup>,
+    revision: u64,
+}
+
+enum Lookup {
+    Requested,
+    Pending(KeyedPlacementLookupTicket),
+    Complete(Result<KeyedPlacementLookup, PlacementLookupError>),
+}
+
+pub(super) enum Action {
+    Search(String),
+    Select(PlacementKey),
+    Compare,
+    OpenBase(PackageId),
+}
+
+impl Browser {
+    pub(super) fn new(history: PlacementHistory, carry: Option<Carry>) -> Self {
+        let state = carry.unwrap_or_default();
+        Self {
+            input: state
+                .key
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            lookup: state.key.as_ref().map(|_| Lookup::Requested),
+            history,
+            state,
+            error: None,
+            revision: 0,
+        }
+    }
+
+    pub(super) fn carry(&self) -> Carry {
+        self.state.clone()
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(super) fn select(&mut self, key: PlacementKey) {
+        self.revision = self.revision.wrapping_add(1);
+        self.input = key.to_string();
+        self.state.key = Some(key);
+        self.error = None;
+        self.lookup = Some(Lookup::Requested);
+    }
+
+    pub(super) fn poll(&mut self, stream: &Stream, memory: &Memory, snapshot: &Snapshot) {
+        let (Some(key), Some(lookup)) = (&self.state.key, &mut self.lookup) else {
+            return;
+        };
+        match lookup {
+            Lookup::Requested => {
+                *lookup = match stream.request_placement_key_lookup(
+                    memory,
+                    key,
+                    stream.placement_page_read_bytes,
+                    Some(snapshot),
+                ) {
+                    Ok(ticket) => Lookup::Pending(ticket),
+                    Err(PlacementLookupError::JobsFull) => return,
+                    Err(error) => Lookup::Complete(Err(error)),
+                };
+            }
+            Lookup::Pending(ticket) => {
+                if let Some(result) = ticket.poll(stream) {
+                    *lookup = Lookup::Complete(result);
+                }
+            }
+            Lookup::Complete(_) => {}
+        }
+    }
+
+    fn entry(&self) -> Option<&PlacementHistoryEntry> {
+        self.history.entry(self.state.key.as_ref()?)
+    }
+
+    fn visible_keys(&self, active: Option<&PackageId>) -> &[PlacementKey] {
+        match (self.state.affected_only, active) {
+            (true, Some(active)) => self.history.affected(active),
+            _ => self.history.keys(),
+        }
+    }
+
+    pub(super) fn dispatch(&mut self, action: Action) -> Option<RecordKey> {
+        match action {
+            Action::Search(query) => match query.trim().parse::<PlacementKey>() {
+                Ok(key) => self.select(key),
+                Err(_) => {
+                    self.revision = self.revision.wrapping_add(1);
+                    self.error = Some("Enter a PlacementKey, for example mundus.base:0x4".into());
+                }
+            },
+            Action::Select(key) => self.select(key),
+            Action::Compare => self.state.compare = true,
+            Action::OpenBase(provider) => {
+                let version = self
+                    .entry()?
+                    .versions
+                    .iter()
+                    .find(|row| row.provider == provider)?;
+                if let PlacementOperation::Put { put, .. } = &version.operation {
+                    let definition = put.definition.clone();
+                    self.state.compare = false;
+                    return Some(definition);
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn observation(
+        &self,
+        key: &PlacementKey,
+        active: Option<&PackageId>,
+    ) -> Option<serde_json::Value> {
+        if self.state.key.as_ref() != Some(key) {
+            return None;
+        }
+        let Some(Lookup::Complete(outcome)) = &self.lookup else {
+            return None;
+        };
+        let result = match outcome {
+            Ok(reply) => crate::stream::placement_lookup::keyed_reply_record(reply),
+            Err(error) => crate::stream::placement_lookup::error_record(error),
+        };
+        let entry = self.entry();
+        let versions = entry.map_or(&[][..], |entry| entry.versions.as_slice());
+        let active_version = active.and_then(|id| versions.iter().find(|row| &row.provider == id));
+        Some(serde_json::json!({
+            "key": key,
+            "owner": key.origin(),
+            "active": active,
+            "active_operation": operation_label(active_version),
+            "winner": versions.last().map(|version| &version.provider),
+            "entry": entry,
+            "order": self.history.order(),
+            "comparison": self.state.compare,
+            "result": result,
+        }))
+    }
+
+    pub(super) fn listed(&self, active: Option<&PackageId>, key: &PlacementKey) -> bool {
+        self.visible_keys(active).binary_search(key).is_ok()
+    }
+
+    pub(super) fn close_comparison(&mut self) {
+        self.state.compare = false;
+    }
+
+    pub(super) fn inspector(
+        &mut self,
+        ui: &mut egui::Ui,
+        active: Option<&PackageId>,
+        world: &NativeWorld,
+        mut widgets: Option<&mut Widgets>,
+    ) -> Option<Action> {
+        let mut action = None;
+        ui.separator();
+        ui.strong("Placement");
+        ui.horizontal(|ui| {
+            let input =
+                ui.add(egui::TextEdit::singleline(&mut self.input).hint_text("PlacementKey"));
+            if ui.button("Find").clicked()
+                || (input.lost_focus() && ui.input(|events| events.key_pressed(egui::Key::Enter)))
+            {
+                action = Some(Action::Search(self.input.clone()));
+            }
+        });
+        if let Some(error) = &self.error {
+            ui.label(error);
+        }
+
+        let browse = ui.collapsing("Browse placements", |ui| {
+            let filter = ui.add_enabled(
+                active.is_some(),
+                egui::Checkbox::new(&mut self.state.affected_only, "Affected by active mod"),
+            );
+            if let Some(widgets) = &mut widgets {
+                widgets.note(Widget::AffectedPlacements, &filter, ui.clip_rect());
+            }
+            let keys = self.visible_keys(active);
+            if keys.is_empty() {
+                ui.label("No placements");
+            }
+            egui::ScrollArea::vertical()
+                .id_salt(("placement list", active, self.state.affected_only))
+                .max_height(136.)
+                .show_rows(ui, 20., keys.len(), |ui, range| {
+                    for index in range {
+                        let key = &keys[index];
+                        let row = ui.selectable_label(
+                            self.state.key.as_ref() == Some(key),
+                            key.to_string(),
+                        );
+                        if let Some(widgets) = &mut widgets
+                            && index == 0
+                        {
+                            widgets.note(Widget::FirstPlacement, &row, ui.clip_rect());
+                        }
+                        if row.clicked() {
+                            action = Some(Action::Select(key.clone()));
+                        }
+                    }
+                });
+        });
+        if let Some(widgets) = &mut widgets {
+            widgets.note(
+                Widget::BrowsePlacements,
+                &browse.header_response,
+                ui.clip_rect(),
+            );
+        }
+
+        if let Some(key) = &self.state.key {
+            ui.monospace(key.to_string());
+            ui.label(format!("Key owner · {}", key.origin()));
+            let entry = self.entry();
+            let versions = entry.map_or(&[][..], |entry| entry.versions.as_slice());
+            let active_version =
+                active.and_then(|id| versions.iter().find(|row| &row.provider == id));
+            if let Some(active) = active {
+                ui.label(format!(
+                    "Active mod · {active} · {}",
+                    operation_label(active_version)
+                ));
+            }
+            let winner = versions.last();
+            if let Some(winner) = winner {
+                ui.label(format!(
+                    "Winning operation · {} · {}",
+                    winner.provider,
+                    operation_label(Some(winner))
+                ));
+            }
+            ui.label(format!("{} · {}", world.id, self.lookup_label()));
+            if let Some(source) = entry.and_then(|entry| entry.source.as_ref()) {
+                ui.label(format!(
+                    "Canonical scene row · {} / {}",
+                    space_label(world, &source.space),
+                    source.id
+                ));
+            }
+            if let Some(viewed) = active_version.or(winner) {
+                if let PlacementOperation::Put { put, .. } = &viewed.operation {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Base object");
+                        if ui.link(put.definition.to_string()).clicked() {
+                            action = Some(Action::OpenBase(viewed.provider.clone()));
+                        }
+                    });
+                }
+                let compare = ui.button(format!("Compare ({})", versions.len()));
+                if let Some(widgets) = &mut widgets {
+                    widgets.note(Widget::ComparePlacement, &compare, ui.clip_rect());
+                }
+                if compare.clicked() {
+                    action = Some(Action::Compare);
+                }
+            }
+            ui.separator();
+        }
+        action
+    }
+
+    fn lookup_label(&self) -> String {
+        match &self.lookup {
+            Some(Lookup::Complete(Ok(reply))) => match &reply.outcome {
+                KeyedPlacementLookupOutcome::Found { room, provider, .. } => {
+                    format!("Found in {room} · {provider}")
+                }
+                KeyedPlacementLookupOutcome::Removed { provider } => {
+                    format!("Removed · {provider}")
+                }
+                KeyedPlacementLookupOutcome::Missing => "Missing".into(),
+            },
+            Some(Lookup::Complete(Err(PlacementLookupError::WrongType { schema }))) => {
+                format!("Expected PlacementKey. This is a RecordKey ({schema}).")
+            }
+            Some(Lookup::Complete(Err(error))) => format!("Lookup unavailable · {error:?}"),
+            _ => "Looking up placement…".into(),
+        }
+    }
+
+    pub(super) fn comparison(
+        &mut self,
+        context: &egui::Context,
+        world: &NativeWorld,
+        active: Option<&PackageId>,
+        width: f32,
+        height: f32,
+        mut widgets: Option<&mut Widgets>,
+    ) -> Option<Action> {
+        if !self.state.compare {
+            return None;
+        }
+        let key = self.state.key.as_ref()?;
+        let entry = self.entry()?;
+        let winner = entry.versions.last().map(|row| &row.provider);
+        let order = self.history.order();
+        let column_width = ((width - 163.) / order.len().max(1) as f32 - 9.).clamp(170., 252.);
+        let mut versions = entry.versions.iter().peekable();
+        let columns = order
+            .iter()
+            .map(|provider| {
+                let version = versions.next_if(|row| &row.provider == provider);
+                (provider, version)
+            })
+            .collect::<Vec<_>>();
+        let mut action = None;
+        let mut close = false;
+        egui::Area::new(egui::Id::new("placement comparison"))
+            .fade_in(false)
+            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8., -8.))
+            .show(context, |ui| {
+                egui::Frame::window(ui.style()).show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.horizontal(|ui| {
+                        ui.strong("Compare placement versions");
+                        ui.monospace(key.to_string());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            close = ui.button("Close").clicked();
+                        });
+                    });
+                    ui.separator();
+                    egui::ScrollArea::both()
+                        .id_salt(key)
+                        .max_height(height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            egui::Grid::new("placement versions")
+                                .striped(true)
+                                .spacing([9., 4.])
+                                .show(ui, |ui| {
+                                    for field in [
+                                        "Package",
+                                        "Operation",
+                                        "Profile",
+                                        "Space",
+                                        "Base object",
+                                        "Translation XYZ",
+                                        "Rotation XYZW",
+                                        "Marker",
+                                        "Base alias",
+                                        "Origin label",
+                                    ] {
+                                        table_cell(ui, field, 150., true);
+                                        for &(provider, version) in &columns {
+                                            if field == "Base object"
+                                                && let Some(PlacementVersion {
+                                                    operation: PlacementOperation::Put { put, .. },
+                                                    ..
+                                                }) = version
+                                            {
+                                                let label = put.definition.to_string();
+                                                let link = ui.add_sized(
+                                                    [column_width, 18.],
+                                                    egui::Link::new(&label),
+                                                );
+                                                if let Some(widgets) = &mut widgets
+                                                    && winner == Some(provider)
+                                                {
+                                                    widgets.note(
+                                                        Widget::WinningPlacementBase,
+                                                        &link,
+                                                        ui.clip_rect(),
+                                                    );
+                                                }
+                                                if link.clicked() {
+                                                    action =
+                                                        Some(Action::OpenBase(provider.clone()));
+                                                }
+                                            } else {
+                                                let value = match field {
+                                                    "Package" => provider.to_string(),
+                                                    "Operation" => operation_label(version).into(),
+                                                    "Profile" => match (
+                                                        active == Some(provider),
+                                                        winner == Some(provider),
+                                                    ) {
+                                                        (true, true) => "Active mod · Winner",
+                                                        (true, false) => "Active mod",
+                                                        (false, true) => "Winner",
+                                                        _ => "",
+                                                    }
+                                                    .into(),
+                                                    _ => field_value(field, world, version),
+                                                };
+                                                table_cell(
+                                                    ui,
+                                                    &value,
+                                                    column_width,
+                                                    field == "Package",
+                                                );
+                                            }
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                });
+            });
+        if close {
+            self.close_comparison();
+        }
+        action
+    }
+}
+
+fn operation_label(version: Option<&PlacementVersion>) -> &'static str {
+    match version.map(|row| &row.operation) {
+        Some(PlacementOperation::Put { .. }) => "Put",
+        Some(PlacementOperation::Remove) => "Remove",
+        None => "No operation",
+    }
+}
+
+fn space_label(world: &NativeWorld, key: &SpaceKey) -> String {
+    world
+        .space_id(key)
+        .map_or_else(|| key.to_string(), |room| format!("{room} · {key}"))
+}
+
+fn field_value(field: &str, world: &NativeWorld, version: Option<&PlacementVersion>) -> String {
+    let Some(PlacementVersion {
+        operation: PlacementOperation::Put { space, put },
+        ..
+    }) = version
+    else {
+        return String::new();
+    };
+    match field {
+        "Space" => space_label(world, space),
+        "Translation XYZ" => format!("{:?}", put.pose.translation),
+        "Rotation XYZW" => format!("{:?}", put.pose.rotation),
+        "Marker" => put
+            .marker
+            .as_ref()
+            .map(|marker| format!("{marker:?}"))
+            .unwrap_or_default(),
+        "Base alias" => put.base_alias.clone().unwrap_or_default(),
+        "Origin label" => put.origin.clone().unwrap_or_default(),
+        _ => String::new(),
+    }
+}

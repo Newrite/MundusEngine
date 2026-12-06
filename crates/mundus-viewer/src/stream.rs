@@ -1472,6 +1472,27 @@ impl Stream {
                 .is_some()
     }
 
+    pub(crate) fn placement_inspection_counters(&self) -> serde_json::Value {
+        let pages: std::collections::BTreeMap<_, _> = self
+            .resident
+            .iter()
+            .map(|(name, room)| {
+                (
+                    name,
+                    room.pages
+                        .as_ref()
+                        .map_or(0, PageRoom::publication_revision),
+                )
+            })
+            .collect();
+        serde_json::json!({
+            "room_requests": self.requested,
+            "page_revisions": pages,
+            "locator_authority": self.keyed_placements.as_ref()
+                .map(|source| blake3::Hash::from_bytes(source.locator.authority()).to_hex().to_string()),
+        })
+    }
+
     pub(crate) fn placement_pick_context(
         &self,
         space: &str,

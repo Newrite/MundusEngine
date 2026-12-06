@@ -442,6 +442,9 @@ pub(crate) fn pick(
                 request_id,
                 pixel,
                 command_id,
+                selection_revision: records
+                    .as_deref()
+                    .and_then(super::records::Workspace::placement_selection_revision),
                 space: pilot.space.clone(),
                 view,
                 started,
@@ -474,6 +477,13 @@ pub(crate) fn pick(
                 return editor
                     .select_placement(&pending.space, ordinal)
                     .map(|id| (id.to_owned(), None));
+            }
+            if !pending.matches_selection(
+                records
+                    .as_deref()
+                    .and_then(super::records::Workspace::placement_selection_revision),
+            ) {
+                return None;
             }
             let id = stream.editor_pick_id(&pending.space, scene, tag)?;
             let identity = stream.keyed_placement_identity(&pending.space, id);
@@ -578,6 +588,7 @@ struct DepthPick<C> {
     request_id: u64,
     pixel: UVec2,
     command_id: Option<usize>,
+    selection_revision: Option<u64>,
     space: String,
     view: DepthView<C>,
     started: std::time::Instant,
@@ -586,6 +597,10 @@ struct DepthPick<C> {
 }
 
 impl<C: Copy + PartialEq> DepthPick<C> {
+    fn matches_selection(&self, revision: Option<u64>) -> bool {
+        self.selection_revision == revision
+    }
+
     fn matches_view(&self, view: Option<DepthView<C>>, space: &str) -> bool {
         view == Some(self.view) && space == self.space
     }
@@ -817,12 +832,16 @@ mod depth_tests {
             request_id: 8,
             pixel: UVec2::ZERO,
             command_id: None,
+            selection_revision: Some(31),
             space: SPACE.into(),
             view,
             started: std::time::Instant::now(),
             portal: None,
             forest: None,
         };
+        assert!(current.matches_selection(Some(31)));
+        assert!(!current.matches_selection(Some(32)));
+        assert!(!current.matches_selection(None));
         assert!(current.matches_view(Some(view), SPACE));
         assert!(!current.matches_view(Some(view), "observatory"));
         assert!(!current.matches_view(None, SPACE));

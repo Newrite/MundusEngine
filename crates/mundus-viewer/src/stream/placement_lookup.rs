@@ -9,7 +9,7 @@ use std::sync::{
 };
 
 mod probe;
-pub(crate) use probe::run as probe;
+pub(crate) use probe::{error_record, keyed_reply_record, run as probe};
 pub(crate) mod lifecycle;
 
 #[derive(Default)]

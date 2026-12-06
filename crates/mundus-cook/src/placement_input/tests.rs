@@ -50,6 +50,31 @@ fn installed_loose_and_packed_sections_keep_ownership_and_resolution_order() {
 }
 
 #[test]
+fn editor_history_keeps_identical_puts_and_bodyless_removes_in_profile_order() {
+    let fixture = Fixture::new();
+    fixture.overlay("mod.a", put(COURTYARD, None), true, false);
+    fixture.overlay("mod.b", json!({"op":"remove","key":KEY}), true, true);
+    let key = KEY.parse().unwrap();
+    let a: PackageId = "mod.a".parse().unwrap();
+    let b: PackageId = "mod.b".parse().unwrap();
+    let profile = fixture.profile(&["mod.a", "mod.b"]);
+    assert!(profile.open(None).unwrap().placement_history.is_none());
+    let editor = profile
+        .open_editor_with_budget(None, u64::MAX, true)
+        .unwrap();
+    let history = editor.placement_history.unwrap();
+    let entry = history.entry(&key).unwrap();
+    assert_eq!(entry.source.as_ref().unwrap().id, "obelisk");
+    assert_eq!(entry.versions.len(), 3);
+    assert_eq!(entry.versions[0].operation, entry.versions[1].operation);
+    assert_eq!(entry.versions[1].provider, a);
+    assert_eq!(entry.versions[2].provider, b);
+    assert_eq!(entry.versions[2].operation, PlacementOperation::Remove);
+    assert_eq!(history.affected(&a), &[key.clone()]);
+    assert_eq!(history.affected(&b), &[key]);
+}
+
+#[test]
 fn rejects_unauthorized_wrong_type_and_malformed_placement_candidates() {
     let fixture = Fixture::new();
     fixture.overlay("mod.test", put(COURTYARD, None), false, false);

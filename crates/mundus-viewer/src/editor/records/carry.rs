@@ -9,6 +9,7 @@ use super::*;
 pub(crate) struct Carry {
     pub(crate) folders: Vec<PathBuf>,
     pub(crate) checkpoint: RecordsCheckpoint,
+    pub(crate) placement: Option<placements::Carry>,
     documents: Vec<PackageDocument>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
@@ -109,6 +110,10 @@ impl Workspace {
             documents,
             fields,
             checkpoint,
+            placement: self
+                .placement_browser
+                .as_ref()
+                .map(placements::Browser::carry),
             undo: self
                 .undo
                 .iter()

@@ -117,7 +117,14 @@ A later Put can move the same key back to the courtyard. A winning `{"op":"remov
 
 An adopted row has one address in the source scene. The origin Space and the most recent destination must resolve in the profile, including when a placement Remove wins. If a legacy room-local operation and a package section both target that address, profile preparation reports the conflict. Port the legacy operation to a Put or Remove for the registered key to give both packages the same ordering rules.
 
-Use the installed host to look up a key before any room request, or Alt-click the admitted object in the installed Editor. The reproducible [G:4 verification](../tools/verify_stable_placement_move.py) exercises load order, removal, lookup after eviction, physical selection, and product reuse.
+Use the installed host to look up a key before any room request. In
+`--editor-browse`, select a registered placement by Alt-click, stable key, or
+the placement list to compare its published operations. The active-mod filter
+includes overwritten and removed placements. The Placement inspector uses the
+world-scoped lookup, and each authored Put links to its base ObjectDefinition.
+[Placement history](../crates/mundus-viewer/src/editor/records/README.md#placement-history)
+
+The reproducible [G:4 verification](../tools/verify_stable_placement_move.py) exercises load order, removal, lookup after eviction, physical selection, and product reuse.
 
 ```powershell
 & "$root/Game.exe" --lookup-placement-key mundus.base:0x4

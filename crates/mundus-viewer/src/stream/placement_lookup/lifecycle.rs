@@ -2,15 +2,16 @@
 
 use super::{KeyedPlacementLookupTicket, Stream, probe::keyed_reply_record};
 use crate::{
-    Pilot, SceneIndex, memory::Memory, portal, records_host::SessionRecords, startup, transform,
+    Pilot, SceneIndex, editor::records::Workspace, memory::Memory, portal,
+    records_host::SessionRecords, startup, transform,
 };
 use bevy::{
     prelude::*,
     tasks::{IoTaskPool, TaskPool},
 };
 use mundus_records::PlacementKey;
-use mundus_world::KeyedPlacementLookupOutcome;
-use serde_json::json;
+use mundus_world::{KeyedPlacementLookup, KeyedPlacementLookupOutcome};
+use serde_json::{Value, json};
 use std::{
     io,
     time::{Duration, Instant},
@@ -37,12 +38,48 @@ enum Stage {
         root: Entity,
         room_requests: u32,
         ticket: KeyedPlacementLookupTicket,
+        editor_before: Option<Value>,
+        completed: Option<KeyedPlacementLookup>,
     },
     Finished,
 }
 
-pub(crate) fn install(app: &mut App, key: PlacementKey, max_read_bytes: u64) -> io::Result<()> {
+pub(crate) fn install(
+    app: &mut App,
+    key: PlacementKey,
+    max_read_bytes: u64,
+    editor: bool,
+) -> io::Result<()> {
     IoTaskPool::get_or_init(TaskPool::new);
+    if editor {
+        app.world_mut().resource_scope(
+            |world, mut editor: Mut<Workspace>| -> io::Result<()> {
+                let stream = world.resource::<Stream>();
+                let memory = world.resource::<Memory>();
+                let before = stream.placement_inspection_counters();
+                editor.search_placement(key.to_string());
+                let deadline = Instant::now() + TIMEOUT;
+                let history = loop {
+                    editor.poll_placement_lookup(stream, memory);
+                    if let Some(history) = editor.placement_observation(&key) {
+                        break history;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::other("initial Editor placement inspection timed out"));
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                let after = stream.placement_inspection_counters();
+                if before != after || stream.requested != 0 {
+                    return Err(io::Error::other("streaming changed during initial Editor placement inspection"));
+                }
+                println!("PLACEMENT_EDITOR_LIFECYCLE {}", json!({
+                    "phase":"before_admission", "history":history, "before":before, "after":after,
+                }));
+                Ok(())
+            },
+        )?;
+    }
     let stream = app.world().resource::<Stream>();
     let memory = app.world().resource::<Memory>();
     if stream.requested != 0 || stream.resident_names().next().is_some() {
@@ -114,6 +151,7 @@ struct Scene<'w, 's> {
     stream: Res<'w, Stream>,
     memory: Res<'w, Memory>,
     records: Option<Res<'w, SessionRecords>>,
+    editor: Option<ResMut<'w, Workspace>>,
     entities: Query<'w, 's, ()>,
     suns: Query<'w, 's, (&'static DirectionalLight, &'static Transform)>,
     pilot: ResMut<'w, Pilot>,
@@ -212,22 +250,49 @@ fn step(lifecycle: &mut Lifecycle, scene: &mut Scene) -> Result<bool, String> {
                     records.as_ref().map(|records| records.snapshot()),
                 )
                 .map_err(|error| format!("lookup after room eviction: {error:?}"))?;
+            let editor_before = scene.editor.as_deref_mut().and_then(|editor| {
+                if editor.placement_observation(&lifecycle.key).is_some() {
+                    editor.search_placement(lifecycle.key.to_string());
+                    Some(scene.stream.placement_inspection_counters())
+                } else {
+                    None
+                }
+            });
             Stage::Lookup {
                 root: *root,
                 room_requests: scene.stream.requested,
                 ticket,
+                editor_before,
+                completed: None,
             }
         }
         Stage::Lookup {
             root,
             room_requests,
             ticket,
+            editor_before,
+            completed,
         } => {
-            let Some(result) = ticket.poll(&scene.stream) else {
-                return Ok(false);
+            if completed.is_none() {
+                let Some(result) = ticket.poll(&scene.stream) else {
+                    return Ok(false);
+                };
+                *completed =
+                    Some(result.map_err(|error| format!("lookup after room eviction: {error:?}"))?);
+            }
+            let observation = if editor_before.is_some() {
+                let Some(history) = scene
+                    .editor
+                    .as_deref()
+                    .and_then(|editor| editor.placement_observation(&lifecycle.key))
+                else {
+                    return Ok(false);
+                };
+                Some(history)
+            } else {
+                None
             };
-            let result =
-                result.map_err(|error| format!("lookup after room eviction: {error:?}"))?;
+            let result = completed.take().expect("completed lookup");
             if result.outcome != lifecycle.expected {
                 return Err(format!(
                     "placement lookup changed across eviction: {:?}",
@@ -239,6 +304,21 @@ fn step(lifecycle: &mut Lifecycle, scene: &mut Scene) -> Result<bool, String> {
                 || scene.entities.get(*root).is_ok()
             {
                 return Err("room streaming changed during placement lookup".into());
+            }
+            if let (Some(before), Some(history)) = (editor_before, observation) {
+                let after = scene.stream.placement_inspection_counters();
+                if *before != after {
+                    return Err(
+                        "streaming changed during Editor placement inspection after eviction"
+                            .into(),
+                    );
+                }
+                println!(
+                    "PLACEMENT_EDITOR_LIFECYCLE {}",
+                    json!({
+                        "phase":"after_eviction", "history":history, "before":before, "after":after,
+                    })
+                );
             }
             println!(
                 "PLACEMENT_LIFECYCLE {}",

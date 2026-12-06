@@ -45,7 +45,7 @@ Use --lookup-object PACKAGE:0xID to inspect the accepted visual definition and i
 Use --lookup-resource PACKAGE:0xID to inspect the accepted Model or Image source without opening a world.
 Use --lookup-weapon PACKAGE:0xID to print a RECORDS_RECEIPT before loading a room, then continue normal startup.
 Press F10 in Game to open the weapon definitions panel when a records profile is active.
-Use --headless for GPU rendering to an offscreen image. With --editor and --capture-spawn, repeat --pick-pixel X,Y to select physical pixels.
+Use --headless for GPU rendering to an offscreen image. In Editor with --capture-spawn, repeat --pick-pixel X,Y to select physical pixels.
 All modes accept --config PATH, --tracy, --load-delay-ms N, --resolution WxH, --texture-read-bytes N, --mesh-read-bytes N, --terrain-gpu-bytes N, --terrain-read-bytes N, --terrain-overview-gpu-bytes N and --terrain-overview-read-bytes N.
 CLI settings override individual fields in the JSON config.
 WASD move, Q/E descend/ascend, right drag to look, Shift to sprint, O toggles the portal."#;
@@ -569,11 +569,13 @@ pub(super) fn parse_args(
     }
     if !options.pick_pixels.is_empty()
         && (!options.headless
-            || options.user_dir.is_none()
+            || (options.user_dir.is_none() && !options.editor_browse)
             || options.capture_spawn.is_none()
             || options.capture_spawn_ao)
     {
-        return Err("--pick-pixel requires --headless, --editor and a PNG --capture-spawn".into());
+        return Err(
+            "--pick-pixel requires --headless, Editor mode and a PNG --capture-spawn".into(),
+        );
     }
     if options.flight_pitch.is_some() && options.flight_evidence.is_none() {
         return Err("--flight-pitch requires --terrain-flight-route".into());
@@ -814,6 +816,17 @@ mod tests {
             ]
         );
         assert!(parse(&args[1..]).is_err());
+        let installed = parse(&[
+            "--headless",
+            "--editor-browse",
+            "--capture-spawn",
+            "image.png",
+            "--pick-pixel",
+            "10,20",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(installed.pick_pixels, [bevy::math::UVec2::new(10, 20)]);
         assert!(
             parse(&["--headless", "--lookup-world"])
                 .unwrap()

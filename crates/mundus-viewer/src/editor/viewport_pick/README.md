@@ -36,10 +36,12 @@ A superseding gesture or a changed camera, viewport, portal, room
 generation, page publication or main-view forest cut invalidates a pending
 result. The authoring Editor retains the accepted placement ID for editing
 and Undo. For a registered bulk placement, the installed Records Editor
-shows the persistent PlacementKey and winning package from the accepted
-placement projection. The visible ID serves material inspection in the
-selected room. A move can change that room and its GPU tag while preserving
-the PlacementKey.
+opens the Placement inspector using the stable key from the accepted
+placement projection. A newer search or list selection supersedes pending
+pixel results. The visible ID serves material inspection in the selected room.
+A move can change that room and its GPU tag while preserving the PlacementKey.
+See [Placement history](../records/README.md#placement-history) for the other
+ways to select the same instance.
 
 For automation, run Editor with `--headless --capture-spawn <png>` and repeat
 `--pick-pixel X,Y` for physical output coordinates measured from the upper-left.

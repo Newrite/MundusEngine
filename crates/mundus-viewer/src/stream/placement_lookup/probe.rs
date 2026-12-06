@@ -105,7 +105,7 @@ pub(crate) fn run(
             "elapsed_us": elapsed_us,
             "room_resident": stream.resident.contains_key(space),
             "room_requests": stream.requested,
-            "result": result.map_or_else(error_record, reply_record),
+            "result": result.map_or_else(|error| error_record(&error), reply_record),
         });
         println!("{}", serde_json::to_string(&record)?);
     }
@@ -140,7 +140,7 @@ pub(crate) fn run(
             }
             Err(error) => {
                 failed |= !matches!(error, PlacementLookupError::WrongType { .. });
-                (error_record(error), false)
+                (error_record(&error), false)
             }
         };
         let receipt = json!({
@@ -161,7 +161,7 @@ pub(crate) fn run(
     })
 }
 
-pub(super) fn keyed_reply_record(reply: &KeyedPlacementLookup) -> Value {
+pub(crate) fn keyed_reply_record(reply: &KeyedPlacementLookup) -> Value {
     let mut result = match &reply.outcome {
         KeyedPlacementLookupOutcome::Found {
             world,
@@ -214,7 +214,7 @@ fn reply_record(reply: PlacementLookupReply) -> Value {
     })
 }
 
-fn error_record(error: PlacementLookupError) -> Value {
+pub(crate) fn error_record(error: &PlacementLookupError) -> Value {
     match error {
         PlacementLookupError::IndexUnavailable => json!({ "status": "index_unavailable" }),
         PlacementLookupError::WrongWorld => json!({ "status": "wrong_world" }),

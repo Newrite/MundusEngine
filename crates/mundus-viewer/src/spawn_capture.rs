@@ -136,6 +136,7 @@ struct CaptureStreams<'w, 's> {
     viewport: Option<ResMut<'w, crate::render::viewport_depth::ViewportDepth>>,
     material_witness: material_witness::Sources<'w, 's>,
     scripted_picks: Option<ResMut<'w, ScriptedPicks>>,
+    editor_proof: Option<Res<'w, crate::editor::mod_target::proof::Proof>>,
     output: Res<'w, MainViewOutput>,
     phase: Option<Res<'w, StreamingPhase>>,
 }
@@ -221,6 +222,7 @@ fn request_capture(
         mut viewport,
         material_witness,
         mut scripted_picks,
+        editor_proof,
         ..
     } = streams;
     let wait_for_terrain = capture.wait_for_terrain;
@@ -341,6 +343,9 @@ fn request_capture(
                 return;
             }
         }
+    }
+    if editor_proof.is_some_and(|proof| !proof.complete) {
+        return;
     }
     if let Some((settled, bindings)) = fixture_witness {
         if let Some(bindings) = bindings {

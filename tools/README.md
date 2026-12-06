@@ -45,6 +45,16 @@ The [stable placement move verifier](verify_stable_placement_move.py) applies in
 python -B tools/verify_stable_placement_move.py artifacts/stable-placement-move
 ```
 
+The [installed Placement history verifier](verify_editor_placement_history.py)
+uses the same fixture to exercise the inspection handlers in headless Editor.
+It records the GPU selection, placement history before room admission and after
+eviction, filter and Records navigation, room and publication counters, and
+source hashes for loose and packed profiles.
+
+```powershell
+python -B tools/verify_editor_placement_history.py artifacts/editor-placement-history
+```
+
 The [installed portal graph verifier](verify_installed_portal_graph.py) installs the [Gallery Annex package](../data/portal-lab-interior-mod/records/package.kdl) alongside an independent pose override. It checks the package's new Space, environment and Portal, then crosses the new edge in both directions in Game and Editor and uses the Editor viewport to select the original obelisk key. The proof compares physical page and locator changes against the stock observatory, checks that disabling the package restores the pose override, and selects the package's second World and header through the installed profile. Both installed hosts exercise fully loose and packed inputs on a Vulkan-capable Windows host.
 
 ```powershell

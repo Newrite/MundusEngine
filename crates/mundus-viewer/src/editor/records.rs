@@ -43,6 +43,7 @@ mod carry;
 mod commands;
 mod comparison;
 mod draft;
+mod placements;
 pub(crate) mod proof;
 #[cfg(test)]
 mod tests;
@@ -79,6 +80,7 @@ pub(crate) struct Workspace {
     differences_only: bool,
     placement_input: String,
     placement_selection: Option<PlacementSelection>,
+    placement_browser: Option<placements::Browser>,
     type_input: String,
     kdl_input: String,
     status: String,
@@ -273,6 +275,7 @@ impl Workspace {
             differences_only: false,
             placement_input: String::new(),
             placement_selection: None,
+            placement_browser: None,
             type_input: String::new(),
             kdl_input: String::new(),
             status: String::new(),
@@ -376,6 +379,59 @@ impl Workspace {
             .ok_or_else(|| "Choose an active mod first".into())
     }
 
+    pub(crate) fn install_placement_history(
+        &mut self,
+        history: mundus_cook::placement_input::PlacementHistory,
+        carry: Option<placements::Carry>,
+    ) {
+        self.placement_browser = Some(placements::Browser::new(history, carry));
+    }
+
+    pub(super) fn placement_selection_revision(&self) -> Option<u64> {
+        self.placement_browser
+            .as_ref()
+            .map(placements::Browser::revision)
+    }
+
+    pub(crate) fn poll_placement_lookup(
+        &mut self,
+        stream: &Stream,
+        memory: &crate::memory::Memory,
+    ) {
+        if let Some(browser) = &mut self.placement_browser {
+            browser.poll(stream, memory, self.visible.snapshot());
+        }
+    }
+
+    pub(crate) fn placement_observation(&self, key: &PlacementKey) -> Option<Value> {
+        self.placement_browser
+            .as_ref()?
+            .observation(key, self.active.as_ref())
+    }
+
+    pub(super) fn listed_placement(&self, key: &PlacementKey) -> bool {
+        self.placement_browser
+            .as_ref()
+            .is_some_and(|browser| browser.listed(self.active.as_ref(), key))
+    }
+
+    pub(crate) fn search_placement(&mut self, query: String) {
+        self.dispatch_placement(placements::Action::Search(query));
+    }
+
+    fn dispatch_placement(&mut self, action: placements::Action) {
+        let Some(browser) = &mut self.placement_browser else {
+            return;
+        };
+        let comparing = matches!(action, placements::Action::Compare);
+        if let Some(key) = browser.dispatch(action) {
+            self.select(key);
+            self.comparison_open = true;
+        } else if comparing {
+            self.comparison_open = false;
+        }
+    }
+
     pub(super) fn select_placement(
         &mut self,
         space: &str,
@@ -383,6 +439,11 @@ impl Workspace {
         identity: Option<(&PlacementKey, &PackageId)>,
     ) {
         id.clone_into(&mut self.placement_input);
+        if let Some((key, _)) = identity
+            && let Some(browser) = &mut self.placement_browser
+        {
+            browser.select(key.clone());
+        }
         self.placement_selection = identity.map(|(key, provider)| PlacementSelection {
             space: space.to_owned(),
             key: key.clone(),
@@ -1004,11 +1065,15 @@ pub(crate) fn poll(
     mut stream: ResMut<Stream>,
     mut textures: ResMut<TextureStream>,
     mut meshes: ResMut<MeshStream>,
+    memory: Option<Res<crate::memory::Memory>>,
 ) {
     let (Some(mut workspace), Some(mut session)) = (workspace, session) else {
         return;
     };
     workspace.poll_selection();
+    if let Some(memory) = memory {
+        workspace.poll_placement_lookup(&stream, &memory);
+    }
     let Some(finished) = workspace.take_transaction() else {
         return;
     };
@@ -1117,6 +1182,7 @@ pub(crate) fn panel(
         window = window.default_height((viewport.height() - 83.).clamp(150., 535.));
     }
     let mut action = None;
+    let mut placement_action = None;
     if let Some(widgets) = &mut widgets {
         widgets.clear();
     }
@@ -1160,7 +1226,12 @@ pub(crate) fn panel(
                     }
                 }
             });
-            if let Some(PlacementSelection { key, provider, .. }) = &workspace.placement_selection {
+            if let Some(browser) = &mut workspace.placement_browser {
+                placement_action =
+                    browser.inspector(ui, active.as_ref(), &index.0, widgets.as_deref_mut());
+            } else if let Some(PlacementSelection { key, provider, .. }) =
+                &workspace.placement_selection
+            {
                 ui.label(format!("{key} · {provider}"));
             }
         }
@@ -1306,6 +1377,23 @@ pub(crate) fn panel(
             ui.label(&workspace.status);
         }
     });
+    let compare_width = (viewport.width() - width - 49.).max(250.);
+    let compare_height = (viewport.height() * 0.30).clamp(95., 300.);
+    if let Some(command) = placement_action.take() {
+        workspace.dispatch_placement(command);
+    }
+    if !workspace.comparison_open
+        && let Some(browser) = &mut workspace.placement_browser
+    {
+        placement_action = browser.comparison(
+            context,
+            &index.0,
+            active.as_ref(),
+            compare_width,
+            compare_height,
+            widgets.as_deref_mut(),
+        );
+    }
     if workspace.comparison_open {
         let busy = workspace.busy() || mod_mode.as_ref().is_some_and(|mode| mode.editing());
         let access = workspace.comparison_access();
@@ -1321,7 +1409,6 @@ pub(crate) fn panel(
         if let Some(selection) = selection
             && let (Some(detail), Some(comparison)) = (&mut selection.detail, &selection.comparison)
         {
-            let available = (viewport.width() - width - 49.).max(250.);
             let mut field = cell.as_ref().and_then(|cell| {
                 let draft = if active.as_ref() == Some(&cell.package) {
                     &mut detail.draft
@@ -1336,8 +1423,8 @@ pub(crate) fn panel(
                 &detail.versions,
                 viewed_version.as_ref(),
                 differences_only,
-                available,
-                (viewport.height() * 0.30).clamp(95., 300.),
+                compare_width,
+                compare_height,
                 &access,
                 cell.as_ref(),
                 field.as_deref_mut(),
@@ -1357,6 +1444,9 @@ pub(crate) fn panel(
     }
     if let Some(command) = workspace.show_save(context, widgets.as_deref_mut()) {
         action = Some(command);
+    }
+    if let Some(command) = placement_action {
+        workspace.dispatch_placement(command);
     }
     if let Some(action) = action {
         let result = workspace.dispatch(action, &index, mod_mode.as_deref_mut());
@@ -1387,6 +1477,9 @@ impl Workspace {
                     .ok_or("Open a record before comparing versions")?;
                 self.viewed_version = table.default_view();
                 self.comparison_open = true;
+                if let Some(browser) = &mut self.placement_browser {
+                    browser.close_comparison();
+                }
                 Ok(())
             }
             UiAction::ViewVersion(provider) => {

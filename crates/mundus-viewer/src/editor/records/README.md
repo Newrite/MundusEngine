@@ -53,6 +53,23 @@ without resolving placements or rematerializing terrain for a Records edit.
 Saving keeps value-edit history and closes history across a local key
 allocation now reserved by the published ledger.
 
+## Placement history
+
+In installed `Game.exe --editor-browse`, Alt-click a registered instance,
+find its PlacementKey, or choose it under **Browse placements**. The inspector
+shows the key owner, active package's operation, winning operation and the
+selected world's lookup result. **Compare** shows each package in session order
+with its authored Put fields or Remove. An adopted canonical scene row is
+identified separately. A placement whose winning Put targets a different world
+can have a history and a Missing result in the current world.
+
+**Affected by active mod** lists keys with a published Put or Remove in that
+package, including overwritten or identical operations. Each Put links to its
+own base object's Records table. Following a link preserves the active mod and
+Records drafts. A visible ID still drives **Inspect material**. Search and
+comparison work without a write target or a resident room. This inspector
+supports placement viewing.
+
 ## KDL import and export
 
 Open **KDL import and export** and export a selected record to get a complete

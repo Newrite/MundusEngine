@@ -11,7 +11,7 @@ use std::{
 
 use bevy::{app::AppExit, prelude::*, render::view::screenshot::ScreenshotCaptured};
 use bevy_egui::{EguiInput, PrimaryEguiContext, egui};
-use mundus_records::{Lookup, PackageId, RecordKey, SchemaId, TerrainLayerKey};
+use mundus_records::{Lookup, PackageId, PlacementKey, RecordKey, SchemaId, TerrainLayerKey};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -32,6 +32,20 @@ use crate::{
 enum Step {
     OpenPicker,
     Cancel,
+    SearchPlacement {
+        query: String,
+    },
+    ListedPlacement {
+        key: PlacementKey,
+        listed: bool,
+    },
+    ObservePlacement {
+        key: PlacementKey,
+        expected: Value,
+    },
+    PlacementCounters {
+        phase: String,
+    },
     Select {
         key: RecordKey,
     },
@@ -164,6 +178,11 @@ pub(in crate::editor) enum Widget {
     CopyField,
     CopyOverride,
     CopyNew,
+    BrowsePlacements,
+    AffectedPlacements,
+    FirstPlacement,
+    ComparePlacement,
+    WinningPlacementBase,
 }
 
 #[derive(Resource, Default)]
@@ -251,7 +270,7 @@ impl RenderWitness {
 }
 
 #[derive(Resource)]
-struct Proof {
+pub(crate) struct Proof {
     dir: PathBuf,
     steps: Vec<Step>,
     started: Instant,
@@ -259,9 +278,15 @@ struct Proof {
     requested: bool,
     baseline: Option<RenderWitness>,
     click: Option<Click>,
+    finish_with_spawn_capture: bool,
+    pub(crate) complete: bool,
 }
 
-pub(crate) fn install(app: &mut App, dir: PathBuf) -> Result<(), Box<dyn Error>> {
+pub(crate) fn install(
+    app: &mut App,
+    dir: PathBuf,
+    finish_with_spawn_capture: bool,
+) -> Result<(), Box<dyn Error>> {
     let steps: Vec<Step> = serde_json::from_slice(&fs::read(dir.join("steps.json"))?)?;
     if steps.is_empty() || !app.world().contains_resource::<Mode>() {
         return Err("The active mod proof needs an installed Editor and at least one step".into());
@@ -274,6 +299,8 @@ pub(crate) fn install(app: &mut App, dir: PathBuf) -> Result<(), Box<dyn Error>>
         requested: false,
         baseline: None,
         click: None,
+        finish_with_spawn_capture,
+        complete: false,
     })
     .init_resource::<Widgets>()
     .add_systems(
@@ -307,6 +334,9 @@ fn run(
     mut input: Query<&mut EguiInput, With<PrimaryEguiContext>>,
     mut exit: MessageWriter<AppExit>,
 ) {
+    if proof.complete {
+        return;
+    }
     if proof.started.elapsed() > Duration::from_secs(120) {
         let _ = append(
             &proof.dir,
@@ -326,7 +356,10 @@ fn run(
     let step = mode.proof_step;
     if step == proof.steps.len() {
         let _ = append(&proof.dir, json!({"complete":true, "steps":step}));
-        exit.write(AppExit::Success);
+        proof.complete = true;
+        if !proof.finish_with_spawn_capture {
+            exit.write(AppExit::Success);
+        }
         return;
     }
     if let Step::ClickWidget { widget } = proof.steps[step] {
@@ -415,6 +448,31 @@ fn execute(
         return Ok(true);
     }
     match step {
+        Step::SearchPlacement { query } => workspace.search_placement(query.clone()),
+        Step::ListedPlacement { key, listed } => {
+            if workspace.listed_placement(key) != *listed {
+                return Err(format!("Expected placement {key} listed={listed}"));
+            }
+            append(dir, json!({"listed_placement":key,"listed":listed}))?;
+        }
+        Step::ObservePlacement { key, expected } => {
+            let Some(found) = workspace.placement_observation(key) else {
+                return Ok(false);
+            };
+            if !contains(&found, expected) {
+                return Err(format!("Expected {expected}; got {found}"));
+            }
+            append(
+                dir,
+                json!({"placement":found,"streaming":stream.placement_inspection_counters()}),
+            )?;
+        }
+        Step::PlacementCounters { phase } => {
+            append(
+                dir,
+                json!({"phase":phase,"streaming":stream.placement_inspection_counters()}),
+            )?;
+        }
         Step::Select { key } => {
             workspace.dispatch(UiAction::Select(key.clone()), index, Some(mode))?
         }
