@@ -3,8 +3,9 @@
 [editor.rs](../editor.rs) coordinates the authoring session, egui panels, edit
 commands, and the separate writable user layer. [World editor model](../../../mundus-world/src/README.md)
 
-The installed Editor [workbench](workbench.rs) keeps the world in its centre
-and switches the right inspector among World, Records, Changes, and Terrain.
+The installed Editor [workbench](workbench.rs) gives World, Changes, and
+Terrain a right inspector. Records uses the main workspace and its own input
+while the world view stays admitted at the same camera pose and size.
 `MainViewport` gives the world camera, projection, portal rendering and input
 one physical rectangle. A UI-only camera composites across the same final
 output and supplies the primary egui context. Switching inspector tools keeps
@@ -23,10 +24,9 @@ in the toolbar, inspector, or a floating control belongs to the UI.
 - [Viewport picking](viewport_pick/README.md) resolves an Alt-click to an
   authored placement in the current room, including a member of an instanced draw.
 - [Records](records/README.md) edits native and game definitions in the mounted
-  records profile. The installed Editor's Placement inspector uses the same
-  window and opens Records directly from an authored Put. Its history and
-  affected-by-active-mod list read the accepted placement index. The selected
-  world's locator supplies the effective result independently of room residency.
+  Records profile. The World inspector can open the same workspace at a
+  PlacementKey or base record. Records uses the accepted catalogue and placement
+  history directly. World selection uses the keyed placement locator.
   [Placement preview](records/placement_view.rs) binds a transient singleton
   through the room's normal mesh and material owners. Entering and leaving
   the preview changes only the relevant resident page's selected row. Pointer

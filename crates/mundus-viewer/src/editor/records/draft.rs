@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 
 pub(super) struct RecordDetail {
     pub(super) versions: Vec<RecordVersion>,
+    pub(super) display_name: Option<String>,
     source: Option<usize>,
     pub(super) draft: DraftFields,
     pub(super) references: Vec<DeclaredReference>,
@@ -29,8 +30,22 @@ impl RecordDetail {
                     .position(|version| &version.provider == target)
             })
             .or_else(|| versions.len().checked_sub(1));
+        let display_name = versions
+            .iter()
+            .rev()
+            .find(|version| version.operation.op == Operation::Put)
+            .and_then(|version| {
+                version
+                    .operation
+                    .value
+                    .as_ref()
+                    .and_then(|value| value.get("name")?.as_str())
+                    .or(version.operation.editor_id.as_deref())
+            })
+            .map(str::to_owned);
         let mut detail = Self {
             versions,
+            display_name,
             source,
             draft: DraftFields::default(),
             references: Vec::new(),
@@ -324,55 +339,68 @@ impl FieldDraft {
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui) {
-        self.show_input(ui, true);
-    }
-
-    pub(super) fn show_input(&mut self, ui: &mut egui::Ui, show_label: bool) {
         ui.push_id(self.field.id, |ui| {
             ui.horizontal(|ui| {
-                if show_label {
-                    ui.label(self.field.name.as_ref());
-                }
-                if self.field.optional {
-                    ui.checkbox(&mut self.included, "Set");
-                    if !self.included
-                        && let Some(default) = &self.field.default
-                    {
-                        ui.label(format!("Default {default}"));
-                    }
-                }
+                ui.label(self.field.name.as_ref());
+                self.show_presence(ui);
             });
-            if !self.included {
-                return;
-            }
-            match &self.field.kind {
-                FieldKind::Bool => {
-                    let mut on = self.text == "true";
-                    if ui.checkbox(&mut on, "Enabled").changed() || self.text.is_empty() {
-                        self.text = on.to_string();
-                    }
-                }
-                FieldKind::Enum(variants) => {
-                    egui::ComboBox::from_id_salt("variants")
-                        .selected_text(&self.text)
-                        .show_ui(ui, |ui| {
-                            for variant in variants {
-                                ui.selectable_value(
-                                    &mut self.text,
-                                    variant.to_string(),
-                                    variant.as_ref(),
-                                );
-                            }
-                        });
-                }
-                FieldKind::Struct(_) | FieldKind::List { .. } => {
-                    ui.text_edit_multiline(&mut self.text);
-                }
-                _ => {
-                    ui.text_edit_singleline(&mut self.text);
-                }
-            }
+            let _ = self.show_value(ui, true);
         });
+    }
+
+    pub(super) fn show_cell(&mut self, ui: &mut egui::Ui) -> Option<egui::Response> {
+        ui.push_id(self.field.id, |ui| {
+            ui.horizontal(|ui| {
+                self.show_presence(ui);
+                self.show_value(ui, false)
+            })
+            .inner
+        })
+        .inner
+    }
+
+    fn show_presence(&mut self, ui: &mut egui::Ui) {
+        if self.field.optional {
+            ui.checkbox(&mut self.included, "Set");
+            if !self.included
+                && let Some(default) = &self.field.default
+            {
+                ui.label(format!("Default {default}"));
+            }
+        }
+    }
+
+    fn show_value(&mut self, ui: &mut egui::Ui, multiline: bool) -> Option<egui::Response> {
+        if !self.included {
+            return None;
+        }
+        match &self.field.kind {
+            FieldKind::Bool => {
+                let mut on = self.text == "true";
+                if ui.checkbox(&mut on, "Enabled").changed() || self.text.is_empty() {
+                    self.text = on.to_string();
+                }
+                None
+            }
+            FieldKind::Enum(variants) => {
+                egui::ComboBox::from_id_salt("variants")
+                    .selected_text(&self.text)
+                    .show_ui(ui, |ui| {
+                        for variant in variants {
+                            ui.selectable_value(
+                                &mut self.text,
+                                variant.to_string(),
+                                variant.as_ref(),
+                            );
+                        }
+                    });
+                None
+            }
+            FieldKind::Struct(_) | FieldKind::List { .. } if multiline => {
+                Some(ui.text_edit_multiline(&mut self.text))
+            }
+            _ => Some(ui.text_edit_singleline(&mut self.text)),
+        }
     }
 }
 

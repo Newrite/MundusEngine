@@ -23,9 +23,16 @@ pub(crate) fn camera_input(
     mut ui: Query<(&mut EguiContext, &EguiZoomFactor), With<PrimaryEguiContext>>,
     gui: Res<EguiWantsInput>,
     workspace: Res<Workspace>,
+    tab: Option<Res<super::Tab>>,
     mut state: Local<LookGesture>,
     mut input: ResMut<CameraInput>,
 ) {
+    if tab.as_deref() == Some(&super::Tab::Records) {
+        events.clear();
+        *state = LookGesture::default();
+        *input = CameraInput::default();
+        return;
+    }
     let (Some((entity, window)), Some(rect)) = (viewport.editor_window(), viewport.editor_rect())
     else {
         events.clear();

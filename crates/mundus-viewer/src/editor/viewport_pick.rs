@@ -271,6 +271,7 @@ pub(crate) fn pick(
     main: Query<PickCamera, With<MainEye>>,
     mut ui: Query<(&mut EguiContext, &EguiZoomFactor), With<PrimaryEguiContext>>,
     gui: Res<EguiWantsInput>,
+    tab: Option<Res<super::workbench::Tab>>,
     pilot: Res<Pilot>,
     index: Res<SceneIndex>,
     stream: Res<Stream>,
@@ -281,6 +282,32 @@ pub(crate) fn pick(
     mut clicks: Local<ViewportClicks<PlacementPickContext>>,
     mut depth: ResMut<ViewportDepth>,
 ) {
+    if tab.as_deref() == Some(&super::workbench::Tab::Records) {
+        if let Some(pending) = clicks.pending.take() {
+            cancel_pending(&mut depth, pending);
+        }
+        *clicks = ViewportClicks::default();
+        events.clear();
+        if let Some(picks) = &mut scripted
+            && let Some(request) = picks.next()
+        {
+            print_scripted_result(
+                request.id,
+                None,
+                request.pixel,
+                &pilot.space,
+                None,
+                "outside_viewport",
+                None,
+                None,
+            );
+            picks.fail(format!(
+                "viewport pick {} is outside the physical viewport input while Records is open",
+                request.id
+            ));
+        }
+        return;
+    }
     let window = primary.single().ok();
     if window.is_none() && scripted.is_none() {
         if let Some(pending) = clicks.pending.take() {
@@ -339,7 +366,10 @@ pub(crate) fn pick(
     let superseded = if let Some((window_entity, window)) = window {
         let mut ui = ui.single_mut().ok();
         let ui = ui.as_mut().map(|(context, zoom)| {
-            (&*context.bypass_change_detection().get_mut(), zoom.zoom_factor)
+            (
+                &*context.bypass_change_detection().get_mut(),
+                zoom.zoom_factor,
+            )
         });
         clicks.frame(
             Frame {
@@ -481,9 +511,12 @@ pub(crate) fn pick(
             }
             let id = stream.editor_pick_id(&pending.space, scene, tag)?;
             let identity = stream.keyed_placement_identity(&pending.space, id);
-            records
-                .as_mut()?
-                .select_placement(&pending.space, id, identity, stream.outline_pick_page(&pending.space, tag));
+            records.as_mut()?.select_placement(
+                &pending.space,
+                id,
+                identity,
+                stream.outline_pick_page(&pending.space, tag),
+            );
             Some((id.to_owned(), identity))
         });
         let outcome = match (result.depth, placement.as_ref()) {

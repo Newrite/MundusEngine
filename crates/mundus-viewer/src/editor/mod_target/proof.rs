@@ -129,6 +129,23 @@ enum Step {
     ClickWidget {
         widget: Widget,
     },
+    ClickRecordWidget {
+        group: String,
+        id: String,
+    },
+    RecordText {
+        text: String,
+        #[serde(default)]
+        replace: bool,
+    },
+    RecordScroll {
+        group: String,
+        id: String,
+        delta: [f32; 2],
+    },
+    ObserveRecords {
+        name: String,
+    },
     ChooseSave {
         packages: BTreeSet<PackageId>,
     },
@@ -265,6 +282,16 @@ pub(in crate::editor) enum Widget {
     FirstPlacement,
     ComparePlacement,
     WinningPlacementBase,
+    RecordSearch,
+    RecordPackageFilter,
+    RecordAllPackages,
+    RecordActiveOnly,
+    RecordHistory,
+    RecordSuggestedColumns,
+    RecordAllColumns,
+    RecordDifferences,
+    RecordApplyCell,
+    RecordFields,
     World,
     RecordsTab,
     Changes,
@@ -276,11 +303,15 @@ pub(in crate::editor) enum Widget {
 }
 
 #[derive(Resource, Default)]
-pub(crate) struct Widgets(BTreeMap<Widget, egui::Rect>);
+pub(crate) struct Widgets {
+    fixed: BTreeMap<Widget, egui::Rect>,
+    named: BTreeMap<(String, String), egui::Rect>,
+}
 
 impl Widgets {
     pub(in crate::editor) fn clear(&mut self) {
-        self.0.clear();
+        self.fixed.clear();
+        self.named.clear();
     }
 
     pub(in crate::editor) fn note(
@@ -291,8 +322,28 @@ impl Widgets {
     ) {
         let visible = response.rect.intersect(clip);
         if response.enabled() && visible.is_positive() {
-            self.0.insert(widget, visible);
+            self.fixed.insert(widget, visible);
         }
+    }
+
+    pub(in crate::editor) fn note_named(
+        &mut self,
+        group: &str,
+        id: &str,
+        response: &egui::Response,
+        clip: egui::Rect,
+    ) {
+        let visible = response.rect.intersect(clip);
+        if response.enabled() && visible.is_positive() {
+            self.named
+                .insert((group.to_owned(), id.to_owned()), visible);
+        }
+    }
+
+    fn record_rects(&self) -> Vec<Value> {
+        self.named.iter().map(|((group, id), rect)| {
+            json!({"group": group, "id": id, "rect": [[rect.left(), rect.top()], [rect.right(), rect.bottom()]]})
+        }).collect()
     }
 }
 
@@ -301,12 +352,7 @@ struct Click {
     pressed: bool,
 }
 
-fn click_widget(
-    proof: &mut Proof,
-    widgets: &Widgets,
-    widget: Widget,
-    mut input: Mut<EguiInput>,
-) -> bool {
+fn click_widget(proof: &mut Proof, rect: Option<egui::Rect>, mut input: Mut<EguiInput>) -> bool {
     let events = &mut input.0.events;
     if let Some(click) = &mut proof.click {
         events.push(egui::Event::PointerButton {
@@ -320,7 +366,7 @@ fn click_widget(
             return true;
         }
         click.pressed = true;
-    } else if let Some(rect) = widgets.0.get(&widget) {
+    } else if let Some(rect) = rect {
         let position = rect.center();
         events.push(egui::Event::PointerMoved(position));
         proof.click = Some(Click {
@@ -511,7 +557,11 @@ fn run(
             .single_mut()
             .map_err(|error| error.to_string())
             .and_then(|(input, ..)| {
-                if click_widget(&mut proof, &workbench.widgets, widget, input) {
+                if click_widget(
+                    &mut proof,
+                    workbench.widgets.fixed.get(&widget).copied(),
+                    input,
+                ) {
                     append(&proof.dir, json!({"clicked_widget":format!("{widget:?}")}))?;
                     mode.proof_step += 1;
                 }
@@ -520,6 +570,24 @@ fn run(
         if let Err(error) = result {
             let _ = append(&proof.dir, json!({"error":error,"step":step}));
             exit.write(AppExit::error());
+        }
+        return;
+    }
+    if matches!(
+        proof.steps[step],
+        Step::ClickRecordWidget { .. }
+            | Step::RecordText { .. }
+            | Step::RecordScroll { .. }
+            | Step::ObserveRecords { .. }
+    ) {
+        let result = records_input(&mut proof, step, &workspace, &mut workbench);
+        match result {
+            Ok(true) => mode.proof_step += 1,
+            Ok(false) => {}
+            Err(error) => {
+                let _ = append(&proof.dir, json!({"error":error,"step":step}));
+                exit.write(AppExit::error());
+            }
         }
         return;
     }
@@ -826,6 +894,89 @@ fn placement_step(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn records_input(
+    proof: &mut Proof,
+    step: usize,
+    workspace: &Workspace,
+    workbench: &mut WorkbenchProof,
+) -> Result<bool, String> {
+    let (mut input, ..) = workbench
+        .input
+        .single_mut()
+        .map_err(|error| error.to_string())?;
+    match &proof.steps[step] {
+        Step::ClickRecordWidget { group, id } => {
+            let group = group.clone();
+            let id = id.clone();
+            let rect = workbench
+                .widgets
+                .named
+                .get(&(group.clone(), id.clone()))
+                .copied();
+            if !click_widget(proof, rect, input) {
+                return Ok(false);
+            }
+            append(&proof.dir, json!({"record_click": [group, id]}))?;
+        }
+        Step::RecordText { text, replace } => {
+            let modifiers = egui::Modifiers {
+                ctrl: true,
+                command: true,
+                ..Default::default()
+            };
+            if *replace {
+                for pressed in [true, false] {
+                    input.0.events.push(egui::Event::Key {
+                        key: egui::Key::A,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    });
+                }
+            }
+            if text.is_empty() {
+                input.0.events.push(egui::Event::Key {
+                    key: egui::Key::Backspace,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            } else {
+                input.0.events.push(egui::Event::Text(text.clone()));
+            }
+        }
+        Step::RecordScroll { group, id, delta } => {
+            let Some(rect) = workbench.widgets.named.get(&(group.clone(), id.clone())) else {
+                return Ok(false);
+            };
+            input
+                .0
+                .events
+                .push(egui::Event::PointerMoved(rect.center()));
+            input.0.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                phase: egui::TouchPhase::Move,
+                delta: egui::vec2(delta[0], delta[1]),
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        Step::ObserveRecords { name } => {
+            append(
+                &proof.dir,
+                json!({
+                    "records": name,
+                    "value": workspace.records_observation(),
+                    "widgets": workbench.widgets.record_rects(),
+                }),
+            )?;
+        }
+        _ => unreachable!("checked Records proof step"),
+    }
+    Ok(true)
+}
+
 fn execute(
     step: &Step,
     dir: &Path,

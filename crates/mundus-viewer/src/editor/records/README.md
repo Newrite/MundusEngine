@@ -1,22 +1,26 @@
 # Records in the Editor
 
-Open a definition by stable key, Editor ID, or the mounted catalogue in
-**Records**. Editor IDs can match more than one key. After Alt-click selects a
-placed object, **Inspect selected placement material** follows its base's LOD0
-binding.
+The installed **Records** tab groups the accepted profile by schema, with
+geometry subtypes for native base objects. Each stable RecordKey or
+PlacementKey appears once. Search matches stable keys, authored Editor IDs
+including overridden IDs, and available display names. Package and active-mod
+filters use participation in authored history. Removed keys can be shown on
+their own.
 
-The inspector edits the active mod's own operation when it has one. If it has
-no operation, the inspector identifies the effective source and offers
-**Apply first override** after a field changes. **Compare** opens the selected
-record in a wide table below the viewport. It lists contributing packages in
-resolved load order and includes an empty active-mod column when applicable.
-Click a field in a writable Put to edit that package's value. **Apply draft**
-validates it and updates the comparison. The table and inspector share the
-draft for the same package and record. The inspector and world tools keep
-writing to the active mod. Switching records retains unapplied field edits.
-The active mod picker can carry Records drafts and history through a target
-change. **Differences only** compares authored Put values, including field
-and component presence. Remove has no body.
+Fields initially compare the origin, active mod, and profile winner. History
+shows each operation in application order. Check providers there to pin
+columns and select a provider to inspect its operation and provenance. Choose
+**All versions** for a horizontally scrollable comparison or **Suggested**
+to restore the initial columns. The field column and version headers stay
+visible during scrolling. **Differences only** compares the shown authored
+Put values, including component and field presence. A Remove has no body.
+
+Click a field in a writable Put to edit the version's own package. **Apply
+draft** validates the edit and updates the comparison. **Active mod editor**
+opens the existing inspector and KDL tools. It edits the active mod's Put
+or offers **Apply first override** when that mod has no operation. Both views
+share drafts keyed by record and destination package. Switching Records rows,
+versions, or workbench tabs keeps unapplied drafts.
 
 Select a cell and use **Copy field** to transfer its authored value or
 absence. An existing destination Put supplies the other fields and
@@ -28,11 +32,12 @@ destination keeps its declared dependencies and adds those needed by its
 operations. Creating a mod adds it to the Editor comparison. Enabling it in
 Game requires a separate profile edit.
 
-The Records workspace reads version bodies for the selected key from the
-accepted editing snapshot. Each asynchronous selection owns its result, and
-changing selection or publishing a preview replaces it. The table opens in
-browse sessions without an active mod. Game keeps the resident effective
-values and releases the source layers after admission.
+The Records catalogue builds once per accepted store using resolved headers
+and borrowed display fields. Search and filter changes refresh its visible
+rows. Definition selection loads only that key's authored versions
+asynchronously. The tree and history lay out visible rows. Comparison borrows
+values from the selected versions and formats visible cells. Game keeps the
+resident effective values and releases the source layers after admission.
 
 **Apply preview** validates the complete edited operation against its
 descriptor and checks its references against the accepted graph, even when a
@@ -55,21 +60,16 @@ allocation now reserved by the published ledger.
 
 ## Placement history
 
-In installed `Game.exe --editor-browse`, open **World** and Alt-click a
-registered instance, find its PlacementKey, or choose it under **Browse
-placements**. The selection identifies its name, key, editable version and
-space, and the full profile's winner independently. **Compare** opens Records
-and shows each package in session order
-with its authored Put fields or Remove. An adopted canonical scene row is
-identified separately. A placement whose winning Put targets a different world
-can have a history and a Missing result in the current world.
+Placements use their own key and package history. Each Put shows its own
+World and Space, base object and authored placement fields. A historical
+Remove shows the preceding Put's last location as provenance. The base object
+link opens a definition in Records. This navigation uses the accepted placement
+history and leaves the World selection and admitted rooms alone.
 
-**Affected by active mod** lists keys with a published Put or Remove in that
-package, including overwritten or identical operations. Each Put links to its
-own base object's Records table. Following a link preserves the active mod and
-Records drafts. A visible ID still drives **Inspect material**. Search and
-comparison work without a write target or a resident room. This inspector
-supports placement viewing.
+The World inspector can open the same history through **Compare**. It supports
+Alt-click, PlacementKey search, **Browse placements**, and **Affected by
+active mod**. The selected World locator supplies the effective World selection.
+**Inspect material** follows a visible placement's base surface in Records.
 
 ## KDL import and export
 

@@ -41,11 +41,15 @@ use crate::{
 };
 
 mod carry;
+mod catalog;
 mod commands;
 mod comparison;
 mod draft;
+mod pinned_grid;
+mod placement_records;
 mod placement_view;
 mod placements;
+mod workspace_view;
 pub(crate) use placement_view::{
     HostGrant, PlacementPointer, placement_pointer, update_placement_preview,
 };
@@ -82,6 +86,7 @@ pub(crate) struct Workspace {
     key_input: String,
     search_matches: Vec<RecordKey>,
     comparison_open: bool,
+    records_view: workspace_view::View,
     viewed_version: Option<PackageId>,
     differences_only: bool,
     placement_input: String,
@@ -113,6 +118,11 @@ impl PackageEdit {
 
     fn dirty(&self) -> bool {
         self.dirty
+    }
+
+    fn record_dirty(&self, key: &RecordKey) -> bool {
+        self.dirty
+            && operation_for(&self.document, key) != operation_for(self.writable.document(), key)
     }
 
     fn set_document(&mut self, document: PackageDocument) {
@@ -278,6 +288,7 @@ impl Workspace {
             key_input: String::new(),
             search_matches: Vec::new(),
             comparison_open: false,
+            records_view: workspace_view::View::default(),
             viewed_version: None,
             differences_only: false,
             placement_input: String::new(),
@@ -321,9 +332,9 @@ impl Workspace {
     }
 
     fn is_record_dirty(&self, id: &PackageId, key: &RecordKey) -> bool {
-        self.packages.get(id).is_some_and(|edit| {
-            operation_for(&edit.document, key) != operation_for(edit.writable.document(), key)
-        })
+        self.packages
+            .get(id)
+            .is_some_and(|edit| edit.record_dirty(key))
     }
 
     pub(super) fn selected_key(&self) -> Option<RecordKey> {
@@ -442,6 +453,15 @@ impl Workspace {
         carry: Option<placements::Carry>,
     ) {
         self.placement_browser = Some(placements::Browser::new(history, carry));
+        self.records_view.catalog.invalidate();
+        if let Some(key) = self
+            .records_view
+            .placement
+            .as_ref()
+            .map(|selection| selection.key.clone())
+        {
+            self.select_placement_for_records(key);
+        }
     }
 
     pub(super) fn placement_selection_revision(&self) -> Option<u64> {
@@ -481,11 +501,15 @@ impl Workspace {
             return;
         };
         let comparing = matches!(action, placements::Action::Compare);
+        let placement = comparing.then(|| browser.key().cloned()).flatten();
         if let Some(key) = browser.dispatch(action) {
             self.select(key);
             self.comparison_open = true;
         } else if comparing {
             self.comparison_open = false;
+            if let Some(key) = placement {
+                self.select_placement_for_records(key);
+            }
         }
     }
 
@@ -544,10 +568,19 @@ impl Workspace {
     }
 
     pub(crate) fn select(&mut self, key: RecordKey) {
+        self.records_view.placement = None;
+        self.open_detail(key);
+    }
+
+    fn open_detail(&mut self, key: RecordKey) {
         self.stash_inspector();
         self.field_drafts.retain(|_, draft| draft.changed());
+        if self.installed.is_some() {
+            self.comparison_open = true;
+        }
         if self.selected_key().as_ref() != Some(&key) {
-            self.comparison_open = false;
+            self.comparison_open = self.installed.is_some();
+            self.records_view.history = comparison::HistoryView::default();
             self.viewed_version = None;
             self.cell = None;
         }
@@ -1069,7 +1102,7 @@ impl Workspace {
             "Preview matches the saved records layer".into()
         };
         if let Some(key) = selected {
-            self.select(key);
+            self.open_detail(key);
         }
     }
 
@@ -1494,13 +1527,14 @@ pub(crate) fn panel(
         None => {
             window.show(context, show);
         }
-        Some(Tab::World | Tab::Records) => {
-            let id = if show_world {
-                "world selection"
-            } else {
-                "record selection"
-            };
-            workbench::inspector(context, &viewport_layout, id, show);
+        Some(Tab::World) => {
+            workbench::inspector(context, &viewport_layout, "world selection", show);
+        }
+        Some(Tab::Records) => {
+            let busy = workspace.busy() || mod_mode.as_ref().is_some_and(|mode| mode.editing());
+            workbench::records(context, &viewport_layout, |ui| {
+                action = workspace.show_records_workspace(ui, busy, widgets.as_deref_mut());
+            });
         }
         Some(Tab::Changes) => {
             workbench::inspector(context, &viewport_layout, "changes", |ui| {
@@ -1555,7 +1589,7 @@ pub(crate) fn panel(
         |view| (view.width() - 24.).max(160.),
     );
     let compare_height = (viewport.height() * 0.30).clamp(95., 300.);
-    if let Some(command) = placement_action.take() {
+    if let Some(command) = placement_action {
         let open_records = matches!(
             command,
             placements::Action::OpenBase(_) | placements::Action::Compare
@@ -1584,23 +1618,13 @@ pub(crate) fn panel(
             **tab = Tab::Records;
         }
     }
-    if page.is_none_or(|page| matches!(page, Tab::World | Tab::Records))
-        && !workspace.comparison_open
-        && let Some(browser) = &mut workspace.placement_browser
-    {
-        placement_action = browser.comparison(
-            context,
-            &index.0,
-            active.as_ref(),
-            compare_width,
-            compare_height,
-            widgets.as_deref_mut(),
-        );
-    }
-    if show_records && workspace.comparison_open {
+    if page.is_none() && workspace.comparison_open {
         let busy = workspace.busy() || mod_mode.as_ref().is_some_and(|mode| mode.editing());
         let access = workspace.comparison_access();
+        let mut column_access =
+            |provider: &PackageId| access.get(provider).copied().unwrap_or_default();
         let Workspace {
+            visible,
             active,
             selection,
             viewed_version,
@@ -1610,7 +1634,8 @@ pub(crate) fn panel(
             ..
         } = &mut *workspace;
         if let Some(selection) = selection
-            && let (Some(detail), Some(comparison)) = (&mut selection.detail, &selection.comparison)
+            && let (Some(detail), Some(comparison)) =
+                (&mut selection.detail, &mut selection.comparison)
         {
             let mut field = cell.as_ref().and_then(|cell| {
                 let draft = if active.as_ref() == Some(&cell.package) {
@@ -1620,19 +1645,23 @@ pub(crate) fn panel(
                 };
                 draft.field_mut(&cell.field).ok()
             });
+            let mut inputs = comparison::Inputs {
+                key: &selection.key,
+                store: visible,
+                versions: &detail.versions,
+                viewed: viewed_version.as_ref(),
+                access: &mut column_access,
+                selected: cell.as_ref(),
+                field_input: field.as_deref_mut(),
+                busy,
+                widgets: widgets.as_deref_mut(),
+            };
             let (close, command) = comparison.show(
                 context,
-                &selection.key,
-                &detail.versions,
-                viewed_version.as_ref(),
                 differences_only,
                 compare_width,
                 compare_height,
-                &access,
-                cell.as_ref(),
-                field.as_deref_mut(),
-                busy,
-                widgets.as_deref_mut(),
+                &mut inputs,
             );
             if close {
                 workspace.comparison_open = false;
@@ -1647,33 +1676,6 @@ pub(crate) fn panel(
     }
     if let Some(command) = workspace.show_save(context, widgets.as_deref_mut()) {
         action = Some(command);
-    }
-    if let Some(command) = placement_action {
-        if matches!(command, placements::Action::OpenBase(_))
-            && let Some(tab) = tab.as_mut()
-        {
-            **tab = Tab::Records;
-        }
-        match command {
-            placements::Action::Edit(edit) => {
-                if mod_mode.as_ref().is_some_and(|mode| mode.editing()) || workspace.busy() {
-                    workspace.status = "Wait for the current edit or save to finish.".into();
-                } else {
-                    let result = workspace.placement_edit(
-                        edit,
-                        &mut pilot,
-                        &index,
-                        budget
-                            .as_ref()
-                            .map_or_else(mundus_cook::cli_host_budget, |budget| budget.0),
-                    );
-                    if let Err(error) = result {
-                        workspace.status = error;
-                    }
-                }
-            }
-            command => workspace.dispatch_placement(command),
-        }
     }
     if let Some(action) = action {
         if matches!(action, UiAction::Select(_))
@@ -1709,6 +1711,7 @@ impl Workspace {
                     .ok_or("Open a record before comparing versions")?;
                 self.viewed_version = table.default_view();
                 self.comparison_open = true;
+                self.records_view.edit_active = false;
                 if let Some(browser) = &mut self.placement_browser {
                     browser.close_comparison();
                 }

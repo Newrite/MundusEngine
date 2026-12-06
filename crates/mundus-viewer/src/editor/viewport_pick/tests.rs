@@ -7,6 +7,7 @@ use bevy::{
     },
     window::{CursorLeft, CursorMoved, WindowFocused},
 };
+use bevy_egui::egui;
 
 const CENTER: Vec2 = Vec2::new(100., 100.);
 

@@ -41,7 +41,7 @@ pub(super) struct CopyCommand {
     id: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct ColumnAccess {
     pub(super) writable: bool,
     pub(super) dirty: bool,

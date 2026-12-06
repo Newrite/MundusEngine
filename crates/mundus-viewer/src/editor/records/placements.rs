@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use bevy_egui::egui;
 use mundus_cook::placement_input::{
     PlacementHistory, PlacementHistoryEntry, PlacementOperation, PlacementVersion,
@@ -5,8 +7,6 @@ use mundus_cook::placement_input::{
 use mundus_records::{PackageId, PlacementKey, RecordKey, Snapshot, SpaceKey};
 use mundus_world::{KeyedPlacementLookup, KeyedPlacementLookupOutcome, NativeWorld};
 use serde::{Deserialize, Serialize};
-
-use super::comparison::table_cell;
 
 mod edit;
 pub(in crate::editor) use edit::Command as EditCommand;
@@ -37,7 +37,7 @@ impl Carry {
 }
 
 pub(super) struct Browser {
-    history: PlacementHistory,
+    history: Arc<PlacementHistory>,
     state: Carry,
     input: String,
     selection_message: Option<String>,
@@ -71,7 +71,7 @@ impl Browser {
                 .map(ToString::to_string)
                 .unwrap_or_default(),
             lookup: state.key.as_ref().map(|_| Lookup::Requested),
-            history,
+            history: Arc::new(history),
             state,
             selection_message: None,
             revision: 0,
@@ -80,6 +80,14 @@ impl Browser {
         browser.edit.carry = edits;
         browser.restore_edits();
         browser
+    }
+
+    pub(super) fn history(&self) -> &Arc<PlacementHistory> {
+        &self.history
+    }
+
+    pub(super) fn key(&self) -> Option<&PlacementKey> {
+        self.state.key.as_ref()
     }
 
     pub(super) fn carry(&self) -> Carry {
@@ -422,132 +430,7 @@ impl Browser {
             _ => "Looking up placement…".into(),
         }
     }
-
-    pub(super) fn comparison(
-        &mut self,
-        context: &egui::Context,
-        world: &NativeWorld,
-        active: Option<&PackageId>,
-        width: f32,
-        height: f32,
-        mut widgets: Option<&mut Widgets>,
-    ) -> Option<Action> {
-        if !self.state.compare {
-            return None;
-        }
-        let key = self.state.key.as_ref()?;
-        let entry = self.entry()?;
-        let winner = entry.versions.last().map(|row| &row.provider);
-        let order = self.history.order();
-        let column_width = ((width - 163.) / order.len().max(1) as f32 - 9.).clamp(170., 252.);
-        let mut versions = entry.versions.iter().peekable();
-        let columns = order
-            .iter()
-            .map(|provider| {
-                let version = versions.next_if(|row| &row.provider == provider);
-                (provider, version)
-            })
-            .collect::<Vec<_>>();
-        let mut action = None;
-        let mut close = false;
-        egui::Area::new(egui::Id::new("placement comparison"))
-            .fade_in(false)
-            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8., -8.))
-            .show(context, |ui| {
-                egui::Frame::window(ui.style()).show(ui, |ui| {
-                    ui.set_width(width);
-                    ui.horizontal(|ui| {
-                        ui.strong("Compare placement versions");
-                        ui.monospace(key.to_string());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            close = ui.button("Close").clicked();
-                        });
-                    });
-                    ui.separator();
-                    egui::ScrollArea::both()
-                        .id_salt(key)
-                        .max_height(height)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            egui::Grid::new("placement versions")
-                                .striped(true)
-                                .spacing([9., 4.])
-                                .show(ui, |ui| {
-                                    for field in [
-                                        "Package",
-                                        "Operation",
-                                        "Profile",
-                                        "Space",
-                                        "Base object",
-                                        "Translation XYZ",
-                                        "Rotation XYZW",
-                                        "Marker",
-                                        "Base alias",
-                                        "Origin label",
-                                    ] {
-                                        table_cell(ui, field, 150., true);
-                                        for &(provider, version) in &columns {
-                                            if field == "Base object"
-                                                && let Some(PlacementVersion {
-                                                    operation: PlacementOperation::Put { put, .. },
-                                                    ..
-                                                }) = version
-                                            {
-                                                let label = put.definition.to_string();
-                                                let link = ui.add_sized(
-                                                    [column_width, 18.],
-                                                    egui::Link::new(&label),
-                                                );
-                                                if let Some(widgets) = &mut widgets
-                                                    && winner == Some(provider)
-                                                {
-                                                    widgets.note(
-                                                        Widget::WinningPlacementBase,
-                                                        &link,
-                                                        ui.clip_rect(),
-                                                    );
-                                                }
-                                                if link.clicked() {
-                                                    action =
-                                                        Some(Action::OpenBase(provider.clone()));
-                                                }
-                                            } else {
-                                                let value = match field {
-                                                    "Package" => provider.to_string(),
-                                                    "Operation" => operation_label(version).into(),
-                                                    "Profile" => match (
-                                                        active == Some(provider),
-                                                        winner == Some(provider),
-                                                    ) {
-                                                        (true, true) => "Active mod · Winner",
-                                                        (true, false) => "Active mod",
-                                                        (false, true) => "Winner",
-                                                        _ => "",
-                                                    }
-                                                    .into(),
-                                                    _ => field_value(field, world, version),
-                                                };
-                                                table_cell(
-                                                    ui,
-                                                    &value,
-                                                    column_width,
-                                                    field == "Package",
-                                                );
-                                            }
-                                        }
-                                        ui.end_row();
-                                    }
-                                });
-                        });
-                });
-            });
-        if close {
-            self.close_comparison();
-        }
-        action
-    }
 }
-
 fn operation_label(version: Option<&PlacementVersion>) -> &'static str {
     match version.map(|row| &row.operation) {
         Some(PlacementOperation::Put { .. }) => "Put",
@@ -568,29 +451,6 @@ fn space_label(world: &NativeWorld, key: &SpaceKey) -> String {
     world
         .space_id(key)
         .map_or_else(|| key.to_string(), |room| format!("{room} · {key}"))
-}
-
-fn field_value(field: &str, world: &NativeWorld, version: Option<&PlacementVersion>) -> String {
-    let Some(PlacementVersion {
-        operation: PlacementOperation::Put { space, put },
-        ..
-    }) = version
-    else {
-        return String::new();
-    };
-    match field {
-        "Space" => space_label(world, space),
-        "Translation XYZ" => format!("{:?}", put.pose.translation),
-        "Rotation XYZW" => format!("{:?}", put.pose.rotation),
-        "Marker" => put
-            .marker
-            .as_ref()
-            .map(|marker| format!("{marker:?}"))
-            .unwrap_or_default(),
-        "Base alias" => put.base_alias.clone().unwrap_or_default(),
-        "Origin label" => put.origin.clone().unwrap_or_default(),
-        _ => String::new(),
-    }
 }
 
 #[cfg(test)]

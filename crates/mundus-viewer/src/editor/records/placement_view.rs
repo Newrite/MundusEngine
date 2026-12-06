@@ -90,6 +90,7 @@ pub(crate) fn placement_pointer(
     index: Res<SceneIndex>,
     stream: Res<Stream>,
     eye: Query<(&Camera, &GlobalTransform), With<MainEye>>,
+    tab: Option<Res<super::Tab>>,
     proof: Option<Res<crate::editor::mod_target::proof::Proof>>,
 ) -> Result {
     pointer.physical_handle = None;
@@ -114,6 +115,12 @@ pub(crate) fn placement_pointer(
     let context = contexts.ctx_mut()?;
     let scale = context.pixels_per_point();
     let ready = stream.ready(&preview.room) && stream.placement_preview_binding(&preview.room);
+    if tab.as_deref() == Some(&super::Tab::Records) {
+        if browser.moving_placement() {
+            browser.pointer(&view, PointerEvent::Cancel, scale, ready)?;
+        }
+        return Ok(());
+    }
     let owns_pointer = context.is_pointer_over_egui() || context.egui_wants_pointer_input();
     let events = context.input(|state| state.events.clone());
     for event in events {
