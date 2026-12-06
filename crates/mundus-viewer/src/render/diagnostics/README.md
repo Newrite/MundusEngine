@@ -79,4 +79,7 @@ screenshots at matching quality. It sets `MUNDUS_CAPTURE_RENDER_GRAPH=1`
 for both `--capture-spawn` runs to collect the recorder spans, opaque
 queues, and ID attachment presence from the submission. This flag enables
 only the screenshot observation, including its timestamp readback.
-The verifier retries a saturated timestamp recorder in a fresh headless run and retains the attempt logs.
+Both runs settle at the same authored spawn. The verifier retains screenshots
+and receipts for up to four pairs if the timestamp recorder saturates or
+the submitted camera count, shadow spans, or opaque queues differ. An
+eligible pair must have identical span paths and pixels.

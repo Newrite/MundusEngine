@@ -105,59 +105,88 @@ def read_ao(path):
     return data, {"render_frame": render_frame, "mesh_frame": mesh_frame, "bytes_per_texel": texel}
 
 
+def idle_capture(installation, output, label, fixture):
+    screenshot = installation / "Screenshots" / f"{label}.png"
+    run_capture(installation, output / label, "--resolution", "1050x810",
+                "--capture-spawn", screenshot, "--capture-spawn-fixture", fixture,
+                settings={"MUNDUS_CAPTURE_RENDER_GRAPH": "1"})
+    prefix = "SPAWN_RENDER_GRAPH_RECEIPT "
+    [receipt] = [json.loads(line[len(prefix):]) for line in
+                 (output / f"{label}.log").read_text(encoding="utf-8").splitlines()
+                 if line.startswith(prefix)]
+    dump(output / f"{label}-graph.json", receipt)
+    assert receipt["diagnostic_installed"] is False, receipt
+    assert receipt["diagnostic_spans"] == 0, receipt
+    assert receipt["placement_attachment"] is False, receipt
+    for span in receipt["spans"]:
+        assert "render_debug_readback" not in span["path"], span
+    if receipt["observed"] == "recorder_inflight_limit":
+        return None
+    assert receipt["observed"] == "mapped", receipt
+    assert receipt["omitted_spans"] == 0, receipt
+    for path in ("main_opaque_pass_3d", "upscaling"):
+        assert any(path in span["path"] and span["begin"] is not None
+                   and span["end"] is not None and span["end"] > span["begin"]
+                   for span in receipt["spans"]), (path, receipt)
+    return receipt, screenshot
+
+
+def idle_world_state(receipt, paths):
+    return {
+        "camera_schedules": paths.count("camera_schedule"),
+        "shadow_spans": [path for path in paths if path.startswith("per_view_shadow_pass")],
+        "opaque_queues": receipt["opaque_queues"],
+    }
+
+
 def compare_idle(installation, output, plain):
     game = installation / "Game.exe"
     feature = game.with_name("FeatureGame.exe")
     shutil.copyfile(game, feature)
-    reports = {}
-    screenshots = {}
-    settings = {"MUNDUS_CAPTURE_RENDER_GRAPH": "1"}
-    for kind in ("feature", "plain"):
-        if kind == "plain":
-            shutil.copyfile(plain, game)
-        screenshot = installation / f"Screenshots/idle-{kind}.png"
-        prefix = "SPAWN_RENDER_GRAPH_RECEIPT "
-        # The existing recorder bounds outstanding query buffers. A saturated
-        # frame has no GPU spans and cannot serve as the matched control.
+    fixture = installation / "Screenshots" / "idle-spawn.json"
+    # Keep the authored spawn and give ordinary view admission time to settle.
+    dump(fixture, {"version": 1, "settle_ms": 250})
+    try:
         for attempt in range(1, 5):
-            label = f"idle-{kind}-attempt-{attempt}"
-            run_capture(installation, output / label, "--resolution", "1050x810",
-                        "--capture-spawn", screenshot, settings=settings)
-            [receipt] = [json.loads(line[len(prefix):]) for line in
-                         (output / f"{label}.log").read_text(encoding="utf-8").splitlines()
-                         if line.startswith(prefix)]
-            if receipt["observed"] != "recorder_inflight_limit":
-                break
-        assert receipt["observed"] == "mapped", receipt
-        assert receipt["diagnostic_installed"] is False, receipt
-        assert receipt["diagnostic_spans"] == 0, receipt
-        assert receipt["placement_attachment"] is False, receipt
-        assert receipt["omitted_spans"] == 0, receipt
-        for path in ("main_opaque_pass_3d", "upscaling"):
-            assert any(path in span["path"] and span["begin"] is not None
-                       and span["end"] is not None and span["end"] > span["begin"]
-                       for span in receipt["spans"]), (path, receipt)
-        for span in receipt["spans"]:
-            assert not span["path"].startswith("render_debug_readback"), span
-        reports[kind] = receipt
-        with Image.open(screenshot) as image:
-            screenshots[kind] = np.asarray(image).astype(np.int16)
-        dump(output / f"{label}-graph.json", receipt)
-    run_capture(installation, output / "plain-feature-flag", "--render-debug",
-                installation / "Screenshots/feature-disabled", success=False)
-    assert "built without the render-debug feature" in (output / "plain-feature-flag.log").read_text(
-        encoding="utf-8")
-    shutil.copyfile(feature, game)
-    feature_paths = sorted(span["path"] for span in reports["feature"]["spans"])
-    plain_paths = sorted(span["path"] for span in reports["plain"]["spans"])
-    assert feature_paths == plain_paths, (feature_paths, plain_paths)
-    assert reports["feature"]["opaque_queues"] == reports["plain"]["opaque_queues"], reports
-    difference = int(np.abs(screenshots["feature"] - screenshots["plain"]).max())
-    assert difference <= 1, difference
+            pair = {}
+            for kind, binary in (("feature", feature), ("plain", plain)):
+                shutil.copyfile(binary, game)
+                pair[kind] = idle_capture(installation, output, f"idle-{kind}-attempt-{attempt}",
+                                          fixture)
+            if any(capture is None for capture in pair.values()):
+                continue
+            feature_receipt, feature_screenshot = pair["feature"]
+            plain_receipt, plain_screenshot = pair["plain"]
+            feature_paths = sorted(span["path"] for span in feature_receipt["spans"])
+            plain_paths = sorted(span["path"] for span in plain_receipt["spans"])
+            feature_state = idle_world_state(feature_receipt, feature_paths)
+            plain_state = idle_world_state(plain_receipt, plain_paths)
+            if feature_state != plain_state:
+                print(f"Idle attempt {attempt} captured different world states: "
+                      f"feature={feature_state}, plain={plain_state}", flush=True)
+                continue
+            assert feature_paths == plain_paths, (feature_paths, plain_paths)
+            with Image.open(feature_screenshot) as image:
+                feature_pixels = np.asarray(image).astype(np.int16)
+            with Image.open(plain_screenshot) as image:
+                plain_pixels = np.asarray(image).astype(np.int16)
+            difference = int(np.abs(feature_pixels - plain_pixels).max())
+            assert difference == 0, difference
+            break
+        else:
+            raise AssertionError("No matching idle submissions with mapped GPU timestamps "
+                                 "after four attempts. See idle-*-attempt-* receipts.")
+        run_capture(installation, output / "plain-feature-flag", "--render-debug",
+                    installation / "Screenshots/feature-disabled", success=False)
+        assert "built without the render-debug feature" in (
+            output / "plain-feature-flag.log").read_text(encoding="utf-8")
+    finally:
+        shutil.copyfile(feature, game)
     return {"rgb_max_channel_difference": difference,
-            "feature_render_frame": reports["feature"]["render_frame"],
-            "plain_render_frame": reports["plain"]["render_frame"],
-            "opaque_queues": reports["feature"]["opaque_queues"],
+            "matched_attempt": attempt,
+            "feature_render_frame": feature_receipt["render_frame"],
+            "plain_render_frame": plain_receipt["render_frame"],
+            "opaque_queues": feature_state["opaque_queues"],
             "span_count": len(feature_paths), "diagnostic_spans": 0}
 
 
