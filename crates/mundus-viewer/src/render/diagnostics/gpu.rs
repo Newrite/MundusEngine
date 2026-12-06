@@ -11,7 +11,7 @@ use bevy::{
     },
     diagnostic::FrameCount,
     light::IrradianceVolume,
-    pbr::{MeshViewBindGroup, RenderViewLightProbes},
+    pbr::{RenderViewLightProbes, prepare_mesh_view_bind_groups},
     prelude::*,
     render::{
         ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems,
@@ -42,6 +42,7 @@ pub(super) fn install(app: &mut App) {
             Render,
             prepare_deferred
                 .in_set(RenderSystems::PrepareResources)
+                .before(prepare_mesh_view_bind_groups)
                 .run_if(has_request),
         )
         .add_systems(
@@ -128,7 +129,8 @@ fn prepare_deferred(world: &mut World) {
     if let Some(request) = &world.resource::<Exchange>().request {
         let eye = request.eye;
         let layout = deferred::layout(&request.request.modes);
-        deferred::prepare(world, eye, layout);
+        let capture_irradiance = request.request.modes.contains(&Mode::GiCoverage);
+        deferred::prepare(world, eye, layout, capture_irradiance);
     }
 }
 
@@ -210,7 +212,6 @@ type DiagnosticView = (
     Has<DeferredPrepass>,
     Has<ViewUniformOffset>,
     Option<&'static RenderViewLightProbes<IrradianceVolume>>,
-    Option<&'static MeshViewBindGroup>,
     Has<SkipDeferredLighting>,
 );
 
@@ -348,7 +349,6 @@ struct Inputs<'a> {
     diagnostic: Option<&'a DeferredFrameDiagnostic>,
     publication: Option<&'a crate::rtgi::Published>,
     probes: Option<&'a RenderViewLightProbes<IrradianceVolume>>,
-    mesh_bind_group: Option<&'a MeshViewBindGroup>,
     viewport: UVec4,
     main_size: UVec2,
 }
@@ -536,12 +536,21 @@ impl<'a> Inputs<'a> {
                             "instrumented deferred draw did not write this frame",
                         ))?;
                     if mode == Mode::GiCoverage {
+                        let binding = diagnostic
+                            .irradiance
+                            .as_ref()
+                            .and_then(|capture| capture.prepared.as_ref())
+                            .filter(|(prepared_frame, _)| *prepared_frame == frame)
+                            .map(|(_, binding)| binding)
+                            .ok_or(Availability::pending(
+                                "current deferred irradiance bindings are not prepared",
+                            ))?;
                         gi = Some(deferred::gi_receipt(
                             request.eye,
                             output.uses_irradiance_volumes,
                             self.publication,
                             self.probes,
-                            self.mesh_bind_group,
+                            binding,
                         )?);
                     }
                     producer = Some(Producer {
@@ -592,7 +601,6 @@ fn read_frame(
         deferred,
         view_uniform,
         probes,
-        mesh_bind_group,
         skip_deferred,
     ) = view_query.into_inner();
     if view.retained_view_entity != RetainedViewEntity::new(request.eye.into(), None, 0) {
@@ -625,7 +633,6 @@ fn read_frame(
         diagnostic: deferred_receipt.as_deref(),
         publication: publication.as_deref(),
         probes,
-        mesh_bind_group,
         prepass_readiness: if request.id_enabled
             || request.request.modes.iter().any(|mode| mode.deferred())
         {

@@ -21,6 +21,8 @@ use bevy_ecs::{
     resource::Resource,
     system::{Commands, Query, Res},
 };
+#[cfg(feature = "render-debug")]
+use bevy_ecs::system::ResMut;
 use bevy_diagnostic::FrameCount;
 use bevy_light::{EnvironmentMapLight, IrradianceVolume};
 use bevy_math::Vec4;
@@ -806,8 +808,10 @@ pub fn prepare_mesh_view_bind_groups(
         Res<FallbackImage>,
         Res<FallbackImageZero>,
     ),
-    globals_buffer: Res<GlobalsBuffer>,
-    frame: Res<FrameCount>,
+    (globals_buffer, frame): (Res<GlobalsBuffer>, Res<FrameCount>),
+    #[cfg(feature = "render-debug")] mut deferred_diagnostic: Option<
+        ResMut<crate::deferred::DeferredFrameDiagnostic>,
+    >,
     tonemapping_luts: Res<TonemappingLuts>,
     light_probes_buffer: Res<LightProbesBuffer>,
     visibility_ranges: Res<RenderVisibilityRanges>,
@@ -1143,6 +1147,16 @@ pub fn prepare_mesh_view_bind_groups(
                 None => {}
             }
 
+            #[cfg(feature = "render-debug")]
+            let irradiance_capture = deferred_diagnostic
+                .as_deref_mut()
+                .and_then(|request| request.irradiance.as_mut())
+                .filter(|capture| capture.view == entity);
+            #[cfg(feature = "render-debug")]
+            let mut atlas_receipt = irradiance_capture
+                .as_ref()
+                .map(|_| crate::deferred::IrradianceAtlasBindings::default());
+
             let irradiance_volume_bind_group_entries =
                 if render_view_irradiance_volumes.is_some() && IRRADIANCE_VOLUMES_ARE_USABLE {
                     layout_key |= MeshPipelineViewLayoutKey::IRRADIANCE_VOLUME;
@@ -1153,10 +1167,32 @@ pub fn prepare_mesh_view_bind_groups(
                         &fallback_image,
                         &render_device,
                         &render_adapter,
+                        |slot, active, atlas| {
+                            #[cfg(feature = "render-debug")]
+                            if let Some(receipt) = &mut atlas_receipt {
+                                receipt.record(slot, active, atlas);
+                            }
+                            #[cfg(not(feature = "render-debug"))]
+                            let _ = (slot, active, atlas);
+                        },
                     ))
                 } else {
                     None
                 };
+
+            #[cfg(feature = "render-debug")]
+            if let Some(receipt) = &mut atlas_receipt {
+                use crate::deferred::IrradianceBindingLayout;
+                receipt.layout = match &irradiance_volume_bind_group_entries {
+                    Some(RenderViewIrradianceVolumeBindGroupEntries::Single { .. }) => {
+                        IrradianceBindingLayout::Single
+                    }
+                    Some(RenderViewIrradianceVolumeBindGroupEntries::Multiple { .. }) => {
+                        IrradianceBindingLayout::Array
+                    }
+                    None => IrradianceBindingLayout::Absent,
+                };
+            }
 
             match irradiance_volume_bind_group_entries {
                 Some(RenderViewIrradianceVolumeBindGroupEntries::Single {
@@ -1276,6 +1312,11 @@ pub fn prepare_mesh_view_bind_groups(
                     &[],
                 ),
             },));
+
+            #[cfg(feature = "render-debug")]
+            if let (Some(capture), Some(receipt)) = (irradiance_capture, atlas_receipt) {
+                capture.prepared = Some((frame.0, receipt));
+            }
 
             #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
             {

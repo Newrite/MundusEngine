@@ -35,7 +35,10 @@ use bevy_utils::default;
 #[cfg(feature = "render-debug")]
 mod diagnostic;
 #[cfg(feature = "render-debug")]
-pub use diagnostic::{DeferredDiagnosticError, DeferredDiagnosticOutput, DeferredFrameDiagnostic};
+pub use diagnostic::{
+    DeferredDiagnosticError, DeferredDiagnosticOutput, DeferredFrameDiagnostic,
+    IrradianceAtlasBindings, IrradianceBindingLayout, ViewIrradianceBindingDiagnostic,
+};
 #[cfg(feature = "render-debug")]
 #[doc(hidden)]
 pub use diagnostic::DiagnosticParam;

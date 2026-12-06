@@ -188,94 +188,159 @@ pub(crate) enum RenderViewIrradianceVolumeBindGroupEntries<'a> {
     },
 }
 
+type SelectedAtlas<T> = (AssetId<Image>, T);
+
+/// Resolve the first active probe only. If its image is missing, the single
+/// binding uses the fallback texture even if another probe has an image.
+fn resolve_single<T>(
+    volumes: Option<&RenderViewLightProbes<IrradianceVolume>>,
+    image: impl FnOnce(AssetId<Image>) -> Option<T>,
+) -> (bool, Option<SelectedAtlas<T>>) {
+    let candidate = volumes.and_then(|volumes| {
+        let probe = volumes.render_light_probes.iter().find(|probe| probe.irradiance_active())?;
+        let slot = usize::try_from(probe.texture_index).ok()?;
+        volumes.binding_index_to_textures.get(slot).copied()
+    });
+    let selected = candidate.and_then(|id| image(id).map(|image| (id, image)));
+    (candidate.is_some(), selected)
+}
+
+/// Keep every array slot aligned with the probe uniform. A suppressed slot or
+/// a missing image binds the fallback without moving the following entries.
+fn resolve_array<'a, T>(
+    volumes: Option<&'a RenderViewLightProbes<IrradianceVolume>>,
+    mut image: impl FnMut(AssetId<Image>) -> Option<T> + 'a,
+) -> impl Iterator<Item = (usize, bool, Option<SelectedAtlas<T>>)> + 'a
+where
+    T: 'a,
+{
+    let atlases = volumes.map_or(&[][..], |volumes| volumes.binding_index_to_textures.as_slice());
+    atlases.iter().copied().enumerate().map(move |(slot, id)| {
+        let active = volumes.is_some_and(|volumes| !volumes.inactive_bindings[slot]);
+        let selected = active.then(|| image(id)).flatten().map(|image| (id, image));
+        (slot, active, selected)
+    })
+}
+
 impl<'a> RenderViewIrradianceVolumeBindGroupEntries<'a> {
-    /// Looks up and returns the bindings for any irradiance volumes visible in
-    /// the view, as well as the sampler.
+    /// Resolve each binding and optionally observe the real atlas or an active
+    /// candidate whose GPU image is missing. Fallback padding is not a probe.
     pub(crate) fn get(
         render_view_irradiance_volumes: Option<&RenderViewLightProbes<IrradianceVolume>>,
         images: &'a RenderAssets<GpuImage>,
         fallback_image: &'a FallbackImage,
         render_device: &RenderDevice,
         render_adapter: &RenderAdapter,
-    ) -> RenderViewIrradianceVolumeBindGroupEntries<'a> {
-        if binding_arrays_are_usable(render_device, render_adapter) {
-            RenderViewIrradianceVolumeBindGroupEntries::get_multiple(
-                render_view_irradiance_volumes,
-                images,
-                fallback_image,
-            )
-        } else {
-            RenderViewIrradianceVolumeBindGroupEntries::single(
-                render_view_irradiance_volumes,
-                images,
-                fallback_image,
-            )
+        mut record: impl FnMut(usize, bool, Option<AssetId<Image>>),
+    ) -> Self {
+        let fallback = &fallback_image.d3;
+        let image = |id| images.get(id);
+        if !binding_arrays_are_usable(render_device, render_adapter) {
+            let (active, atlas) = resolve_single(render_view_irradiance_volumes, image);
+            record(0, active, atlas.map(|(id, _)| id));
+            let (texture_view, sampler) = atlas.map_or(
+                (&fallback.texture_view, &fallback.sampler),
+                |(_, image)| (&image.texture_view, &image.sampler),
+            );
+            return Self::Single { texture_view, sampler };
         }
-    }
 
-    /// Looks up and returns the bindings for any irradiance volumes visible in
-    /// the view, as well as the sampler. This is the version used when binding
-    /// arrays are available on the current platform.
-    fn get_multiple(
-        render_view_irradiance_volumes: Option<&RenderViewLightProbes<IrradianceVolume>>,
-        images: &'a RenderAssets<GpuImage>,
-        fallback_image: &'a FallbackImage,
-    ) -> RenderViewIrradianceVolumeBindGroupEntries<'a> {
-        let mut texture_views = vec![];
+        let mut texture_views = Vec::with_capacity(MAX_VIEW_LIGHT_PROBES);
         let mut sampler = None;
-
-        if let Some(irradiance_volumes) = render_view_irradiance_volumes {
-            for (index, &id) in irradiance_volumes.binding_index_to_textures.iter().enumerate() {
-                if !irradiance_volumes.inactive_bindings[index]
-                    && let Some(image) = images.get(id)
-                {
-                    texture_views.push(&*image.texture_view);
-                    sampler.get_or_insert(&image.sampler);
-                } else {
-                    texture_views.push(&*fallback_image.d3.texture_view);
-                }
+        for (slot, active, atlas) in resolve_array(render_view_irradiance_volumes, image) {
+            record(slot, active, atlas.map(|(id, _)| id));
+            if let Some((_, image)) = atlas {
+                texture_views.push(&*image.texture_view);
+                sampler.get_or_insert(&image.sampler);
+            } else {
+                texture_views.push(&*fallback.texture_view);
             }
         }
-
-        // Pad out the bindings to the size of the binding array using fallback
-        // textures. This is necessary on D3D12 and Metal.
-        texture_views.resize(MAX_VIEW_LIGHT_PROBES, &*fallback_image.d3.texture_view);
-
-        RenderViewIrradianceVolumeBindGroupEntries::Multiple {
+        // D3D12 and Metal require a complete binding array.
+        texture_views.resize(MAX_VIEW_LIGHT_PROBES, &*fallback.texture_view);
+        Self::Multiple {
             texture_views,
-            sampler: sampler.unwrap_or(&fallback_image.d3.sampler),
+            sampler: sampler.unwrap_or(&fallback.sampler),
         }
     }
+}
 
-    /// Looks up and returns the bindings for any irradiance volumes visible in
-    /// the view, as well as the sampler. This is the version used when binding
-    /// arrays aren't available on the current platform.
-    fn single(
-        render_view_irradiance_volumes: Option<&RenderViewLightProbes<IrradianceVolume>>,
-        images: &'a RenderAssets<GpuImage>,
-        fallback_image: &'a FallbackImage,
-    ) -> RenderViewIrradianceVolumeBindGroupEntries<'a> {
-        if let Some(irradiance_volumes) = render_view_irradiance_volumes
-            && let Some(irradiance_volume) = irradiance_volumes
-                .render_light_probes
-                .iter()
-                .find(|probe| probe.irradiance_active())
-            && irradiance_volume.texture_index >= 0
-            && let Some(image_id) = irradiance_volumes
-                .binding_index_to_textures
-                .get(irradiance_volume.texture_index as usize)
-            && let Some(image) = images.get(*image_id)
-        {
-            return RenderViewIrradianceVolumeBindGroupEntries::Single {
-                texture_view: &image.texture_view,
-                sampler: &image.sampler,
-            };
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::RenderLightProbe;
 
-        RenderViewIrradianceVolumeBindGroupEntries::Single {
-            texture_view: &fallback_image.d3.texture_view,
-            sampler: &fallback_image.d3.sampler,
+    fn two_probes() -> (RenderViewLightProbes<IrradianceVolume>, [AssetId<Image>; 2]) {
+        let mut images = bevy_asset::Assets::<Image>::default();
+        let authored = images.add(Image::default()).id();
+        let runtime = images.add(Image::default()).id();
+        let mut volumes = RenderViewLightProbes::<IrradianceVolume>::new();
+        // Gather order determines the single probe, not the physical array order.
+        volumes.binding_index_to_textures.extend([runtime, authored]);
+        for texture_index in [1, 0] {
+            volumes.render_light_probes.push(RenderLightProbe {
+                texture_index,
+                ..Default::default()
+            });
         }
+        (volumes, [authored, runtime])
+    }
+
+    #[test]
+    fn irradiance_single_selects_nearest_or_fallback_even_with_a_ready_farther_image() {
+        let (mut volumes, [authored, runtime]) = two_probes();
+        assert_eq!(resolve_single(Some(&volumes), Some), (true, Some((authored, authored))));
+        let only_runtime_ready = |id| (id == runtime).then_some(id);
+        assert_eq!(resolve_single(Some(&volumes), only_runtime_ready), (true, None));
+        volumes.render_light_probes[0].flags =
+            u32::from(RenderLightProbeFlags::IRRADIANCE_VOLUME_INACTIVE.bits());
+        assert_eq!(
+            resolve_single(Some(&volumes), only_runtime_ready),
+            (true, Some((runtime, runtime)))
+        );
+        assert_eq!(resolve_single(None, Some), (false, None));
+    }
+
+    #[cfg(feature = "render-debug")]
+    #[test]
+    fn irradiance_receipt_joins_only_real_physical_atlas_slots() {
+        use crate::deferred::{IrradianceAtlasBindings, IrradianceBindingLayout};
+
+        let (volumes, [authored, runtime]) = two_probes();
+        let mut single = IrradianceAtlasBindings::default();
+        single.layout = IrradianceBindingLayout::Single;
+        let (active, nearest) = resolve_single(Some(&volumes), Some);
+        single.record(0, active, nearest.map(|(id, _)| id));
+        assert_eq!(single.bound_atlas_slots(), 1);
+        assert_eq!(single.physical_slot(1, authored), Some(0));
+        assert_eq!(single.physical_slot(0, runtime), None);
+
+        let mut array = IrradianceAtlasBindings::default();
+        array.layout = IrradianceBindingLayout::Array;
+        let only_authored_ready = |id| (id == authored).then_some(id);
+        for (slot, active, atlas) in resolve_array(Some(&volumes), only_authored_ready) {
+            array.record(slot, active, atlas.map(|(id, _)| id));
+        }
+        assert_eq!(array.bound_atlas_slots(), 1);
+        assert_eq!(array.missing_image_slots, 1);
+        assert_eq!(array.physical_slot(1, authored), Some(1));
+        assert_eq!(array.physical_slot(0, runtime), None);
+    }
+
+    #[test]
+    fn irradiance_array_keeps_fallback_slots_in_place() {
+        let (mut volumes, [authored, runtime]) = two_probes();
+        let only_authored_ready = |id| (id == authored).then_some(id);
+        assert_eq!(
+            resolve_array(Some(&volumes), only_authored_ready).collect::<Vec<_>>(),
+            [(0, true, None), (1, true, Some((authored, authored)))]
+        );
+        volumes.inactive_bindings[1] = true;
+        assert_eq!(
+            resolve_array(Some(&volumes), Some).collect::<Vec<_>>(),
+            [(0, true, Some((runtime, runtime))), (1, false, None)]
+        );
+        assert_eq!(resolve_array(None, Some).count(), 0);
     }
 }
 

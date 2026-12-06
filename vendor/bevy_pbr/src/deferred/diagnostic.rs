@@ -1,7 +1,9 @@
 //! Request-only outputs of the actual deferred lighting draw.
+use bevy_asset::AssetId;
 use bevy_core_pipeline::prepass::ViewPrepassTextures;
 use bevy_diagnostic::FrameCount;
 use bevy_ecs::{prelude::*, system::SystemParam};
+use bevy_image::Image;
 use bevy_math::UVec4;
 use bevy_platform::collections::HashMap;
 use bevy_render::{
@@ -23,7 +25,51 @@ pub struct DeferredFrameDiagnostic {
     /// Offset zero means the channel is not requested.
     pub offsets: [u32; 8],
     pub stride: u32,
+    pub irradiance: Option<ViewIrradianceBindingDiagnostic>,
     pub result: Result<Option<DeferredDiagnosticOutput>, DeferredDiagnosticError>,
+}
+
+/// Request and receipt for the exact mesh-view group used by the selected draw.
+pub struct ViewIrradianceBindingDiagnostic {
+    pub view: Entity,
+    pub prepared: Option<(u32, IrradianceAtlasBindings)>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub enum IrradianceBindingLayout {
+    #[default]
+    Absent,
+    Single,
+    Array,
+}
+
+#[derive(Default)]
+pub struct IrradianceAtlasBindings {
+    pub layout: IrradianceBindingLayout,
+    pub missing_image_slots: usize,
+    atlases: [Option<AssetId<Image>>; crate::MAX_VIEW_LIGHT_PROBES],
+}
+
+impl IrradianceAtlasBindings {
+    pub(crate) fn record(&mut self, slot: usize, active: bool, atlas: Option<AssetId<Image>>) {
+        self.atlases[slot] = atlas;
+        self.missing_image_slots += usize::from(active && atlas.is_none());
+    }
+
+    /// Real GPU images only. Inactive, missing, and padding slots use fallback.
+    pub fn bound_atlas_slots(&self) -> usize {
+        self.atlases.iter().flatten().count()
+    }
+
+    /// Translate a probe's logical texture index to a matching physical slot.
+    pub fn physical_slot(&self, probe_slot: usize, atlas: AssetId<Image>) -> Option<usize> {
+        let slot = match self.layout {
+            IrradianceBindingLayout::Absent => return None,
+            IrradianceBindingLayout::Single => 0,
+            IrradianceBindingLayout::Array => probe_slot,
+        };
+        (self.atlases.get(slot).copied().flatten() == Some(atlas)).then_some(slot)
+    }
 }
 
 pub struct DeferredDiagnosticOutput {

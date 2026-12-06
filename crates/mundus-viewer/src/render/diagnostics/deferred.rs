@@ -2,10 +2,13 @@ use bevy::{
     camera::MainPassResolutionOverride,
     core_pipeline::prepass::DeferredPrepass,
     light::IrradianceVolume,
-    pbr::{MeshViewBindGroup, RenderViewLightProbes},
+    pbr::RenderViewLightProbes,
     render::view::{ExtractedView, RetainedViewEntity},
 };
-use bevy_pbr::deferred::{DeferredDiagnosticError, DeferredFrameDiagnostic};
+use bevy_pbr::deferred::{
+    DeferredDiagnosticError, DeferredFrameDiagnostic, IrradianceAtlasBindings,
+    IrradianceBindingLayout, ViewIrradianceBindingDiagnostic,
+};
 
 use super::*;
 
@@ -23,16 +26,21 @@ pub(super) fn layout(modes: &[Mode]) -> ([u32; 8], u32) {
     (offsets, stride)
 }
 
-pub(super) fn prepare(world: &mut World, eye: Entity, (offsets, stride): ([u32; 8], u32)) {
+pub(super) fn prepare(
+    world: &mut World,
+    eye: Entity,
+    (offsets, stride): ([u32; 8], u32),
+    capture_irradiance: bool,
+) {
     if stride > 1 {
         let view_id = RetainedViewEntity::new(eye.into(), None, 0);
         let mut views = world.query_filtered::<
-            (&ExtractedView, Option<&MainPassResolutionOverride>),
+            (Entity, &ExtractedView, Option<&MainPassResolutionOverride>),
             With<DeferredPrepass>,
         >();
-        if let Some((view, resolution)) = views
+        if let Some((render_eye, view, resolution)) = views
             .iter(world)
-            .find(|(view, _)| view.retained_view_entity == view_id)
+            .find(|(_, view, _)| view.retained_view_entity == view_id)
         {
             let size = resolution.map_or(view.viewport.zw(), |resolution| resolution.0);
             let rect = view.viewport.xy().extend(size.x).extend(size.y);
@@ -41,6 +49,10 @@ pub(super) fn prepare(world: &mut World, eye: Entity, (offsets, stride): ([u32; 
                 rect,
                 offsets,
                 stride,
+                irradiance: capture_irradiance.then_some(ViewIrradianceBindingDiagnostic {
+                    view: render_eye,
+                    prepared: None,
+                }),
                 result: Ok(None),
             });
         }
@@ -59,6 +71,9 @@ pub(super) fn producer_error(error: DeferredDiagnosticError) -> Availability {
 pub(super) struct GiReceipt {
     /// Includes authored probe atlases. Coverage is the shader's aggregate.
     pub bound_atlas_slots: usize,
+    pub binding_layout: &'static str,
+    pub missing_image_slots: usize,
+    pub runtime_binding_status: &'static str,
     pub runtime_generation: Option<u64>,
     pub runtime_probe_entity: Option<u64>,
     pub runtime_binding_slot: Option<usize>,
@@ -70,34 +85,25 @@ pub(super) fn gi_receipt(
     uses_irradiance_volumes: bool,
     publication: Option<&crate::rtgi::Published>,
     probes: Option<&RenderViewLightProbes<IrradianceVolume>>,
-    binding: Option<&MeshViewBindGroup>,
+    binding: &IrradianceAtlasBindings,
 ) -> Result<GiReceipt, Availability> {
-    let atlas_slots = probes.map_or(0, RenderViewLightProbes::active_irradiance_bindings);
-    if !uses_irradiance_volumes {
-        if atlas_slots > 0 {
-            return Err(Availability::unsupported(
-                "the selected deferred lighting variant does not sample irradiance volumes",
-            ));
-        }
-        if publication.is_some() {
-            return Err(Availability::pending(
-                "no current runtime irradiance atlas bound to the selected view",
-            ));
-        }
-        return Err(Availability::new(
-            Status::Disabled,
-            Some("no irradiance volume for the selected view"),
+    let bound_atlas_slots = binding.bound_atlas_slots();
+    if !uses_irradiance_volumes
+        && (bound_atlas_slots > 0
+            || probes.is_some_and(|probes| !probes.binding_index_to_textures.is_empty()))
+    {
+        return Err(Availability::unsupported(
+            "the selected deferred lighting variant does not sample irradiance volumes",
         ));
     }
-    let runtime = publication.and_then(|published| {
-        let (generation, entity, atlas) = published.diagnostic_volume(eye)?;
-        let probe = probes?.active_coverage_probe(entity.into(), atlas)?;
-        binding?;
-        Some((generation, entity, probe))
-    });
-    if atlas_slots == 0 || binding.is_none() {
+    if binding.missing_image_slots > 0 && bound_atlas_slots == 0 {
+        return Err(Availability::pending(
+            "irradiance bindings use fallback because their GPU images are unavailable",
+        ));
+    }
+    if bound_atlas_slots == 0 {
         return Err(if publication.is_some() {
-            Availability::pending("runtime irradiance has no active atlas for this view")
+            Availability::pending("no current runtime irradiance atlas bound to the selected view")
         } else {
             Availability::new(
                 Status::Disabled,
@@ -105,12 +111,39 @@ pub(super) fn gi_receipt(
             )
         });
     }
+    let published = publication.and_then(|published| published.diagnostic_volume(eye));
+    let active = published
+        .and_then(|(_, entity, atlas)| probes?.active_coverage_probe(entity.into(), atlas));
+    let runtime = published
+        .zip(active)
+        .and_then(|((generation, entity, atlas), probe)| {
+            let slot = binding.physical_slot(probe.binding, atlas)?;
+            Some((generation, entity, slot, probe.intensity))
+        });
+    let runtime_binding_status = if runtime.is_some() {
+        "bound"
+    } else if active.is_some() {
+        "atlas_not_bound"
+    } else if published.is_some() {
+        "probe_inactive"
+    } else {
+        "no_current_publication"
+    };
     Ok(GiReceipt {
-        bound_atlas_slots: atlas_slots,
-        runtime_generation: runtime.map(|(generation, _, _)| generation),
-        runtime_probe_entity: runtime.map(|(_, probe, _)| probe.to_bits()),
-        runtime_binding_slot: runtime.map(|(_, _, probe)| probe.binding),
-        runtime_probe_intensity: runtime.map(|(_, _, probe)| probe.intensity),
+        bound_atlas_slots,
+        binding_layout: match binding.layout {
+            IrradianceBindingLayout::Absent => {
+                unreachable!("a bound atlas requires its shader layout")
+            }
+            IrradianceBindingLayout::Single => "single",
+            IrradianceBindingLayout::Array => "array",
+        },
+        missing_image_slots: binding.missing_image_slots,
+        runtime_binding_status,
+        runtime_generation: runtime.map(|(generation, _, _, _)| generation),
+        runtime_probe_entity: runtime.map(|(_, probe, _, _)| probe.to_bits()),
+        runtime_binding_slot: runtime.map(|(_, _, slot, _)| slot),
+        runtime_probe_intensity: runtime.map(|(_, _, _, intensity)| intensity),
     })
 }
 
