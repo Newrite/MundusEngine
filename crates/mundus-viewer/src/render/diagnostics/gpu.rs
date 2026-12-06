@@ -1,0 +1,598 @@
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+use bevy::{
+    camera::{CompositingSpace, MainPassResolutionOverride},
+    core_pipeline::{
+        Core3d, Core3dSystems,
+        prepass::{PlacementIdPrepass, ViewPrepassTextures},
+    },
+    diagnostic::FrameCount,
+    prelude::*,
+    render::{
+        ExtractSchedule, MainWorld, RenderApp,
+        camera::{ExtractedCamera, TemporalJitter},
+        diagnostic::RecordDiagnostics,
+        render_resource::{PipelineCache, ShaderType, encase::UniformBuffer},
+        renderer::{RenderContext, ViewQuery},
+        view::{
+            ExtractedView, ResolvedCompositingSpace, RetainedViewEntity, ViewDepthStencilTexture,
+            ViewTarget,
+        },
+    },
+};
+use bevy_pbr::{AmbientOcclusionDiagnostic, ScreenSpaceAmbientOcclusionResources};
+use wgpu::util::DeviceExt;
+
+use super::*;
+use crate::{config::lighting::AppliedAmbientOcclusion, render::lighting::EffectiveLighting};
+
+pub(super) fn install(app: &mut App) {
+    app.sub_app_mut(RenderApp)
+        .init_resource::<Exchange>()
+        .add_systems(ExtractSchedule, exchange)
+        .add_systems(
+            Core3d,
+            read_frame
+                .after(Core3dSystems::PostProcess)
+                .after(crate::render::selection_outline::SelectionOutlinePass)
+                .before(bevy_egui::render::egui_pass)
+                .run_if(has_request),
+        );
+}
+
+#[derive(Resource, Default)]
+struct Exchange {
+    request: Option<ExtractedRequest>,
+    in_flight: Option<Readback>,
+}
+
+#[derive(Clone, Copy)]
+enum AoSource {
+    Disabled,
+    Unsupported(&'static str),
+    Pending,
+    Enabled,
+}
+
+struct ExtractedRequest {
+    request: Request,
+    eye: Entity,
+    space: String,
+    placement: Option<PlacementPickContext>,
+    id_enabled: bool,
+    ao: AoSource,
+}
+
+type Mapping = Arc<Mutex<Option<Result<Vec<u32>, ()>>>>;
+
+struct Readback {
+    frame: Frame,
+    maps: Vec<(usize, Mapping)>,
+}
+
+fn has_request(exchange: Res<Exchange>) -> bool {
+    exchange.request.is_some()
+}
+
+fn exchange(world: &mut World) {
+    world.resource_scope(|world, mut main: Mut<MainWorld>| {
+        let mut exchange = world.resource_mut::<Exchange>();
+        exchange.request = None;
+        let available = exchange.in_flight.as_ref().is_some_and(|readback| {
+            readback.maps.iter().all(|(_, map)| map.lock().expect("GPU callback does not unwind").is_some())
+        });
+        if available && let Some(mut readback) = exchange.in_flight.take() {
+            for (index, map) in readback.maps {
+                let plane = &mut readback.frame.planes[index];
+                let result = map.lock().expect("GPU callback does not unwind").take().and_then(Result::ok);
+                if let Some(words) = result {
+                    plane.words = words;
+                } else {
+                    plane.availability = Availability::new(Status::Failed, Some("GPU staging map failed"));
+                }
+            }
+            let mut diagnostics = main.resource_mut::<Diagnostics>();
+            if diagnostics.request.as_ref().is_some_and(|request| request.id == readback.frame.request) {
+                diagnostics.latest = Some(readback.frame);
+                diagnostics.request = None;
+            }
+        }
+        let diagnostics = main.resource::<Diagnostics>();
+        let request = exchange.in_flight.is_none().then_some(diagnostics.request.as_ref()).flatten().cloned();
+        if let Some(request) = request {
+            let mut cameras = main.query_filtered::<(Entity, Has<PlacementIdPrepass>, Option<&EffectiveLighting>), With<MainEye>>();
+            if let Ok((eye, id_enabled, effective)) = cameras.single(&main) {
+                let space = main.resource::<crate::Pilot>().space.clone();
+                let placement = main.resource::<Stream>().placement_pick_context(&space, eye);
+                let ao = match effective.map(|light| light.applied.ambient_occlusion) {
+                    None => AoSource::Pending,
+                    Some(AppliedAmbientOcclusion::Disabled) => AoSource::Disabled,
+                    Some(AppliedAmbientOcclusion::UnsupportedDevice) => AoSource::Unsupported("ambient occlusion is unavailable on this device"),
+                    Some(AppliedAmbientOcclusion::Multisampled) => AoSource::Unsupported("the ambient occlusion producer requires a single-sampled camera"),
+                    Some(AppliedAmbientOcclusion::Vbao(_)) => AoSource::Enabled,
+                };
+                exchange.request = Some(ExtractedRequest { request, eye, space, placement, id_enabled, ao });
+            }
+        }
+        let ao_view = exchange.request.as_ref().filter(|request| {
+            matches!(request.ao, AoSource::Enabled) && request.request.modes.contains(&Mode::Ao)
+        }).map(|request| RetainedViewEntity::new(request.eye.into(), None, 0));
+        if let Some(view) = ao_view {
+            world.insert_resource(AmbientOcclusionDiagnostic { view, encoded_frame: None });
+        } else if world.contains_resource::<AmbientOcclusionDiagnostic>() {
+            world.remove_resource::<AmbientOcclusionDiagnostic>();
+        }
+    });
+}
+
+type DiagnosticView = (
+    &'static ExtractedView,
+    &'static ExtractedCamera,
+    &'static ViewTarget,
+    Option<&'static ViewDepthStencilTexture>,
+    Option<&'static ViewPrepassTextures>,
+    Option<&'static ScreenSpaceAmbientOcclusionResources>,
+    Option<&'static TemporalJitter>,
+    Option<&'static MainPassResolutionOverride>,
+    Option<&'static ResolvedCompositingSpace>,
+);
+
+#[derive(ShaderType)]
+struct Params {
+    viewport: UVec4,
+    extents: UVec4,
+    clip_to_view: Mat4,
+    color_space: UVec4,
+}
+
+#[derive(Default)]
+struct Pipelines {
+    shader: Option<wgpu::ShaderModule>,
+    modes: HashMap<Mode, wgpu::ComputePipeline>,
+}
+
+impl Pipelines {
+    fn get(&mut self, device: &wgpu::Device, mode: Mode) -> &wgpu::ComputePipeline {
+        let shader = self.shader.get_or_insert_with(|| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("mundus render diagnostics"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("readback.wgsl").into()),
+            })
+        });
+        self.modes.entry(mode).or_insert_with(|| {
+            let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            };
+            let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Texture {
+                    sample_type,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            };
+            let mut entries = vec![
+                buffer(0, wgpu::BufferBindingType::Uniform),
+                buffer(1, wgpu::BufferBindingType::Storage { read_only: false }),
+            ];
+            let depth = wgpu::TextureSampleType::Depth;
+            let name = match mode {
+                Mode::Final | Mode::Ao => {
+                    entries.push(texture(
+                        2,
+                        wgpu::TextureSampleType::Float { filterable: false },
+                    ));
+                    if mode == Mode::Final {
+                        "final_color"
+                    } else {
+                        "ambient_visibility"
+                    }
+                }
+                Mode::Depth => {
+                    entries.push(texture(3, depth));
+                    "linear_depth"
+                }
+                Mode::Id => {
+                    entries.extend([
+                        texture(3, depth),
+                        texture(4, depth),
+                        texture(5, wgpu::TextureSampleType::Uint),
+                    ]);
+                    "instance_id"
+                }
+            };
+            let inputs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("render diagnostic inputs"),
+                entries: &entries,
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("render diagnostic layout"),
+                bind_group_layouts: &[Some(&inputs)],
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("mundus render diagnostics"),
+                layout: Some(&layout),
+                module: shader,
+                entry_point: Some(name),
+                compilation_options: default(),
+                cache: None,
+            })
+        })
+    }
+}
+
+struct Inputs<'a> {
+    target: &'a ViewTarget,
+    depth: Option<&'a ViewDepthStencilTexture>,
+    prepass: Option<&'a ViewPrepassTextures>,
+    ao: Option<&'a ScreenSpaceAmbientOcclusionResources>,
+    ao_frame: Option<u32>,
+    placement_compiling: bool,
+    viewport: UVec4,
+    main_size: UVec2,
+}
+
+struct Source<'a> {
+    textures: Vec<(u32, &'a wgpu::TextureView)>,
+    frame: u32,
+}
+
+impl<'a> Inputs<'a> {
+    fn depth(&self) -> Result<&'a wgpu::TextureView, Availability> {
+        let depth = self.depth.ok_or(Availability::pending(
+            "main depth attachment is not prepared",
+        ))?;
+        let texture = depth.texture();
+        let size = UVec2::new(texture.width(), texture.height());
+        if texture.sample_count() != 1
+            || !texture
+                .usage()
+                .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+            || !(self.viewport.xy() + self.main_size).cmple(size).all()
+        {
+            return Err(Availability::unsupported(
+                "main depth attachment cannot be sampled at this viewport",
+            ));
+        }
+        depth
+            .attachment
+            .depth_stencil_views()
+            .depth_only_view()
+            .map(std::ops::Deref::deref)
+            .ok_or(Availability::unsupported(
+                "main depth has no depth-only view",
+            ))
+    }
+
+    fn source(
+        &self,
+        request: &ExtractedRequest,
+        mode: Mode,
+        frame: u32,
+    ) -> Result<Source<'a>, Availability> {
+        let mut source_frame = frame;
+        let textures = match mode {
+            Mode::Final => {
+                let texture = self.target.main_texture();
+                if texture.sample_count() != 1
+                    || !texture
+                        .usage()
+                        .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+                {
+                    return Err(Availability::unsupported(
+                        "postprocessed color is not sampleable",
+                    ));
+                }
+                vec![(2, &**self.target.main_texture_view())]
+            }
+            Mode::Depth => vec![(3, self.depth()?)],
+            Mode::Id => {
+                if !request.id_enabled {
+                    return Err(Availability::unsupported(
+                        "camera did not request the placement ID prepass",
+                    ));
+                }
+                let prepass = self
+                    .prepass
+                    .ok_or(Availability::pending("camera prepass is not prepared"))?;
+                let ids = prepass.placement_id_view().ok_or(Availability::unsupported(
+                    "device or current prepass layout cannot provide the placement ID attachment",
+                ))?;
+                if self.placement_compiling {
+                    return Err(Availability::pending(
+                        "render pipelines are still preparing for placement IDs",
+                    ));
+                }
+                let depth = prepass.depth_only_view().ok_or(Availability::unsupported(
+                    "placement tags have no matching source depth attachment",
+                ))?;
+                let size = UVec2::new(prepass.size.width, prepass.size.height);
+                if !(self.viewport.xy() + self.main_size).cmple(size).all() {
+                    return Err(Availability::unsupported(
+                        "placement prepass does not cover the main render extent",
+                    ));
+                }
+                vec![(3, self.depth()?), (4, &**depth), (5, &**ids)]
+            }
+            Mode::Ao => {
+                match request.ao {
+                    AoSource::Disabled => {
+                        return Err(Availability::new(
+                            Status::Disabled,
+                            Some("ambient occlusion is disabled"),
+                        ));
+                    }
+                    AoSource::Unsupported(reason) => return Err(Availability::unsupported(reason)),
+                    AoSource::Pending => {
+                        return Err(Availability::pending(
+                            "camera lighting has not been applied",
+                        ));
+                    }
+                    AoSource::Enabled => {}
+                }
+                if self.main_size != self.viewport.zw() {
+                    return Err(Availability::unsupported(
+                        "ambient occlusion mapping for scaled main passes is unavailable",
+                    ));
+                }
+                let ao = self.ao.ok_or(Availability::pending(
+                    "ambient visibility has no prepared attachment",
+                ))?;
+                source_frame = self.ao_frame.filter(|&encoded| encoded == frame).ok_or(
+                    Availability::pending(
+                        "ambient visibility has not been resolved for this frame",
+                    ),
+                )?;
+                let texture = &ao.screen_space_ambient_occlusion_texture;
+                if UVec2::new(texture.texture.width(), texture.texture.height())
+                    != self.viewport.zw()
+                {
+                    return Err(Availability::unsupported(
+                        "ambient visibility extent differs from the viewport",
+                    ));
+                }
+                vec![(2, &*texture.default_view)]
+            }
+        };
+        Ok(Source {
+            textures,
+            frame: source_frame,
+        })
+    }
+}
+
+fn read_frame(
+    view_query: ViewQuery<DiagnosticView>,
+    mut exchange: ResMut<Exchange>,
+    mut pipelines: Local<Pipelines>,
+    frame: Res<FrameCount>,
+    cache: Res<PipelineCache>,
+    ao_receipt: Option<Res<AmbientOcclusionDiagnostic>>,
+    mut ctx: RenderContext,
+) {
+    let Some(request) = exchange.request.as_ref() else {
+        return;
+    };
+    let (view, camera, target, depth, prepass, ao, jitter, resolution, color_space) =
+        view_query.into_inner();
+    if view.retained_view_entity != RetainedViewEntity::new(request.eye.into(), None, 0) {
+        return;
+    }
+    let (Some(target_size), Some(size)) =
+        (camera.physical_target_size, camera.physical_viewport_size)
+    else {
+        return;
+    };
+    if size.min_element() == 0 || target_size.min_element() == 0 {
+        return;
+    }
+    let viewport = view.viewport;
+    let main_size = resolution.map_or(viewport.zw(), |resolution| resolution.0);
+    let mut clip = view.clip_from_view;
+    if let Some(jitter) = jitter {
+        jitter.jitter_projection(&mut clip, main_size.as_vec2());
+    }
+    let inputs = Inputs {
+        target,
+        depth,
+        prepass,
+        ao,
+        ao_frame: ao_receipt
+            .as_deref()
+            .and_then(|receipt| receipt.encoded_frame),
+        placement_compiling: cache.waiting_pipelines().next().is_some(),
+        viewport,
+        main_size,
+    };
+    let params = Params {
+        viewport,
+        extents: main_size.extend(target_size.x).extend(target_size.y),
+        clip_to_view: clip.inverse(),
+        color_space: UVec4::new(
+            match ResolvedCompositingSpace::space(color_space) {
+                Some(CompositingSpace::Srgb) => 1,
+                Some(CompositingSpace::Oklab) => 2,
+                _ => 0,
+            },
+            0,
+            0,
+            0,
+        ),
+    };
+    let mut out = Readback {
+        frame: Frame {
+            request: request.request.id,
+            frame: frame.0,
+            camera: CameraAtFrame {
+                name: "MainEye",
+                entity: request.eye.to_bits(),
+                space: request.space.clone(),
+                world_from_view: view.world_from_view.to_matrix().to_cols_array_2d(),
+                clip_from_view: clip.to_cols_array_2d(),
+                target_size: target_size.to_array(),
+                viewport_origin: viewport.xy().to_array(),
+                viewport_size: viewport.zw().to_array(),
+                main_pass_size: main_size.to_array(),
+            },
+            placement: request.placement,
+            planes: Vec::new(),
+        },
+        maps: Vec::new(),
+    };
+    let mut modes = request.request.modes.clone();
+    if request.id_enabled && !modes.contains(&Mode::Id) {
+        modes.push(Mode::Id);
+    }
+    let mut uniform = None;
+    for mode in modes {
+        let index = out.frame.planes.len();
+        let mut plane = Plane {
+            mode,
+            availability: Availability::READY,
+            source_frame: None,
+            words: Vec::new(),
+        };
+        match inputs.source(request, mode, frame.0) {
+            Ok(source) => match encode(
+                &mut ctx,
+                &mut pipelines,
+                &params,
+                &mut uniform,
+                mode,
+                &source,
+            ) {
+                Ok(map) => {
+                    out.maps.push((index, map));
+                    plane.source_frame = Some(source.frame);
+                }
+                Err(availability) => plane.availability = availability,
+            },
+            Err(availability) => plane.availability = availability,
+        }
+        out.frame.planes.push(plane);
+    }
+    exchange.in_flight = Some(out);
+    exchange.request = None;
+}
+
+fn encode(
+    ctx: &mut RenderContext,
+    pipelines: &mut Pipelines,
+    params: &Params,
+    uniform: &mut Option<wgpu::Buffer>,
+    mode: Mode,
+    source: &Source,
+) -> Result<Mapping, Availability> {
+    let device = ctx.render_device().wgpu_device();
+    let size = params.viewport.zw();
+    let bytes = u64::from(size.x) * u64::from(size.y) * mode.words() * 4;
+    let limits = device.limits();
+    let groups = UVec2::new(size.x.div_ceil(8), size.y.div_ceil(8));
+    if bytes > limits.max_buffer_size
+        || bytes > u64::from(limits.max_storage_buffer_binding_size)
+        || groups.max_element() > limits.max_compute_workgroups_per_dimension
+    {
+        return Err(Availability::unsupported(
+            "diagnostic image exceeds this device's readback limits",
+        ));
+    }
+    let uniform = uniform.get_or_insert_with(|| {
+        let mut data = UniformBuffer::new(Vec::new());
+        data.write(params)
+            .expect("fixed render diagnostic uniforms");
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("render diagnostic parameters"),
+            contents: data.as_ref(),
+            usage: wgpu::BufferUsages::UNIFORM,
+        })
+    });
+    let buffer = |label, usage| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: bytes,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let output = buffer(
+        "render diagnostic samples",
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    let staging = buffer(
+        "render diagnostic staging",
+        wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+    );
+    let pipeline = pipelines.get(device, mode);
+    let mut entries = vec![
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: uniform.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 1,
+            resource: output.as_entire_binding(),
+        },
+    ];
+    entries.extend(
+        source
+            .textures
+            .iter()
+            .map(|&(binding, view)| wgpu::BindGroupEntry {
+                binding,
+                resource: wgpu::BindingResource::TextureView(view),
+            }),
+    );
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("render diagnostic attachments"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &entries,
+    });
+    let diagnostics = ctx.diagnostic_recorder();
+    let encoder = ctx.command_encoder();
+    let diagnostics = diagnostics.as_deref();
+    let span = diagnostics.time_span(encoder, "render_debug_readback");
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("render diagnostic readback"),
+            ..default()
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(groups.x, groups.y, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &staging, 0, bytes);
+    let result = Arc::new(Mutex::new(None));
+    let return_slot = result.clone();
+    let staging_for_map = staging.clone();
+    encoder.map_buffer_on_submit(&staging, wgpu::MapMode::Read, .., move |mapped| {
+        let data = mapped.map_err(|_| ()).and_then(|()| {
+            let range = staging_for_map
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|_| ())?;
+            Ok(range
+                .chunks_exact(4)
+                .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                .collect())
+        });
+        if data.is_ok() {
+            staging_for_map.unmap();
+        }
+        *return_slot.lock().expect("GPU callback does not unwind") = Some(data);
+    });
+    span.end(encoder);
+    Ok(result)
+}

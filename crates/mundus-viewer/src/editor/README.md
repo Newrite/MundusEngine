@@ -27,6 +27,7 @@ in the toolbar, inspector, or a floating control belongs to the UI.
   profile used by the texture owner.
 - [Viewport picking](viewport_pick/README.md) resolves an Alt-click to an
   authored placement in the current room, including a member of an instanced draw.
+- The World viewport's **View** menu shows [frame diagnostics](../render/diagnostics/README.md) in builds with `render-debug`.
 - [Records](records/README.md) edits native and game definitions in the mounted
   Records profile. The World inspector can open the same workspace at a
   PlacementKey or base record. Records uses the accepted catalogue and placement

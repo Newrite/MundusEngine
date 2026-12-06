@@ -48,7 +48,7 @@ pub(crate) struct ForestStartupInputs<'a> {
 pub(crate) struct KeyedStartupInputs<'a> {
     pub(crate) projection: &'a mundus_cook::placement_projection::ProjectedPlacements,
     pub(crate) memory: crate::memory::Settings,
-    pub(crate) editor: bool,
+    pub(crate) retain_identities_by_id: bool,
 }
 
 struct ForestGeometryReceipt {

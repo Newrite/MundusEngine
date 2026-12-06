@@ -795,7 +795,7 @@ type PlacementIdentities =
 
 struct KeyedPlacementSource {
     locator: Arc<mundus_world::KeyedPlacementLocator>,
-    editor_identities: PlacementIdentities,
+    identities_by_id: PlacementIdentities,
     receipts: serde_json::Value,
 }
 
@@ -995,14 +995,14 @@ impl StartupPlacementCut {
                     )
                 })
                 .map_err(|error| error.to_string())?;
-                let mut editor_identities = PlacementIdentities::new();
-                if keyed.editor {
+                let mut identities_by_id = PlacementIdentities::new();
+                if keyed.retain_identities_by_id {
                     for (key, binding) in &keyed.projection.bindings {
                         if let KeyedPlacementBinding::Found {
                             room, id, provider, ..
                         } = binding
                         {
-                            editor_identities
+                            identities_by_id
                                 .entry(room.clone())
                                 .or_default()
                                 .insert(id.clone(), (key.clone(), provider.clone()));
@@ -1028,7 +1028,7 @@ impl StartupPlacementCut {
                 });
                 Ok::<_, String>(KeyedPlacementSource {
                     locator: Arc::new(locator),
-                    editor_identities,
+                    identities_by_id,
                     receipts,
                 })
             })
@@ -1833,7 +1833,7 @@ impl Stream {
         let (key, provider) = self
             .keyed_placements
             .as_ref()?
-            .editor_identities
+            .identities_by_id
             .get(room)?
             .get(id)?;
         Some((key, provider))

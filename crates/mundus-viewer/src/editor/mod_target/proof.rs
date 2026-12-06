@@ -74,6 +74,10 @@ enum Step {
         size: [u32; 2],
         zoom: f32,
     },
+    #[cfg(feature = "render-debug")]
+    WorkbenchHover {
+        position: [f32; 2],
+    },
     ObserveWorkbench {
         name: String,
     },
@@ -603,6 +607,14 @@ fn run(
                 let _ = append(&proof.dir, json!({"error":error,"step":step}));
                 exit.write(AppExit::error());
             }
+        }
+        return;
+    }
+    #[cfg(feature = "render-debug")]
+    if let Step::WorkbenchHover { position } = proof.steps[step] {
+        if let Ok((mut input, ..)) = workbench.input.single_mut() {
+            input.0.events.push(egui::Event::PointerMoved(position.into()));
+            mode.proof_step += 1;
         }
         return;
     }
@@ -1220,7 +1232,7 @@ fn records_input(
     let action = &proof.steps[step];
     let main = match action {
         Step::ClickRecordWidget { group, .. } | Step::RecordScroll { group, .. } => {
-            matches!(group.as_str(), "save_package" | "package_outcome")
+            matches!(group.as_str(), "save_package" | "package_outcome" | "render_view")
         }
         Step::ObserveRecords { .. } => *workbench.tab == Tab::Changes,
         _ => false,

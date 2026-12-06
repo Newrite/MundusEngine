@@ -1,0 +1,571 @@
+//! Demand-driven diagnostic views of one submitted main-eye frame.
+mod capture;
+mod gpu;
+pub(crate) mod ui;
+
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use bevy::{
+    app::AppExit, core_pipeline::prepass::PlacementIdPrepass, prelude::*,
+    render::render_resource::TextureUsages,
+};
+use serde::Serialize;
+
+use super::MainEye;
+use crate::{
+    startup,
+    stream::{PlacementPickContext, Stream},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Mode {
+    Final,
+    Depth,
+    Id,
+    Ao,
+}
+
+impl Mode {
+    pub(crate) const ALL: [Self; 4] = [Self::Final, Self::Depth, Self::Id, Self::Ao];
+
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Final => "final",
+            Self::Depth => "depth",
+            Self::Id => "id",
+            Self::Ao => "ao",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Final => "Final frame",
+            Self::Depth => "Linear depth",
+            Self::Id => "Instance ID",
+            Self::Ao => "Ambient occlusion",
+        }
+    }
+
+    fn source(self) -> &'static str {
+        match self {
+            Self::Final => "postprocessed main-eye color before workbench UI",
+            Self::Depth => "main opaque depth, positive distance along camera forward axis",
+            Self::Id => {
+                "placement prepass R32Uint, with current main and prepass depth association"
+            }
+            Self::Ao => "resolved screen-space ambient visibility consumed by lighting",
+        }
+    }
+
+    fn units(self) -> &'static str {
+        match self {
+            Self::Final => "sRGB RGBA8",
+            Self::Depth => "m",
+            Self::Id => "uint32",
+            Self::Ao => "visibility",
+        }
+    }
+
+    fn words(self) -> u64 {
+        match self {
+            Self::Id => 2,
+            _ => 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DepthRange {
+    near: f32,
+    far: f32,
+}
+
+impl DepthRange {
+    pub(crate) const PRESETS: [Self; 4] = [
+        Self { near: 0., far: 10. },
+        Self { near: 0., far: 50. },
+        Self {
+            near: 0.,
+            far: 250.,
+        },
+        Self {
+            near: 0.,
+            far: 1000.,
+        },
+    ];
+
+    pub(crate) fn new(near: f32, far: f32) -> Result<Self, &'static str> {
+        (near.is_finite() && far.is_finite() && near >= 0. && far > near)
+            .then_some(Self { near, far })
+            .ok_or("depth visualization range must be finite and satisfy 0 <= MIN < MAX")
+    }
+
+    pub(crate) fn label(self) -> String {
+        format!("{}–{} m", self.near, self.far)
+    }
+
+    fn unit(self, metres: f32) -> f32 {
+        ((metres - self.near) / (self.far - self.near)).clamp(0., 1.)
+    }
+}
+
+impl Default for DepthRange {
+    fn default() -> Self {
+        Self::PRESETS[1]
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Launch {
+    pub(crate) output: Option<PathBuf>,
+    pub(crate) runtime: Option<PathBuf>,
+    pub(crate) modes: Option<Vec<Mode>>,
+    pub(crate) depth_range: DepthRange,
+    pub(crate) pixels: Vec<UVec2>,
+}
+
+impl Launch {
+    pub(crate) fn requested(&self) -> bool {
+        self.output.is_some() || self.runtime.is_some()
+    }
+
+    pub(crate) fn parse_modes(&mut self, value: &str) -> Result<(), String> {
+        let mut modes = Vec::new();
+        for code in value.split(',') {
+            let mode = Mode::ALL
+                .into_iter()
+                .find(|mode| mode.code() == code)
+                .ok_or_else(|| format!("unknown render diagnostic mode {code:?}"))?;
+            if !modes.contains(&mode) {
+                modes.push(mode);
+            }
+        }
+        self.modes = Some(modes);
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if self.output.is_some() && self.runtime.is_some() {
+            return Err("choose --render-debug or --render-debug-runtime");
+        }
+        if !self.requested()
+            && (self.modes.is_some()
+                || self.depth_range != DepthRange::default()
+                || !self.pixels.is_empty())
+        {
+            return Err(
+                "render diagnostic options require --render-debug or --render-debug-runtime",
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn wants_id(&self) -> bool {
+        self.requested()
+            && self
+                .modes
+                .as_deref()
+                .is_none_or(|modes| modes.contains(&Mode::Id))
+    }
+
+    fn modes(&self) -> &[Mode] {
+        self.modes.as_deref().unwrap_or(&Mode::ALL)
+    }
+}
+
+#[derive(Clone)]
+struct Request {
+    id: u64,
+    modes: Vec<Mode>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Ready,
+    Disabled,
+    Pending,
+    Unsupported,
+    Uncovered,
+    Failed,
+}
+
+impl Status {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "Ready",
+            Self::Disabled => "Disabled",
+            Self::Pending => "Pending",
+            Self::Unsupported => "Unsupported",
+            Self::Uncovered => "Uncovered",
+            Self::Failed => "Readback failed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct Availability {
+    status: Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+impl Availability {
+    const READY: Self = Self::new(Status::Ready, None);
+
+    const fn new(status: Status, reason: Option<&'static str>) -> Self {
+        Self { status, reason }
+    }
+
+    const fn pending(reason: &'static str) -> Self {
+        Self::new(Status::Pending, Some(reason))
+    }
+
+    const fn unsupported(reason: &'static str) -> Self {
+        Self::new(Status::Unsupported, Some(reason))
+    }
+}
+
+struct Plane {
+    mode: Mode,
+    availability: Availability,
+    source_frame: Option<u32>,
+    words: Vec<u32>,
+}
+
+#[derive(Serialize)]
+struct CameraAtFrame {
+    name: &'static str,
+    entity: u64,
+    space: String,
+    world_from_view: [[f32; 4]; 4],
+    clip_from_view: [[f32; 4]; 4],
+    target_size: [u32; 2],
+    viewport_origin: [u32; 2],
+    viewport_size: [u32; 2],
+    main_pass_size: [u32; 2],
+}
+
+struct Frame {
+    request: u64,
+    frame: u32,
+    camera: CameraAtFrame,
+    placement: Option<PlacementPickContext>,
+    planes: Vec<Plane>,
+}
+
+impl Frame {
+    fn size(&self) -> UVec2 {
+        UVec2::from_array(self.camera.viewport_size)
+    }
+
+    fn plane(&self, mode: Mode) -> Option<&Plane> {
+        self.planes.iter().find(|plane| plane.mode == mode)
+    }
+
+    fn sample(&self, plane: &Plane, pixel: UVec2) -> Sample {
+        if plane.availability.status != Status::Ready {
+            return Sample::empty(plane.availability);
+        }
+        let size = self.size();
+        if !pixel.cmplt(size).all() {
+            return Sample::empty(Availability::new(
+                Status::Uncovered,
+                Some("outside viewport"),
+            ));
+        }
+        let index =
+            (u64::from(pixel.y) * u64::from(size.x) + u64::from(pixel.x)) * plane.mode.words();
+        let value = plane.words[index as usize];
+        match plane.mode {
+            Mode::Final => Sample::new(Value::Color(value.to_le_bytes())),
+            Mode::Depth if value == 0 => Sample {
+                availability: Availability::new(Status::Uncovered, Some("opaque depth clear")),
+                value: Some(Value::Scalar(0.)),
+            },
+            Mode::Depth | Mode::Ao => Sample::new(Value::Scalar(f32::from_bits(value))),
+            Mode::Id if plane.words[index as usize + 1] == 0 => Sample {
+                availability: Availability::new(
+                    Status::Uncovered,
+                    Some("no placement tag associated with the main opaque surface"),
+                ),
+                value: Some(Value::Id(value)),
+            },
+            Mode::Id => Sample::new(Value::Id(value)),
+        }
+    }
+
+    fn placement_key(&self, stream: &Stream, pixel: UVec2) -> Option<String> {
+        let plane = self.plane(Mode::Id)?;
+        let sample = self.sample(plane, pixel);
+        let Value::Id(tag) = sample
+            .value
+            .filter(|_| sample.availability.status == Status::Ready)?
+        else {
+            return None;
+        };
+        let space = &self.camera.space;
+        let id = stream.editor_pick_id(space, self.placement?, tag)?;
+        let (key, _) = stream.keyed_placement_identity(space, id)?;
+        Some(key.to_string())
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(untagged)]
+enum Value {
+    Color([u8; 4]),
+    Scalar(f32),
+    Id(u32),
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct Sample {
+    #[serde(flatten)]
+    availability: Availability,
+    value: Option<Value>,
+}
+
+impl Sample {
+    fn empty(availability: Availability) -> Self {
+        Self {
+            availability,
+            value: None,
+        }
+    }
+
+    fn new(value: Value) -> Self {
+        Self {
+            availability: Availability::READY,
+            value: Some(value),
+        }
+    }
+}
+
+#[derive(Resource)]
+pub(crate) struct Diagnostics {
+    request: Option<Request>,
+    latest: Option<Frame>,
+    sequence: u64,
+    editor_output: Option<PathBuf>,
+    launch: Launch,
+    job: Option<CaptureJob>,
+    runtime_ids: bool,
+    completed: bool,
+}
+
+struct CaptureJob {
+    request: u64,
+    deadline: Instant,
+    output: PathBuf,
+    depth_range: DepthRange,
+    pixels: Vec<UVec2>,
+    modes: Vec<Mode>,
+    exit: bool,
+}
+
+impl Diagnostics {
+    fn submit(&mut self, modes: Vec<Mode>) -> u64 {
+        self.sequence = self.sequence.wrapping_add(1);
+        let id = self.sequence;
+        self.request = Some(Request { id, modes });
+        id
+    }
+
+    fn start_capture(
+        &mut self,
+        output: PathBuf,
+        modes: Vec<Mode>,
+        depth_range: DepthRange,
+        pixels: Vec<UVec2>,
+        exit: bool,
+    ) {
+        let request = self.submit(modes.clone());
+        self.job = Some(CaptureJob {
+            request,
+            deadline: Instant::now() + Duration::from_secs(8),
+            output,
+            depth_range,
+            pixels,
+            modes,
+            exit,
+        });
+    }
+}
+
+pub(crate) fn install(app: &mut App, launch: Launch, editor_output: Option<PathBuf>) {
+    if !launch.requested() && editor_output.is_none() {
+        return;
+    }
+    let runtime_ids = editor_output.is_none() && launch.wants_id();
+    if runtime_ids
+        && !app
+            .world()
+            .contains_resource::<super::viewport_depth::PlacementPicking>()
+    {
+        bevy::pbr::install_static_mesh_row_tags(app);
+    }
+    app.insert_resource(Diagnostics {
+        request: None,
+        latest: None,
+        sequence: 0,
+        editor_output,
+        launch,
+        job: None,
+        runtime_ids,
+        completed: false,
+    });
+    gpu::install(app);
+    app.add_systems(
+        PostUpdate,
+        drive
+            .after(bevy::camera::CameraUpdateSystems)
+            .after(bevy_egui::EguiPostUpdateSet::ProcessOutput)
+            .run_if(startup::gameplay),
+    );
+}
+
+#[derive(Component)]
+struct DiagnosticAttachments {
+    original_depth_usage: TextureUsages,
+    added_placement_prepass: bool,
+}
+
+fn drive(
+    mut commands: Commands,
+    mut diagnostics: ResMut<Diagnostics>,
+    mut cameras: Query<
+        (
+            Entity,
+            &mut Camera3d,
+            Has<PlacementIdPrepass>,
+            Option<&DiagnosticAttachments>,
+        ),
+        With<MainEye>,
+    >,
+    pilot: Res<crate::Pilot>,
+    stream: Res<Stream>,
+    keys: Res<ButtonInput<KeyCode>>,
+    view_output: Res<crate::main_view::MainViewOutput>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if diagnostics.job.is_none() && !diagnostics.completed {
+        let automatic = diagnostics.launch.output.as_ref();
+        let runtime = diagnostics.launch.runtime.as_ref();
+        let offscreen = matches!(*view_output, crate::main_view::MainViewOutput::Image { .. });
+        let capture = automatic.cloned().map(|path| (path, true)).or_else(|| {
+            runtime
+                .filter(|_| offscreen || keys.just_pressed(KeyCode::F9))
+                .cloned()
+                .map(|path| (path, offscreen))
+        });
+        if let Some((path, exit)) = capture
+            && stream.ready(&pilot.space)
+        {
+            let modes = diagnostics.launch.modes().to_vec();
+            let depth_range = diagnostics.launch.depth_range;
+            let pixels = diagnostics.launch.pixels.clone();
+            diagnostics.start_capture(path, modes, depth_range, pixels, exit);
+        }
+    }
+    if let Some(job) = diagnostics.job.take() {
+        let frame = diagnostics
+            .latest
+            .as_ref()
+            .filter(|frame| frame.request == job.request);
+        let expired = Instant::now() >= job.deadline;
+        if let Some(frame) = frame {
+            let pending = frame
+                .planes
+                .iter()
+                .any(|plane| plane.availability.status == Status::Pending);
+            if pending && !expired {
+                diagnostics.job = Some(CaptureJob {
+                    request: diagnostics.submit(job.modes.clone()),
+                    ..job
+                });
+            } else {
+                let render_frame = frame.frame;
+                let output = capture::write(&job, frame, &stream);
+                diagnostics.completed |= job.exit;
+                if diagnostics.editor_output.is_none() {
+                    diagnostics.latest = None;
+                }
+                match output {
+                    Ok(path) => {
+                        info!(path = %path.display(), render_frame, "render diagnostic capture saved");
+                        if job.exit {
+                            exit.write(AppExit::Success);
+                        }
+                    }
+                    Err(error) => {
+                        error!(%error, path = %job.output.display(), "render diagnostic capture failed");
+                        if job.exit {
+                            exit.write(AppExit::error());
+                        }
+                    }
+                }
+            }
+        } else if expired {
+            diagnostics.request = None;
+            error!("main eye did not submit the render diagnostic request");
+            if job.exit {
+                exit.write(AppExit::error());
+            }
+        } else {
+            diagnostics.job = Some(job);
+        }
+    }
+
+    if let Ok((entity, mut camera, placement_prepass, original)) = cameras.single_mut() {
+        let modes = diagnostics
+            .request
+            .as_ref()
+            .map(|request| request.modes.as_slice());
+        let needs_id =
+            modes.is_some_and(|modes| modes.contains(&Mode::Id)) && diagnostics.runtime_ids;
+        let needs_depth = needs_id || modes.is_some_and(|modes| modes.contains(&Mode::Depth));
+        let current = TextureUsages::from(camera.depth_texture_usages);
+        if needs_depth
+            && original.is_none()
+            && (!current.contains(TextureUsages::TEXTURE_BINDING)
+                || (needs_id && !placement_prepass))
+        {
+            commands.entity(entity).insert(DiagnosticAttachments {
+                original_depth_usage: current,
+                added_placement_prepass: needs_id && !placement_prepass,
+            });
+            if !current.contains(TextureUsages::TEXTURE_BINDING) {
+                camera.depth_texture_usages = (current | TextureUsages::TEXTURE_BINDING).into();
+            }
+            if needs_id && !placement_prepass {
+                commands.entity(entity).insert(PlacementIdPrepass);
+            }
+        } else if !needs_depth && let Some(original) = original {
+            camera.depth_texture_usages = original.original_depth_usage.into();
+            commands.entity(entity).remove::<DiagnosticAttachments>();
+            if original.added_placement_prepass {
+                commands.entity(entity).remove::<PlacementIdPrepass>();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_depth_range_is_metric_and_does_not_change_raw_value() {
+        let range = DepthRange::new(1., 9.).unwrap();
+        assert_eq!(range.unit(1.), 0.);
+        assert_eq!(range.unit(5.), 0.5);
+        assert_eq!(range.unit(90.), 1.);
+        assert!(DepthRange::new(1., 1.).is_err());
+        assert!(DepthRange::new(0., f32::INFINITY).is_err());
+    }
+}

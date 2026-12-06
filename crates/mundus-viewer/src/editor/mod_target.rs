@@ -512,6 +512,11 @@ pub(crate) fn panel(
     mut tab: ResMut<super::workbench::Tab>,
     mut widgets: Option<ResMut<proof::Widgets>>,
     mut records_window: ResMut<super::workbench::records_window::RecordsWindow>,
+    #[cfg(feature = "render-debug")] mut render_debug: Option<
+        ResMut<crate::render::diagnostics::Diagnostics>,
+    >,
+    #[cfg(feature = "render-debug")] mut view_menu: Local<crate::render::diagnostics::ui::ViewMenu>,
+    #[cfg(feature = "render-debug")] stream: Res<crate::stream::Stream>,
 ) -> Result {
     use super::workbench::{self, Tab, records_window::RecordsWindowCommand};
 
@@ -541,6 +546,16 @@ pub(crate) fn panel(
                 }
             }
             ui.separator();
+            #[cfg(feature = "render-debug")]
+            if tab.shows_world_view()
+                && let Some(diagnostics) = &mut render_debug
+            {
+                view_menu.menu(ui, diagnostics, |name, response, clip| {
+                    if let Some(widgets) = &mut widgets {
+                        widgets.note_named("render_view", name, response, clip);
+                    }
+                });
+            }
             if ui
                 .add_enabled(!mode.editing(), egui::Button::new("Choose active mod…"))
                 .clicked()
@@ -587,6 +602,14 @@ pub(crate) fn panel(
             }
         });
     });
+    #[cfg(feature = "render-debug")]
+    if let Some(diagnostics) = &mut render_debug {
+        let view = tab
+            .shows_world_view()
+            .then(|| workbench::view_rect(context, &viewport))
+            .flatten();
+        view_menu.draw(context, view, diagnostics, &stream);
+    }
     if !records_window.detached() || !mode.has_records_picker() {
         action = mode
             .draw_picker(context, &workspace, terrain.as_deref())

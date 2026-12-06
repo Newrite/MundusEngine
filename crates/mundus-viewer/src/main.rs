@@ -264,6 +264,8 @@ fn run(
         .transpose()?;
     let LaunchOptions {
         headless,
+        #[cfg(feature = "render-debug")]
+        render_debug,
         pick_pixels,
         game_root: _,
         profile: _,
@@ -958,13 +960,16 @@ fn run(
                         mundus_cook::placement_projection::project(effective, &projected_world)
                     })
                     .transpose()?;
+                let retain_identities_by_id = editor_browse || user_dir.is_some();
+                #[cfg(feature = "render-debug")]
+                let retain_identities_by_id = retain_identities_by_id || render_debug.wants_id();
                 let keyed =
                     keyed
                         .as_ref()
                         .map(|projection| placement_startup::KeyedStartupInputs {
                             projection,
                             memory: settings.memory,
-                            editor: editor_browse || user_dir.is_some(),
+                            retain_identities_by_id,
                         });
                 let placements = placement_startup::Startup::prepare_game_with_keys(
                     vfs.clone(),
@@ -1378,6 +1383,10 @@ fn run(
             .as_ref()
             .is_some_and(|records| records.editor.is_some())
     {
+        stream.enable_packed_editor_picking();
+    }
+    #[cfg(feature = "render-debug")]
+    if !editor_browse && render_debug.wants_id() {
         stream.enable_packed_editor_picking();
     }
     stream.initialize_record_texture_versions(scene_index.0.catalog());
@@ -2102,6 +2111,20 @@ fn run(
         alpha_evidence.as_deref(),
         settings.gpu_frame_timing || settings.gpu_pass_rows,
     )?;
+    #[cfg(feature = "render-debug")]
+    render::diagnostics::install(
+        &mut app,
+        render_debug,
+        installed
+            .as_ref()
+            .filter(|_| editor_browse)
+            .map(|profile| {
+                profile
+                    .root
+                    .checked_path(Path::new("Screenshots/render-debug"))
+            })
+            .transpose()?,
+    );
     let captured = capture_spawn.map(|path| {
         spawn_capture::install(
             &mut app,

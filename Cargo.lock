@@ -4093,6 +4093,7 @@ dependencies = [
  "bevy",
  "bevy_egui",
  "bevy_grass",
+ "bevy_pbr",
  "bevy_water",
  "bevy_wilderness",
  "blake3",

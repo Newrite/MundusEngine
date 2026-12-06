@@ -8,6 +8,7 @@
 - [local_spot_shadows.rs](local_spot_shadows.rs) leases spot shadow slices and coordinates fades for the selected lights.
 - [scene_probe.rs](scene_probe.rs) captures local reflection cubemaps for fully resident forward opaque or masked primitive rooms. Packed rooms use their current, render-ready stock pages, including pages outside the main frustum. Partial residency, alpha blending, streamed meshes and textures, and replacement donors retain the environment fallback. Probe residency follows the ordinary stream and never expands its demand.
 - [viewport_depth.rs](viewport_depth.rs) reads opaque main-eye depth asynchronously. [Viewport readbacks](viewport_depth/README.md).
+- [Frame diagnostics](diagnostics/README.md) captures selected channels from one rendered main-eye frame when the `render-debug` feature and a request are present.
 - [gpu_frame_timing.rs](gpu_frame_timing.rs) coordinates opt-in terrain-flight profiling. [Timing and receipts](gpu_frame_timing/README.md).
 - [alpha_mask_proof.rs](alpha_mask_proof.rs) samples the primary deferred alpha-mask pass and reduces its output on the GPU.
 - [atmosphere_proof.rs](atmosphere_proof.rs) samples environment filter outputs for a requested flight row.

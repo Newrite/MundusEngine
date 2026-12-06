@@ -116,6 +116,9 @@ struct Targets {
     depth_pipelines: SelectionDepthPipelines,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
+pub(super) struct SelectionOutlinePass;
+
 pub(crate) fn install(app: &mut App) {
     embedded_asset!(app, "selection_outline.wgsl");
     bevy::pbr::install_selection_depth(app);
@@ -133,6 +136,7 @@ pub(crate) fn install(app: &mut App) {
         .add_systems(
             Core3d,
             render
+                .in_set(SelectionOutlinePass)
                 .after(Core3dSystems::PostProcess)
                 .before(bevy_egui::render::egui_pass),
         );

@@ -17,10 +17,13 @@ pass assembles its own descriptor and retains its attachment and feature gates.
 
 The Editor main eye opts into a single-sample integer placement attachment
 shared by the forward and deferred prepasses. PBR writes the current model
-row's tag after material discard. An Editor-only cache extracts tag changes
-from the sparse components on existing static draw owners. Generated grass
-writes zero and the background motion-vector draw preserves existing IDs.
-Other views use their ordinary attachments and shaders.
+row's tag after material discard. The Editor and explicitly requested Game
+diagnostics use the same cache, which extracts sparse tag changes from
+existing static draw owners. Generated grass writes zero and the background
+motion-vector draw preserves existing IDs. Other views use their ordinary
+attachments and shaders. With the optional `render-debug` feature, the
+resolved AO pass records its producing frame for a requested diagnostic view
+without changing the attachment or the legacy AO readback.
 
 The Editor selection depth replay resolves individual rows in prepared
 direct bins, model-owned aliases, static color LOD jobs and sorted

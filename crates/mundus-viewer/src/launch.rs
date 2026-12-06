@@ -227,6 +227,8 @@ fn vegetation_publication_matches(private: &Vfs, world: &NativeWorld) -> io::Res
 #[derive(Default)]
 pub(super) struct LaunchOptions {
     pub(super) headless: bool,
+    #[cfg(feature = "render-debug")]
+    pub(super) render_debug: crate::render::diagnostics::Launch,
     pub(super) pick_pixels: Vec<bevy::math::UVec2>,
     pub(super) game_root: Option<PathBuf>,
     pub(super) profile: Option<String>,
@@ -332,6 +334,16 @@ impl LaunchOptions {
         if self.config_path.is_none() {
             self.config_path.clone_from(&installed.profile.config);
         }
+        #[cfg(feature = "render-debug")]
+        for path in [
+            &mut self.render_debug.output,
+            &mut self.render_debug.runtime,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *path = executable_root.checked_path(path)?;
+        }
         for path in [
             &mut self.config_path,
             &mut self.records_cache,
@@ -434,6 +446,33 @@ pub(super) fn parse_args(
         let value = args.next().ok_or(USAGE)?;
         let text = || value.to_str().ok_or(USAGE);
         match flag {
+            #[cfg(feature = "render-debug")]
+            "--render-debug" => options.render_debug.output = Some(PathBuf::from(value)),
+            #[cfg(feature = "render-debug")]
+            "--render-debug-runtime" => options.render_debug.runtime = Some(PathBuf::from(value)),
+            #[cfg(feature = "render-debug")]
+            "--render-debug-modes" => options.render_debug.parse_modes(text()?)?,
+            #[cfg(feature = "render-debug")]
+            "--render-debug-pixel" => options
+                .render_debug
+                .pixels
+                .push(editor::viewport_pick::parse_pixel(text()?)?),
+            #[cfg(feature = "render-debug")]
+            "--render-debug-depth" => {
+                let (near, far) = text()?
+                    .split_once(',')
+                    .ok_or("--render-debug-depth expects MIN,MAX in metres")?;
+                options.render_debug.depth_range =
+                    crate::render::diagnostics::DepthRange::new(near.parse()?, far.parse()?)?;
+            }
+            #[cfg(not(feature = "render-debug"))]
+            "--render-debug"
+            | "--render-debug-runtime"
+            | "--render-debug-modes"
+            | "--render-debug-pixel"
+            | "--render-debug-depth" => {
+                return Err("this executable was built without the render-debug feature".into());
+            }
             "--game-root" => options.game_root = Some(PathBuf::from(value)),
             "--profile" => options.profile = Some(text()?.to_owned()),
             "--loose" => options.sources.push(Source::Loose(PathBuf::from(value))),
@@ -549,6 +588,8 @@ pub(super) fn parse_args(
             _ => return Err(USAGE.into()),
         }
     }
+    #[cfg(feature = "render-debug")]
+    options.render_debug.validate()?;
     if options.editor_browse
         && (options.user_dir.is_some()
             || !options.sources.is_empty()
@@ -689,6 +730,20 @@ pub(super) fn parse_args(
     .into_iter()
     .filter(|route| route.is_some())
     .count();
+    #[cfg(feature = "render-debug")]
+    if options.render_debug.requested()
+        && (routes != 0
+            || options.capture_spawn.is_some()
+            || options.shadow_atlas_export.is_some()
+            || options.placement_lifecycle.is_some()
+            || options.world_lookup
+            || !options.placement_lookups.is_empty()
+            || !options.placement_key_lookups.is_empty()
+            || !options.object_lookups.is_empty()
+            || !options.resource_lookups.is_empty())
+    {
+        return Err("a render diagnostic capture needs its own viewer session".into());
+    }
     if options.placement_lifecycle.is_some()
         && (routes != 0
             || options.capture_spawn.is_some()
@@ -752,6 +807,10 @@ pub(super) fn parse_args(
 
 pub(super) fn print_usage() {
     println!("{USAGE}");
+    #[cfg(feature = "render-debug")]
+    println!(
+        "Use --render-debug DIR [--render-debug-modes final,depth,id,ao] [--render-debug-depth MIN,MAX] [--render-debug-pixel X,Y] to capture a settled main-eye frame. Pixels are relative to its physical viewport. Use --render-debug-runtime DIR to enable capture on F9 instead."
+    );
     println!(
         r#"Use --local-shadow-motion-route OUTPUT_DIR --local-shadow-motion-fixture PATH with the native local-light motion world.
 The packed game reads placement startup policy from settings/packed-placements.json. --hlod-cache DIR overrides its private placement cache location.

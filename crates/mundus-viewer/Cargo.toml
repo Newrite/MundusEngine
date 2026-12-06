@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
+render-debug = ["dep:bevy_pbr", "bevy_pbr/render-debug"]
 allocator-mimalloc = ["dep:mimalloc"]
 dlaa = ["bevy/dlss"]
 rtgi-reference = ["dlaa", "bevy/bevy_solari"]
@@ -16,6 +17,7 @@ bevy_wilderness = { path = "../../vendor/bevy_wilderness", features = ["grass"] 
 wgpu = { version = "=30.0.2", default-features = false }
 bevy = { version = "=0.20.1", default-features = false, features = ["3d", "keyboard", "mouse"] }
 bevy_water = { path = "../../vendor/bevy_water", version = "=0.20.0", default-features = false }
+bevy_pbr = { version = "=0.20.1", optional = true, default-features = false }
 bevy_egui = { version = "=0.43.1", default-features = false, features = ["render", "default_fonts"] }
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 mimalloc = { version = "=0.1.52", optional = true, default-features = false }

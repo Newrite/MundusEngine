@@ -1,4 +1,6 @@
 pub(crate) mod alpha_mask_proof;
+#[cfg(feature = "render-debug")]
+pub(crate) mod diagnostics;
 pub(crate) mod atmosphere_proof;
 pub(crate) mod gpu_frame_timing;
 pub(crate) mod lighting;

@@ -250,6 +250,16 @@ impl ScreenSpaceAmbientOcclusionQualityLevel {
     }
 }
 
+/// Request-only receipt for diagnostics sampling the actual resolved AO texture.
+#[cfg(feature = "render-debug")]
+#[derive(Resource)]
+pub struct AmbientOcclusionDiagnostic {
+    /// The main view being sampled.
+    pub view: bevy_render::view::RetainedViewEntity,
+    /// Frame that encoded the resolve, if the producer ran.
+    pub encoded_frame: Option<u32>,
+}
+
 fn ssao(
     view: ViewQuery<(
         &ExtractedCamera,
@@ -263,6 +273,7 @@ fn ssao(
     pipeline_cache: Res<PipelineCache>,
     readback: Option<Res<ScreenSpaceAmbientOcclusionReadback>>,
     render_frame: Res<FrameCount>,
+    #[cfg(feature = "render-debug")] diagnostic: Option<ResMut<AmbientOcclusionDiagnostic>>,
     mut ctx: RenderContext,
 ) {
     let (camera, pipeline_id, bind_groups, view_uniform_offset, view, resources) =
@@ -364,6 +375,12 @@ fn ssao(
 
     command_encoder.pop_debug_group();
     time_span.end(ctx.command_encoder());
+    #[cfg(feature = "render-debug")]
+    if let Some(mut diagnostic) = diagnostic
+        && diagnostic.view == view.retained_view_entity
+    {
+        diagnostic.encoded_frame = Some(render_frame.0);
+    }
     if let Some(readback) = readback {
         let guides = match &resources.intermediate {
             SsaoIntermediate::Half {
