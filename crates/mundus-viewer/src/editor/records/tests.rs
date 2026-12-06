@@ -199,28 +199,35 @@ fn egui_key_press(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
     }
 }
 
-fn egui_input(focused: bool, events: Vec<egui::Event>) -> egui::RawInput {
-    egui::RawInput {
+fn run_egui_pass(
+    context: &egui::Context,
+    focused: bool,
+    events: Vec<egui::Event>,
+    draw: impl FnMut(&mut egui::Ui),
+) {
+    let input = egui::RawInput {
         focused,
         events,
         ..default()
-    }
+    };
+    let mut output = context.run_ui(input, draw);
+    output.textures_delta.clear();
 }
 
 #[test]
 fn tab_focused_button_keeps_records_undo() {
     let context = egui::Context::default();
     let button = |ui: &mut egui::Ui| ui.button("Ordinary button");
-    let _ = context.run_ui(egui_input(true, vec![]), |root| {
+    run_egui_pass(&context, true, vec![], |root| {
         egui::CentralPanel::default().show(root, button);
     });
     let tab = egui_key_press(egui::Key::Tab, egui::Modifiers::NONE);
-    let _ = context.run_ui(egui_input(true, vec![tab]), |root| {
+    run_egui_pass(&context, true, vec![tab], |root| {
         let response = egui::CentralPanel::default().show(root, button).inner;
         assert!(response.has_focus());
     });
     let undo = egui_key_press(egui::Key::Z, egui::Modifiers::COMMAND);
-    let _ = context.run_ui(egui_input(true, vec![undo]), |root| {
+    run_egui_pass(&context, true, vec![undo], |root| {
         let response = egui::CentralPanel::default().show(root, button).inner;
         assert!(response.has_focus());
         assert!(matches!(
@@ -237,12 +244,12 @@ fn text_edit_keeps_its_undo_when_focus_stays_or_is_released() {
     for enter in [false, true] {
         let context = egui::Context::default();
         let mut text = String::from("81");
-        let _ = context.run_ui(egui_input(true, vec![]), |root| {
+        run_egui_pass(&context, true, vec![], |root| {
             egui::CentralPanel::default().show(root, |ui| {
                 ui.text_edit_singleline(&mut text).request_focus();
             });
         });
-        let _ = context.run_ui(egui_input(true, vec![Event::Text("5".into())]), |root| {
+        run_egui_pass(&context, true, vec![Event::Text("5".into())], |root| {
             egui::CentralPanel::default().show(root, |ui| {
                 ui.text_edit_singleline(&mut text);
             });
@@ -253,7 +260,7 @@ fn text_edit_keeps_its_undo_when_focus_stays_or_is_released() {
         if enter {
             events.push(egui_key_press(Key::Enter, Modifiers::NONE));
         }
-        let _ = context.run_ui(egui_input(true, events), |root| {
+        run_egui_pass(&context, true, events, |root| {
             let text_focused_at_start = context.text_edit_focused();
             assert!(text_focused_at_start);
             egui::CentralPanel::default().show(root, |ui| {
@@ -275,29 +282,29 @@ fn unavailable_redo_cannot_undo() {
     use egui::{Key, Modifiers};
     let context = egui::Context::default();
     let redo = egui_key_press(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
-    let _ = context.run_ui(egui_input(true, vec![redo.clone()]), |_| {
+    run_egui_pass(&context, true, vec![redo.clone()], |_| {
         assert!(records_shortcut(&context, false, true, false).is_none());
         assert!(context.input(|input| input.key_pressed(Key::Z)));
     });
-    let _ = context.run_ui(egui_input(true, vec![redo]), |_| {
+    run_egui_pass(&context, true, vec![redo], |_| {
         assert!(matches!(
             records_shortcut(&context, false, true, true),
             Some(UiAction::Redo)
         ));
     });
     let redo_alias = egui_key_press(Key::Y, Modifiers::COMMAND);
-    let _ = context.run_ui(egui_input(true, vec![redo_alias]), |_| {
+    run_egui_pass(&context, true, vec![redo_alias], |_| {
         assert!(matches!(
             records_shortcut(&context, false, false, true),
             Some(UiAction::Redo)
         ));
     });
     let alt_undo = egui_key_press(Key::Z, Modifiers::COMMAND | Modifiers::ALT);
-    let _ = context.run_ui(egui_input(true, vec![alt_undo]), |_| {
+    run_egui_pass(&context, true, vec![alt_undo], |_| {
         assert!(records_shortcut(&context, false, true, false).is_none());
     });
     let undo = egui_key_press(Key::Z, Modifiers::COMMAND);
-    let _ = context.run_ui(egui_input(false, vec![undo]), |_| {
+    run_egui_pass(&context, false, vec![undo], |_| {
         assert!(records_shortcut(&context, false, true, false).is_none());
     });
 }
