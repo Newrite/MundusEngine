@@ -27,7 +27,7 @@ pub(crate) fn camera_input(
     mut state: Local<LookGesture>,
     mut input: ResMut<CameraInput>,
 ) {
-    if tab.as_deref() == Some(&super::Tab::Records) {
+    if tab.as_deref().is_some_and(|tab| !tab.shows_world_view()) {
         events.clear();
         *state = LookGesture::default();
         *input = CameraInput::default();

@@ -1,11 +1,14 @@
 """Build a fresh Portal Lab and exercise the installed Editor's Records commands."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
 import subprocess
 import time
+
+from gpu_capture import run_gpu
 
 CHECKOUT = Path(__file__).resolve().parents[1]
 SWORD = "mundus.base:0x2"
@@ -49,6 +52,7 @@ def observed(package, damage, mass, draft=False):
 
 def save(*packages):
     return [
+        step("click_widget", widget="records_tab"),
         step("click_widget", widget="save"),
         step("choose_save", packages=packages),
         step("click_widget", widget="save_selected"),
@@ -56,7 +60,11 @@ def save(*packages):
 
 
 def copy(kind, package, **arguments):
-    return [step("click_widget", widget=kind), step("copy", package=package, **arguments)]
+    return [
+        step("click_widget", widget="records_tab"),
+        step("click_widget", widget=kind),
+        step("copy", package=package, **arguments),
+    ]
 
 
 def successful(package):
@@ -118,11 +126,14 @@ class Verification:
 
     def run(self, name, *args):
         path = self.output / f"{name}.log"
-        with path.open("wb") as log:
-            completed = subprocess.run(args, cwd=self.root if self.root.exists() else CHECKOUT,
-                                       stdout=log, stderr=subprocess.STDOUT, timeout=180, check=False)
-        if completed.returncode:
-            raise RuntimeError(f"{name} returned {completed.returncode}: {path}")
+        if Path(args[0]) == self.game:
+            run_gpu([arg for arg in args if arg != "--headless"], path, cwd=self.root)
+        else:
+            with path.open("wb") as log:
+                completed = subprocess.run(args, cwd=self.root if self.root.exists() else CHECKOUT,
+                                           stdout=log, stderr=subprocess.STDOUT, timeout=180, check=False)
+            if completed.returncode:
+                raise RuntimeError(f"{name} returned {completed.returncode}: {path}")
         return path.read_text(encoding="utf-8", errors="replace")
 
     @staticmethod
@@ -172,21 +183,20 @@ class Verification:
         if not waits:
             self.run(name, *flags)
             return
-        with (self.output / f"{name}.log").open("wb") as log:
-            with subprocess.Popen(flags, cwd=self.root, stdout=log, stderr=subprocess.STDOUT) as proc:
-                try:
-                    for pause, callback in waits:
-                        deadline = time.monotonic() + 100
-                        while not (folder / f"{pause}.ready").exists():
-                            if proc.poll() is not None or time.monotonic() > deadline:
-                                raise RuntimeError(f"{name} did not reach {pause}")
-                            time.sleep(0.1)
-                        callback()
-                        (folder / f"{pause}.resume").touch()
-                    assert proc.wait(100) == 0, name
-                finally:
-                    if proc.poll() is None:
-                        proc.terminate()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            run = executor.submit(self.run, name, *flags)
+            for pause, callback in waits:
+                deadline = time.monotonic() + 100
+                while not (folder / f"{pause}.ready").exists():
+                    if run.done():
+                        run.result()
+                        raise RuntimeError(f"{name} completed before {pause}")
+                    if time.monotonic() > deadline:
+                        raise RuntimeError(f"{name} did not reach {pause}")
+                    time.sleep(0.1)
+                callback()
+                (folder / f"{pause}.resume").touch()
+            run.result()
 
     def verify(self):
         before = self.snapshot("before")

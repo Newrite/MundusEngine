@@ -277,6 +277,7 @@ pub(in crate::editor) enum Widget {
     CopyField,
     CopyOverride,
     CopyNew,
+    CreatePatch,
     BrowsePlacements,
     AffectedPlacements,
     FirstPlacement,

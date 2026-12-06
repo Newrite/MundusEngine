@@ -118,11 +118,22 @@ pub(in crate::editor) struct FieldPath {
 }
 
 impl FieldPath {
+    pub(super) fn label(&self) -> String {
+        self.component.as_ref().map_or_else(
+            || self.field.clone(),
+            |component| format!("{component} / {}", self.field),
+        )
+    }
+
     fn body<'a>(&self, body: &'a Value) -> Option<&'a Value> {
         match &self.component {
             Some(component) => body.get(COMPONENTS_FIELD)?.get(component.as_str()),
             None => Some(body),
         }
+    }
+
+    pub(super) fn authored_value<'a>(&self, source: &'a OperationDocument) -> Option<&'a Value> {
+        self.body(source.value.as_ref()?)?.get(&self.field)
     }
 
     pub(super) fn copy(
@@ -406,9 +417,9 @@ impl FieldDraft {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct FieldInput {
-    path: FieldPath,
-    text: String,
-    included: bool,
+    pub(super) path: FieldPath,
+    pub(super) text: String,
+    pub(super) included: bool,
 }
 
 impl DraftFields {

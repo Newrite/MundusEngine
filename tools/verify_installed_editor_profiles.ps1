@@ -11,6 +11,8 @@ $outPath = (Resolve-Path -LiteralPath $Output).Path
 $install = Join-Path $outPath 'PortalLab'
 $source = Join-Path $Checkout 'data/portal-lab'
 $cook = Join-Path $Binaries 'mundus-cook.exe'
+$gpuAudit = Join-Path $PSScriptRoot 'gpu_capture.py'
+$python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
 $worldKey = 'mundus.base:0xa0'
 $objectKey = 'mundus.base:0x10'
 $weaponKey = 'mundus.base:0x2'
@@ -20,7 +22,13 @@ $assetFolder = 'Data/Mods/AssetsOnly'
 
 function Invoke-Logged {
     param([string] $Name, [string] $Executable, [string[]] $ArgList)
-    & $Executable @ArgList *> (Join-Path $outPath "$Name.log")
+    $log = Join-Path $outPath "$Name.log"
+    if ($Executable -eq $game) {
+        $flags = @($ArgList | Where-Object { $_ -ne '--headless' })
+        & $python -B $gpuAudit $log $Executable @flags
+    } else {
+        & $Executable @ArgList *> $log
+    }
     if ($LASTEXITCODE -ne 0) {
         Get-Content -LiteralPath (Join-Path $outPath "$Name.log") -Tail 30
         throw "$Name failed with exit code $LASTEXITCODE"
@@ -54,15 +62,20 @@ function Invoke-EditorProof {
 
 function Start-Logged {
     param([string] $Name, [string[]] $ArgList)
-    $processOptions = @{
-        FilePath = $game
-        ArgumentList = $ArgList
-        PassThru = $true
-        WindowStyle = 'Hidden'
-        RedirectStandardError = (Join-Path $outPath "$Name.stderr.log")
-        RedirectStandardOutput = (Join-Path $outPath "$Name.stdout.log")
+    $info = [Diagnostics.ProcessStartInfo]::new($python)
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.WorkingDirectory = $install
+    $flags = @($ArgList | Where-Object { $_ -ne '--headless' })
+    $auditArgs = @(
+        '-B', $gpuAudit, '--stderr-log', (Join-Path $outPath "$Name.stderr.log"),
+        '--audit', (Join-Path $outPath "$Name.audit.json"),
+        (Join-Path $outPath "$Name.stdout.log"), $game
+    ) + $flags
+    foreach ($arg in $auditArgs) {
+        $info.ArgumentList.Add($arg)
     }
-    return Start-Process @processOptions
+    return [Diagnostics.Process]::Start($info)
 }
 
 function Wait-LoggedMarker {

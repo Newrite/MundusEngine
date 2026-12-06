@@ -175,7 +175,7 @@ impl Workspace {
             self.packages
                 .get_mut(&id)
                 .expect("opened package")
-                .set_document(document);
+                .set_document(document, None);
         }
         if self.packages.values().any(PackageEdit::dirty) {
             self.visible = Arc::new(

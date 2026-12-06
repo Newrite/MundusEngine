@@ -114,6 +114,16 @@ The [installed terrain mod verifier](verify_installed_terrain_mods.py) saves ind
 python -B tools/verify_installed_terrain_mods.py artifacts/installed-terrain-mods
 ```
 
+The [installed Changes verifier](verify_editor_records_changes.py) uses the editor
+widgets to edit Late while Smith is active, review unapplied input and applied
+changes, publish selected MRECs, copy from historical versions, and resolve dirty
+profile order. It records Game lookups, file hashes, headless desktop audits,
+and captures of the four authored-presence labels.
+
+```powershell
+python -B tools/verify_editor_records_changes.py artifacts/editor-records-changes --binaries target/release
+```
+
 The [installed Editor profile verifier](verify_installed_editor_profiles.ps1) installs Portal Lab with two independent overrides and an asset-only dependent package. It drives the profile selector's action handlers, captures the headless egui screen, and compares actual Records winners across temporary, canceled, saved, and reopened sessions. It checks dependency rejection, a concurrent profile file change, and the published profile bytes.
 
 \`\`\`powershell

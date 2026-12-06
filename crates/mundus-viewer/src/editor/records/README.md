@@ -13,13 +13,16 @@ columns and select a provider to inspect its operation and provenance. Choose
 **All versions** for a horizontally scrollable comparison or **Suggested**
 to restore the initial columns. The field column and version headers stay
 visible during scrolling. **Differences only** compares the shown authored
-Put values, including component and field presence. A Remove has no body. For
+Put values, including component and field presence. Fields distinguish
+**No operation**, **Remove**, **Omitted** with its schema default when
+applicable, and **Authored default** for an authored value equal to that default. For
 Image and Model records, **Profile asset file** shows the resolved payload's provider
 and path. An asset-only mod can supply the payload while another package
 provides the winning definition.
 
-Click a field in a writable Put to edit the version's own package. **Apply
-draft** validates the edit and updates the comparison. **Active mod editor**
+Click a field in a writable Put to edit the version's own package. The
+comparison names the edit destination. **Apply draft** validates the edit
+and updates the comparison. **Active mod editor**
 opens the existing inspector and KDL tools. It edits the active mod's Put
 or offers **Apply first override** when that mod has no operation. Both views
 share drafts keyed by record and destination package. Switching Records rows,
@@ -30,8 +33,11 @@ Select a cell and use **Copy field** to transfer its authored value or
 absence. An existing destination Put supplies the other fields and
 components. For a first override choose a full starting version explicitly.
 **Copy as override** retains the record key. **Copy as new record** assigns
-the next key of the destination package. Both show the source and allow
-creating a named mod. A copy can use a version with draft changes. The
+the next key of the destination package. **Create patch** starts a named
+package with a full override from the selected version. The copy dialogs show
+the source, destination and key behavior. A copy can use a source version
+with draft changes. Apply unapplied input in an existing destination before
+copying over that operation. The
 destination keeps its declared dependencies and adds those needed by its
 operations. Creating a mod adds it to the Editor comparison. Enabling it in
 Game requires a separate profile edit.
@@ -50,8 +56,10 @@ operations retain their authored presence. An accepted Material change
 replaces affected room bindings through ordinary render readiness. A weapon
 edit updates the Records snapshot without preparing geometry or surfaces.
 
-**Save packages** lists drafts, paths and publication results. Apply pending
-field input before saving that package. Select the packages to publish.
+**Changes** shows the fields and operations each package would publish, the
+MREC path, and the last save result. It separately shows typed field input
+that still needs Apply. Review and select the packages to publish. The control
+blocks packages with unapplied input until you apply the field draft.
 Each selected MREC is written atomically to the path in its manifest, and
 other drafts remain open. The writer checks accepted file receipts and
 validates each candidate in the saved Game profile. A dependency on another

@@ -42,6 +42,7 @@ use crate::{
 
 mod carry;
 mod catalog;
+mod changes;
 mod commands;
 mod comparison;
 mod draft;
@@ -103,6 +104,7 @@ struct PackageEdit {
     writable: Arc<WritablePackage>,
     target: Option<Arc<ModTarget>>,
     document: Arc<PackageDocument>,
+    changed_records: Arc<BTreeSet<RecordKey>>,
     dirty: bool,
 }
 
@@ -112,6 +114,7 @@ impl PackageEdit {
             document: Arc::new(writable.document().clone()),
             writable: Arc::new(writable),
             target,
+            changed_records: Arc::default(),
             dirty: false,
         }
     }
@@ -121,12 +124,36 @@ impl PackageEdit {
     }
 
     fn record_dirty(&self, key: &RecordKey) -> bool {
-        self.dirty
-            && operation_for(&self.document, key) != operation_for(self.writable.document(), key)
+        self.changed_records.contains(key)
     }
 
-    fn set_document(&mut self, document: PackageDocument) {
-        self.dirty = document != *self.writable.document();
+    fn set_document(&mut self, document: PackageDocument, edited: Option<&RecordKey>) {
+        let saved = self.writable.document();
+        self.dirty = document != *saved;
+        if let Some(key) = edited {
+            let changed = Arc::make_mut(&mut self.changed_records);
+            if operation_for(saved, key) == operation_for(&document, key) {
+                changed.remove(key);
+            } else {
+                changed.insert(key.clone());
+            }
+        } else {
+            // Continuations can restore many changed records in a single document.
+            self.changed_records = Arc::new(
+                saved
+                    .records
+                    .iter()
+                    .filter(|row| operation_for(&document, &row.key).is_none())
+                    .chain(
+                        document
+                            .records
+                            .iter()
+                            .filter(|row| operation_for(saved, &row.key) != Some(row)),
+                    )
+                    .map(|row| row.key.clone())
+                    .collect(),
+            );
+        }
         self.document = Arc::new(document);
     }
 }
@@ -363,12 +390,7 @@ impl Workspace {
     }
 
     pub(super) fn has_field_draft(&self) -> bool {
-        self.field_drafts.values().any(DraftFields::changed)
-            || self
-                .selection
-                .as_ref()
-                .and_then(|selection| selection.detail.as_ref())
-                .is_some_and(RecordDetail::changed)
+        self.unapplied_fields().next().is_some()
     }
 
     fn stash_inspector(&mut self) {
@@ -882,7 +904,7 @@ impl Workspace {
                         Some(next)
                     }
                 } else { None };
-                package.set_document(document);
+                package.set_document(document, Some(&key));
                 Ok(Work::Preview(Box::new(Preview {
                     action,
                     selected_before,
@@ -902,23 +924,24 @@ impl Workspace {
         self.save_packages(BTreeSet::from([target]))
     }
 
-    fn unapplied_packages(&self) -> BTreeSet<PackageId> {
-        let mut packages: BTreeSet<_> = self
-            .field_drafts
+    fn unapplied_fields(
+        &self,
+    ) -> impl Iterator<Item = (Option<&PackageId>, &RecordKey, &DraftFields)> {
+        let current = self.selection.as_ref().and_then(|selection| {
+            let fields = &selection.detail.as_ref()?.draft;
+            Some((self.active.as_ref(), &selection.key, fields))
+        });
+        self.field_drafts
             .iter()
-            .filter(|(_, draft)| draft.changed())
-            .filter_map(|((id, _), _)| id.clone())
-            .collect();
-        if let Some(id) = &self.active
-            && self
-                .selection
-                .as_ref()
-                .and_then(|selection| selection.detail.as_ref())
-                .is_some_and(RecordDetail::changed)
-        {
-            packages.insert(id.clone());
-        }
-        packages
+            .map(|((owner, key), fields)| (owner.as_ref(), key, fields))
+            .chain(current)
+            .filter(|(_, _, fields)| fields.changed())
+    }
+
+    fn unapplied_packages(&self) -> BTreeSet<PackageId> {
+        self.unapplied_fields()
+            .filter_map(|(id, _, _)| id.cloned())
+            .collect()
     }
 
     fn save_packages(&mut self, selected: BTreeSet<PackageId>) -> Result<(), String> {
@@ -1146,6 +1169,7 @@ impl Workspace {
                         .expect("known publication target");
                     package.document = Arc::new(writable.document().clone());
                     package.writable = Arc::new(writable);
+                    package.changed_records = Arc::default();
                     package.dirty = false;
                     if self.active.as_ref() == Some(&id)
                         && let Some(selection) = &mut self.selection
@@ -1549,49 +1573,30 @@ pub(crate) fn panel(
             });
         }
         Some(Tab::Changes) => {
-            workbench::inspector(context, &viewport_layout, "changes", |ui| {
+            let busy = workspace.busy() || mod_mode.as_ref().is_some_and(|mode| mode.editing());
+            workbench::changes(context, &viewport_layout, |ui| {
                 ui.heading("Changes");
-                let placement = workspace
+                if let Some(mode) = &mod_mode {
+                    mode.show_profile_status(ui);
+                }
+                if workspace
                     .placement_browser
                     .as_ref()
-                    .is_some_and(placements::Browser::has_placement_drafts);
-                let records = workspace.dirty || workspace.has_field_draft();
-                if placement {
-                    ui.label("Placement drafts");
-                    if ui.button("Review in World").clicked()
-                        && let Some(tab) = tab.as_mut()
-                    {
-                        **tab = Tab::World;
-                    }
+                    .is_some_and(placements::Browser::has_placement_drafts)
+                    && ui.button("Review placement drafts in World").clicked()
+                    && let Some(tab) = tab.as_mut()
+                {
+                    **tab = Tab::World;
                 }
-                if records {
-                    ui.label("Record drafts");
-                    if ui.button("Review in Records").clicked()
-                        && let Some(tab) = tab.as_mut()
-                    {
-                        **tab = Tab::Records;
-                    }
-                    if ui
-                        .add_enabled(!workspace.busy(), egui::Button::new("Save packages…"))
-                        .clicked()
-                    {
-                        action = Some(UiAction::Save);
-                    }
-                }
-                let terrain = terrain
+                if terrain
                     .as_deref()
-                    .is_some_and(super::terrain::PackageTerrainEditor::dirty);
-                if terrain {
-                    ui.label("Terrain edits");
-                    if ui.button("Review in Terrain").clicked()
-                        && let Some(tab) = tab.as_mut()
-                    {
-                        **tab = Tab::Terrain;
-                    }
+                    .is_some_and(super::terrain::PackageTerrainEditor::dirty)
+                    && ui.button("Review edits in Terrain").clicked()
+                    && let Some(tab) = tab.as_mut()
+                {
+                    **tab = Tab::Terrain;
                 }
-                if !placement && !records && !terrain {
-                    ui.label("No unsaved changes.");
-                }
+                action = workspace.show_changes(ui, busy, widgets.as_deref_mut());
             });
         }
         Some(Tab::Terrain) => {}
@@ -1666,6 +1671,7 @@ pub(crate) fn panel(
                 selected: cell.as_ref(),
                 field_input: field.as_deref_mut(),
                 busy,
+                installed,
                 widgets: widgets.as_deref_mut(),
             };
             let (close, command) = comparison.show(
@@ -1683,13 +1689,21 @@ pub(crate) fn panel(
             }
         }
     }
-    if let Some(command) = workspace.show_copy(context) {
+    if let Some(command) = workspace.show_copy(context, widgets.as_deref_mut()) {
         action = Some(command);
     }
-    if let Some(command) = workspace.show_save(context, widgets.as_deref_mut()) {
+    if page.is_none()
+        && let Some(command) = workspace.show_save(context, widgets.as_deref_mut())
+    {
         action = Some(command);
     }
     if let Some(action) = action {
+        if installed
+            && matches!(action, UiAction::Save)
+            && let Some(tab) = tab.as_mut()
+        {
+            **tab = Tab::Changes;
+        }
         if matches!(action, UiAction::Select(_))
             && let Some(tab) = tab.as_mut()
         {
@@ -1757,7 +1771,7 @@ impl Workspace {
                 let selected = self
                     .save_selection
                     .as_ref()
-                    .ok_or("Open the Save packages dialog first")?
+                    .ok_or("Open Changes to select packages first")?
                     .selected
                     .clone();
                 self.save_packages(selected)
@@ -1810,7 +1824,9 @@ impl Workspace {
             UiAction::Undo => self.prepare(index, Action::Undo),
             UiAction::Redo => self.prepare(index, Action::Redo),
             UiAction::Save if self.installed.is_some() => {
-                self.open_save();
+                if self.save_selection.is_none() {
+                    self.open_save();
+                }
                 Ok(())
             }
             UiAction::Save => self.save(),
@@ -1998,7 +2014,7 @@ impl Workspace {
     ) -> Result<(), String> {
         self.save_selection
             .as_mut()
-            .ok_or("Open the Save packages dialog first")?
+            .ok_or("Open Changes to select packages first")?
             .selected = packages;
         Ok(())
     }

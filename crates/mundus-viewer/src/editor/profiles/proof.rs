@@ -1,13 +1,14 @@
 //! Headless fixtures drive the selector's action handler and capture its rendered UI.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     io,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use bevy::{prelude::*, render::view::screenshot::ScreenshotCaptured};
+use bevy_egui::{EguiInput, PrimaryEguiContext, egui};
 use serde::Deserialize;
 
 use super::{Action, Outcome, Selector, poll_selection};
@@ -17,10 +18,26 @@ use mundus_cook::records::installation::{GameRoot, read_json};
 #[serde(untagged)]
 enum Step {
     Action(Action),
-    Capture { capture: PathBuf },
-    ExpectError { expect_error: String },
-    WaitForFile { wait_for_file: PathBuf },
-    Finish { finish: bool },
+    Capture {
+        capture: PathBuf,
+    },
+    Click {
+        click: String,
+    },
+    ExpectDraft {
+        expect_draft: String,
+        changed: bool,
+        pending: bool,
+    },
+    ExpectError {
+        expect_error: String,
+    },
+    WaitForFile {
+        wait_for_file: PathBuf,
+    },
+    Finish {
+        finish: bool,
+    },
 }
 
 #[derive(Resource)]
@@ -30,6 +47,23 @@ pub(super) struct Plan {
     frames: u32,
     capturing: bool,
     waiting: bool,
+    click: Option<(egui::Pos2, bool)>,
+}
+
+#[derive(Resource, Default)]
+pub(super) struct Widgets(BTreeMap<String, egui::Rect>);
+
+impl Widgets {
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub(super) fn note(&mut self, name: &str, response: &egui::Response, clip: egui::Rect) {
+        let visible = response.rect.intersect(clip);
+        if response.enabled() && visible.is_positive() {
+            self.0.insert(name.into(), visible);
+        }
+    }
 }
 
 impl Plan {
@@ -51,12 +85,14 @@ impl Plan {
             frames: 0,
             capturing: false,
             waiting: false,
+            click: None,
         })
     }
 }
 
 pub(super) fn install(app: &mut App, plan: Plan) {
     app.insert_resource(plan)
+        .init_resource::<Widgets>()
         .add_systems(Update, drive.after(poll_selection));
 }
 
@@ -65,6 +101,8 @@ fn drive(
     mut plan: ResMut<Plan>,
     mut selector: ResMut<Selector>,
     outcome: Res<Outcome>,
+    widgets: Res<Widgets>,
+    mut input: Query<&mut EguiInput, With<PrimaryEguiContext>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     if Instant::now() > plan.deadline {
@@ -114,6 +152,56 @@ fn drive(
                         eprintln!("EDITOR_PROFILE_PROOF requested={paths:?} invalid={error}")
                     }
                 }
+            }
+        }
+        Step::Click { click } => {
+            let Ok(mut input) = input.single_mut() else {
+                fail(&mut exit, "expected one profile input context");
+                return;
+            };
+            let events = &mut input.0.events;
+            if let Some((pos, pressed)) = plan.click {
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: !pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                plan.click = (!pressed).then_some((pos, true));
+                if pressed {
+                    eprintln!("EDITOR_PROFILE_PROOF clicked={click}");
+                    return;
+                }
+            } else if let Some(rect) = widgets.0.get(&click) {
+                let pos = rect.center();
+                events.push(egui::Event::PointerMoved(pos));
+                plan.click = Some((pos, false));
+            }
+            plan.steps.push_front(Step::Click { click });
+        }
+        Step::ExpectDraft {
+            expect_draft,
+            changed,
+            pending,
+        } => {
+            let actual = selector.draft.as_ref().map(|draft| {
+                (
+                    draft.source.installed().name.as_str(),
+                    draft.changed(),
+                    selector.pending.is_some(),
+                )
+            });
+            if actual != Some((expect_draft.as_str(), changed, pending)) {
+                fail(
+                    &mut exit,
+                    &format!(
+                        "expected draft {expect_draft} changed={changed} pending={pending}; got {actual:?}"
+                    ),
+                );
+            } else {
+                eprintln!(
+                    "EDITOR_PROFILE_PROOF draft={expect_draft} changed={changed} pending={pending}"
+                );
             }
         }
         Step::Capture { capture } => {

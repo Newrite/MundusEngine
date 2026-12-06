@@ -305,6 +305,7 @@ pub(super) struct Inputs<'a> {
     pub(super) selected: Option<&'a CellEdit>,
     pub(super) field_input: Option<&'a mut FieldDraft>,
     pub(super) busy: bool,
+    pub(super) installed: bool,
     pub(super) widgets: Option<&'a mut Widgets>,
 }
 
@@ -604,6 +605,23 @@ impl Table {
             .truncate(),
         )
         .on_hover_text(source);
+        if let Some(cell) = inputs
+            .selected
+            .filter(|cell| cell.package == column.provider)
+        {
+            let mode = if inputs.field_input.is_some() {
+                "Edit destination"
+            } else {
+                "Copy source"
+            };
+            let label = format!("{mode} · {} / {}", cell.package, cell.field.label());
+            let response = ui
+                .add(egui::Label::new(egui::RichText::new(&label).strong()).truncate())
+                .on_hover_text(&label);
+            if let Some(widgets) = &mut inputs.widgets {
+                widgets.note_named("cell_destination", &label, &response, ui.clip_rect());
+            }
+        }
         if column
             .version
             .is_none_or(|index| inputs.versions[index].operation.value.is_none())
@@ -617,11 +635,13 @@ impl Table {
                     .selected
                     .filter(|cell| cell.package == column.provider)
                 {
-                    ui.label(format!("{}  /  {}", cell.package, cell.field.field));
+                    if menu {
+                        ui.label(format!("{} / {}", cell.package, cell.field.label()));
+                    }
                     if inputs.field_input.is_some()
                         && action_button(
                             ui,
-                            "Apply draft",
+                            &format!("Apply draft to {}", cell.package),
                             Widget::RecordApplyCell,
                             &mut inputs.widgets,
                         )
@@ -647,6 +667,16 @@ impl Table {
                     &mut inputs.widgets,
                 ) {
                     action = Some(UiAction::OpenCopy(CopyKind::NewRecord));
+                }
+                if inputs.installed
+                    && action_button(
+                        ui,
+                        "Create patch...",
+                        Widget::CreatePatch,
+                        &mut inputs.widgets,
+                    )
+                {
+                    action = Some(UiAction::OpenCopy(CopyKind::Patch));
                 }
                 if menu && action.is_some() {
                     ui.close();
@@ -792,12 +822,18 @@ impl Row {
                         "{}\n{}",
                         value,
                         if access.writable {
-                            "Edit this package's field"
+                            format!("Edit {} / {}", column.provider, path.label())
                         } else {
-                            "Select this field for copying"
+                            format!("Select {} / {} for copying", column.provider, path.label())
                         }
                     ));
                 if let Some(widgets) = &mut inputs.widgets {
+                    widgets.note_named(
+                        "record_presence",
+                        &format!("{}/{}: {value}", column.provider, path.field),
+                        &response,
+                        ui.clip_rect(),
+                    );
                     widgets.note_named(
                         "record_cell",
                         &format!("{}/{}", column.provider, path.field),
@@ -815,8 +851,17 @@ impl Row {
             }
         } else {
             let value = cell.label(field, inputs.store);
-            ui.add(egui::Label::new(&value).truncate())
-                .on_hover_text(value);
+            let response = ui
+                .add(egui::Label::new(&value).truncate())
+                .on_hover_text(&value);
+            if let (Some(path), Some(widgets)) = (path, &mut inputs.widgets) {
+                widgets.note_named(
+                    "record_presence",
+                    &format!("{}/{}: {value}", column.provider, path.field),
+                    &response,
+                    ui.clip_rect(),
+                );
+            }
         }
         None
     }
@@ -826,7 +871,7 @@ impl Cell<'_> {
     fn label(self, field: Option<&Field>, store: &RecordStore) -> String {
         match self {
             Self::NoOperation => "No operation".into(),
-            Self::Removed => "No body".into(),
+            Self::Removed => "Remove".into(),
             Self::OmittedComponent => "Component omitted".into(),
             Self::Omitted => match field.and_then(|field| field.default.as_ref()) {
                 Some(default) => format!("Omitted / default {default}"),
@@ -835,16 +880,23 @@ impl Cell<'_> {
             Self::Component => "Present".into(),
             Self::EditorId(id) => id.to_owned(),
             Self::Value(value) => {
-                if field.is_some_and(|field| matches!(field.kind, FieldKind::Reference(_)))
+                let authored = if field
+                    .is_some_and(|field| matches!(field.kind, FieldKind::Reference(_)))
                     && let Some(key) = value.as_str().and_then(|key| key.parse::<RecordKey>().ok())
                 {
-                    return match store.snapshot().outcome(&key) {
+                    match store.snapshot().outcome(&key) {
                         Lookup::Found(_) => key.to_string(),
                         Lookup::Removed(_) => format!("{key} / target removed"),
                         Lookup::Missing => format!("{key} / target missing"),
-                    };
+                    }
+                } else {
+                    value.to_string()
+                };
+                if field.and_then(|field| field.default.as_ref()) == Some(value) {
+                    format!("Authored default {authored}")
+                } else {
+                    authored
                 }
-                value.to_string()
             }
         }
     }

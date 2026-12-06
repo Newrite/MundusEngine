@@ -16,6 +16,7 @@ pub(in crate::editor) enum CopyKind {
     Field,
     Override,
     NewRecord,
+    Patch,
 }
 
 pub(in crate::editor) enum CopyDestination {
@@ -152,6 +153,10 @@ impl Workspace {
     }
 
     pub(super) fn open_copy(&mut self, kind: CopyKind) -> Result<(), String> {
+        let patch = matches!(kind, CopyKind::Patch);
+        if patch && self.installed.is_none() {
+            return Err("Creating a patch requires an installed profile".into());
+        }
         let key = self.selected_key().ok_or("Open a record before copying")?;
         let source = self
             .viewed_version
@@ -180,11 +185,16 @@ impl Workspace {
             field,
             destination: None,
             first_source: None,
-            new_mod: false,
+            new_mod: patch,
             folder: String::new(),
             id: String::new(),
         });
         Ok(())
+    }
+
+    fn destination_has_put(&self, key: &RecordKey, owner: &PackageId) -> bool {
+        self.version(key, owner)
+            .is_ok_and(|version| version.operation.op == Operation::Put)
     }
 
     fn copy_operation(
@@ -193,11 +203,22 @@ impl Workspace {
         package: &PackageId,
         first_source: Option<&PackageId>,
     ) -> Result<OperationDocument, String> {
+        if package == &command.source && !matches!(command.kind, CopyKind::NewRecord) {
+            return Err("Choose a different destination package".into());
+        }
+        let replacing = !matches!(command.kind, CopyKind::NewRecord);
+        // Keep typed input separate from the copy. A copy publishes a preview of
+        // the chosen value/body, so don't implicitly apply or discard other input.
+        if replacing && self.has_copy_destination_input(&command.key, package) {
+            return Err(format!(
+                "Apply the unapplied input in {package} before copying to it"
+            ));
+        }
         let source = self.displayed_operation(&command.key, &command.source)?;
         let Some(field) = &command.field else {
             return Ok(source);
         };
-        let mut destination = if self.version(&command.key, package).is_ok() {
+        let mut destination = if self.destination_has_put(&command.key, package) {
             self.displayed_operation(&command.key, package)?
         } else {
             let base = first_source.ok_or("Choose a full source for the first override")?;
@@ -205,6 +226,17 @@ impl Workspace {
         };
         field.copy(&source, &mut destination)?;
         Ok(destination)
+    }
+
+    fn has_copy_destination_input(&self, key: &RecordKey, package: &PackageId) -> bool {
+        self.field_drafts
+            .get(&(Some(package.clone()), key.clone()))
+            .is_some_and(DraftFields::changed)
+            || (self.active.as_ref() == Some(package)
+                && self.selection.as_ref().is_some_and(|selection| {
+                    &selection.key == key
+                        && selection.detail.as_ref().is_some_and(RecordDetail::changed)
+                }))
     }
 
     pub(super) fn copy(
@@ -223,9 +255,6 @@ impl Workspace {
             } => (package, first_source.as_ref()),
             CopyDestination::New { package, .. } => (package, Some(&command.source)),
         };
-        if package == &command.source && !matches!(command.kind, CopyKind::NewRecord) {
-            return Err("Choose a different destination package".into());
-        }
         let after = self.copy_operation(command, package, first_source)?;
         let allocate = matches!(command.kind, CopyKind::NewRecord);
         // Validate the operation and report dependencies before creating a folder.
@@ -283,187 +312,79 @@ impl Workspace {
     }
 
     pub(super) fn open_save(&mut self) {
+        let unapplied = self.unapplied_packages();
         self.save_selection = Some(SaveSelection {
             selected: self
                 .packages
                 .iter()
-                .filter(|(_, package)| package.dirty())
+                .filter(|(id, package)| package.dirty() && !unapplied.contains(*id))
                 .map(|(id, _)| id.clone())
                 .collect(),
             results: BTreeMap::new(),
         });
     }
 
-    pub(super) fn show_save(
+    pub(super) fn show_copy(
         &mut self,
         context: &egui::Context,
         mut widgets: Option<&mut Widgets>,
     ) -> Option<UiAction> {
-        let busy = self.busy();
-        if self.save_selection.is_none() {
-            return None;
-        }
-        let unapplied = self.unapplied_packages();
-        let selection = self
-            .save_selection
-            .as_mut()
-            .expect("open Save packages dialog");
-        let ids: BTreeSet<_> = self
-            .packages
-            .iter()
-            .filter(|(_, package)| package.dirty())
-            .map(|(id, _)| id)
-            .chain(unapplied.iter())
-            .chain(selection.results.keys())
-            .cloned()
-            .collect();
-        let mut open = true;
-        let mut command = None;
-        egui::Window::new("Save packages")
-            .collapsible(false)
-            .open(&mut open)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(context, |ui| {
-                ui.add_enabled_ui(!busy, |ui| {
-                    for id in &ids {
-                        let outcome = selection.results.get(id);
-                        let package = self.packages.get(id);
-                        let mut checked = selection.selected.contains(id);
-                        let applied = package.is_some_and(PackageEdit::dirty);
-                        let pending = unapplied.contains(id);
-                        if ui
-                            .add_enabled(
-                                applied || pending,
-                                egui::Checkbox::new(&mut checked, id.as_str()),
-                            )
-                            .changed()
-                        {
-                            if checked {
-                                selection.selected.insert(id.clone());
-                            } else {
-                                selection.selected.remove(id);
-                            }
-                        }
-                        ui.indent(id.as_str(), |ui| {
-                            let installed = self.installed.as_ref();
-                            let path =
-                                package.map(|package| package.writable.path()).or_else(|| {
-                                    installed
-                                        .and_then(|installed| installed.available.get(id))
-                                        .map(RecordTarget::records_path)
-                                });
-                            if let Some(path) = path {
-                                let path = installed
-                                    .and_then(|installed| {
-                                        path.strip_prefix(installed.session.root.path()).ok()
-                                    })
-                                    .unwrap_or(path);
-                                ui.label(path.display().to_string());
-                            }
-                            if let Some(package) = package {
-                                for (dependency, release) in &package.document.requires {
-                                    let label = if package
-                                        .writable
-                                        .document()
-                                        .requires
-                                        .contains_key(dependency)
-                                    {
-                                        "Requires"
-                                    } else {
-                                        "Adds dependency"
-                                    };
-                                    ui.label(format!("{label} · {dependency} r{release}"));
-                                }
-                            }
-                            if pending {
-                                ui.label("Unapplied field edits");
-                            }
-                            if let Some(outcome) = outcome {
-                                ui.label(match outcome {
-                                    Ok(()) => "Saved",
-                                    Err(error) => error,
-                                });
-                            }
-                        });
-                    }
-                    let save = ui.add_enabled(
-                        !selection.selected.is_empty(),
-                        egui::Button::new("Save selected"),
-                    );
-                    if let Some(widgets) = &mut widgets {
-                        widgets.note(Widget::SaveSelected, &save, ui.clip_rect());
-                    }
-                    if save.clicked() {
-                        command = Some(UiAction::SaveSelected);
-                    }
-                });
-                if busy {
-                    ui.spinner();
-                }
-            });
-        if !open && !busy {
-            self.save_selection = None;
-        }
-        command
-    }
-
-    pub(super) fn show_copy(&mut self, context: &egui::Context) -> Option<UiAction> {
         let mut copy = self.copy_command.take()?;
         let mut open = true;
         let mut action = None;
         let title = match copy.kind {
             CopyKind::Field => "Copy field",
+            CopyKind::Patch => "Create patch",
             CopyKind::Override => "Copy as override",
             CopyKind::NewRecord => "Copy as new record",
         };
         egui::Window::new(title).collapsible(false).open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(context, |ui| {
-                ui.label(format!("Source · {} · {}", copy.source, copy.key));
-                if let Some(field) = &copy.field {
-                    ui.label(format!("Field · {}", field.field));
+                let label = format!("Source · {} / {}", copy.source, copy.key);
+                let response = ui.strong(&label);
+                note_copy(&mut widgets, "copy_source", &label, &response, ui);
+                if let Some(field) = &copy.field
+                    && let Ok(operation) = self.displayed_operation(&copy.key, &copy.source)
+                {
+                    let value = field.authored_value(&operation).map_or_else(|| "Omitted".into(), Value::to_string);
+                    ui.label(format!("{} · {value}", field.label()));
                 }
                 if self.comparison_access().get(&copy.source).is_some_and(|access| access.dirty) {
-                    ui.strong("Source includes draft changes");
+                    ui.label("Source includes draft changes");
                 }
-                ui.label("Destination");
-                egui::ComboBox::from_id_salt("records copy target")
-                    .selected_text(if copy.new_mod { "New mod…" } else {
-                        copy.destination.as_ref().map_or("Choose a package", PackageId::as_str)
-                    }).show_ui(ui, |ui| {
-                        let mut targets: BTreeSet<_> = self.packages.keys().collect();
-                        if let Some(installed) = &self.installed {
-                            targets.extend(installed.available.keys());
-                            if copy.field.is_none() && ui.selectable_label(copy.new_mod, "New mod…").clicked() {
-                                copy.new_mod = true;
-                                copy.destination = None;
-                            }
-                        }
-                        for id in targets {
-                            if id == &copy.source && !matches!(copy.kind, CopyKind::NewRecord) {
-                                continue;
-                            }
-                            if ui.selectable_label(copy.destination.as_ref() == Some(id), id.as_str()).clicked() {
-                                copy.new_mod = false;
-                                copy.destination = Some(id.clone());
-                                copy.first_source = None;
-                            }
-                        }
-                    });
+                match copy.kind {
+                    CopyKind::Field => ui.label(format!("Keeps record key {}", copy.key)),
+                    CopyKind::Override | CopyKind::Patch => ui.label(format!("Full override · keeps key {}", copy.key)),
+                    CopyKind::NewRecord => ui.label("Standalone record · allocates a key in the destination package"),
+                };
+                if !matches!(copy.kind, CopyKind::Patch) {
+                    self.choose_copy_target(ui, &mut copy, &mut widgets);
+                }
                 if copy.new_mod {
-                    ui.horizontal(|ui| { ui.label("Folder under Data/Mods"); ui.text_edit_singleline(&mut copy.folder); });
-                    ui.horizontal(|ui| { ui.label("PackageId"); ui.text_edit_singleline(&mut copy.id); });
-                    ui.label("Added to the Editor comparison. Enable it separately in the Game profile.");
+                    ui.label("New package under Data/Mods");
+                    ui.horizontal(|ui| {
+                        ui.label("Folder");
+                        let response = ui.text_edit_singleline(&mut copy.folder);
+                        note_copy(&mut widgets, "copy_input", "folder", &response, ui);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Package ID");
+                        let response = ui.text_edit_singleline(&mut copy.id);
+                        note_copy(&mut widgets, "copy_input", "package", &response, ui);
+                    });
+                    ui.label("Adds the patch to this Editor session. Enable it separately in the Game profile.");
                 }
                 if copy.field.is_some()
                     && let Some(package) = &copy.destination
-                    && self.version(&copy.key, package).is_err()
+                    && !self.destination_has_put(&copy.key, package)
                     && let Ok(detail) = self.detail_for(&copy.key)
                 {
-                    ui.label("This package has no operation. Choose the full source for its first override.");
+                    ui.label("Destination has no Put. Choose the full starting version for its override.");
                     for version in &detail.versions {
                         if version.operation.op == Operation::Put {
-                            ui.selectable_value(&mut copy.first_source, Some(version.provider.clone()), version.provider.as_str());
+                            let response = ui.selectable_value(&mut copy.first_source, Some(version.provider.clone()), version.provider.as_str());
+                            note_copy(&mut widgets, "copy_starting_version", version.provider.as_str(), &response, ui);
                         }
                     }
                 }
@@ -473,27 +394,24 @@ impl Workspace {
                     self.copy_operation(&copy, target, copy.first_source.as_ref())
                         .and_then(|operation| copy_dependencies(&self.visible, target, &operation, matches!(copy.kind, CopyKind::NewRecord)))
                 });
-                if let Some(Ok(dependencies)) = &candidate {
-                    let mut declarations = dependencies.clone();
-                    if let Some(target) = target {
-                        let existing = self.packages.get(target).map(|package| &package.document.requires)
-                            .or_else(|| self.installed.as_ref().and_then(|installed| installed.available.get(target)).map(RecordTarget::requires));
-                        if let Some(existing) = existing {
-                            declarations.extend(existing.clone());
+                match &candidate {
+                    Some(Ok(dependencies)) => {
+                        for (id, release) in dependencies {
+                            ui.label(format!("Requires · {id} release {release}"));
                         }
                     }
-                    for (id, release) in &declarations {
-                        ui.label(format!("Requires · {id} release {release}"));
-                    }
-                } else if let Some(Err(error)) = &candidate {
-                    ui.label(error);
+                    Some(Err(error)) => { ui.label(error); }
+                    None => {}
                 }
                 if !self.status.is_empty() {
                     ui.label(&self.status);
                 }
                 let ready = candidate.is_some_and(|candidate| candidate.is_ok())
                     && (!copy.new_mod || !copy.folder.trim().is_empty());
-                if ui.add_enabled(ready && !self.busy(), egui::Button::new(title)).clicked() {
+                let label = target.map_or_else(|| title.to_owned(), |id| format!("{title} · {id}"));
+                let response = ui.add_enabled(ready && !self.busy(), egui::Button::new(label));
+                note_copy(&mut widgets, "copy_confirm", title, &response, ui);
+                if response.clicked() {
                     if let Some(package) = new_id {
                         action = Some(UiAction::Copy(CopyDestination::New { package, folder: copy.folder.clone() }));
                     } else if let Some(package) = &copy.destination {
@@ -503,6 +421,70 @@ impl Workspace {
             });
         self.copy_command = open.then_some(copy);
         action
+    }
+
+    fn choose_copy_target(
+        &self,
+        ui: &mut egui::Ui,
+        copy: &mut CopyCommand,
+        widgets: &mut Option<&mut Widgets>,
+    ) {
+        ui.horizontal(|ui| {
+            ui.label("Destination");
+            let chooser = egui::ComboBox::from_id_salt("records copy target")
+                .selected_text(if copy.new_mod {
+                    "New mod…"
+                } else {
+                    copy.destination
+                        .as_ref()
+                        .map_or("Choose a package", PackageId::as_str)
+                })
+                .show_ui(ui, |ui| {
+                    let mut targets: BTreeSet<_> = self.packages.keys().collect();
+                    if let Some(installed) = &self.installed {
+                        targets.extend(installed.available.keys());
+                        if copy.field.is_none()
+                            && ui.selectable_label(copy.new_mod, "New mod…").clicked()
+                        {
+                            copy.new_mod = true;
+                            copy.destination = None;
+                            copy.first_source = None;
+                        }
+                    }
+                    for id in targets {
+                        if id == &copy.source && !matches!(copy.kind, CopyKind::NewRecord) {
+                            continue;
+                        }
+                        let response =
+                            ui.selectable_label(copy.destination.as_ref() == Some(id), id.as_str());
+                        note_copy(widgets, "copy_target", id.as_str(), &response, ui);
+                        if response.clicked() {
+                            copy.new_mod = false;
+                            copy.destination = Some(id.clone());
+                            copy.first_source = None;
+                        }
+                    }
+                });
+            note_copy(
+                widgets,
+                "copy_control",
+                "destination",
+                &chooser.response,
+                ui,
+            );
+        });
+    }
+}
+
+fn note_copy(
+    widgets: &mut Option<&mut Widgets>,
+    group: &str,
+    id: &str,
+    response: &egui::Response,
+    ui: &egui::Ui,
+) {
+    if let Some(widgets) = widgets {
+        widgets.note_named(group, id, response, ui.clip_rect());
     }
 }
 

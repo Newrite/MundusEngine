@@ -282,7 +282,7 @@ pub(crate) fn pick(
     mut clicks: Local<ViewportClicks<PlacementPickContext>>,
     mut depth: ResMut<ViewportDepth>,
 ) {
-    if tab.as_deref() == Some(&super::workbench::Tab::Records) {
+    if tab.as_deref().is_some_and(|tab| !tab.shows_world_view()) {
         if let Some(pending) = clicks.pending.take() {
             cancel_pending(&mut depth, pending);
         }
@@ -302,7 +302,7 @@ pub(crate) fn pick(
                 None,
             );
             picks.fail(format!(
-                "viewport pick {} is outside the physical viewport input while Records is open",
+                "viewport pick {} is outside the physical viewport input while the viewport is covered",
                 request.id
             ));
         }

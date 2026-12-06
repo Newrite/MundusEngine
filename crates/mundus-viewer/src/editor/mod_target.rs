@@ -171,6 +171,18 @@ impl Mode {
         &self.disk.installed().root
     }
 
+    pub(super) fn show_profile_status(&self, ui: &mut egui::Ui) {
+        let name = &self.draft.name;
+        if self.draft.profile.packages != self.disk.installed().profile.packages {
+            ui.label(format!(
+                "{name} · Editor session uses an unsaved package order"
+            ));
+        }
+        ui.label(format!(
+            "Game profile · {name} · Save profile in the profile browser"
+        ));
+    }
+
     fn in_game(&self, folder: &Path) -> bool {
         self.disk
             .installed()
@@ -625,6 +637,9 @@ pub(crate) fn panel(
                         }
                         if let Some(folder) = folder {
                             ui.separator();
+                            if draft.profile.packages != disk.installed().profile.packages {
+                                ui.label("Reloading the active mod keeps this session's package order.");
+                            }
                             if ui.button("Reload active mod from disk").clicked() {
                                 action = Some(Action::Choose(Destination::Reload(folder.clone())));
                             }

@@ -115,7 +115,7 @@ pub(crate) fn placement_pointer(
     let context = contexts.ctx_mut()?;
     let scale = context.pixels_per_point();
     let ready = stream.ready(&preview.room) && stream.placement_preview_binding(&preview.room);
-    if tab.as_deref() == Some(&super::Tab::Records) {
+    if tab.as_deref().is_some_and(|tab| !tab.shows_world_view()) {
         if browser.moving_placement() {
             browser.pointer(&view, PointerEvent::Cancel, scale, ready)?;
         }

@@ -184,6 +184,14 @@ enum Action {
     Reload,
     Open,
     Save,
+    KeepEditing,
+    SaveAndContinue,
+    DiscardAndContinue,
+}
+
+enum ProfileTransition {
+    Select(String),
+    Reload,
 }
 
 struct Draft {
@@ -248,9 +256,10 @@ struct Selector {
     names: Vec<String>,
     catalogue: BTreeMap<PathBuf, Result<InstalledPackage, String>>,
     draft: Option<Draft>,
+    pending: Option<ProfileTransition>,
     task: Option<Task<io::Result<Accepted>>>,
     error: Option<String>,
-    saved: bool,
+    saved: Option<String>,
 }
 
 impl Selector {
@@ -260,9 +269,10 @@ impl Selector {
             catalogue: Self::catalogue(&root)?,
             root,
             draft: None,
+            pending: None,
             task: None,
             error: None,
-            saved: false,
+            saved: None,
         };
         let initial = selector
             .names
@@ -312,22 +322,39 @@ impl Selector {
     }
 
     fn handle(&mut self, action: Action) -> io::Result<()> {
-        self.saved = false;
+        self.saved = None;
         match action {
-            Action::Select { name } => return self.select(&name),
-            Action::Reload => {
-                self.names = self.root.profile_names()?;
-                self.catalogue = Self::catalogue(&self.root)?;
-                if let Some(name) = self
-                    .draft
-                    .as_ref()
-                    .map(|draft| draft.source.installed().name.clone())
-                    .or_else(|| self.names.first().cloned())
-                {
-                    return self.select(&name);
+            Action::KeepEditing => {
+                self.pending = None;
+                return Ok(());
+            }
+            Action::SaveAndContinue => {
+                return if self.pending.is_some() {
+                    self.publish_or_open(true)
+                } else {
+                    Ok(())
+                };
+            }
+            Action::DiscardAndContinue => {
+                if let Some(transition) = self.pending.take() {
+                    return self.transition(transition);
                 }
                 return Ok(());
             }
+            _ if self.pending.is_some() => return Ok(()),
+            Action::Select { name } => {
+                if self
+                    .draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.source.installed().name == name)
+                {
+                    return Ok(());
+                }
+                return self.request_transition(ProfileTransition::Select(name));
+            }
+            Action::Reload => return self.request_transition(ProfileTransition::Reload),
+            Action::Open => return self.publish_or_open(false),
+            Action::Save => return self.publish_or_open(true),
             _ => {}
         }
         let draft = self
@@ -350,34 +377,66 @@ impl Selector {
             Action::Cancel => draft
                 .packages
                 .clone_from(&draft.source.installed().profile.packages),
-            Action::Open | Action::Save => {
-                draft
-                    .order
-                    .as_ref()
-                    .map_err(|error| io::Error::other(error.clone()))?;
-                let source = draft.source.clone();
-                let packages = draft.packages.clone();
-                let save = matches!(action, Action::Save);
-                if !save || draft.changed() {
-                    self.task = Some(AsyncComputeTaskPool::get().spawn(async move {
-                        let validate = crate::records_host::validate_installed_selection;
-                        if save {
-                            source.save(packages, validate).map(Accepted::Saved)
-                        } else {
-                            source.check_current()?;
-                            let profile = source.select(packages)?;
-                            validate(&profile)?;
-                            source.check_current()?;
-                            Ok(Accepted::Opened(Selection::from_opened(profile, &source)))
-                        }
-                    }));
-                }
-            }
-            Action::Select { .. } | Action::Reload => {
-                unreachable!("profile selection handled above")
-            }
+            _ => unreachable!("profile action handled above"),
         }
         draft.resolve(&self.catalogue);
+        Ok(())
+    }
+
+    fn request_transition(&mut self, transition: ProfileTransition) -> io::Result<()> {
+        if self.draft.as_ref().is_some_and(Draft::changed) {
+            self.pending = Some(transition);
+            Ok(())
+        } else {
+            self.transition(transition)
+        }
+    }
+
+    fn transition(&mut self, transition: ProfileTransition) -> io::Result<()> {
+        match transition {
+            ProfileTransition::Select(name) => self.select(&name),
+            ProfileTransition::Reload => {
+                self.names = self.root.profile_names()?;
+                self.catalogue = Self::catalogue(&self.root)?;
+                if let Some(name) = self
+                    .draft
+                    .as_ref()
+                    .map(|draft| draft.source.installed().name.clone())
+                    .or_else(|| self.names.first().cloned())
+                {
+                    self.select(&name)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn publish_or_open(&mut self, save: bool) -> io::Result<()> {
+        let draft = self
+            .draft
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Choose a profile first"))?;
+        draft
+            .order
+            .as_ref()
+            .map_err(|error| io::Error::other(error.clone()))?;
+        if save && !draft.changed() {
+            return Ok(());
+        }
+        let source = draft.source.clone();
+        let packages = draft.packages.clone();
+        self.task = Some(AsyncComputeTaskPool::get().spawn(async move {
+            let validate = crate::records_host::validate_installed_selection;
+            if save {
+                source.save(packages, validate).map(Accepted::Saved)
+            } else {
+                source.check_current()?;
+                let profile = source.select(packages)?;
+                validate(&profile)?;
+                source.check_current()?;
+                Ok(Accepted::Opened(Selection::from_opened(profile, &source)))
+            }
+        }));
         Ok(())
     }
 }
@@ -411,17 +470,30 @@ fn poll_selection(
             }
         }
         Ok(Accepted::Saved(source)) => {
+            selector.saved = Some(source.installed().name.clone());
             if let Some(draft) = &mut selector.draft {
                 draft.source = source;
             }
-            selector.saved = true;
+            if let Some(transition) = selector.pending.take() {
+                selector.error = selector
+                    .transition(transition)
+                    .err()
+                    .map(|error| error.to_string());
+            }
         }
         Err(error) => selector.error = Some(error.to_string()),
     }
 }
 
-fn draw(mut contexts: EguiContexts, mut selector: ResMut<Selector>) -> bevy::prelude::Result {
+fn draw(
+    mut contexts: EguiContexts,
+    mut selector: ResMut<Selector>,
+    mut widgets: Option<ResMut<proof::Widgets>>,
+) -> bevy::prelude::Result {
     let context = contexts.ctx_mut()?;
+    if let Some(widgets) = &mut widgets {
+        widgets.clear();
+    }
     let mut viewport = egui::Ui::new(
         context.clone(),
         egui::Id::new("editor-profiles"),
@@ -431,29 +503,41 @@ fn draw(mut contexts: EguiContexts, mut selector: ResMut<Selector>) -> bevy::pre
     );
     let mut action = None;
     let busy = selector.task.is_some();
+    let blocked = busy || selector.pending.is_some();
     let draft = selector.draft.as_ref();
     egui::Panel::top("profile-picker").show(&mut viewport, |ui| {
         ui.add_space(8.);
         ui.heading("Open an Editor session");
         ui.add_space(4.);
-        ui.add_enabled_ui(!busy, |ui| {
+        ui.add_enabled_ui(!blocked, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Profile");
                 let name = draft.map_or("Choose a profile", |draft| {
                     draft.source.installed().name.as_str()
                 });
-                egui::ComboBox::from_id_salt("installed-profile")
+                let profiles = egui::ComboBox::from_id_salt("installed-profile")
                     .selected_text(name)
                     .show_ui(ui, |ui| {
                         for candidate in &selector.names {
-                            if ui.selectable_label(candidate == name, candidate).clicked() {
+                            let profile = ui.selectable_label(candidate == name, candidate);
+                            if let Some(widgets) = &mut widgets {
+                                widgets.note(candidate, &profile, ui.clip_rect());
+                            }
+                            if profile.clicked() {
                                 action = Some(Action::Select {
                                     name: candidate.clone(),
                                 });
                             }
                         }
                     });
-                if ui.button("Reload from disk").clicked() {
+                if let Some(widgets) = &mut widgets {
+                    widgets.note("profiles", &profiles.response, ui.clip_rect());
+                }
+                let reload = ui.button("Reload from disk");
+                if let Some(widgets) = &mut widgets {
+                    widgets.note("reload", &reload, ui.clip_rect());
+                }
+                if reload.clicked() {
                     action = Some(Action::Reload);
                 }
                 if let Some(draft) = draft {
@@ -479,19 +563,22 @@ fn draw(mut contexts: EguiContexts, mut selector: ResMut<Selector>) -> bevy::pre
         ui.horizontal(|ui| {
             let changed = draft.is_some_and(Draft::changed);
             if ui
-                .add_enabled(!busy && draft.is_some(), egui::Button::new("Open session"))
+                .add_enabled(
+                    !blocked && draft.is_some(),
+                    egui::Button::new("Open session"),
+                )
                 .clicked()
             {
                 action = Some(Action::Open);
             }
             if ui
-                .add_enabled(!busy && changed, egui::Button::new("Save profile"))
+                .add_enabled(!blocked && changed, egui::Button::new("Save profile"))
                 .clicked()
             {
                 action = Some(Action::Save);
             }
             if ui
-                .add_enabled(!busy && changed, egui::Button::new("Cancel changes"))
+                .add_enabled(!blocked && changed, egui::Button::new("Cancel changes"))
                 .clicked()
             {
                 action = Some(Action::Cancel);
@@ -499,8 +586,8 @@ fn draw(mut contexts: EguiContexts, mut selector: ResMut<Selector>) -> bevy::pre
             if busy {
                 ui.spinner();
                 ui.label("Validating selected packages…");
-            } else if selector.saved {
-                ui.label("Profile saved");
+            } else if let Some(name) = &selector.saved {
+                ui.label(format!("Game profile saved · {name}"));
             } else if changed {
                 ui.label("Unsaved package changes");
             }
@@ -519,7 +606,7 @@ fn draw(mut contexts: EguiContexts, mut selector: ResMut<Selector>) -> bevy::pre
             egui::ScrollArea::vertical()
                 .id_salt("requested-order")
                 .show(&mut columns[0], |ui| {
-                    ui.add_enabled_ui(!busy, |ui| {
+                    ui.add_enabled_ui(!blocked, |ui| {
                         for (index, folder) in draft.packages.iter().enumerate() {
                             package_row(
                                 ui,
@@ -555,6 +642,55 @@ fn draw(mut contexts: EguiContexts, mut selector: ResMut<Selector>) -> bevy::pre
                 });
         });
     });
+    if let Some(transition) = &selector.pending {
+        let current = draft.expect("dirty draft").source.installed().name.as_str();
+        let message = match transition {
+            ProfileTransition::Select(name) => {
+                format!("Save or discard changes to {current} before switching to {name}.")
+            }
+            ProfileTransition::Reload => {
+                format!("Save or discard changes to {current} before reloading from disk.")
+            }
+        };
+        let modal = egui::Modal::new(egui::Id::new("unsaved profile order")).show(context, |ui| {
+            ui.heading("Unsaved package order");
+            ui.label(message);
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let choice = ui.button("Keep editing");
+                    if let Some(widgets) = &mut widgets {
+                        widgets.note("keep", &choice, ui.clip_rect());
+                    }
+                    if choice.clicked() {
+                        action = Some(Action::KeepEditing);
+                    }
+                    let choice = ui.button("Save profile and continue");
+                    if let Some(widgets) = &mut widgets {
+                        widgets.note("save_and_continue", &choice, ui.clip_rect());
+                    }
+                    if choice.clicked() {
+                        action = Some(Action::SaveAndContinue);
+                    }
+                    let choice = ui.button("Discard and continue");
+                    if let Some(widgets) = &mut widgets {
+                        widgets.note("discard_and_continue", &choice, ui.clip_rect());
+                    }
+                    if choice.clicked() {
+                        action = Some(Action::DiscardAndContinue);
+                    }
+                });
+            });
+            if busy {
+                ui.spinner();
+            }
+            if let Some(error) = &selector.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+        });
+        if !busy && modal.should_close() {
+            action = Some(Action::KeepEditing);
+        }
+    }
     if let Some(action) = action {
         selector.apply(action);
     }

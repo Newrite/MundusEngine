@@ -261,6 +261,7 @@ def main():
     parser.add_argument("--inherit-render-environment", action="store_true",
                         help="keep explicitly set Vulkan, logging and color environment overrides")
     parser.add_argument("--audit", type=Path, help="override the path of the JSON process audit")
+    parser.add_argument("--stderr-log", type=Path, help="write stderr to a separate file")
     parser.add_argument("log", type=Path)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     options = parser.parse_args()
@@ -273,7 +274,7 @@ def main():
         filters = settings.get("RUST_LOG", VULKAN_CAPTURE_ENV["RUST_LOG"])
         settings["RUST_LOG"] = filters + "," + options.logging if filters else options.logging
     run_gpu(options.command, options.log.resolve(), cwd=Path.cwd(), timeout=options.timeout,
-            settings=settings, audit_path=options.audit)
+            settings=settings, audit_path=options.audit, stderr_log=options.stderr_log)
 
 
 def run_cli(entrypoint):

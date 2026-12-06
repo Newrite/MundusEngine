@@ -23,6 +23,12 @@ pub(crate) enum Tab {
     Changes,
 }
 
+impl Tab {
+    pub(super) fn shows_world_view(self) -> bool {
+        matches!(self, Self::World | Self::Terrain)
+    }
+}
+
 #[derive(SystemParam)]
 pub(crate) struct UiViewport<'w, 's> {
     editor: Option<Res<'w, EditorViewport>>,
@@ -79,16 +85,28 @@ pub(super) fn records(
     viewport: &UiViewport,
     show: impl FnOnce(&mut egui::Ui),
 ) {
+    authoring_workspace(context, viewport, "records workspace", show);
+}
+
+pub(super) fn changes(
+    context: &egui::Context,
+    viewport: &UiViewport,
+    show: impl FnOnce(&mut egui::Ui),
+) {
+    authoring_workspace(context, viewport, "changes workspace", show);
+}
+
+fn authoring_workspace(
+    context: &egui::Context,
+    viewport: &UiViewport,
+    id: &str,
+    show: impl FnOnce(&mut egui::Ui),
+) {
     let Some(view) = view_rect(context, viewport) else {
         return;
     };
     let rect = egui::Rect::from_min_max(view.left_top(), context.viewport_rect().right_bottom());
-    let mut ui = region(
-        context,
-        "records workspace",
-        rect,
-        egui::Color32::from_rgb(26, 30, 33),
-    );
+    let mut ui = region(context, id, rect, egui::Color32::from_rgb(26, 30, 33));
     show(&mut ui);
 }
 

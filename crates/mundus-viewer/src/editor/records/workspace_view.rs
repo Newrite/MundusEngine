@@ -241,6 +241,7 @@ impl Workspace {
             selected: cell.as_ref(),
             field_input: field,
             busy,
+            installed: installed.is_some(),
             widgets,
         };
         comparison
@@ -276,7 +277,7 @@ impl Workspace {
             }
             let save = ui.add_enabled(
                 !busy && (self.dirty || self.has_field_draft()),
-                egui::Button::new("Save packages..."),
+                egui::Button::new("Review & save packages"),
             );
             if let Some(widgets) = widgets {
                 widgets.note(Widget::Save, &save, ui.clip_rect());
