@@ -17,11 +17,33 @@ pub struct WindowPresentPlugin;
 
 impl Plugin for WindowPresentPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(ExtractComponentPlugin::<WindowPresentRequest>::default());
+        app.add_plugins((
+            ExtractComponentPlugin::<WindowPresentRequest>::default(),
+            ExtractComponentPlugin::<WindowPresentOverlay>::default(),
+        ));
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app.init_resource::<WindowPresentDraws>();
         }
     }
+}
+
+/// Marks a camera that composites over the named camera's intermediate color
+/// image without replacing its scene. Attach it only to an overlay that loads
+/// that image and keeps the base camera's scene in the composition.
+#[derive(Clone, Copy, Component, ExtractComponent)]
+#[extract_app(RenderApp)]
+pub struct WindowPresentOverlay(pub Entity);
+
+/// The encoded final blit to the window. An overlay can preserve an existing
+/// witness only if it actually loads the same output and blits the same source.
+#[derive(Clone, Copy)]
+pub struct WindowPresentOutput {
+    /// Acquired window color view written by the blit.
+    pub surface: TextureViewId,
+    /// Intermediate color view sampled by the blit.
+    pub source: TextureViewId,
+    /// Base camera of a declared overlay, when the output attachment was loaded.
+    pub overlay_of: Option<Entity>,
 }
 
 /// Attach to the camera whose current final output should reach the primary window.
@@ -97,7 +119,10 @@ impl WindowPresentRequest {
     }
 
     pub(crate) fn covered_frame(&self) -> Option<Arc<AtomicBool>> {
-        self.covered_frame.as_ref().filter(|_| self.pending()).cloned()
+        self.covered_frame
+            .as_ref()
+            .filter(|_| self.pending())
+            .cloned()
     }
 
     /// Cancel a request, including copies already extracted to the render world.
@@ -129,7 +154,8 @@ impl WindowPresentRequest {
 
 pub(crate) struct WindowDraw {
     camera: Entity,
-    view: TextureViewId,
+    surface: TextureViewId,
+    source: TextureViewId,
     render_frame: u32,
     request: WindowPresentRequest,
 }
@@ -196,19 +222,19 @@ impl WindowPresentDraws {
     }
 
     /// Record a final output draw after its pass has actually been encoded.
-    /// An unrelated camera drawing later to the same target supersedes the witness.
+    /// A later draw supersedes the witness unless it composites over that
+    /// exact camera, source and surface in the same frame.
     pub fn record(
         &mut self,
         window: Entity,
         camera: Option<Entity>,
         frame: u32,
-        view: TextureViewId,
+        output: WindowPresentOutput,
         request: Option<&WindowPresentRequest>,
     ) {
         if self.approvals.is_empty() {
             return;
         }
-        self.draws.remove(&window);
         if let Some(camera) = camera
             && let Some(request) = request
             && request.window == window
@@ -218,12 +244,32 @@ impl WindowPresentDraws {
                 window,
                 WindowDraw {
                     camera,
-                    view,
+                    surface: output.surface,
+                    source: output.source,
                     render_frame: frame,
                     request: request.clone(),
                 },
             );
+        } else if let Some(draw) = self.draws.get(&window) {
+            if output.overlay_of == Some(draw.camera)
+                && output.surface == draw.surface
+                && output.source == draw.source
+                && frame == draw.render_frame
+            {
+                bevy_log::trace!(
+                    ?window, base = ?draw.camera, overlay = ?camera, frame,
+                    surface = ?output.surface, source = ?output.source,
+                    "Retained window present witness through shared color composition"
+                );
+            } else {
+                self.draws.remove(&window);
+            }
         }
+    }
+
+    /// Discard a witness if a pass cleared the surface without encoding a blit.
+    pub fn invalidate(&mut self, window: Entity) {
+        self.draws.remove(&window);
     }
 
     pub(crate) fn take(
@@ -234,13 +280,21 @@ impl WindowPresentDraws {
     ) -> Option<WindowDraw> {
         self.draws
             .remove(&window)
-            .filter(|draw| primary && acquired_view == Some(draw.view) && draw.request.pending())
+            .filter(|draw| primary && acquired_view == Some(draw.surface) && draw.request.pending())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn output(surface: TextureViewId) -> WindowPresentOutput {
+        WindowPresentOutput {
+            surface,
+            source: TextureViewId::new(),
+            overlay_of: None,
+        }
+    }
 
     #[test]
     fn only_the_matching_primary_surface_handoff_completes_once() {
@@ -257,20 +311,20 @@ mod tests {
             (true, None),
             (true, Some(TextureViewId::new())),
         ] {
-            draws.record(window, Some(camera), 1, surface, Some(&request));
+            draws.record(window, Some(camera), 1, output(surface), Some(&request));
             assert!(draws.take(window, primary, view).is_none());
             assert!(request.take().is_none());
         }
-        draws.record(other, Some(camera), 1, surface, Some(&request));
+        draws.record(other, Some(camera), 1, output(surface), Some(&request));
         assert!(draws.take(other, true, Some(surface)).is_none());
-        draws.record(window, Some(camera), 1, surface, Some(&request));
-        draws.record(window, Some(other), 1, surface, None);
+        draws.record(window, Some(camera), 1, output(surface), Some(&request));
+        draws.record(window, Some(other), 1, output(surface), None);
         assert!(draws.take(window, true, Some(surface)).is_none());
-        draws.record(window, Some(camera), 1, surface, Some(&request));
+        draws.record(window, Some(camera), 1, output(surface), Some(&request));
         draws.clear();
         assert!(draws.take(window, true, Some(surface)).is_none());
         draws.approve(camera, 2, &request);
-        draws.record(window, Some(camera), 2, surface, Some(&request));
+        draws.record(window, Some(camera), 2, output(surface), Some(&request));
         let now = Instant::now();
         draws
             .take(window, true, Some(surface))
@@ -282,9 +336,75 @@ mod tests {
             (camera, window, 7)
         );
         assert_eq!(receipt.render_frame, 2);
-        draws.record(window, Some(camera), 2, surface, Some(&request));
+        draws.record(window, Some(camera), 2, output(surface), Some(&request));
         assert!(draws.take(window, true, Some(surface)).is_none());
         assert!(request.take().is_none());
+    }
+
+    #[test]
+    fn matching_overlay_keeps_the_qualified_scene_receipt() {
+        let mut world = World::new();
+        let base = world.spawn_empty().id();
+        let overlay = world.spawn_empty().id();
+        let window = world.spawn_empty().id();
+        let surface = TextureViewId::new();
+        let initial = output(surface);
+        let composition = WindowPresentOutput {
+            overlay_of: Some(base),
+            ..initial
+        };
+        let request = WindowPresentRequest::new(window, 9);
+        let mut draws = WindowPresentDraws::default();
+        draws.approve(base, 4, &request);
+
+        draws.record(window, Some(overlay), 4, composition, None);
+        assert!(draws.take(window, true, Some(surface)).is_none());
+
+        for output in [
+            initial,
+            WindowPresentOutput {
+                overlay_of: Some(overlay),
+                ..composition
+            },
+            WindowPresentOutput {
+                source: TextureViewId::new(),
+                ..composition
+            },
+            WindowPresentOutput {
+                surface: TextureViewId::new(),
+                ..composition
+            },
+        ] {
+            draws.record(window, Some(base), 4, initial, Some(&request));
+            draws.record(window, Some(overlay), 4, output, None);
+            assert!(draws.take(window, true, Some(surface)).is_none());
+        }
+
+        draws.record(window, Some(base), 4, initial, Some(&request));
+        draws.record(window, Some(overlay), 5, composition, None);
+        assert!(draws.take(window, true, Some(surface)).is_none());
+
+        draws.record(window, Some(base), 4, initial, Some(&request));
+        draws.invalidate(window);
+        assert!(draws.take(window, true, Some(surface)).is_none());
+
+        draws.record(window, Some(base), 4, initial, Some(&request));
+        draws.record(window, Some(overlay), 4, composition, None);
+        let now = Instant::now();
+        draws
+            .take(window, true, Some(surface))
+            .unwrap()
+            .finish(now, now);
+        let receipt = request.take().unwrap();
+        assert_eq!(
+            (
+                receipt.camera,
+                receipt.window,
+                receipt.token,
+                receipt.render_frame
+            ),
+            (base, window, 9, 4)
+        );
     }
 
     #[test]
@@ -296,7 +416,7 @@ mod tests {
         let request = WindowPresentRequest::new(window, 8);
         let mut draws = WindowPresentDraws::default();
         draws.approve(camera, 2, &request);
-        draws.record(window, Some(camera), 2, surface, Some(&request));
+        draws.record(window, Some(camera), 2, output(surface), Some(&request));
         let draw = draws.take(window, true, Some(surface)).unwrap();
         request.cancel();
         let now = Instant::now();

@@ -23,7 +23,8 @@ mod present_receipt;
 pub mod screenshot;
 
 pub use present_receipt::{
-    WindowPresentDraws, WindowPresentPlugin, WindowPresentReceipt, WindowPresentRequest,
+    WindowPresentDraws, WindowPresentOutput, WindowPresentOverlay, WindowPresentPlugin,
+    WindowPresentReceipt, WindowPresentRequest,
 };
 
 use screenshot::ScreenshotPlugin;

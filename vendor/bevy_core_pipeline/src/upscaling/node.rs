@@ -5,13 +5,15 @@ use bevy_ecs::prelude::*;
 use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
-    render_resource::{BindGroup, PipelineCache, RenderPassDescriptor, TextureViewId},
+    render_resource::{BindGroup, LoadOp, PipelineCache, RenderPassDescriptor, TextureViewId},
     renderer::{RenderContext, ViewQuery},
     sync_world::MainEntity,
     view::{
         ViewTarget,
         image_output::ImageOutputDraws,
-        window::{WindowPresentDraws, WindowPresentRequest},
+        window::{
+            WindowPresentDraws, WindowPresentOutput, WindowPresentOverlay, WindowPresentRequest,
+        },
     },
 };
 
@@ -27,17 +29,19 @@ pub fn upscaling(
         Option<&ExtractedCamera>,
         Option<&MainEntity>,
         Option<&WindowPresentRequest>,
+        Option<&WindowPresentOverlay>,
     )>,
     pipeline_cache: Res<PipelineCache>,
     blit_pipeline: Res<BlitPipeline>,
     clear_color_global: Res<ClearColor>,
     mut cache: Local<UpscalingBindGroupCache>,
     frame: Res<FrameCount>,
-    present_draws: Option<ResMut<WindowPresentDraws>>,
+    mut present_draws: Option<ResMut<WindowPresentDraws>>,
     image_draws: Option<ResMut<ImageOutputDraws>>,
     mut ctx: RenderContext,
 ) {
-    let (target, upscaling_target, camera, main_entity, present_request) = view.into_inner();
+    let (target, upscaling_target, camera, main_entity, present_request, overlay) =
+        view.into_inner();
     let camera_target = camera.and_then(|camera| camera.target.as_ref());
     let window = match camera_target {
         Some(NormalizedRenderTarget::Window(window)) => Some(window.entity()),
@@ -92,6 +96,7 @@ pub fn upscaling(
         return;
     };
 
+    let loads_surface = matches!(out_attachment.ops.load, LoadOp::Load);
     let pass_descriptor = RenderPassDescriptor {
         label: Some("upscaling"),
         color_attachments: &[Some(out_attachment)],
@@ -105,7 +110,15 @@ pub fn upscaling(
         // we need to do some work on the swapchain to avoid uninitialized-drawable
         // artifacts (a pink/magenta screen) on Metal platforms
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        ctx.command_encoder().begin_render_pass(&pass_descriptor);
+        {
+            ctx.command_encoder().begin_render_pass(&pass_descriptor);
+            if !loads_surface
+                && let Some(window) = window
+                && let Some(draws) = present_draws.as_deref_mut()
+            {
+                draws.invalidate(window);
+            }
+        }
         return;
     };
 
@@ -133,10 +146,26 @@ pub fn upscaling(
     let Some(output) = target.out_texture() else {
         return;
     };
-    if let Some(mut draws) = present_draws
+    if let Some(draws) = present_draws.as_deref_mut()
         && let Some(window) = window
     {
-        draws.record(window, main_entity, frame.0, output.id(), present_request);
+        let overlay_of = overlay
+            .filter(|_| loads_surface)
+            .filter(|_| {
+                camera.is_some_and(|camera| matches!(camera.clear_color, ClearColorConfig::None))
+            })
+            .map(|overlay| overlay.0);
+        draws.record(
+            window,
+            main_entity,
+            frame.0,
+            WindowPresentOutput {
+                surface: output.id(),
+                source: main_texture_view.id(),
+                overlay_of,
+            },
+            present_request,
+        );
     }
     if let Some(mut draws) = image_draws
         && let Some(camera) = main_entity

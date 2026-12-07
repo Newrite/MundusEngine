@@ -18,7 +18,9 @@ far geometry preparation, placement preparation, cache validation, CPU
 generation, catalogue publication, world initialization, and initial streaming.
 The far geometry and placement stages include any repairs to their stores.
 The held main eye waits for its selected working set and a completed final
-output before gameplay starts. Windowed Game acknowledges the actual present.
+output before gameplay starts. Windowed Game and Editor acknowledge the actual
+present. The Editor's full-window UI composites over the main eye's shared color
+image so the world remains part of that present.
 GPU headless Game acknowledges completion of the final image write for the
 qualified view and generation. [Main view output](main_view.rs) supplies the
 camera's render target and the shared screenshot endpoint. Host and GPU

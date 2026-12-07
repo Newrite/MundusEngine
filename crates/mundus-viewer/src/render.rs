@@ -27,7 +27,7 @@ use bevy::{
         ExtractSchedule, RenderApp,
         render_resource::{AsBindGroup, Extent3d, TextureDimension, TextureFormat, TextureUsages},
         renderer::{RenderAdapter, RenderDevice},
-        view::{DebandDither, NoIndirectDrawing, Tonemapping},
+        view::{DebandDither, NoIndirectDrawing, Tonemapping, window::WindowPresentOverlay},
     },
     shader::ShaderRef,
 };
@@ -270,6 +270,7 @@ fn setup(
         settings.auto_create_primary_context = false;
         if viewport.editor_rect().is_some() {
             main_eye.insert(PhysicalViewport);
+            let base_camera = main_eye.id();
             let mut ui = main_eye.commands_mut().spawn((
                 Camera2d,
                 Camera {
@@ -282,6 +283,7 @@ fn setup(
                 Msaa::Off,
                 Tonemapping::None,
                 PrimaryEguiContext,
+                WindowPresentOverlay(base_camera),
             ));
             if exterior.atmosphere.is_some() {
                 // Match MainEye's intermediate format to share its compositing texture.
