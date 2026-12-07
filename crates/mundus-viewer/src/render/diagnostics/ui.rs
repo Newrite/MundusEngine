@@ -7,7 +7,7 @@ use super::*;
 
 const REFRESH: Duration = Duration::from_millis(100);
 const TABLE_REFRESH: Duration = Duration::from_millis(220);
-const WORLD_AVAILABILITY_REFRESH: Duration = Duration::from_secs(1);
+const AVAILABILITY_REFRESH: Duration = Duration::from_secs(1);
 const POINT_REFRESH: Duration = Duration::from_millis(350);
 const TIMEOUT: Duration = Duration::from_secs(2);
 const ATTEMPTS: u8 = 4;
@@ -68,8 +68,9 @@ impl Tile {
     fn can_refresh(&self, now: Instant) -> bool {
         self.attempts < ATTEMPTS
             && match self.state.status {
-                Status::Unsupported => false,
-                Status::Disabled => self.recheck_at.is_some_and(|time| now >= time),
+                Status::Disabled | Status::Unsupported => {
+                    self.recheck_at.is_some_and(|time| now >= time)
+                }
                 _ => true,
             }
     }
@@ -77,11 +78,10 @@ impl Tile {
     fn observe(&mut self, state: Availability, now: Instant) {
         self.state = state;
         self.attempts = 0;
-        // A linked mirror or directional layer can enter this camera's view
-        // without changing rooms or replacing its viewport.
-        self.recheck_at = (state.status == Status::Disabled
-            && matches!(self.mode, Mode::ReflectionLod | Mode::ShadowLod))
-        .then_some(now + WORLD_AVAILABILITY_REFRESH);
+        // Source availability can change with visibility or residency while
+        // the camera, viewport and selected channel keep the same identity.
+        self.recheck_at = matches!(state.status, Status::Disabled | Status::Unsupported)
+            .then_some(now + AVAILABILITY_REFRESH);
     }
 
     fn retry(&mut self, state: Availability) {
@@ -826,20 +826,21 @@ mod request_tests {
     use super::*;
 
     #[test]
-    fn disabled_view_dependent_world_channels_can_recover() {
+    fn unavailable_channels_can_recover_without_a_view_change() {
         let now = Instant::now();
-        for mode in [Mode::ReflectionLod, Mode::ShadowLod] {
+        for (mode, status) in [
+            (Mode::ReflectionLod, Status::Disabled),
+            (Mode::Wireframe, Status::Unsupported),
+        ] {
             let mut tile = Tile::new(mode);
-            tile.observe(Availability::new(Status::Disabled, None), now);
+            tile.observe(Availability::new(status, None), now);
             assert!(!tile.can_refresh(now));
-            let later = now + WORLD_AVAILABILITY_REFRESH;
+            let later = now + AVAILABILITY_REFRESH;
             assert!(tile.can_refresh(later));
             tile.observe(Availability::READY, later);
             assert!(tile.can_refresh(later));
+            assert_eq!(tile.state.status, Status::Ready);
         }
-        let mut tile = Tile::new(Mode::Ao);
-        tile.observe(Availability::new(Status::Disabled, None), now);
-        assert!(!tile.can_refresh(now + WORLD_AVAILABILITY_REFRESH));
     }
 
     #[test]

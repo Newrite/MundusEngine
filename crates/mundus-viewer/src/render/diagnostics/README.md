@@ -13,8 +13,8 @@ texture stays in use until its replacement is ready. A mode or viewport
 change shows the live scene while the next image prepares. Hover shows the
 raw value and placement key when available for that pixel in the displayed
 frame. Image views target a refresh every 100 ms. Open-world tables target
-220 ms. A currently absent mirror or directional layer is checked once a
-second while its channel is open. Selected vertex views target 350 ms and use the full point raster
+220 ms. An unavailable source is checked once a second while its channel
+is open because visibility and residency can change. Selected vertex views target 350 ms and use the full point raster
 to preserve nearest-marker selection. Live scene schedules no View passes
 or readbacks.
 
