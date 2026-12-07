@@ -5,20 +5,35 @@ geometry subtypes for native base objects. Each stable RecordKey or
 PlacementKey appears once. Search matches stable keys, authored Editor IDs
 including overridden IDs, and available display names. Package and active-mod
 filters use participation in authored history. Removed keys can be shown on
-their own.
+their own. Use Ctrl+F (Command+F on macOS) to focus search. Press Enter or
+Down to enter the results. The tree highlights the keyboard row. Up and Down
+move between visible rows, Left and Right collapse or open branches, and
+Enter toggles a branch or selects the focused record. The package picker
+searches within the profile's enabled package IDs.
 
 Fields initially compare the origin, active mod, and profile winner. History
 shows each operation in application order. Check providers there to pin
 columns and select a provider to inspect its operation and provenance. Choose
 **All versions** for a horizontally scrollable comparison or **Suggested**
 to restore the initial columns. The field column and version headers stay
-visible during scrolling. **Differences only** compares the shown authored
+visible during scrolling. Drag a header's right edge to resize its column.
+Double-click the edge to restore automatic width. The Source and Winner roles
+follow the authored history. Editable identifies a writable Put, and Editing
+names the package that receives the current field draft. **Differences only** compares the shown authored
 Put values, including component and field presence. Fields distinguish
 **No operation**, **Remove**, **Omitted** with its schema default when
 applicable, and **Authored default** for an authored value equal to that default. For
 Image and Model records, **Profile asset file** shows the resolved payload's provider
 and path. An asset-only mod can supply the payload while another package
 provides the winning definition.
+
+Field previews show compact numbers, including units declared in names such
+as massGrams. Material tint has an sRGB swatch and RGB components. Use the
+arrow alongside a reference to open its target. The aggregate disclosure
+opens its members, and **Inspect value** or the cell's context menu exposes
+the exact value for clipboard copy. Clipboard copy uses the value from that
+version before preview formatting. **Copy field** transfers authored presence
+to another package through the draft workflow.
 
 Click a field in a writable Put to edit the version's own package. The
 comparison names the edit destination. **Apply draft** validates the edit

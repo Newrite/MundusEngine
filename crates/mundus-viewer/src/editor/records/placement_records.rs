@@ -35,6 +35,7 @@ pub(super) struct Selection {
     locations: Vec<Location>,
     source: Option<String>,
     view: HistoryView,
+    grid: pinned_grid::Grid,
 }
 
 #[derive(Default)]
@@ -119,6 +120,7 @@ impl Selection {
             locations,
             source,
             view: HistoryView::default(),
+            grid: pinned_grid::Grid::default(),
         })
     }
 
@@ -257,12 +259,13 @@ impl Selection {
         let row_at = |row| differences.map_or(row, |rows| rows[row]);
         let mut action = None;
         let mut viewed = None;
+        let mut grid = std::mem::take(&mut self.grid);
         ui.push_id(("placement", &self.key), |ui| {
-            pinned_grid::show(
+            grid.show(
                 ui,
                 height,
                 row_count,
-                self.displayed.len(),
+                self.displayed.iter().map(|&i| &self.columns[i].provider),
                 |ui, cell| match cell {
                     Cell::Corner => {
                         ui.strong("Field");
@@ -274,6 +277,7 @@ impl Selection {
                             ui,
                             Some(&self.viewed),
                             false,
+                            None,
                             operation(version),
                             widgets,
                         ) {
@@ -326,6 +330,7 @@ impl Selection {
                 },
             )
         });
+        self.grid = grid;
         if row_count == 0 {
             ui.label("No field differences");
         }

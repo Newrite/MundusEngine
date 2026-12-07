@@ -19,7 +19,7 @@ wgpu = { version = "=30.0.2", default-features = false }
 bevy = { version = "=0.20.1", default-features = false, features = ["3d", "keyboard", "mouse"] }
 bevy_water = { path = "../../vendor/bevy_water", version = "=0.20.0", default-features = false }
 bevy_pbr = { version = "=0.20.1", optional = true, default-features = false }
-bevy_egui = { version = "=0.43.1", default-features = false, features = ["render", "default_fonts"] }
+bevy_egui = { version = "=0.43.1", default-features = false, features = ["render", "default_fonts", "manage_clipboard"] }
 epaint_default_fonts = { version = "=0.36.2", optional = true }
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 mimalloc = { version = "=0.1.52", optional = true, default-features = false }

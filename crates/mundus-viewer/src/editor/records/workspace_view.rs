@@ -28,6 +28,7 @@ impl Workspace {
         ui: &mut egui::Ui,
         layout: &mut workbench::Layout,
         busy: bool,
+        detached: bool,
         mut widgets: Option<&mut Widgets>,
     ) -> Option<UiAction> {
         let (tree, detail) = workbench::records_columns(ui, layout);
@@ -52,6 +53,7 @@ impl Workspace {
                             .map(placements::Browser::history),
                         self.active.as_ref(),
                         selected.as_ref(),
+                        detached,
                         widgets.as_deref_mut(),
                     )
                 },
@@ -88,7 +90,7 @@ impl Workspace {
                 .on_hover_text(&self.status);
         }
         ui.separator();
-        let height = (ui.available_height() - 150.).max(56.);
+        let height = (ui.available_height() - 70.).max(56.);
         if let Some(placement) = &mut self.records_view.placement
             && let Some(browser) = &self.placement_browser
         {

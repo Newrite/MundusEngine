@@ -1382,6 +1382,7 @@ fn packed_placement_material<'a>(
 
 pub(super) enum UiAction {
     Select(RecordKey),
+    FollowReference(RecordKey),
     OpenRecord(String),
     Compare,
     ViewVersion(PackageId),
@@ -1851,7 +1852,7 @@ pub(crate) fn panel(
         {
             **tab = Tab::Changes;
         }
-        if matches!(action, UiAction::Select(_))
+        if matches!(action, UiAction::Select(_) | UiAction::FollowReference(_))
             && let Some(tab) = tab.as_deref_mut()
         {
             open_records_view(tab, records_window.as_deref_mut());
@@ -1988,7 +1989,13 @@ impl Workspace {
             });
             let body = egui::Rect::from_min_max(ui.cursor().min, ui.max_rect().max);
             ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
-                action = self.show_records_workspace(ui, layout, busy, widgets.as_deref_mut());
+                action = self.show_records_workspace(
+                    ui,
+                    layout,
+                    busy,
+                    viewport.is_none(),
+                    widgets.as_deref_mut(),
+                );
             });
         });
         let dialog_open = self.copy_command.is_some() || picker_open;
@@ -2021,6 +2028,11 @@ impl Workspace {
         use super::mod_target::PendingEdit;
         match action {
             UiAction::Select(key) => {
+                self.select(key);
+                Ok(())
+            }
+            UiAction::FollowReference(key) => {
+                self.records_view.catalog.reveal_reference(&key);
                 self.select(key);
                 Ok(())
             }
