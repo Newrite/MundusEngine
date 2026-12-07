@@ -148,12 +148,10 @@ pub fn upscaling(
     };
     if let Some(draws) = present_draws.as_deref_mut()
         && let Some(window) = window
+        && let Some(camera) = camera
     {
         let overlay_of = overlay
-            .filter(|_| loads_surface)
-            .filter(|_| {
-                camera.is_some_and(|camera| matches!(camera.clear_color, ClearColorConfig::None))
-            })
+            .filter(|_| loads_surface && matches!(camera.clear_color, ClearColorConfig::None))
             .map(|overlay| overlay.0);
         draws.record(
             window,
@@ -162,6 +160,7 @@ pub fn upscaling(
             WindowPresentOutput {
                 surface: output.id(),
                 source: main_texture_view.id(),
+                target_camera_index: camera.sorted_camera_index_for_target,
                 overlay_of,
             },
             present_request,

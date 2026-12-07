@@ -42,6 +42,8 @@ pub struct WindowPresentOutput {
     pub surface: TextureViewId,
     /// Intermediate color view sampled by the blit.
     pub source: TextureViewId,
+    /// Camera's index among the extracted cameras for this normalized target.
+    pub target_camera_index: usize,
     /// Base camera of a declared overlay, when the output attachment was loaded.
     pub overlay_of: Option<Entity>,
 }
@@ -156,6 +158,7 @@ pub(crate) struct WindowDraw {
     camera: Entity,
     surface: TextureViewId,
     source: TextureViewId,
+    last_target_camera_index: usize,
     render_frame: u32,
     request: WindowPresentRequest,
 }
@@ -223,7 +226,9 @@ impl WindowPresentDraws {
 
     /// Record a final output draw after its pass has actually been encoded.
     /// A later draw supersedes the witness unless it composites over that
-    /// exact camera, source and surface in the same frame.
+    /// exact camera, source and surface in the same frame. The camera must
+    /// immediately follow the last witnessed writer on this target because a
+    /// camera can change the intermediate image without writing to the window.
     pub fn record(
         &mut self,
         window: Entity,
@@ -246,16 +251,19 @@ impl WindowPresentDraws {
                     camera,
                     surface: output.surface,
                     source: output.source,
+                    last_target_camera_index: output.target_camera_index,
                     render_frame: frame,
                     request: request.clone(),
                 },
             );
-        } else if let Some(draw) = self.draws.get(&window) {
+        } else if let Some(draw) = self.draws.get_mut(&window) {
             if output.overlay_of == Some(draw.camera)
                 && output.surface == draw.surface
                 && output.source == draw.source
                 && frame == draw.render_frame
+                && draw.last_target_camera_index.checked_add(1) == Some(output.target_camera_index)
             {
+                draw.last_target_camera_index = output.target_camera_index;
                 bevy_log::trace!(
                     ?window, base = ?draw.camera, overlay = ?camera, frame,
                     surface = ?output.surface, source = ?output.source,
@@ -292,6 +300,7 @@ mod tests {
         WindowPresentOutput {
             surface,
             source: TextureViewId::new(),
+            target_camera_index: 0,
             overlay_of: None,
         }
     }
@@ -346,10 +355,12 @@ mod tests {
         let mut world = World::new();
         let base = world.spawn_empty().id();
         let overlay = world.spawn_empty().id();
+        let final_overlay = world.spawn_empty().id();
         let window = world.spawn_empty().id();
         let surface = TextureViewId::new();
         let initial = output(surface);
         let composition = WindowPresentOutput {
+            target_camera_index: 1,
             overlay_of: Some(base),
             ..initial
         };
@@ -390,6 +401,16 @@ mod tests {
 
         draws.record(window, Some(base), 4, initial, Some(&request));
         draws.record(window, Some(overlay), 4, composition, None);
+        draws.record(
+            window,
+            Some(final_overlay),
+            4,
+            WindowPresentOutput {
+                target_camera_index: 2,
+                ..composition
+            },
+            None,
+        );
         let now = Instant::now();
         draws
             .take(window, true, Some(surface))
@@ -405,6 +426,43 @@ mod tests {
             ),
             (base, window, 9, 4)
         );
+    }
+
+    #[test]
+    fn an_intermediate_only_camera_blocks_a_later_overlay_witness() {
+        let mut world = World::new();
+        let base = world.spawn_empty().id();
+        let overlay = world.spawn_empty().id();
+        let window = world.spawn_empty().id();
+        let surface = TextureViewId::new();
+        let initial = output(surface);
+        let request = WindowPresentRequest::new(window, 10);
+        let mut draws = WindowPresentDraws::default();
+        draws.approve(base, 4, &request);
+
+        draws.record(window, Some(base), 4, initial, Some(&request));
+        // Index 1 rendered to the intermediate image without a final blit.
+        draws.record(
+            window,
+            Some(overlay),
+            4,
+            WindowPresentOutput {
+                target_camera_index: 2,
+                overlay_of: Some(base),
+                ..initial
+            },
+            None,
+        );
+        assert!(draws.take(window, true, Some(surface)).is_none());
+
+        // With no later blit, the base draw is still the actual window output.
+        draws.record(window, Some(base), 4, initial, Some(&request));
+        let now = Instant::now();
+        draws
+            .take(window, true, Some(surface))
+            .unwrap()
+            .finish(now, now);
+        assert_eq!(request.take().unwrap().camera, base);
     }
 
     #[test]

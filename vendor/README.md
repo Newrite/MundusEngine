@@ -82,10 +82,12 @@ A render-local approval identifies the exact camera, request and frame.
 The Render fork acknowledges that frame only when its final output
 draw reached the acquired primary swapchain view and that image was handed to
 the presentation queue. An explicitly declared overlay preserves the recorded
-draw if it loads that output and blits the same intermediate color view in the
-same frame. The overlay names its base camera and must keep the base scene in
-the composition. Other final writes replace the recorded draw. Native display
-timing belongs to the platform.
+draw if it loads that output, blits the same intermediate color view in the
+same frame, and immediately follows the last witnessed camera on that target.
+An intermediate-only camera can change the source for a later blit while the
+previously written surface remains intact. The overlay names its base camera
+and must keep the base scene in the composition. Other final writes replace
+the recorded draw. Native display timing belongs to the platform.
 Main-color representation changes resolve the selected mesh allocation,
 decode metadata, pipeline and material through the existing owners. The
 selected opaque or masked lane shares the source model rows with the
