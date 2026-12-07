@@ -6,6 +6,7 @@ mod geometry_timing;
 mod gpu;
 mod id_source;
 mod preview;
+mod producers;
 mod spatial;
 pub(crate) mod ui;
 mod world;
@@ -53,6 +54,7 @@ pub(crate) enum Mode {
     MainLod,
     ShadowLod,
     ReflectionLod,
+    ScreenReflectionSource,
     TerrainResidency,
 }
 
@@ -74,7 +76,11 @@ impl Mode {
     const WORLD: [Self; 4] = [
         Self::MainLod, Self::ShadowLod, Self::ReflectionLod, Self::TerrainResidency,
     ];
-    pub(crate) const ALL: [Self; 23] = [
+    const OPEN_WORLD: [Self; 5] = [
+        Self::MainLod, Self::ShadowLod, Self::ReflectionLod, Self::ScreenReflectionSource,
+        Self::TerrainResidency,
+    ];
+    pub(crate) const ALL: [Self; 24] = [
         Self::Final,
         Self::Depth,
         Self::Id,
@@ -97,10 +103,19 @@ impl Mode {
         Self::MainLod,
         Self::ShadowLod,
         Self::ReflectionLod,
+        Self::ScreenReflectionSource,
         Self::TerrainResidency,
     ];
 
     fn world(self) -> bool {
+        Self::OPEN_WORLD.contains(&self)
+    }
+
+    fn producer_image(self) -> bool {
+        matches!(self, Self::ShadowLod | Self::ReflectionLod | Self::ScreenReflectionSource)
+    }
+
+    fn submission_table(self) -> bool {
         Self::WORLD.contains(&self)
     }
 
@@ -132,6 +147,7 @@ impl Mode {
             Self::MainLod => "main-lod",
             Self::ShadowLod => "shadow-lod",
             Self::ReflectionLod => "reflection-lod",
+            Self::ScreenReflectionSource => "screen-reflection-source",
             Self::TerrainResidency => "terrain-residency",
         }
     }
@@ -159,7 +175,8 @@ impl Mode {
             Self::Overdraw => "Overdraw",
             Self::MainLod => "Main LOD and HLOD",
             Self::ShadowLod => "Directional caster LOD",
-            Self::ReflectionLod => "Reflection geometry",
+            Self::ReflectionLod => "Planar reflection geometry",
+            Self::ScreenReflectionSource => "SSR main-eye donor",
             Self::TerrainResidency => "Terrain residency",
         }
     }
@@ -215,7 +232,8 @@ impl Mode {
             }
             Self::MainLod => "native main-eye opaque and G-buffer mesh commands",
             Self::ShadowLod => "directional atlas layers consumed by the selected camera",
-            Self::ReflectionLod => "opaque geometry from the linked native mirror and its export receipt",
+            Self::ReflectionLod => "opaque geometry from the reciprocal linked mirror export bound by this eye",
+            Self::ScreenReflectionSource => "opaque radiance and depth exported from the main eye for screen-space water reflections",
             Self::TerrainResidency => "current terrain allocations joined to native main-eye mesh commands",
         }
     }
@@ -237,8 +255,9 @@ impl Mode {
             Self::VertexColor => "linear RGBA",
             Self::TriangleDensity => "px⁻² (main pass)",
             Self::Overdraw => "covered primitive samples per main-pass pixel",
-            Self::MainLod | Self::ReflectionLod => "submitted mesh rows",
-            Self::ShadowLod => "submitted mesh rows by cascade",
+            Self::MainLod => "submitted mesh rows",
+            Self::ShadowLod => "light-space reverse-Z depth and submitted mesh rows",
+            Self::ReflectionLod | Self::ScreenReflectionSource => "export RGB and source-view depth (m)",
             Self::TerrainResidency => "page allocations and submitted mesh rows",
         }
     }
@@ -253,7 +272,9 @@ impl Mode {
             | Self::Direct
             | Self::Indirect
             | Self::Vertices
-            | Self::VertexNormals => 4,
+            | Self::VertexNormals
+            | Self::ReflectionLod
+            | Self::ScreenReflectionSource => 4,
             Self::VertexColor => 5,
             Self::Wireframe | Self::TriangleDensity => 2,
             _ => 1,
@@ -322,7 +343,8 @@ impl Mode {
             Self::Overdraw => "linear grayscale of clamped log2(1 + count) / 5",
             Self::MainLod => "colored submitted group bounds over neutral scene",
             Self::TerrainResidency => "colored streamed page bounds over neutral scene",
-            Self::ShadowLod | Self::ReflectionLod => "submission summary",
+            Self::ShadowLod => "light-space reverse-Z grayscale, checkerboard for clear depth",
+            Self::ReflectionLod | Self::ScreenReflectionSource => "sRGB of export RGB/(1+RGB), checkerboard for clear depth",
         }
     }
 }
@@ -377,6 +399,7 @@ pub(crate) struct Launch {
     pub(crate) pixels: Vec<UVec2>,
     pub(crate) placement: Option<mundus_records::PlacementKey>,
     pub(crate) timing: bool,
+    pub(crate) shadow_layer: Option<u32>,
 }
 
 impl Launch {
@@ -408,11 +431,15 @@ impl Launch {
                 || self.depth_range != DepthRange::default()
                 || !self.pixels.is_empty()
                 || self.placement.is_some()
-                || self.timing)
+                || self.timing
+                || self.shadow_layer.is_some())
         {
             return Err(
                 "render diagnostic options require --render-debug or --render-debug-runtime",
             );
+        }
+        if self.shadow_layer.is_some() && !self.modes().contains(&Mode::ShadowLod) {
+            return Err("--render-debug-shadow-layer requires shadow-lod");
         }
         if self.placement.is_some()
             && !self
@@ -443,6 +470,7 @@ struct Request {
     id: u64,
     modes: Vec<Mode>,
     preview: Option<preview::Request>,
+    shadow: Option<producers::ShadowChoice>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -498,6 +526,7 @@ struct Plane {
     source_frame: Option<u32>,
     gi: Option<deferred::GiReceipt>,
     geometry: Option<geometry::Receipt>,
+    producer: Option<producers::Receipt>,
     words: Vec<u32>,
 }
 
@@ -539,7 +568,7 @@ impl Frame {
         if plane.availability.status != Status::Ready {
             return Sample::empty(plane.availability);
         }
-        if plane.mode.world() {
+        if plane.mode.world() && !plane.mode.producer_image() {
             return Sample::empty(Availability::new(Status::Uncovered, Some("submission table has no pixel sample")));
         }
         let size = self.size();
@@ -571,6 +600,9 @@ impl Frame {
                 value: Some(Value::Scalar(0.)),
             },
             Mode::Depth | Mode::Ao => Sample::new(Value::Scalar(f32::from_bits(value))),
+            Mode::ShadowLod | Mode::ReflectionLod | Mode::ScreenReflectionSource => {
+                producers::sample(plane, index)
+            }
             Mode::Id if plane.words[index + 1] != 1 => Sample {
                 availability: Availability::new(
                     Status::Uncovered,
@@ -614,6 +646,7 @@ enum Value {
     Shadow(deferred::ShadowSample),
     VertexColor([f32; 4]),
     Count(u32),
+    Reflection(producers::ReflectionSample),
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -662,17 +695,19 @@ struct CaptureJob {
     depth_range: DepthRange,
     pixels: Vec<UVec2>,
     modes: Vec<Mode>,
+    shadow: Option<producers::ShadowChoice>,
     exit: bool,
 }
 
 impl Diagnostics {
-    fn submit(&mut self, modes: Vec<Mode>) -> u64 {
+    fn submit(&mut self, modes: Vec<Mode>, shadow: Option<producers::ShadowChoice>) -> u64 {
         self.sequence = self.sequence.wrapping_add(1);
         let id = self.sequence;
         self.request = Some(Request {
             id,
             modes,
             preview: None,
+            shadow,
         });
         id
     }
@@ -683,6 +718,7 @@ impl Diagnostics {
         self.preview_request = Some(Request {
             id,
             modes,
+            shadow: preview.shadow.map(producers::ShadowChoice::Exact),
             preview: Some(preview),
         });
         id
@@ -703,9 +739,10 @@ impl Diagnostics {
         modes: Vec<Mode>,
         depth_range: DepthRange,
         pixels: Vec<UVec2>,
+        shadow: Option<producers::ShadowChoice>,
         exit: bool,
     ) {
-        let request = self.submit(modes.clone());
+        let request = self.submit(modes.clone(), shadow);
         self.saved = None;
         self.job = Some(CaptureJob {
             request,
@@ -714,6 +751,7 @@ impl Diagnostics {
             depth_range,
             pixels,
             modes,
+            shadow,
             exit,
         });
     }
@@ -804,7 +842,8 @@ fn drive(
             let modes = diagnostics.launch.modes().to_vec();
             let depth_range = diagnostics.launch.depth_range;
             let pixels = diagnostics.launch.pixels.clone();
-            diagnostics.start_capture(path, modes, depth_range, pixels, exit);
+            let shadow = diagnostics.launch.shadow_layer.map(producers::ShadowChoice::Layer);
+            diagnostics.start_capture(path, modes, depth_range, pixels, shadow, exit);
         }
     }
     if let Some(job) = diagnostics.job.take() {
@@ -820,7 +859,7 @@ fn drive(
                 .any(|plane| plane.availability.status == Status::Pending);
             if pending && !expired {
                 diagnostics.job = Some(CaptureJob {
-                    request: diagnostics.submit(job.modes.clone()),
+                    request: diagnostics.submit(job.modes.clone(), job.shadow),
                     ..job
                 });
             } else {

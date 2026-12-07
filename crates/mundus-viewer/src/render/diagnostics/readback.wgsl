@@ -264,3 +264,46 @@ fn geometry_color(@builtin(global_invocation_id) id: vec3<u32>) {
     samples[at + 3u] = value.w;
     samples[at + 4u] = bitcast<u32>(select(covered, -2.0, covered == 0.0));
 }
+
+// Producer textures have their own aspect ratio and projection. Fit the full
+// attachment into the diagnostic viewport without stretching or eye offsets.
+fn producer_pixel(pixel: vec2u, source: vec2u) -> vec2u {
+    let viewport = vec2f(params.viewport.zw);
+    let extent = vec2f(source);
+    let scale = min(viewport.x / extent.x, viewport.y / extent.y);
+    let fitted = extent * scale;
+    let uv = (vec2f(pixel) + 0.5 - (viewport - fitted) * 0.5) / fitted;
+    if any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0)) {
+        return source;
+    }
+    return min(vec2u(uv * extent), source - vec2u(1u));
+}
+
+@compute @workgroup_size(8, 8)
+fn caster_depth(@builtin(global_invocation_id) id: vec3u) {
+    if any(id.xy >= params.viewport.zw) { return; }
+    let size = textureDimensions(main_depth);
+    let pixel = producer_pixel(id.xy, size);
+    var depth = 0.0;
+    if all(pixel < size) {
+        depth = textureLoad(main_depth, pixel, 0);
+    }
+    samples[index(id.xy)] = bitcast<u32>(depth);
+}
+
+@compute @workgroup_size(8, 8)
+fn reflection_export(@builtin(global_invocation_id) id: vec3u) {
+    if any(id.xy >= params.viewport.zw) { return; }
+    let size = textureDimensions(float_source);
+    let pixel = producer_pixel(id.xy, size);
+    var value = vec4f(0.0);
+    if all(pixel < size) {
+        value = textureLoad(float_source, pixel, 0);
+    }
+    let words = bitcast<vec4u>(value);
+    let output = 4u * index(id.xy);
+    samples[output] = words.x;
+    samples[output + 1u] = words.y;
+    samples[output + 2u] = words.z;
+    samples[output + 3u] = words.w;
+}

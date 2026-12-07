@@ -11,7 +11,7 @@ use bevy::{
     },
     diagnostic::FrameCount,
     light::IrradianceVolume,
-    pbr::{RenderViewLightProbes, prepare_mesh_view_bind_groups},
+    pbr::{PlanarWaterReceiver, RenderViewLightProbes, ViewShadowBindings, prepare_mesh_view_bind_groups},
     prelude::*,
     render::{
         ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems,
@@ -202,10 +202,17 @@ fn exchange(world: &mut World) {
                     plane.availability.status == Status::Ready
                         && plane.source_frame == Some(readback.frame.frame)
                 });
+                let compare_main = backdrop && readback.frame.plane(Mode::MainLod).is_some();
                 for plane in &mut readback.frame.planes {
-                    if plane.mode.world() {
+                    if plane.mode.world() && !plane.mode.producer_image() {
                         plane.availability = report.availability(plane.mode);
                         plane.source_frame = report.source_frame(plane.mode);
+                    }
+                    if plane.mode == Mode::ShadowLod
+                        && plane.availability.status == Status::Ready
+                        && let Some(receipt) = plane.producer
+                    {
+                        report.prepare_shadow_witness(receipt, compare_main.then_some(&readback.frame.camera));
                     }
                     if plane.mode.spatial() {
                         if backdrop {
@@ -321,6 +328,7 @@ type DiagnosticView = (
     Has<ViewUniformOffset>,
     Option<&'static RenderViewLightProbes<IrradianceVolume>>,
     Has<SkipDeferredLighting>,
+    (Option<&'static ViewShadowBindings>, Option<&'static PlanarWaterReceiver>),
 );
 
 #[derive(Clone, Copy, ShaderType)]
@@ -380,10 +388,10 @@ impl Pipelines {
         let shader = Self::shader(&mut self.shader, device);
         // The producer offset and arity are uniforms, so all of its channels
         // share the compute module entry point and the exact bind group layout.
-        let mode = if mode.slot().is_some() {
-            Mode::BaseColor
-        } else {
-            mode
+        let mode = match mode {
+            mode if mode.slot().is_some() => Mode::BaseColor,
+            Mode::ScreenReflectionSource => Mode::ReflectionLod,
+            _ => mode,
         };
         self.modes.entry(mode).or_insert_with(|| {
             let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
@@ -445,6 +453,14 @@ impl Pipelines {
                 Mode::Depth => {
                     entries.push(texture(3, depth));
                     "linear_depth"
+                }
+                Mode::ShadowLod => {
+                    entries.push(texture(3, depth));
+                    "caster_depth"
+                }
+                Mode::ReflectionLod | Mode::ScreenReflectionSource => {
+                    entries.push(texture(2, wgpu::TextureSampleType::Float { filterable: false }));
+                    "reflection_export"
                 }
                 Mode::Id => {
                     add_deferred_depth();
@@ -739,6 +755,7 @@ fn read_frame(
     let Some(request) = exchange.request.as_ref() else {
         return;
     };
+    let render_eye = view_query.entity();
     let (
         view,
         camera,
@@ -753,6 +770,7 @@ fn read_frame(
         view_uniform,
         probes,
         skip_deferred,
+        (shadow_bindings, mirror_link),
     ) = view_query.into_inner();
     if view.retained_view_entity != RetainedViewEntity::new(request.eye.into(), None, 0) {
         return;
@@ -880,6 +898,19 @@ fn read_frame(
     {
         modes.push(Mode::Id);
     }
+    let observed = submitted_geometry.as_ref().map(|geometry| geometry.take());
+    let producers = observed.as_ref().zip(request.world.as_ref()).map(|((passes, reflection), world)| {
+        producers::Inputs {
+            eye: request.eye,
+            render_eye,
+            frame: frame.0,
+            shadow_bindings,
+            mirror_link,
+            passes,
+            reflection,
+            world,
+        }
+    });
     let mut geometry = geometry_outputs.take();
     let mut scratch = None;
     let mut uniforms = Uniforms::default();
@@ -891,15 +922,30 @@ fn read_frame(
             source_frame: None,
             gi: None,
             geometry: None,
+            producer: None,
             words: Vec::new(),
         };
-        if mode.world() {
+        if mode.world() && !mode.producer_image() {
             plane.availability = Availability::pending("open-world observer has no current receipt");
             out.frame.planes.push(plane);
             continue;
         }
         let mut raster = None;
-        let source = if mode.geometry().is_some() {
+        let produced;
+        let source = if mode.producer_image() {
+            produced = producers.as_ref()
+                .ok_or(Availability::pending("producer observation has not reached the render world"))
+                .and_then(|inputs| inputs.source(mode, request.request.shadow));
+            produced.as_ref().map(|source| {
+                plane.producer = Some(source.receipt);
+                Source {
+                    textures: vec![(if mode == Mode::ShadowLod { 3 } else { 2 }, &*source.texture)],
+                    frame: source.frame,
+                    producer: None,
+                    gi: None,
+                }
+            }).map_err(|status| *status)
+        } else if mode.geometry().is_some() {
             if let Some(index) = geometry.iter().position(|(source, _)| *source == mode) {
                 let (_, output) = geometry.swap_remove(index);
                 plane.geometry = Some(output.receipt);
@@ -984,9 +1030,9 @@ fn read_frame(
         out.frame.planes.push(plane);
     }
     if let Some(inputs) = exchange.request.as_mut().and_then(|request| request.world.take())
-        && let Some(geometry) = submitted_geometry
+        && let Some((passes, reflection)) = observed
     {
-        out.world = Some(world::Pending::begin(inputs, &geometry, frame.0, &mut ctx));
+        out.world = Some(world::Pending::begin(inputs, passes, reflection, render_eye, frame.0, &mut ctx));
     }
     debug!(
         request = out.frame.request,
@@ -1192,11 +1238,19 @@ fn encode(
     let diagnostics = diagnostics.as_deref();
     let span = diagnostics.time_span(
         encoder,
-        match output {
-            Output::Display { .. } => "render_debug_preview_samples",
+        match (mode, output) {
+            (Mode::ShadowLod, _) => "render_debug_caster_samples",
+            (Mode::ReflectionLod | Mode::ScreenReflectionSource, _) => "render_debug_reflection_export_samples",
+            (_, Output::Display { .. }) => "render_debug_preview_samples",
             _ => "render_debug_readback",
         },
     );
+    if mode.producer_image() {
+        let display_count = usize::from(display.is_some());
+        debug!(mode = mode.code(), source_frame = source.frame, ?size, ?groups,
+            sample_bytes = bytes, readback_bytes = read.as_ref().map_or(0, |(_, bytes, _)| *bytes),
+            displays = display_count, "encoded diagnostic producer samples");
+    }
     {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("render diagnostic readback"),
@@ -1211,7 +1265,8 @@ fn encode(
     }
     span.end(encoder);
     if let Some((pipeline, group)) = display {
-        let span = diagnostics.time_span(encoder, "render_debug_display");
+        let name = if mode.producer_image() { "render_debug_producer_display" } else { "render_debug_display" };
+        let span = diagnostics.time_span(encoder, name);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("render diagnostic display"),
@@ -1272,6 +1327,8 @@ fn prepare_display(
         Mode::VertexColor => 10,
         Mode::TriangleDensity => 11,
         Mode::Overdraw => 12,
+        Mode::ShadowLod => 14,
+        Mode::ReflectionLod | Mode::ScreenReflectionSource => 15,
         _ => unreachable!("preview image uses GPU pixel visualization"),
     };
     let contents = [

@@ -741,27 +741,21 @@ fn tree_row(ui: &mut egui::Ui, id: egui::Id, label: RowLabel<'_>) -> egui::Respo
     };
     let secondary = ui.painter().layout_no_wrap(
         label.secondary.to_owned(),
-        egui::TextStyle::Small.resolve(ui.style()),
-        if label.selected {
-            foreground
-        } else {
-            visual.weak_text_color()
-        },
+        egui::TextStyle::Body.resolve(ui.style()),
+        foreground,
     );
-    let right = rect.right() - secondary.size().x - 6.;
-    if right - indent > 90. || label.closed.is_some() {
-        ui.painter().galley(
-            egui::pos2(right, rect.center().y - secondary.size().y / 2.),
+    let left = indent + 13.;
+    let secondary_left = rect.right() - secondary.size().x - 6.;
+    let show_secondary =
+        secondary_left >= left + 6. && (secondary_left - indent > 90. || label.closed.is_some());
+    if show_secondary {
+        ui.painter().with_clip_rect(rect).galley(
+            egui::pos2(secondary_left, rect.center().y - secondary.size().y / 2.),
             secondary,
             foreground,
         );
     }
-    let left = indent + 13.;
-    let right = if right - indent > 90. || label.closed.is_some() {
-        right - 6.
-    } else {
-        rect.right() - 6.
-    };
+    let right = if show_secondary { secondary_left } else { rect.right() } - 6.;
     let name = egui::Rect::from_min_max(
         egui::pos2(left, rect.top()),
         egui::pos2(right.max(left), rect.bottom()),

@@ -2420,13 +2420,16 @@ pub fn prepare_lights(
                     gpu.depth_offset = write.sampling.dir_to_light * f32::from_bits(write.producer.depth_bias);
                     #[cfg(feature = "render-debug")]
                     if let Some(capture) = geometry.as_deref().filter(|capture| capture.directional(retained)) {
-                        use bevy_render::render_phase::{GeometryConsumer, GeometryPassReceipt, GeometryPassState, GeometryView};
+                        use bevy_render::render_phase::{DirectionalGeometrySource, GeometryConsumer, GeometryPassReceipt, GeometryPassState, GeometryView};
                         let mut receipt = GeometryPassReceipt::new(
                             GeometryView { consumer: GeometryConsumer::Directional, view: claim.view, retained, pass: "directional_cadence" },
                             GeometryPassState::Retained { source_frame: write.producer.frame },
                         );
-                        receipt.physical_layer = Some(claim.layer);
-                        receipt.atlas = Some(format!("{:?}", write.producer.stock_texture));
+                        receipt.directional = Some(DirectionalGeometrySource {
+                            atlas: write.producer.stock_texture,
+                            layer: claim.layer,
+                            clip_from_world: gpu.clip_from_world.to_cols_array_2d(),
+                        });
                         capture.record_pass(receipt);
                     }
                     camera.views.retain(|&view| view != claim.view);
@@ -4180,7 +4183,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
         .zip(world.get::<DirectionalShadowLayer>(view_light_entity));
     #[cfg(feature = "render-debug")]
     let receipt_for = |state| {
-        use bevy_render::render_phase::{GeometryConsumer, GeometryPassReceipt, GeometryView};
+        use bevy_render::render_phase::{DirectionalGeometrySource, GeometryConsumer, GeometryPassReceipt, GeometryView};
         let (_, layer) = geometry?;
         let mut receipt = GeometryPassReceipt::new(GeometryView {
             consumer: GeometryConsumer::Directional,
@@ -4188,8 +4191,13 @@ fn view_shadow_pass<const IS_LATE: bool>(
             retained: extracted_light_view.retained_view_entity,
             pass: if IS_LATE { "directional_late" } else { "directional_early" },
         }, state);
-        receipt.physical_layer = Some(layer.layer);
-        receipt.atlas = Some(format!("{:?}", layer.stock_texture));
+        receipt.directional = Some(DirectionalGeometrySource {
+            atlas: layer.stock_texture,
+            layer: layer.layer,
+            clip_from_world: extracted_light_view.clip_from_world.unwrap_or_else(|| {
+                extracted_light_view.clip_from_view * extracted_light_view.world_from_view.to_matrix().inverse()
+            }).to_cols_array_2d(),
+        });
         Some(receipt)
     };
     if let Some(candidate) = &retention

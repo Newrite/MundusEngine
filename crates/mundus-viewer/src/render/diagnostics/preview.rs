@@ -52,6 +52,7 @@ pub(super) struct Request {
     pub viewport: Viewport,
     pub depth_range: DepthRange,
     pub pixel: Option<UVec2>,
+    pub shadow: Option<producers::ShadowKey>,
     pub outputs: Vec<(Mode, Target)>,
 }
 

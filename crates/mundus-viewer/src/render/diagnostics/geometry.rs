@@ -381,6 +381,7 @@ mod tests {
             source_frame: Some(1),
             gi: None,
             geometry: None,
+            producer: None,
             words: [0.0_f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0]
                 .map(f32::to_bits)
                 .to_vec(),

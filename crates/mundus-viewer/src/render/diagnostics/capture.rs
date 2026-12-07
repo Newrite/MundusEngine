@@ -52,11 +52,14 @@ pub(super) fn write(
         };
         let controls = pixels
             .iter()
-            .filter(|_| !mode.world())
+            .filter(|_| !mode.world() || mode.producer_image())
             .map(|&pixel| {
                 let sample = frame.sample(plane, pixel);
-                let physical = checked_target_pixel(pixel, frame.camera.viewport_origin);
-                let placement = if mode.geometry().is_some_and(|mode| mode.selected()) {
+                let physical = (!mode.producer_image()).then(|| checked_target_pixel(pixel, frame.camera.viewport_origin)).flatten();
+                let source_pixel = plane.producer.and_then(|source| producers::texel(pixel, size, source.size()));
+                let placement = if mode.producer_image() {
+                    None
+                } else if mode.geometry().is_some_and(|mode| mode.selected()) {
                     (sample.availability.status == Status::Ready)
                         .then(|| plane.geometry.as_ref()?.placement_key().map(str::to_owned))
                         .flatten()
@@ -66,6 +69,7 @@ pub(super) fn write(
                 serde_json::json!({
                     "viewport_pixel": pixel.to_array(),
                     "target_pixel": physical.map(|pixel| pixel.to_array()),
+                    "producer_pixel": source_pixel.map(|pixel| pixel.to_array()),
                     "sample": sample,
                     "placement_key": placement,
                 })
@@ -73,7 +77,7 @@ pub(super) fn write(
             .collect::<Vec<_>>();
         let range = match mode {
             Mode::Depth => Some([job.depth_range.near, job.depth_range.far]),
-            Mode::Ao | Mode::Roughness | Mode::Metallic | Mode::GiCoverage | Mode::Shadow => {
+            Mode::Ao | Mode::Roughness | Mode::Metallic | Mode::GiCoverage | Mode::Shadow | Mode::ShadowLod => {
                 Some([0., 1.])
             }
             Mode::GeometricNormal | Mode::ShadingNormal => Some([-1., 1.]),
@@ -95,6 +99,10 @@ pub(super) fn write(
             "display_encoding": mode.display_encoding(),
             "irradiance_volume": plane.gi,
             "geometry_replay": plane.geometry,
+            "producer": plane.producer,
+            "producer_legend": plane.producer.map(producers::Receipt::legend),
+            "caster_comparison": frame.world.as_ref().and_then(|report| report.shadow_witness(plane.producer?)),
+            "main_caster_witness": (mode == Mode::MainLod).then(|| frame.world.as_ref()?.main_shadow_witness()).flatten(),
             "world_summary": frame.world.as_ref().filter(|_| mode.world()).map(|report| report.lines(mode)),
             "spatial_map": map,
             "spatial_legend": spatial_legend,
@@ -214,6 +222,13 @@ fn visualize_spatial(frame: &Frame, plane: &Plane) -> RgbaImage {
                 );
             }
         }
+    }
+
+    if plane.mode == Mode::MainLod
+        && plane.availability.status == Status::Ready
+        && let Some(map) = frame.world.as_ref().and_then(world::Report::main_shadow_witness)
+    {
+        draw_comparison(&mut image, map, [Vec2::ZERO, size.as_vec2()], "Main source bounds");
     }
 
     let state = plane
@@ -359,6 +374,12 @@ pub(super) fn visualize(frame: &Frame, plane: &Plane, depth_range: DepthRange) -
     if plane.mode.spatial() {
         return visualize_spatial(frame, plane);
     }
+    if plane.mode.producer_image()
+        && plane.availability.status == Status::Ready
+        && let Some(receipt) = plane.producer
+    {
+        return visualize_producer(frame, plane, receipt);
+    }
     if plane.mode.world() {
         let mut image = RgbaImage::from_pixel(size.x, size.y, Rgba([25, 34, 42, 255]));
         if size.y >= CAPTION_HEIGHT {
@@ -438,6 +459,72 @@ pub(super) fn visualize(frame: &Frame, plane: &Plane, depth_range: DepthRange) -
     })
 }
 
+fn visualize_producer(frame: &Frame, plane: &Plane, receipt: producers::Receipt) -> RgbaImage {
+    let size = frame.size();
+    let mut image = RgbaImage::from_fn(size.x, size.y, |x, y| {
+        let index = (y as usize * size.x as usize + x as usize) * plane.mode.words() as usize;
+        match producers::sample(plane, index).value {
+            Some(Value::Scalar(depth)) => {
+                let gray = ((0.16 + 0.84 * depth) * 255.).round() as u8;
+                Rgba([gray, gray, gray, 255])
+            }
+            Some(Value::Reflection(sample)) => vector_color(plane.mode, sample.rgb, 1.),
+            _ => uncovered(x, y),
+        }
+    });
+    let mut lines = vec![plane.mode.label().to_owned()];
+    lines.extend(receipt.title_lines(frame.frame));
+    if let Some(report) = &frame.world {
+        if let Some(witness) = report.shadow_witness(receipt) {
+            lines.extend(witness.lines());
+        }
+        if let Some(map) = report.map(plane.mode) {
+            draw_comparison(
+                &mut image, map, producers::fit(size.as_vec2(), receipt.size()), "Caster source bounds",
+            );
+        }
+    }
+    for (row, line) in lines.iter().enumerate() {
+        let y = row as u32 * CAPTION_HEIGHT;
+        if y + CAPTION_HEIGHT > size.y {
+            break;
+        }
+        caption_box(&mut image, UVec2::new(0, y), text_width(line).saturating_add(16).min(size.x), line);
+    }
+    caption_box(&mut image, UVec2::new(0, size.y.saturating_sub(CAPTION_HEIGHT)), size.x, receipt.legend());
+    image
+}
+
+fn draw_comparison(
+    image: &mut RgbaImage,
+    map: &spatial::Map,
+    [min, max]: [Vec2; 2],
+    label: &str,
+) {
+    let Some(&mark) = map.marks.first() else { return };
+    let style = mark.class.style();
+    let project = |point: Vec2| min + point * (max - min);
+    for edge in map.edges(mark) {
+        raster_stroke(image, edge.map(project), style);
+    }
+    let [lo, hi] = mark.screen_bounds.map(|p| project(Vec2::from_array(p)));
+    let width = text_width(label).saturating_add(16).min(image.width());
+    let right = hi.x + width as f32 + 22. <= image.width() as f32;
+    let anchor = Vec2::new(if right { hi.x } else { lo.x }, lo.y);
+    let pos = Vec2::new(if right { anchor.x + 20. } else { anchor.x - 20. - width as f32 },
+        anchor.y - CAPTION_HEIGHT as f32 - 12.)
+        .max(Vec2::ZERO)
+        .min(Vec2::new(image.width().saturating_sub(width) as f32,
+            image.height().saturating_sub(CAPTION_HEIGHT) as f32));
+    let leader = [
+        anchor,
+        Vec2::new(if right { pos.x } else { pos.x + width as f32 }, pos.y + CAPTION_HEIGHT as f32 * 0.5),
+    ];
+    raster_stroke(image, leader, spatial::Style { rgb: [13, 14, 17], width: 4., ..style });
+    raster_stroke(image, leader, style);
+    caption_box(image, pos.as_uvec2(), width, label);
+}
+
 fn selected_points(frame: &Frame, plane: &Plane) -> RgbaImage {
     let size = frame.size();
     let mut image = RgbaImage::from_fn(size.x, size.y, uncovered);
@@ -477,7 +564,7 @@ fn selected_points(frame: &Frame, plane: &Plane) -> RgbaImage {
 }
 
 fn vector_color(mode: Mode, vector: [f32; 3], exposure: f32) -> Rgba<u8> {
-    let light = matches!(mode, Mode::Direct | Mode::Indirect);
+    let light = matches!(mode, Mode::Direct | Mode::Indirect | Mode::ReflectionLod | Mode::ScreenReflectionSource);
     let normal = matches!(
         mode,
         Mode::ShadingNormal | Mode::GeometricNormal | Mode::VertexNormals
@@ -577,6 +664,7 @@ mod tests {
                 source_frame: Some(frame.frame),
                 gi: None,
                 geometry: None,
+                producer: None,
                 words: [0.0_f32, 0.0, 0.0, -2.0]
                     .map(f32::to_bits)
                     .repeat((size.x * size.y) as usize),
@@ -617,6 +705,7 @@ mod tests {
             source_frame: Some(frame.frame),
             gi: None,
             geometry: None,
+            producer: None,
             words: vec![0],
         };
         let sample = frame.sample(&plane, UVec2::ZERO);

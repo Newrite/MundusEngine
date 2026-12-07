@@ -50,6 +50,19 @@ fn diagnostic_rgb(pixel: vec2u, size: vec2u) -> vec3f {
             return gray(log2(1.0 + 65536.0 * x) / 12.0);
         }
         case 12u: { return gray(log2(1.0 + f32(u32(x))) / 5.0); } // Overdraw
+        case 14u: { // Caster depth
+            if !(x > 0.0 && x <= 1.0) { return checkerboard(pixel); }
+            return gray(0.16 + 0.84 * x);
+        }
+        case 15u: { // Actual mirror or main-eye water donor export
+            let rgb = vec3f(x, bitcast<f32>(samples[start + 1u]), bitcast<f32>(samples[start + 2u]));
+            let depth = bitcast<f32>(samples[start + 3u]);
+            if !(depth > 0.0 && depth <= 65504.0) || !all(abs(rgb) <= vec3f(65504.0)) {
+                return checkerboard(pixel);
+            }
+            let hdr = max(vec3f(0.0), rgb);
+            return srgb(hdr / (vec3f(1.0) + hdr));
+        }
         default: { // Deferred channels use word zero for coverage.
             if first != 0u { return checkerboard(pixel); }
             let f = bitcast<f32>(samples[start + 1u]);

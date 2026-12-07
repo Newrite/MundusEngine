@@ -1016,21 +1016,30 @@ fn capture(
     span.end(&mut pass);
     drop(pass);
     #[cfg(feature = "render-debug")]
-    if let Some((observation, mirror)) = observation.as_deref().zip(mirror)
-        && observation.mirror(view.retained_view_entity.main_entity)
-    {
-        let link = mirror.0;
-        observation.record_reflection(bevy_render::render_phase::ReflectionExportReceipt {
-            view: entity,
-            camera: view.retained_view_entity.main_entity,
-            generation: link.revision,
-            drew: ready.is_some(),
-            bound_by_eye: receivers.iter().any(|(eye, receiver, binding)| {
+    if let Some(observation) = observation.as_deref() {
+        let camera = view.retained_view_entity.main_entity;
+        let record = |reciprocal, planar| {
+            observation.record_reflection(bevy_render::render_phase::ReflectionExportReceipt {
+                view: entity,
+                camera,
+                generation: revision,
+                drew: ready.is_some(),
+                reciprocal,
+                texture: snapshot.view.clone(),
+                size: [snapshot.texture.width(), snapshot.texture.height()],
+                history_reprojected: temporal.is_some(),
+                world_from_view: view.world_from_view.to_matrix().to_cols_array_2d(),
+                clip_from_view: view.clip_from_view.to_cols_array_2d(),
+            }, planar);
+        };
+        if let Some(mirror) = mirror.filter(|_| observation.mirror(camera)) {
+            let link = mirror.0;
+            record(receivers.iter().any(|(eye, receiver, binding)| {
                 eye.id() == link.eye && receiver.0 == link && binding.references_export(link, snapshot)
-            }),
-            world_from_view: view.world_from_view.to_matrix().to_cols_array_2d(),
-            clip_from_view: view.clip_from_view.to_cols_array_2d(),
-        });
+            }), true);
+        } else if settings.is_some() && observation.screen(camera) {
+            record(true, false);
+        }
     }
     // Both draw and uniform copy stay on the graphics queue. The next draw
     // sees the exact viewport, jitter and exposure which produced its texture.

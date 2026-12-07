@@ -15,7 +15,7 @@ use bevy::{
         diagnostic::RecordDiagnostics,
         render_phase::{
             CountedGeometry, CountedGeometryJob, GeometryConsumer, GeometryOwnership,
-            GeometryPassReceipt, GeometryPassState, ReflectionExportReceipt, SubmittedGeometry,
+            GeometryPassReceipt, GeometryPassState, ReflectionExportReceipt, ReflectionGeometry, SubmittedGeometry,
             SubmittedMesh,
         },
         renderer::RenderContext,
@@ -24,6 +24,7 @@ use bevy::{
 
 use super::{
     Availability, CameraAtFrame, Mode, Status, World,
+    producers::{Receipt, ShadowKey},
     spatial::{self, Class, Location, Map, Mark},
 };
 use crate::{
@@ -69,6 +70,7 @@ struct Reflection {
     linked_mirror: Option<u64>,
     linked_revision: Option<u64>,
     export: Option<Export>,
+    screen_export: Option<Export>,
 }
 
 #[derive(serde::Serialize)]
@@ -80,6 +82,7 @@ struct Export {
     source_render_frame: Option<u32>,
     issued: bool,
     bound_by_eye: bool,
+    history_reprojected: bool,
     world_from_view: [[f32; 4]; 4],
     clip_from_view: [[f32; 4]; 4],
 }
@@ -130,6 +133,7 @@ impl Inputs {
             linked_mirror: link.map(|link| link.mirror.to_bits()),
             linked_revision: link.map(|link| link.revision),
             export: None,
+            screen_export: None,
         };
         let regional = if modes.contains(&Mode::MainLod) {
             main.get_resource::<ForestRuntime>()
@@ -164,7 +168,32 @@ impl Inputs {
                 || modes.contains(&Mode::ShadowLod),
             modes.contains(&Mode::ShadowLod),
             modes.contains(&Mode::ReflectionLod),
+            modes.contains(&Mode::ScreenReflectionSource) || modes.contains(&Mode::ReflectionLod),
         )
+    }
+
+    pub(super) fn missing_reflection_source(&self, planar: bool) -> Availability {
+        let reflection = &self.reflection;
+        if !planar {
+            return if !reflection.screen_configured {
+                Availability::new(Status::Disabled, Some("water screen-space reflections are disabled"))
+            } else if reflection.screen_input_revision.is_none() {
+                Availability::new(Status::Disabled, Some("this camera has no active main-eye water SSR source"))
+            } else {
+                Availability::pending("main-eye HDR opaque color and depth export is preparing")
+            };
+        }
+        if reflection.compact_configured {
+            Availability::unsupported("compact planar donor has no native mirror geometry receipt")
+        } else if reflection.linked_mirror.is_some() {
+            Availability::pending("linked mirror had no export before the main-eye capture")
+        } else if reflection.awaiting_mirror {
+            Availability::pending("mirror source residency or target is preparing")
+        } else if reflection.planar_configured {
+            Availability::new(Status::Disabled, Some("no active linked mirror for this camera"))
+        } else {
+            Availability::new(Status::Disabled, Some("planar reflection is disabled for this profile"))
+        }
     }
 
     fn mesh(&self, draw: SubmittedMesh) -> Mesh {
@@ -332,6 +361,12 @@ struct Pass {
     proxies: Vec<Proxy>,
 }
 
+impl Pass {
+    fn shadow_key(&self) -> Option<ShadowKey> {
+        Some(ShadowKey { light: self.owner, cascade: self.cascade?, layer: self.atlas_layer? })
+    }
+}
+
 #[derive(serde::Serialize)]
 struct Proxy {
     owner: &'static str,
@@ -366,12 +401,39 @@ struct TerrainSubmission {
 }
 
 #[derive(serde::Serialize)]
-struct Disagreement {
+pub(super) struct Disagreement {
+    light: u64,
     cascade: u32,
+    atlas_layer: u32,
+    render_view: u64,
     distinct_sources: usize,
     entity: u64,
+    source_mesh: String,
+    asset: String,
     main_mesh: String,
     shadow_mesh: String,
+    main_level: Option<usize>,
+    shadow_level: Option<usize>,
+    main_indices_per_row: u32,
+    shadow_indices_per_row: u32,
+    bounds: Option<[[f32; 3]; 2]>,
+    main_bounds: Option<[[f32; 3]; 2]>,
+}
+
+impl Disagreement {
+    fn key(&self) -> ShadowKey {
+        ShadowKey { light: self.light, cascade: self.cascade, layer: self.atlas_layer }
+    }
+
+    pub(super) fn lines(&self) -> [String; 2] {
+        let tier = |level: Option<usize>| level.map_or_else(|| "tier unknown".into(), |level| format!("LOD {level}"));
+        [
+            format!("{} same-source mesh choices differ · model {} · source {}", self.distinct_sources, self.entity, self.source_mesh),
+            format!("Main {} · {} · {} indices  /  Caster {} · {} · {} indices",
+                self.main_mesh, tier(self.main_level), self.main_indices_per_row,
+                self.shadow_mesh, tier(self.shadow_level), self.shadow_indices_per_row),
+        ]
+    }
 }
 
 #[derive(Default, serde::Serialize)]
@@ -399,12 +461,46 @@ pub(super) struct Report {
     counted_readback: CountedReadback,
     #[serde(skip)]
     maps: [Option<Map>; 2],
+    shadow_witness_map: Option<Map>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    main_shadow_witness: Option<Map>,
     #[serde(skip)]
     summaries: [Vec<String>; 4],
 }
 
 impl Report {
+    pub(super) fn shadow_witness(&self, receipt: Receipt) -> Option<&Disagreement> {
+        let Receipt::CasterDepth { key, view, state, .. } = receipt else { return None };
+        if !state.has_current_rows() {
+            return None;
+        }
+        self.main_shadow_disagreements.iter().find(|row| row.key() == key && row.render_view == view)
+    }
+
+    pub(super) fn prepare_shadow_witness(
+        &mut self,
+        receipt: Receipt,
+        main_camera: Option<&CameraAtFrame>,
+    ) {
+        let Receipt::CasterDepth { clip_from_world, size, .. } = receipt else { return };
+        let Some(witness) = self.shadow_witness(receipt) else { return };
+        let main = main_camera
+            .and_then(|camera| witness.main_bounds.map(|bounds| (camera, bounds)))
+            .and_then(|(camera, bounds)| comparison_map(&spatial::Projector::new(camera), bounds));
+        self.shadow_witness_map = witness.bounds.and_then(|bounds| {
+            comparison_map(&spatial::Projector::from_clip(clip_from_world, size), bounds)
+        });
+        self.main_shadow_witness = main;
+    }
+
+    pub(super) fn main_shadow_witness(&self) -> Option<&Map> {
+        self.main_shadow_witness.as_ref()
+    }
+
     pub(super) fn map(&self, mode: Mode) -> Option<&Map> {
+        if mode == Mode::ShadowLod {
+            return self.shadow_witness_map.as_ref();
+        }
         self.maps[Self::map_index(mode)?].as_ref()
     }
 
@@ -499,6 +595,7 @@ impl Report {
 
     pub(super) fn mark_label(&self, mark: Mark) -> Option<String> {
         match mark.location {
+            Location::ShadowWitness => None,
             Location::Group { pass, draw } => {
                 let mesh = self.passes.get(pass)?.draws.get(draw)?;
                 let references = if mesh.index_count == 0 {
@@ -581,40 +678,6 @@ impl Report {
             Mode::MainLod if !has_pass => {
                 Availability::pending("main opaque geometry pass unavailable")
             }
-            Mode::ShadowLod if !has_pass => Availability::new(
-                Status::Disabled,
-                Some("no directional map layer reported for this camera"),
-            ),
-            Mode::ReflectionLod => {
-                let reflection = &self.reflection;
-                match reflection.export.as_ref() {
-                    Some(export) if export.issued && export.bound_by_eye && has_pass => {
-                        Availability::READY
-                    }
-                    Some(_) => {
-                        Availability::pending("linked mirror export or opaque phase is preparing")
-                    }
-                    None if reflection.compact_configured => Availability::unsupported(
-                        "compact planar donor has no native mirror geometry receipt",
-                    ),
-                    None if reflection.linked_mirror.is_some() => {
-                        Availability::pending("linked mirror had no export before main capture")
-                    }
-                    None if reflection.awaiting_mirror => {
-                        Availability::pending("mirror source residency or target is preparing")
-                    }
-                    None if reflection.planar_configured => Availability::new(
-                        Status::Disabled,
-                        Some("no active linked mirror for this camera"),
-                    ),
-                    None if reflection.screen_configured => Availability::unsupported(
-                        "screen-space reflection samples the main view and has no separate geometry",
-                    ),
-                    None => {
-                        Availability::new(Status::Disabled, Some("reflection geometry disabled"))
-                    }
-                }
-            }
             Mode::TerrainResidency
                 if self
                     .terrain
@@ -641,9 +704,6 @@ impl Report {
     pub(super) fn source_frame(&self, mode: Mode) -> Option<u32> {
         if self.availability(mode).status != Status::Ready {
             return None;
-        }
-        if mode == Mode::ReflectionLod {
-            return self.reflection.export.as_ref()?.source_render_frame;
         }
         self.passes
             .iter()
@@ -726,8 +786,10 @@ impl Report {
                 }
                 if mode == Mode::ReflectionLod {
                     let reflection = &self.reflection;
-                    if reflection.screen_configured {
-                        lines.push("SSR uses main-view geometry".to_owned());
+                    if let Some(screen) = &reflection.screen_export
+                        && screen.issued && screen.bound_by_eye
+                    {
+                        lines.push(format!("Water SSR donor is the main-eye opaque export from frame {}", screen.capture_frame));
                     }
                     if let Some(export) = &reflection.export {
                         lines.push(format!(
@@ -784,20 +846,20 @@ impl Report {
         }
     }
 
-    fn detail_passes(&self, mode: Mode, cascade: Option<u32>) -> impl Iterator<Item = &Pass> {
+    fn detail_passes(&self, mode: Mode, shadow: Option<ShadowKey>) -> impl Iterator<Item = &Pass> {
         self.passes.iter().filter(move |pass| {
-            matches_mode(pass, mode) && cascade.is_none_or(|cascade| pass.cascade == Some(cascade))
+            matches_mode(pass, mode) && shadow.is_none_or(|key| pass.shadow_key() == Some(key))
         })
     }
 
-    pub(super) fn detail_count(&self, mode: Mode, cascade: Option<u32>) -> usize {
+    pub(super) fn detail_count(&self, mode: Mode, shadow: Option<ShadowKey>) -> usize {
         if mode == Mode::TerrainResidency {
             return self
                 .terrain
                 .as_ref()
                 .map_or(0, |terrain| terrain.pages.len());
         }
-        self.detail_passes(mode, cascade)
+        self.detail_passes(mode, shadow)
             .map(|pass| pass.draws.len() + pass.proxies.len())
             .sum()
     }
@@ -805,7 +867,7 @@ impl Report {
     pub(super) fn detail_row(
         &self,
         mode: Mode,
-        cascade: Option<u32>,
+        shadow: Option<ShadowKey>,
         mut i: usize,
     ) -> Option<String> {
         if mode == Mode::TerrainResidency {
@@ -831,7 +893,7 @@ impl Report {
                 }
             ));
         }
-        for pass in self.detail_passes(mode, cascade) {
+        for pass in self.detail_passes(mode, shadow) {
             if let Some(draw) = pass.draws.get(i) {
                 let name = pass
                     .cascade
@@ -853,9 +915,22 @@ impl Report {
         None
     }
 
-    pub(super) fn cascades(&self) -> BTreeSet<u32> {
-        self.passes.iter().filter_map(|pass| pass.cascade).collect()
+    pub(super) fn shadow_choices(&self) -> BTreeSet<ShadowKey> {
+        self.passes.iter().filter_map(Pass::shadow_key).collect()
     }
+}
+
+fn comparison_map(projector: &spatial::Projector, [center, half]: [[f32; 3]; 2]) -> Option<Map> {
+    let center = bevy::prelude::Vec3::from_array(center);
+    let half = bevy::prelude::Vec3::from_array(half);
+    let mut map = Map::default();
+    map.add(
+        projector,
+        Location::ShadowWitness,
+        Class::CasterComparison,
+        [(center - half).to_array(), (center + half).to_array()],
+    );
+    (!map.marks.is_empty()).then_some(map)
 }
 
 fn terrain_class(kind: &str, submitted: bool, fine_pending: bool) -> Class {
@@ -887,7 +962,6 @@ pub(super) struct Pending {
     inputs: Inputs,
     frame: u32,
     passes: Vec<GeometryPassReceipt>,
-    reflection: Option<ReflectionExportReceipt>,
     counted: Vec<RunCopy>,
     map: Option<Mapping>,
     completion: Arc<AtomicBool>,
@@ -903,11 +977,32 @@ struct RunCopy {
 impl Pending {
     pub(super) fn begin(
         inputs: Inputs,
-        capture: &SubmittedGeometry,
+        mut passes: Vec<GeometryPassReceipt>,
+        reflection: ReflectionGeometry,
+        eye: bevy::prelude::Entity,
         frame: u32,
         ctx: &mut RenderContext,
     ) -> Self {
-        let (mut passes, reflection) = capture.take();
+        let mut inputs = inputs;
+        let to_export = |export: &ReflectionExportReceipt, planar: bool| Export {
+            render_view: export.view.to_bits(),
+            camera: export.camera.id().to_bits(),
+            generation: export.generation,
+            capture_frame: frame,
+            source_render_frame: export.drew.then_some(frame),
+            issued: export.drew,
+            bound_by_eye: export.reciprocal && reflection.is_bound(eye, export, planar),
+            history_reprojected: export.history_reprojected,
+            world_from_view: export.world_from_view,
+            clip_from_view: export.clip_from_view,
+        };
+        inputs.reflection.export = reflection.planar.as_ref().filter(|export| {
+            inputs.reflection.linked_mirror == Some(export.camera.id().to_bits())
+                && inputs.reflection.linked_revision == Some(export.generation)
+        }).map(|export| to_export(export, true));
+        inputs.reflection.screen_export = reflection.screen.as_ref()
+            .filter(|export| export.view == eye)
+            .map(|export| to_export(export, false));
         let mut bytes = 0;
         let mut counted = Vec::new();
         let limit = MAX_COUNTED_COPY.min(ctx.render_device().limits().max_buffer_size);
@@ -988,7 +1083,6 @@ impl Pending {
             inputs,
             frame,
             passes,
-            reflection,
             counted,
             map,
             completion,
@@ -1065,8 +1159,8 @@ impl Pending {
                         .id()
                         .to_bits(),
                     owner: retained.main_entity.id().to_bits(),
-                    atlas_layer: pass.physical_layer,
-                    atlas: pass.atlas,
+                    atlas_layer: pass.directional.map(|source| source.layer),
+                    atlas: pass.directional.map(|source| format!("{:?}", source.atlas)),
                     depth_seed_generation: seed.map(|(generation, _)| generation),
                     depth_seed_groups: seed.map(|(_, groups)| groups),
                     tracked_commands: pass.commands.map(
@@ -1132,24 +1226,6 @@ impl Pending {
             }
             terrain_submissions.sort_unstable_by_key(|draw| (draw.page, draw.pass));
         }
-        let mut reflection = self.inputs.reflection;
-        reflection.export = self
-            .reflection
-            .filter(|export| {
-                reflection.linked_mirror == Some(export.camera.id().to_bits())
-                    && reflection.linked_revision == Some(export.generation)
-            })
-            .map(|export| Export {
-                render_view: export.view.to_bits(),
-                camera: export.camera.id().to_bits(),
-                generation: export.generation,
-                capture_frame: self.frame,
-                source_render_frame: export.drew.then_some(self.frame),
-                issued: export.drew,
-                bound_by_eye: export.bound_by_eye,
-                world_from_view: export.world_from_view,
-                clip_from_view: export.clip_from_view,
-            });
         let main_shadow_disagreements = compare_casters(&passes, self.frame);
         let mut report = Report {
             frame: self.frame,
@@ -1160,12 +1236,14 @@ impl Pending {
                 "Terrain joins individually owned commands by exact entity and mesh binding. A stock batch representative covers a wider command, and proxy storage identifies the replacement itself. A reported main/shadow difference compares emitted mesh handles; equal handles can have different physical index backing.",
             ],
             passes,
-            reflection,
+            reflection: self.inputs.reflection,
             terrain: self.inputs.terrain,
             terrain_submissions,
             main_shadow_disagreements,
             counted_readback: self.counted_readback,
             maps: Default::default(),
+            shadow_witness_map: None,
+            main_shadow_witness: None,
             summaries: Default::default(),
         };
         report.summaries = Mode::WORLD.map(|mode| report.summarize(mode));
@@ -1177,7 +1255,7 @@ fn compare_casters(passes: &[Pass], frame: u32) -> Vec<Disagreement> {
     let mut primary = HashMap::new();
     for draw in passes
         .iter()
-        .filter(|pass| pass.consumer == "main")
+        .filter(|pass| pass.consumer == "main" && pass.source_render_frame == Some(frame))
         .flat_map(|pass| &pass.draws)
     {
         let Some(model) = draw.comparable_model() else {
@@ -1185,34 +1263,51 @@ fn compare_casters(passes: &[Pass], frame: u32) -> Vec<Disagreement> {
         };
         primary
             .entry(model)
-            .and_modify(|mesh| {
-                if *mesh != Some(draw.emitted.as_str()) {
+            .and_modify(|mesh: &mut Option<&Mesh>| {
+                if mesh.is_some_and(|earlier| earlier.emitted != draw.emitted) {
                     *mesh = None;
+                } else if mesh.is_some_and(|earlier| earlier.group_bounds.is_none() && draw.group_bounds.is_some()) {
+                    *mesh = Some(draw);
                 }
             })
-            .or_insert(Some(&draw.emitted));
+            .or_insert(Some(draw));
     }
 
     passes
         .iter()
         .filter_map(|pass| {
-            let cascade = pass.cascade?;
-            if pass.source_render_frame != Some(frame) {
+            let key = pass.shadow_key()?;
+            if pass.source_render_frame != Some(frame) || matches!(pass.state, "retained" | "restored") {
                 return None;
             }
             let mut seen = HashSet::new();
-            let mut pairs = pass.draws.iter().filter_map(|draw| {
+            let mut distinct_sources = 0;
+            let (main, draw) = pass.draws.iter().filter_map(|draw| {
                 let model = draw.comparable_model()?;
                 let main = primary.get(&model).copied().flatten()?;
-                (draw.emitted != main && seen.insert(model)).then_some((main, draw))
-            });
-            let (main, draw) = pairs.next()?;
+                (draw.emitted != main.emitted && seen.insert(model)).then_some((main, draw))
+            }).inspect(|_| distinct_sources += 1)
+                .max_by_key(|(main, draw)| (
+                    draw.group_bounds.or(main.group_bounds).is_some(),
+                    draw.index_count != main.index_count,
+                ))?;
             Some(Disagreement {
-                cascade,
-                distinct_sources: 1 + pairs.count(),
+                light: key.light,
+                cascade: key.cascade,
+                atlas_layer: key.layer,
+                render_view: pass.render_view,
+                distinct_sources,
                 entity: draw.entity,
-                main_mesh: main.to_owned(),
+                source_mesh: draw.source.clone(),
+                asset: draw.name().into(),
+                main_mesh: main.emitted.clone(),
                 shadow_mesh: draw.emitted.clone(),
+                main_level: main.level,
+                shadow_level: draw.level,
+                main_indices_per_row: main.index_count,
+                shadow_indices_per_row: draw.index_count,
+                bounds: draw.group_bounds.or(main.group_bounds),
+                main_bounds: main.group_bounds,
             })
         })
         .collect()

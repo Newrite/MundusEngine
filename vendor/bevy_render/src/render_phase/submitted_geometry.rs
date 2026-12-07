@@ -1,6 +1,10 @@
 //! Request-scoped provenance from native geometry commands.
 use super::TrackedRenderPass;
-use crate::{render_resource::Buffer, sync_world::MainEntity, view::RetainedViewEntity};
+use crate::{
+    render_resource::{Buffer, TextureId, TextureView, TextureViewId},
+    sync_world::MainEntity,
+    view::RetainedViewEntity,
+};
 use bevy_asset::AssetId;
 use bevy_ecs::{entity::Entity, prelude::Resource};
 use bevy_mesh::Mesh;
@@ -41,8 +45,7 @@ pub enum GeometryPassState {
 pub struct GeometryPassReceipt {
     pub view: GeometryView,
     pub state: GeometryPassState,
-    pub physical_layer: Option<u32>,
-    pub atlas: Option<String>,
+    pub directional: Option<DirectionalGeometrySource>,
     pub draws: Vec<SubmittedMesh>,
     pub proxies: Vec<SubmittedProxy>,
     pub counted: Vec<CountedGeometry>,
@@ -56,8 +59,7 @@ impl GeometryPassReceipt {
         Self {
             view,
             state,
-            physical_layer: None,
-            atlas: None,
+            directional: None,
             draws: Vec::new(),
             proxies: Vec::new(),
             counted: Vec::new(),
@@ -66,6 +68,14 @@ impl GeometryPassReceipt {
             commands: None,
         }
     }
+}
+
+/// Physical layer and clip transform used by the depth producer.
+#[derive(Clone, Copy)]
+pub struct DirectionalGeometrySource {
+    pub atlas: TextureId,
+    pub layer: u32,
+    pub clip_from_world: [[f32; 4]; 4],
 }
 
 /// What the recorded entity proves about the rows of one physical draw.
@@ -137,15 +147,32 @@ pub struct CountedGeometryJob {
     pub base_vertex: i32,
 }
 
-#[derive(Clone, Copy)]
 pub struct ReflectionExportReceipt {
     pub view: Entity,
     pub camera: MainEntity,
     pub generation: u64,
     pub drew: bool,
-    pub bound_by_eye: bool,
+    pub reciprocal: bool,
+    pub texture: TextureView,
+    pub size: [u32; 2],
+    pub history_reprojected: bool,
     pub world_from_view: [[f32; 4]; 4],
     pub clip_from_view: [[f32; 4]; 4],
+}
+
+#[derive(Default)]
+pub struct ReflectionGeometry {
+    pub planar: Option<ReflectionExportReceipt>,
+    pub screen: Option<ReflectionExportReceipt>,
+    bindings: Vec<(Entity, Option<TextureViewId>, Option<TextureViewId>)>,
+}
+
+impl ReflectionGeometry {
+    pub fn is_bound(&self, eye: Entity, export: &ReflectionExportReceipt, planar: bool) -> bool {
+        self.bindings.iter().any(|&(view, screen, mirror)| {
+            view == eye && (if planar { mirror } else { screen }) == Some(export.texture.id())
+        })
+    }
 }
 
 /// Present only while extracting a capture. Ordinary passes remain unchanged.
@@ -156,8 +183,9 @@ pub struct SubmittedGeometry {
     main: bool,
     directional: bool,
     planar: bool,
+    screen: bool,
     passes: Mutex<Vec<GeometryPassReceipt>>,
-    reflection: Mutex<Option<ReflectionExportReceipt>>,
+    reflection: Mutex<ReflectionGeometry>,
 }
 
 impl SubmittedGeometry {
@@ -167,6 +195,7 @@ impl SubmittedGeometry {
         main: bool,
         directional: bool,
         planar: bool,
+        screen: bool,
     ) -> Self {
         Self {
             eye: eye.into(),
@@ -174,6 +203,7 @@ impl SubmittedGeometry {
             main,
             directional,
             planar,
+            screen,
             passes: Mutex::default(),
             reflection: Mutex::default(),
         }
@@ -227,14 +257,38 @@ impl SubmittedGeometry {
         self.passes.lock().unwrap().push(pass);
     }
 
-    pub fn record_reflection(&self, stamp: ReflectionExportReceipt) {
-        *self.reflection.lock().unwrap() = Some(stamp);
+    pub fn screen(&self, camera: MainEntity) -> bool {
+        self.screen && self.eye == camera
     }
 
-    pub fn take(&self) -> (Vec<GeometryPassReceipt>, Option<ReflectionExportReceipt>) {
+    pub fn record_reflection(&self, stamp: ReflectionExportReceipt, planar: bool) {
+        let mut reflection = self.reflection.lock().unwrap();
+        if planar {
+            reflection.planar = Some(stamp);
+        } else {
+            reflection.screen = Some(stamp);
+        }
+    }
+
+    pub fn record_reflection_bindings(
+        &self,
+        view: Entity,
+        screen: Option<TextureViewId>,
+        planar: Option<TextureViewId>,
+    ) {
+        if self.screen && screen.is_some() || self.planar && planar.is_some() {
+            self.reflection
+                .lock()
+                .unwrap()
+                .bindings
+                .push((view, screen, planar));
+        }
+    }
+
+    pub fn take(&self) -> (Vec<GeometryPassReceipt>, ReflectionGeometry) {
         (
             core::mem::take(&mut *self.passes.lock().unwrap()),
-            self.reflection.lock().unwrap().take(),
+            core::mem::take(&mut *self.reflection.lock().unwrap()),
         )
     }
 }

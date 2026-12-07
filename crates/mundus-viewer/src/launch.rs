@@ -462,6 +462,11 @@ pub(super) fn parse_args(
             #[cfg(feature = "render-debug")]
             "--render-debug-modes" => options.render_debug.parse_modes(text()?)?,
             #[cfg(feature = "render-debug")]
+            "--render-debug-shadow-layer" => {
+                options.render_debug.shadow_layer = Some(text()?.parse()
+                    .map_err(|_| "--render-debug-shadow-layer expects an unsigned physical layer")?);
+            }
+            #[cfg(feature = "render-debug")]
             "--render-debug-placement" => {
                 options.render_debug.placement = Some(text()?.parse().map_err(|error| {
                     format!("--render-debug-placement expects a placement key: {error}")
@@ -484,6 +489,7 @@ pub(super) fn parse_args(
             "--render-debug"
             | "--render-debug-runtime"
             | "--render-debug-modes"
+            | "--render-debug-shadow-layer"
             | "--render-debug-placement"
             | "--render-debug-pixel"
             | "--render-debug-depth" => {
@@ -831,7 +837,7 @@ pub(super) fn print_usage() {
     #[cfg(feature = "render-debug")]
     {
         println!(
-            "Use --render-debug DIR [--render-debug-modes MODE,...] [--render-debug-depth MIN,MAX] [--render-debug-pixel X,Y] to capture a settled main-eye frame. Pixels are relative to its physical viewport. Use --render-debug-runtime DIR to enable capture on F9 instead. --render-debug-timing adds exact-frame GPU spans. In --editor-browse, --render-debug-placement PACKAGE:0xID selects a placement for vertices or vertex-normals."
+            "Use --render-debug DIR [--render-debug-modes MODE,...] [--render-debug-depth MIN,MAX] [--render-debug-pixel X,Y] to capture a settled main-eye frame. Pixels are relative to its physical viewport. Use --render-debug-runtime DIR to enable capture on F9 instead. --render-debug-timing adds exact-frame GPU spans. --render-debug-shadow-layer N selects a physical caster layer. In --editor-browse, --render-debug-placement PACKAGE:0xID selects a placement for vertices or vertex-normals."
         );
         let modes = crate::render::diagnostics::Mode::ALL.map(|mode| mode.code());
         println!("Frame modes: {}", modes.join(", "));

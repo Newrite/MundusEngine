@@ -20,6 +20,7 @@ pub(super) enum Class {
     FinePending,
     BoundUnconfirmed,
     Unbound,
+    CasterComparison,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -66,6 +67,7 @@ impl Class {
             Self::FinePending => ("Coarse submitted · fine pending", [255, 190, 71]),
             Self::BoundUnconfirmed => ("Bound · no confirmed submission", [207, 208, 215]),
             Self::Unbound => ("Reusable · unbound", [123, 158, 194]),
+            Self::CasterComparison => ("Compared source bounds", [255, 190, 71]),
         };
         Style {
             label,
@@ -102,6 +104,7 @@ pub(super) fn legend(mode: Mode) -> (&'static str, &'static [Class]) {
                 Class::Unbound,
             ],
         ),
+        Mode::ShadowLod => ("Caster comparison", &[Class::CasterComparison]),
         _ => unreachable!("spatial map mode"),
     }
 }
@@ -111,6 +114,7 @@ pub(super) fn legend(mode: Mode) -> (&'static str, &'static [Class]) {
 pub(super) enum Location {
     Group { pass: usize, draw: usize },
     Page { page: usize },
+    ShadowWitness,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -171,7 +175,7 @@ impl Map {
         let first_edge = self.edges.len();
         let mut min = Vec2::ONE;
         let mut max = Vec2::ZERO;
-        let group = matches!(location, Location::Group { .. });
+        let group = matches!(location, Location::Group { .. } | Location::ShadowWitness);
         for edge in edges {
             for point in edge {
                 min = min.min(point);
@@ -185,7 +189,7 @@ impl Map {
             // Tiny groups have no legible brackets. Keep their full native
             // command in the detailed view and avoid obscuring larger groups.
             let extent = (max - min) * projector.size;
-            if extent.min_element() < 4. {
+            if matches!(location, Location::Group { .. }) && extent.min_element() < 4. {
                 return;
             }
             let corners = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)];
@@ -251,6 +255,13 @@ impl Projector {
         }
     }
 
+    pub(super) fn from_clip(clip_from_world: [[f32; 4]; 4], size: [u32; 2]) -> Self {
+        Self {
+            clip_from_world: Mat4::from_cols_array_2d(&clip_from_world),
+            size: UVec2::from_array(size).as_vec2(),
+        }
+    }
+
     fn edges(&self, bounds: [[f32; 3]; 2]) -> impl Iterator<Item = [Vec2; 2]> {
         // Transform each corner once. The bits name the high x/y/z planes.
         let corners: [Vec4; 8] = std::array::from_fn(|i| {
@@ -301,6 +312,20 @@ fn clip_edge(a: Vec4, b: Vec4) -> Option<[Vec2; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tiny_exact_comparison_has_bounds_even_when_ordinary_labels_are_suppressed() {
+        let projector = Projector::from_clip(Mat4::IDENTITY.to_cols_array_2d(), [200, 200]);
+        let bounds = [[0.10, 0.10, 0.4], [0.12, 0.12, 0.6]];
+        let mut map = Map::default();
+        map.add(&projector, Location::Group { pass: 0, draw: 0 }, Class::Lod0, bounds);
+        assert!(map.marks.is_empty());
+        map.add(&projector, Location::ShadowWitness, Class::CasterComparison, bounds);
+        let mark = map.marks.first().expect("tiny comparison retains an exact anchor");
+        assert!(map.edges(*mark).count() > 0);
+        let [lo, hi] = mark.screen_bounds.map(Vec2::from_array);
+        assert!(((hi - lo) * 200.).abs_diff_eq(Vec2::splat(2.), 1e-4));
+    }
 
     #[test]
     fn clips_behind_near_plane_and_at_viewport_before_projection() {

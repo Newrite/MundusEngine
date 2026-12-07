@@ -19,11 +19,13 @@ forest lease ranges. The replay draw filter suppresses commands without a compat
 ordinary coverage receipts to the primary passes.
 [Geometry channels](../crates/mundus-viewer/src/render/diagnostics/README.md#geometry-channels).
 
-
 An open-world diagnostic request observes the ordinary opaque, deferred,
 directional and linked mirror passes. The collector records native draws and
 selected geometry after their binding checks. It copies bounded counted
 arguments only on request, then qualifies the receipt after submission.
+The producer views reuse the bound atlas and opaque exports. Their
+receipts carry the physical layer, caster projection and actual water
+texture bindings.
 The optional feature adds copy-source usage to the existing static scene
 argument buffers. [Open-world channels](../crates/mundus-viewer/src/render/diagnostics/README.md#open-world-submissions-and-terrain).
 

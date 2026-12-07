@@ -245,18 +245,50 @@ Keep the source, pose, raster settings and coverage active for a matched
 normal/muted pair. The existing pre-DLAA HDR probe can check the exposed
 indirect-light difference in separate captures.
 
-For a mixed native capture of the current installed viewport use:
+#### Caster depth and reflection producers
+
+Choose **Directional caster LOD** and use the light and cascade selector
+beside View. It identifies the light entity, cascade number and physical
+layer in the main eye's bound atlas. The image is that layer's light-space
+reverse-Z depth. Darker covered texels are farther from the light. The
+**Directional shadow visibility** channel shows the receiving PBR surface.
+When a current caster and the main eye issue different mesh handles for the
+same source, the tile gives both handles, tiers and index counts. Amber
+callouts identify its projected bounds. In **Compare open-world tiles**,
+the Main and caster tiles mark the same source in their own projections
+when both display the same captured frame.
+
+Retained and restored layers list their original source frame. Their
+historical depth is shown without current caster rows on its behalf.
+Seeded depth lists the seed generation alongside the current residual draws.
+Use **Show submission table** or the JSON export for detailed draw receipts.
+
+**Planar reflection geometry** shows RGB and opaque depth coverage from
+the active reciprocal mirror's export. The receipt includes its own camera
+transform, projection, link generation and source frame. **SSR main-eye
+donor** shows the main camera's bound opaque radiance and depth export for
+water. Its receipt indicates whether the export reprojected radiance
+history. The image is the donor input. Individual water pixels can sample
+different positions or fall back when a screen ray misses.
+
+Both producer views reuse the actual render pass results. They sample
+one attachment only on request, preserving its aspect ratio. The live
+preview has no full-image CPU readback. With a cursor over the preview
+it copies only the sampled texel value, plus the independent counted
+geometry staging scope when applicable. Missing sources leave the live
+scene visible and report the reason.
+
+For a mixed capture of a settled installed viewport use:
 
 ```text
-Game.exe --headless --editor-browse --render-debug Screenshots/OpenWorld --render-debug-modes final,depth,main-lod,shadow-lod,reflection-lod,terrain-residency
+Game.exe --headless --editor-browse --render-debug Screenshots/OpenWorld --render-debug-modes final,depth,main-lod,shadow-lod,reflection-lod,screen-reflection-source,terrain-residency --render-debug-shadow-layer 1
 ```
 
-At a planar-water control, verify the reciprocal generation and source frame
-in the linked export, then compare the main and mirror commands by authored
-mesh and physical handle. At a terrain control, join the active page's entity
-and mesh to the native main pass and inspect ordinary depth. Keep authored
-camera pose, mounted content, cache recipe and effective quality fixed when
-comparing a diagnostic request to an ordinary screenshot.
+Choose the physical layer indicated by the native selector or omit the
+option to use the first observed layer. The PNG and JSON use the same
+source frame and legend. Producer control coordinates identify the
+respective attachment texel. Keep the camera, mounted content, cache
+recipe and effective quality fixed when measuring diagnostic cost.
 
 Run [verify_render_diagnostics.py](../../../../../tools/verify_render_diagnostics.py)
 with the feature-enabled Game binary and a packed Portal Lab install. The

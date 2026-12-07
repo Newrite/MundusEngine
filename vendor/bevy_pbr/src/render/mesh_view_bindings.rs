@@ -809,9 +809,10 @@ pub fn prepare_mesh_view_bind_groups(
         Res<FallbackImageZero>,
     ),
     (globals_buffer, frame): (Res<GlobalsBuffer>, Res<FrameCount>),
-    #[cfg(feature = "render-debug")] mut deferred_diagnostic: Option<
-        ResMut<crate::deferred::DeferredFrameDiagnostic>,
-    >,
+    #[cfg(feature = "render-debug")] (mut deferred_diagnostic, geometry): (
+        Option<ResMut<crate::deferred::DeferredFrameDiagnostic>>,
+        Option<Res<bevy_render::render_phase::SubmittedGeometry>>,
+    ),
     tonemapping_luts: Res<TonemappingLuts>,
     light_probes_buffer: Res<LightProbesBuffer>,
     visibility_ranges: Res<RenderVisibilityRanges>,
@@ -1021,6 +1022,8 @@ pub fn prepare_mesh_view_bind_groups(
                 entries = entries
                     .extend_with_indices(((24, transmission_view), (25, transmission_sampler)));
             }
+            #[cfg(feature = "render-debug")]
+            let mut observed_planar = None;
             if has_stock_planar || compact_receiver.is_some() {
                 layout_key |= MeshPipelineViewLayoutKey::PLANAR_WATER;
                 let BindingResource::Buffer(mut stock_uniform) = view_binding.clone() else {
@@ -1042,6 +1045,10 @@ pub fn prepare_mesh_view_bind_groups(
                                 BindingResource::Buffer(stock_uniform),
                             )
                         });
+                #[cfg(feature = "render-debug")]
+                if geometry.is_some() {
+                    observed_planar = Some(texture.id());
+                }
                 entries = entries.extend_with_indices(((40, producer), (41, texture)));
             }
             if has_snapshot {
@@ -1050,6 +1057,14 @@ pub fn prepare_mesh_view_bind_groups(
                     .map(|snapshot| &snapshot.view)
                     .unwrap_or(&fallback_image_zero.texture_view);
                 entries = entries.extend_with_indices(((39, texture),));
+            }
+            #[cfg(feature = "render-debug")]
+            if let Some(geometry) = geometry.as_deref() {
+                geometry.record_reflection_bindings(
+                    entity,
+                    snapshot_texture.filter(|_| has_snapshot).map(|snapshot| snapshot.view.id()),
+                    observed_planar,
+                );
             }
             if sun_fog.is_some_and(|fog| fog.water_plane_height.is_some()) {
                 layout_key |= MeshPipelineViewLayoutKey::SUN_FOG_WATER;
