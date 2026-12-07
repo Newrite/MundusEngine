@@ -3,7 +3,7 @@
 //! image owns the source samples for one revision of one patch.
 use crate::mesh::build_streamed_patch;
 use bevy::{
-    asset::{AssetEvent, AssetId, AssetPath, RenderAssetUsages, embedded_asset, embedded_path},
+    asset::{AssetEvent, AssetId, AssetPath, AssetServer, RenderAssetUsages, embedded_asset, embedded_path},
     camera::primitives::Aabb,
     image::ImageSampler,
     material::OpaqueRendererMethod,
@@ -101,6 +101,11 @@ pub struct StreamedSurface {
 }
 
 impl StreamedSurface {
+    /// The shader used by the streamed surface, for a host replay of its prepared draw.
+    pub fn render_shader(app: &App) -> Handle<Shader> {
+        app.world().resource::<AssetServer>().load(shader_path())
+    }
+
     /// Inspect a vertex from the image actually bound to this surface.
     /// CPU bytes are retained only when the page requests inspection.
     pub fn vertex_sample(&self, images: &Assets<Image>, index: usize) -> Option<Sample> {
@@ -197,10 +202,8 @@ fn upload_far_grass(
     *previous = Some(current);
 }
 
-fn shader() -> ShaderRef {
-    AssetPath::from_path_buf(embedded_path!("terrain.wesl"))
-        .with_source("embedded")
-        .into()
+fn shader_path() -> AssetPath<'static> {
+    AssetPath::from_path_buf(embedded_path!("terrain.wesl")).with_source("embedded")
 }
 
 impl MaterialExtension for StreamedSurface {
@@ -209,13 +212,13 @@ impl MaterialExtension for StreamedSurface {
     }
 
     fn vertex_shader() -> ShaderRef {
-        shader()
+        shader_path().into()
     }
     fn prepass_vertex_shader() -> ShaderRef {
-        shader()
+        shader_path().into()
     }
     fn fragment_shader() -> ShaderRef {
-        shader()
+        shader_path().into()
     }
 
     fn specialize(

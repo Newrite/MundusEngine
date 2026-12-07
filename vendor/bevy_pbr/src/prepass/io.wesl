@@ -110,7 +110,8 @@ fn decompress_vertex(vertex_in: Vertex, instance_index: u32, metadata_index: u32
 struct VertexOutput {
     /// This is `clip position` when the struct is used as a vertex stage output
     /// and `frag coord` when used as a fragment stage input
-    @builtin(position) position: vec4<f32>,
+    // Keep clip position identical in the ordinary and depth-qualified passes.
+    @builtin(position) @invariant position: vec4<f32>,
 
     @if(VERTEX_UVS_A)
     @location(0) uv: vec2<f32>,

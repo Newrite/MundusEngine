@@ -1,4 +1,4 @@
-//! Private, request-scoped replay of prepared primary StandardMaterial geometry.
+//! Request-scoped replay of prepared primary geometry.
 
 use core::cell::RefCell;
 
@@ -10,13 +10,14 @@ use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
     render_phase::{
-        AddRenderCommand, BinnedPhaseItem, DrawFunctions, MeshDrawReceipt, ViewBinnedRenderPhases,
+        AddRenderCommand, BinnedPhaseItem, CachedRenderPipelinePhaseItem, DrawFunctions,
+        MeshDrawReceipt, PreparedBinnedItemKind, ViewBinnedRenderPhases,
     },
     renderer::RenderContext,
     settings::WgpuFeatures,
-    view::ExtractedView,
+    view::{ExtractedView, ViewDepthStencilTexture},
 };
-use bevy_shader::ShaderRef;
+use bevy_shader::{ShaderDefVal, ShaderRef};
 
 use super::*;
 
@@ -45,15 +46,25 @@ impl GeometryDiagnostic {
     pub fn selected(self) -> bool {
         matches!(self, Self::Vertices | Self::VertexNormals)
     }
+
+    pub fn visible_surface(self) -> bool {
+        matches!(self, Self::Wireframe | Self::TriangleDensity)
+    }
 }
 
 #[derive(Resource)]
 struct GeometryShaders {
     diagnostic: Handle<Shader>,
     standard: Handle<Shader>,
+    streamed_terrain: Handle<Shader>,
+    procedural_grass: [Handle<Shader>; 2],
 }
 
-pub fn install_geometry_diagnostics(app: &mut App) {
+pub fn install_geometry_diagnostics(
+    app: &mut App,
+    streamed_terrain: Handle<Shader>,
+    procedural_grass: [Handle<Shader>; 2],
+) {
     embedded_asset!(app, "geometry_diagnostics.wesl");
     let diagnostic = load_embedded_asset!(app, "geometry_diagnostics.wesl");
     let ShaderRef::Path(path) = StandardMaterial::fragment_shader() else {
@@ -64,6 +75,8 @@ pub fn install_geometry_diagnostics(app: &mut App) {
         .insert_resource(GeometryShaders {
             diagnostic,
             standard,
+            streamed_terrain,
+            procedural_grass,
         })
         .add_render_command::<Opaque3d, selection_depth::DrawSelectedForward>()
         .add_render_command::<AlphaMask3d, selection_depth::DrawSelectedForward>();
@@ -89,6 +102,7 @@ pub struct GeometryDiagnosticCommands {
     pub deferred_commands: u64,
     pub direct_commands: u64,
     pub indirect_calls: u64,
+    pub indexed_indirect_calls: u64,
     pub selected_resolved_parts: usize,
     pub material_exclusions: u64,
     pub topology_exclusions: u64,
@@ -117,8 +131,7 @@ pub fn replay_geometry_diagnostic(
     view: &ExtractedView,
     camera: &ExtractedCamera,
     resolution: Option<&MainPassResolutionOverride>,
-    size: Extent3d,
-    samples: u32,
+    main_depth: &ViewDepthStencilTexture,
     mode: GeometryDiagnostic,
     selection: &[SelectionDepthDraw],
     replay: &mut GeometryDiagnosticReplay,
@@ -126,18 +139,13 @@ pub fn replay_geometry_diagnostic(
 ) -> Result<GeometryDiagnosticRaster, &'static str> {
     let _span = tracing::info_span!("geometry_diagnostic_replay", mode = ?mode).entered();
     let started = std::time::Instant::now();
-    if samples != 1 {
+    let size = main_depth.texture().size();
+    if main_depth.texture().sample_count() != 1 {
         return Err("geometry replay requires a single-sampled primary view");
     }
     let device = world.resource::<RenderDevice>();
     let features = device.features();
-    if mode == GeometryDiagnostic::Wireframe && !features.contains(WgpuFeatures::POLYGON_MODE_LINE)
-    {
-        return Err("device lacks polygon-line rasterization");
-    }
-    if mode == GeometryDiagnostic::TriangleDensity
-        && !features.contains(WgpuFeatures::SHADER_BARYCENTRICS)
-    {
+    if mode.visible_surface() && !features.contains(WgpuFeatures::SHADER_BARYCENTRICS) {
         return Err("device lacks nonperspective fragment barycentrics");
     }
     let overdraw = mode == GeometryDiagnostic::Overdraw;
@@ -174,27 +182,44 @@ pub fn replay_geometry_diagnostic(
             TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
         )
     });
-    let depth = (!overdraw).then(|| {
+    let depth = (!overdraw && !mode.visible_surface()).then(|| {
         texture(
             "geometry diagnostic private depth",
             CORE_3D_DEPTH_FORMAT,
             TextureUsages::RENDER_ATTACHMENT,
         )
     });
-    let depth_attachment = depth.as_ref().map(|view| RenderPassDepthStencilAttachment {
-        view,
-        depth_ops: Some(Operations {
-            load: LoadOp::Clear(0.),
-            store: StoreOp::Discard,
-        }),
-        stencil_ops: None,
-    });
+    let depth_attachment = if mode.visible_surface() {
+        if main_depth.texture().format() != CORE_3D_DEPTH_FORMAT {
+            return Err("visible geometry replay requires the primary 3D depth format");
+        }
+        let view = main_depth
+            .attachment
+            .depth_stencil_views()
+            .attachment_view();
+        // A replay hit must reproduce the raster depth of the nearest actual
+        // opaque surface, including when that surface has no replay variant.
+        Some(RenderPassDepthStencilAttachment {
+            view,
+            depth_ops: None,
+            stencil_ops: None,
+        })
+    } else {
+        depth.as_ref().map(|view| RenderPassDepthStencilAttachment {
+            view,
+            depth_ops: Some(Operations {
+                load: LoadOp::Clear(0.),
+                store: StoreOp::Discard,
+            }),
+            stencil_ops: None,
+        })
+    };
     let primary_attachment = Some(RenderPassColorAttachment {
         view: &color,
         depth_slice: None,
         resolve_target: None,
         ops: Operations {
-            // Geo modes using alpha as coverage write +1, or -1 for a missing attribute.
+            // Positive alpha names a covered producer. -1 means missing attribute.
             load: LoadOp::Clear(if overdraw {
                 LinearRgba::NONE.into()
             } else {
@@ -302,6 +327,7 @@ pub fn replay_geometry_diagnostic(
     };
     commands.direct_commands = census.direct_draws;
     commands.indirect_calls = census.draws - census.direct_draws;
+    commands.indexed_indirect_calls = census.indexed_indirect_draws;
     commands.selected_resolved_parts = selected_resolved_parts;
     Ok(GeometryDiagnosticRaster {
         color,
@@ -314,7 +340,7 @@ pub fn replay_geometry_diagnostic(
     })
 }
 
-fn replay_forward<'w, P: BinnedPhaseItem>(
+fn replay_forward<'w, P: BinnedPhaseItem + CachedRenderPipelinePhaseItem>(
     world: &'w World,
     eye: Entity,
     view: &ExtractedView,
@@ -328,11 +354,34 @@ fn replay_forward<'w, P: BinnedPhaseItem>(
             .resource::<DrawFunctions<P>>()
             .read()
             .id::<DrawMaterial>();
-        phase.render_filtered(pass, world, eye, |item, _| {
-            core::ops::ControlFlow::Continue(item.draw_function() == draw)
+        phase.render_filtered(pass, world, eye, |item, kind| {
+            core::ops::ControlFlow::Continue(
+                item.draw_function() == draw || replay_grass_item(world, item, kind),
+            )
         })?;
     }
     Ok(())
+}
+
+/// Only the exact registered grass shader pair may opt its custom phase item
+/// into replay. Forward prepass and shadow phases are not visited here.
+pub(super) fn replay_grass_item(
+    world: &World,
+    item: &(impl BinnedPhaseItem + CachedRenderPipelinePhaseItem),
+    kind: PreparedBinnedItemKind,
+) -> bool {
+    if kind != PreparedBinnedItemKind::NonMesh {
+        return false;
+    }
+    let base = world
+        .resource::<PipelineCache>()
+        .get_render_pipeline_descriptor(item.cached_pipeline());
+    is_grass(world.resource::<GeometryShaders>(), base)
+}
+
+fn is_grass(shaders: &GeometryShaders, base: &RenderPipelineDescriptor) -> bool {
+    shaders.procedural_grass.contains(&base.vertex.shader)
+        && base.fragment.as_ref().is_some_and(|fragment| fragment.shader == base.vertex.shader)
 }
 
 fn specialize(
@@ -349,7 +398,19 @@ fn specialize(
     };
     let standard_vertex = base.vertex.shader == world.resource::<MeshPipeline>().shader
         || base.vertex.shader == world.resource::<PrepassPipeline>().default_prepass_shader;
-    if fragment.shader != shaders.standard || !standard_vertex {
+    let standard = fragment.shader == shaders.standard && standard_vertex;
+    let terrain = base.vertex.shader == shaders.streamed_terrain
+        && fragment.shader == shaders.streamed_terrain
+        && base.vertex.shader_defs.iter().any(|def| {
+            matches!(def, ShaderDefVal::Bool(name, true) if name == "WILDERNESS_STREAMED")
+        })
+        && !base.vertex.shader_defs.iter().any(|def| {
+            matches!(def, ShaderDefVal::Bool(name, true) if name == "PREPASS_PIPELINE")
+        });
+    let grass = is_grass(shaders, base);
+    let known_opaque = (mode.visible_surface() || mode == GeometryDiagnostic::Overdraw)
+        && (terrain || grass);
+    if !standard && !known_opaque {
         tracing::debug!(target: "bevy_pbr::geometry_diagnostics",
             pipeline = ?base.label,
             vertex = ?base.vertex.shader.path(),
@@ -373,19 +434,28 @@ fn specialize(
     let fragment = variant.fragment.as_mut().expect("standard fragment");
     fragment.shader = shaders.diagnostic.clone();
     let entry = match mode {
-        GeometryDiagnostic::Wireframe => None,
-        GeometryDiagnostic::Vertices => Some("DIAGNOSTIC_VERTICES"),
-        GeometryDiagnostic::VertexNormals => Some("DIAGNOSTIC_NORMALS"),
-        GeometryDiagnostic::VertexColor => Some("DIAGNOSTIC_COLOR"),
-        GeometryDiagnostic::TriangleDensity => Some("DIAGNOSTIC_DENSITY"),
-        GeometryDiagnostic::Overdraw => Some("DIAGNOSTIC_OVERDRAW"),
+        GeometryDiagnostic::Wireframe => "DIAGNOSTIC_WIRE",
+        GeometryDiagnostic::Vertices => "DIAGNOSTIC_VERTICES",
+        GeometryDiagnostic::VertexNormals => "DIAGNOSTIC_NORMALS",
+        GeometryDiagnostic::VertexColor => "DIAGNOSTIC_COLOR",
+        GeometryDiagnostic::TriangleDensity => "DIAGNOSTIC_DENSITY",
+        GeometryDiagnostic::Overdraw => "DIAGNOSTIC_OVERDRAW",
     };
-    if let Some(entry) = entry {
-        fragment.shader_defs.push(entry.into());
+    fragment.shader_defs.push(entry.into());
+    if known_opaque {
+        // These exact producer fragments have no discard or depth override.
+        // Their prepared vertex and raster state already determine coverage.
+        fragment.shader_defs.push("DIAGNOSTIC_PRODUCER_OPAQUE".into());
+        if mode.visible_surface() {
+            fragment.shader_defs.push(if terrain {
+                "DIAGNOSTIC_TERRAIN".into()
+            } else {
+                "DIAGNOSTIC_GRASS".into()
+            });
+        }
     }
     let mut blend = None;
     match mode {
-        GeometryDiagnostic::Wireframe => variant.primitive.polygon_mode = PolygonMode::Line,
         GeometryDiagnostic::Vertices | GeometryDiagnostic::VertexNormals => {
             variant.primitive.topology = PrimitiveTopology::PointList;
             variant.primitive.cull_mode = None;
@@ -406,9 +476,14 @@ fn specialize(
         _ => {}
     }
     if let Some(depth) = &mut variant.depth_stencil {
-        depth.depth_write_enabled = Some(true);
-        depth.depth_compare = Some(CompareFunction::GreaterEqual);
-        depth.bias = DepthBiasState::default();
+        if mode.visible_surface() {
+            depth.depth_write_enabled = Some(false);
+            depth.depth_compare = Some(CompareFunction::Equal);
+        } else {
+            depth.depth_write_enabled = Some(true);
+            depth.depth_compare = Some(CompareFunction::GreaterEqual);
+            depth.bias = DepthBiasState::default();
+        }
     }
     fragment.targets = vec![Some(ColorTargetState {
         format,

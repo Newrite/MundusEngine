@@ -30,6 +30,7 @@ pub(super) struct Output {
 #[derive(Serialize)]
 pub(super) struct Receipt {
     methodology: &'static str,
+    coverage: &'static str,
     pass: &'static str,
     selection: Option<SelectionReceipt>,
     commands: Option<CommandsReceipt>,
@@ -38,6 +39,36 @@ pub(super) struct Receipt {
     pub maximum_exact_count: Option<u32>,
     pub covered_output_pixels: Option<usize>,
     pub missing_attribute_output_pixels: Option<usize>,
+    visible_output_pixels: Option<VisibleOutputPixels>,
+    wire_edge_output_pixels: Option<usize>,
+}
+
+/// Positive coverage values written by geometry_diagnostics.wesl for the two
+/// depth-qualified channels. Other modes keep their existing payloads.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum VisibleSource {
+    StandardMaterial,
+    StreamedTerrain,
+    ProceduralGrass,
+}
+
+impl VisibleSource {
+    fn from_tag(tag: f32) -> Option<Self> {
+        match tag {
+            1. => Some(Self::StandardMaterial),
+            2. => Some(Self::StreamedTerrain),
+            3. => Some(Self::ProceduralGrass),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+struct VisibleOutputPixels {
+    standard_material: usize,
+    streamed_terrain: usize,
+    procedural_grass: usize,
 }
 
 impl Receipt {
@@ -74,6 +105,7 @@ struct CommandsReceipt {
     deferred: u64,
     direct: u64,
     indirect_calls: u64,
+    indexed_indirect_calls: u64,
     selected_resolved_parts: usize,
     excluded_material_calls: u64,
     excluded_topology_calls: u64,
@@ -123,13 +155,20 @@ pub(super) fn raster(
             .selected()
             .then_some(request.selection.as_ref())
             .flatten();
-        let size = depth.texture().size();
-        let samples = depth.texture().sample_count();
         let mut receipt = Receipt {
             methodology: if gpu_mode.selected() {
                 "additional selected-row overlay replay"
             } else {
                 "additional prepared primary geometry replay"
+            },
+            coverage: if gpu_mode.visible_surface() {
+                "triangles matching current primary opaque depth: StandardMaterial, streamed terrain and procedural grass"
+            } else if gpu_mode == bevy_pbr::GeometryDiagnostic::Overdraw {
+                "pre-depth admitted triangle layers: StandardMaterial, streamed terrain and procedural grass"
+            } else if gpu_mode.selected() {
+                "selected StandardMaterial vertices in x-ray, with private point depth"
+            } else {
+                "nearest replayed StandardMaterial triangle with private depth"
             },
             pass: gpu_mode.pass(),
             selection: selection.map(|selection| SelectionReceipt {
@@ -152,6 +191,8 @@ pub(super) fn raster(
             maximum_exact_count: None,
             covered_output_pixels: None,
             missing_attribute_output_pixels: None,
+            visible_output_pixels: None,
+            wire_edge_output_pixels: None,
         };
         let result = (|| {
             if gpu_mode.selected() {
@@ -187,8 +228,7 @@ pub(super) fn raster(
                 view,
                 camera,
                 resolution,
-                size,
-                samples,
+                depth,
                 gpu_mode,
                 selection.map_or(&[] as &[SelectionDepthDraw], |selection| {
                     selection.draws.as_slice()
@@ -204,6 +244,7 @@ pub(super) fn raster(
                 deferred: commands.deferred_commands,
                 direct: commands.direct_commands,
                 indirect_calls: commands.indirect_calls,
+                indexed_indirect_calls: commands.indexed_indirect_calls,
                 selected_resolved_parts: commands.selected_resolved_parts,
                 excluded_material_calls: commands.material_exclusions,
                 excluded_topology_calls: commands.topology_exclusions,
@@ -286,6 +327,9 @@ pub(super) fn sample(plane: &Plane, index: usize) -> Sample {
                 value: Some(Value::Count(count)),
             }
         }
+        Mode::Wireframe | Mode::TriangleDensity if VisibleSource::from_tag(tag).is_none() => {
+            uncovered("no supported triangle matches the primary opaque depth at this pixel")
+        }
         _ if tag == -2. => uncovered("no raster sample from the requested replay at this pixel"),
         _ if tag == -1. => {
             uncovered("sampled triangle or vertex lacks the requested vertex attribute")
@@ -366,10 +410,25 @@ pub(super) fn marker_source(frame: &Frame, plane: &Plane, pixel: UVec2) -> UVec2
         .map_or(pixel, |(_, at)| at)
 }
 
+pub(super) fn visible_source_at(frame: &Frame, plane: &Plane, pixel: UVec2) -> Option<VisibleSource> {
+    let size = frame.size();
+    if !matches!(plane.mode, Mode::Wireframe | Mode::TriangleDensity)
+        || !pixel.cmplt(size).all()
+    {
+        return None;
+    }
+    let texel = (pixel.y as usize * size.x as usize + pixel.x as usize) * plane.mode.words() as usize;
+    let tag = f32::from_bits(*plane.words.get(texel + 1)?);
+    VisibleSource::from_tag(tag)
+}
+
 pub(super) fn qualify_output(plane: &mut Plane) {
     if let Some(receipt) = &mut plane.geometry {
         let mut covered = 0;
         let mut missing = 0;
+        let mut visible = VisibleOutputPixels::default();
+        let mut wire_edges = 0;
+        let depth_qualified = matches!(plane.mode, Mode::Wireframe | Mode::TriangleDensity);
         for words in plane.words.chunks_exact(plane.mode.words() as usize) {
             if plane.mode == Mode::Overdraw {
                 covered += usize::from(f32::from_bits(words[0]) > 0.);
@@ -377,16 +436,45 @@ pub(super) fn qualify_output(plane: &mut Plane) {
                 let tag = f32::from_bits(*words.last().expect("geometry receipt word width"));
                 covered += usize::from(tag != -2.);
                 missing += usize::from(tag == -1.);
+                if depth_qualified {
+                    match VisibleSource::from_tag(tag) {
+                        Some(VisibleSource::StandardMaterial) => visible.standard_material += 1,
+                        Some(VisibleSource::StreamedTerrain) => visible.streamed_terrain += 1,
+                        Some(VisibleSource::ProceduralGrass) => visible.procedural_grass += 1,
+                        None => continue,
+                    }
+                    wire_edges += usize::from(plane.mode == Mode::Wireframe && f32::from_bits(words[0]) > 0.);
+                }
             }
         }
         receipt.covered_output_pixels = Some(covered);
         receipt.missing_attribute_output_pixels = Some(missing);
+        receipt.visible_output_pixels = depth_qualified.then_some(visible);
+        receipt.wire_edge_output_pixels = (plane.mode == Mode::Wireframe).then_some(wire_edges);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wire_interior_is_covered_and_unmeasured_pixels_have_no_producer() {
+        let plane = Plane {
+            mode: Mode::Wireframe,
+            availability: Availability::READY,
+            source_frame: Some(1),
+            gi: None,
+            geometry: None,
+            producer: None,
+            words: [0.0_f32, 2.0, 1.0, 3.0, 0.0, -2.0]
+                .map(f32::to_bits)
+                .to_vec(),
+        };
+        assert!(matches!(sample(&plane, 0).value, Some(Value::Scalar(0.))));
+        assert!(matches!(sample(&plane, 2).value, Some(Value::Scalar(1.))));
+        assert_eq!(sample(&plane, 4).availability.status, Status::Uncovered);
+    }
 
     #[test]
     fn zero_alpha_black_is_a_covered_raw_vertex_color() {

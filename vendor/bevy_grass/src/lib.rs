@@ -92,12 +92,12 @@ pub use sun::{GrassLightFrame, GrassLightPlugin, GrassLightSystems};
 pub use wind::{GrassWind, GrassWindFrame, GrassWindPlugin, GrassWindSystems};
 
 use bevy::app::{App, Plugin, PluginGroup, PluginGroupBuilder, PostUpdate, Update};
-use bevy::asset::{AssetApp, embedded_asset, load_embedded_asset};
+use bevy::asset::{AssetApp, Handle, embedded_asset, load_embedded_asset};
 use bevy::ecs::schedule::common_conditions::resource_changed;
 use bevy::ecs::schedule::{IntoScheduleConfigs, SystemSet};
 use bevy::ecs::system::Res;
 use bevy::log::warn;
-use bevy::shader::load_shader_library;
+use bevy::shader::{Shader, load_shader_library};
 
 /// The things a game needs, in one import.
 pub mod prelude {
@@ -265,6 +265,16 @@ impl Default for GrassPlugin {
     }
 }
 
+impl GrassPlugin {
+    /// The forward and prepass shaders used by the procedural camera draws.
+    pub fn render_shaders(app: &App) -> [Handle<Shader>; 2] {
+        [
+            load_embedded_asset!(app, "shaders/grass.wesl"),
+            load_embedded_asset!(app, "shaders/grass_prepass.wesl"),
+        ]
+    }
+}
+
 impl Plugin for GrassPlugin {
     fn build(&self, app: &mut App) {
         load_shader_library!(app, "shaders/bevy_bridge.wesl");
@@ -278,9 +288,10 @@ impl Plugin for GrassPlugin {
         embedded_asset!(app, "shaders/grass_shadow.wesl");
         embedded_asset!(app, "shaders/generate.wesl");
         embedded_asset!(app, "shaders/trample.wesl");
+        let [main, prepass] = Self::render_shaders(app);
         let shaders = render::resources::GrassShaders {
-            main: load_embedded_asset!(app, "shaders/grass.wesl"),
-            prepass: load_embedded_asset!(app, "shaders/grass_prepass.wesl"),
+            main,
+            prepass,
             shadow: load_embedded_asset!(app, "shaders/grass_shadow.wesl"),
             generate: load_embedded_asset!(app, "shaders/generate.wesl"),
             trample: load_embedded_asset!(app, "shaders/trample.wesl"),

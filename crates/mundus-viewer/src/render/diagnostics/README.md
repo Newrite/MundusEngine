@@ -139,23 +139,32 @@ individually and in arbitrary command-line batches.
 
 | Channel | Control value and raster scope |
 | --- | --- |
-| `wireframe` | Polygon-line coverage of primary triangle-list commands. Lines use a private reverse-Z depth buffer. Edges behind filled interiors can show through. Devices without polygon-line support report the reason. |
+| `wireframe` | An edge within one main-pass pixel on the visible side of a submitted triangle. A sample is 1 on an edge, 0 in a covered interior, and uncovered when no supported triangle matches primary opaque depth. Nonperspective fragment barycentrics are required. |
 | `vertices` | A one-pixel point for each admitted vertex reference of the selected placement's currently submitted mesh parts. Controls give the producer's float32 world position in metres. Shared indices can land on the same pixel. |
 | `vertex-normals` | The world-space mesh normal at a selected vertex point, including the stock vertex decoder and normal transform. Color encodes XYZ as `0.5 + 0.5*N`. A missing attribute or invalid normal is uncovered. |
 | `vertex-color` | Perspective-interpolated linear mesh RGBA of the nearest supported replay triangle before PBR material or texture modulation. Coverage has its own attachment, preserving black and zero alpha. Missing vertex color is uncovered. |
-| `triangle-density` | Reciprocal area in main-pass pixels squared of the nearest supported triangle at the sample. With affine barycentrics `b`, the value is `2 * abs(det(dFdx(b.xy), dFdy(b.xy)))`. An affine triangle spanning 100 square pixels reports 0.01. Geometry leaving the viewport is measured using the raster gradient of the submitted triangle; the image exposes only pixels covered inside the viewport. The source requires nonperspective fragment barycentrics. |
+| `triangle-density` | Reciprocal area in main-pass pixels squared of a supported triangle matching current primary opaque depth. With affine barycentrics `b`, the value is `2 * abs(det(dFdx(b.xy), dFdy(b.xy)))`. An affine triangle spanning 100 square pixels reports 0.01. Geometry leaving the viewport is measured using the raster gradient of the submitted triangle; the image exposes only pixels covered inside the viewport. The source requires nonperspective fragment barycentrics. |
 | `overdraw` | Number of clipped, face-culled, alpha-tested, visibility-dithered primary triangle samples at the main-pass pixel, accumulated with no depth test. An opaque triangle behind another adds a sample wherever it also covers the pixel. A clear pixel reports zero. The additive target counts exactly below its stated float precision limit. A value at the limit is a lower bound. |
 
-These channels run additional GPU replays against private attachments. The
-primary collection is the current view's opaque and masked StandardMaterial
-forward and deferred submissions. It reuses their prepared vertex and index
-buffers, transforms, geometry choices, mask and cull policy, packed static
-visible rows and counted indirect arguments, resident direct fallback and
-the published regional forest lease ranges.
-Vertex color and density use private reverse-Z depth without material depth bias among the supported
-producers. The replay compares neither their depths nor their ownership
-against an unsupported surface from the real main pass. The output maps the
-physical viewport to nearest main-pass samples when render resolution differs.
+The replays write private color targets. Wireframe, triangle density and
+overdraw use the primary opaque and masked StandardMaterial submissions,
+streamed Wilderness terrain and the visible blade draw. They reuse the
+prepared vertex and index buffers, terrain sample textures, geometry
+choices, transforms, mask and cull policy, packed static visible rows,
+counted indirect arguments, direct fallback and regional forest lease
+ranges. Grass uses the camera's prepared forward or deferred phase item
+with its ordinary deformation bindings and current GPU indirect arguments.
+The terrain residency channel identifies actual fine, coarse and overview
+terrain submissions for the same frame.
+
+Wireframe and triangle density test filled triangle samples against the
+current main-eye depth, with depth writes disabled. An unsupported opaque
+foreground with nearer depth hides supported geometry behind it. Exact
+coincident-depth surfaces cannot be distinguished by depth equality. The
+receipt counts visible raster samples by producer and reports wire edge
+pixels separately. Vertex color keeps private reverse-Z depth among
+supported mesh producers. The output maps the physical viewport to nearest
+main-pass samples when render resolution differs.
 
 The two selected point views use the same published placement parts and
 relative packed rows as the Editor outline. They render just those rows with
@@ -171,18 +180,28 @@ Editor, `--render-debug-placement PACKAGE:0xID` selects via the same stable-key
 lookup used by the Editor's placement browser. Their receipts identify the
 published model row, source mesh and submitted mesh for each drawn part.
 
-Transparent, transmissive, water, sky, custom terrain and other custom
-materials are outside the replay. A forest or HLOD representation contributes
+Transparent, transmissive, water, sky and other custom materials do not
+contribute dedicated samples. The visible geometry modes are scoped to
+opaque depth, including where a transparent layer colors a supported
+opaque surface. A forest or HLOD representation contributes
 where the main eye submits it as a supported StandardMaterial triangle list,
 with the attributes present in that representation. A regional aggregate
-covers many placements, so it only contributes to the whole-view modes. There is no traversal of
-shadow, reflection or portal-eye geometry. Geometry derived from supported
+covers many placements, so it only contributes to the whole-view modes.
+The replay follows the main eye; its scope excludes shadow, reflection and
+portal-eye geometry. Geometry derived from supported
 stock skinning and morph shaders uses their current vertex outputs. Missing,
 compiling and unsupported sources receive reasons. Command counts describe
-the recorded direct commands and indirect **calls**. The static scene route
+the recorded direct commands and indirect **calls**. The indexed indirect
+counter isolates single indexed indirect calls from counted batches. The static scene route
 explains the device or view status when counted runs are absent. The resulting raster
 coverage describes contributing output pixels. The two quantities have
 different scopes.
+
+In the installed headless Editor proof runner, a first
+`{"action":"omit_main_eye_grass"}` step marks only the main eye with
+`NoGrass` from startup. Follow it with a `pause` while a bounded CLI
+geometry capture finishes. This isolates physical blades for a matched
+capture and leaves terrain shading and profile quality inputs intact.
 
 `--render-debug-timing` opts into existing GPU timestamp recording and tags
 the exact capture submission, including the named diagnostic replay and

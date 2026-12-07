@@ -77,6 +77,8 @@ enum Step {
     #[cfg(feature = "render-debug")]
     QueueUnrelatedRenderShader,
     #[cfg(feature = "render-debug")]
+    OmitMainEyeGrass,
+    #[cfg(feature = "render-debug")]
     WorkbenchHover {
         position: [f32; 2],
     },
@@ -492,6 +494,18 @@ pub(crate) fn install(
     #[cfg(feature = "render-debug")]
     if steps.iter().any(|step| matches!(step, Step::QueueUnrelatedRenderShader)) {
         crate::render::diagnostics::install_unrelated_shader_probe(app);
+    }
+    #[cfg(feature = "render-debug")]
+    {
+        if steps.iter().skip(1).any(|step| matches!(step, Step::OmitMainEyeGrass)) {
+            return Err("omit_main_eye_grass must be the first proof step".into());
+        }
+        if matches!(steps.first(), Some(Step::OmitMainEyeGrass)) {
+            app.add_observer(|eye: On<Add<MainEye>>, mut commands: Commands| {
+                commands.entity(eye.entity).insert(bevy_grass::NoGrass);
+            });
+            app.world_mut().resource_mut::<Mode>().proof_step = 1;
+        }
     }
     app.insert_resource(Proof {
         dir,

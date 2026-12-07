@@ -212,7 +212,7 @@ fn render<'w, P: StaticDeferredPhase>(
             && item.draw_function() != known_draw
             && Some(item.draw_function()) != replay_lease_draw
         {
-            return ControlFlow::Continue(false);
+            return ControlFlow::Continue(geometry_diagnostics::replay_grass_item(world, item, kind));
         }
         let recorded = (|| {
             let entity = item.main_entity();
@@ -289,8 +289,12 @@ pub(super) fn replay_primary<'w>(
             } else {
                 let draw = world.resource::<DrawFunctions<P>>().read().id::<DrawPrepass>();
                 let lease = static_instances::deferred_lease_draw_function::<P>(world);
-                phase.render_filtered(pass, world, eye, |item, _| {
-                    ControlFlow::Continue(item.draw_function() == draw || Some(item.draw_function()) == lease)
+                phase.render_filtered(pass, world, eye, |item, kind| {
+                    ControlFlow::Continue(
+                        item.draw_function() == draw
+                            || Some(item.draw_function()) == lease
+                            || geometry_diagnostics::replay_grass_item(world, item, kind),
+                    )
                 })?;
             }
         }

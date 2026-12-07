@@ -38,7 +38,9 @@ use super::{id_source::IdSource, *};
 use crate::{config::lighting::AppliedAmbientOcclusion, render::lighting::EffectiveLighting};
 
 pub(super) fn install(app: &mut App, timing: bool) {
-    bevy_pbr::install_geometry_diagnostics(app);
+    let terrain = bevy_wilderness::streamed::StreamedSurface::render_shader(app);
+    let grass = bevy_grass::GrassPlugin::render_shaders(app);
+    bevy_pbr::install_geometry_diagnostics(app, terrain, grass);
     if timing { super::geometry_timing::install(app); }
     app.sub_app_mut(RenderApp)
         .init_resource::<Exchange>()

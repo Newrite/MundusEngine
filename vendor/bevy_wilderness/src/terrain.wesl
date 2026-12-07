@@ -293,7 +293,7 @@ fn coarse_height_at(xz: vec2<f32>, cell: f32, fine: f32) -> f32 {
 
 @if(WILDERNESS_STREAMED && !PREPASS_PIPELINE)
 struct StreamedVertexOutput {
-    @builtin(position) position: vec4<f32>,
+    @builtin(position) @invariant position: vec4<f32>,
     @location(0) world_position: vec4<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) albedo: vec3<f32>,

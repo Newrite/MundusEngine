@@ -214,22 +214,22 @@ impl Mode {
                 "visibility applied to the first directional light with shadow maps in the selected view's light order"
             }
             Self::Wireframe => {
-                "polygon-line coverage from primary StandardMaterial triangle replay with private line depth"
+                "edges at primary opaque depth for stock materials, Wilderness terrain and grass. Water, transparency and other custom draws are outside the replay"
             }
             Self::Vertices => {
-                "world positions of selected placement vertex references in the current submitted mesh as one-pixel points"
+                "x-ray points at world-space vertices of the selected placement's submitted mesh, including vertices behind scene surfaces"
             }
             Self::VertexNormals => {
-                "world normals at the selected placement's one-pixel vertex points using the current mesh and transform"
+                "x-ray normals at the selected placement's submitted vertex points, including vertices behind scene surfaces"
             }
             Self::VertexColor => {
                 "interpolated raw vertex RGBA on the nearest replayed primary StandardMaterial triangle"
             }
             Self::TriangleDensity => {
-                "reciprocal projected area of the nearest primary replay triangle using affine barycentric gradients"
+                "reciprocal triangle area at primary opaque depth for stock materials, Wilderness terrain and grass. Water, transparency and other custom draws are outside the replay"
             }
             Self::Overdraw => {
-                "primary StandardMaterial triangle sample count after face cull, mask and dither, before depth"
+                "pre-depth triangle layers from stock materials, Wilderness terrain and grass after cull, mask and dither. Water, transparency and other custom draws are outside the replay"
             }
             Self::MainLod => "native main-eye opaque and G-buffer mesh commands",
             Self::ShadowLod => "directional atlas layers consumed by the selected camera",
@@ -250,7 +250,7 @@ impl Mode {
             Self::Roughness | Self::Metallic | Self::GiCoverage => "fraction",
             Self::GeometricNormal | Self::ShadingNormal => "world-space unit vector (X, Y, Z)",
             Self::Direct | Self::Indirect => "scene-linear RGB before exposure (renderer units)",
-            Self::Wireframe => "line covered",
+            Self::Wireframe => "edge (1) or interior (0)",
             Self::Vertices => "world-space position (m)",
             Self::VertexNormals => "world-space unit vector (X, Y, Z)",
             Self::VertexColor => "linear RGBA",
@@ -336,7 +336,7 @@ impl Mode {
             Self::Direct | Self::Indirect => {
                 "sRGB of x/(1+x), where x is raw RGB times camera exposure"
             }
-            Self::Wireframe => "white line coverage",
+            Self::Wireframe => "white edge within one main-pass pixel, black covered interior",
             Self::Vertices => "amber vertex points",
             Self::VertexNormals => "RGB = 0.5 + 0.5 * (X, Y, Z)",
             Self::VertexColor => "sRGB of the RGB components, raw alpha in controls",

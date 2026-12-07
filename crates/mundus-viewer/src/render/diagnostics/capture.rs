@@ -215,6 +215,7 @@ fn control(
         "raster_pixel": raster_pixel,
         "producer_pixel": source.filter(|_| !source_changed).map(|source| source.texel),
         "sample": sample,
+        "visible_geometry_source": viewport_sample.and_then(|_| geometry::visible_source_at(frame, plane, sample_pixel)),
         "placement_key": placement,
     })
 }
