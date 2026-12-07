@@ -1827,7 +1827,22 @@ fn run(
                     .init_resource::<editor::workbench::Tab>()
                     .init_resource::<main_view::EditorViewport>()
                     .init_resource::<editor::workbench::CameraInput>()
-                    .add_systems(Update, editor::workbench::camera_input.before(portal::fly))
+                    .init_resource::<editor::terrain::ViewportBrush>()
+                    .add_systems(
+                        Update,
+                        editor::workbench::navigate
+                            .run_if(startup::gameplay)
+                            .after(editor::records::update_placement_preview)
+                            .before(portal::fly),
+                    )
+                    .add_systems(
+                        EguiPrimaryContextPass,
+                        editor::workbench::camera_input
+                            .after(editor::mod_target::panel)
+                            .after(editor::records::panel)
+                            .after(editor::terrain::browse_tools)
+                            .after(editor::terrain::panel),
+                    )
                     .add_systems(
                         Update,
                         editor::records::update_placement_preview
@@ -1837,9 +1852,7 @@ fn run(
                     )
                     .add_systems(
                         EguiPrimaryContextPass,
-                        editor::records::placement_pointer
-                            .after(editor::mod_target::panel)
-                            .after(editor::records::panel),
+                        editor::records::placement_pointer.after(editor::workbench::camera_input),
                     )
                     .insert_resource(editor::mod_target::Mode::new(
                         disk_profile.expect("installed editor disk profile"),

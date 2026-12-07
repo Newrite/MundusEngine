@@ -37,6 +37,68 @@ pub(crate) struct PackageTerrainEditor {
     controls: BrushControls,
 }
 
+#[derive(Resource, Default)]
+pub(crate) struct ViewportBrush {
+    enabled: bool,
+    dab: Option<(String, super::mod_target::BrushEdit)>,
+    radius: f32,
+}
+
+impl ViewportBrush {
+    pub(super) fn armed(&self, space: &str) -> bool {
+        self.enabled && self.dab.as_ref().is_some_and(|(room, _)| room == space)
+    }
+
+    fn tools(&mut self, ui: &mut egui::Ui, space: &str) {
+        if self.dab.as_ref().is_some_and(|(room, _)| room != space) {
+            self.dab = None;
+        }
+        ui.checkbox(&mut self.enabled, "Brush in viewport")
+            .on_hover_text("Choose an action below, then click the world to apply one dab.");
+        if !self.enabled {
+            self.dab = None;
+        }
+        if let Some((_, edit)) = &self.dab {
+            let action = match edit {
+                super::mod_target::BrushEdit::Height(_) => "Raise / lower",
+                super::mod_target::BrushEdit::Smooth(_) => "Smooth",
+                super::mod_target::BrushEdit::Paint(_) => "Paint",
+            };
+            ui.label(format!("{action} · click the viewport to apply"));
+        }
+    }
+
+    fn take_intent(
+        &mut self,
+        space: &str,
+        controls: &BrushControls,
+        edit: Option<super::mod_target::BrushEdit>,
+    ) -> Option<super::mod_target::BrushEdit> {
+        use super::mod_target::BrushEdit;
+
+        if !self.enabled {
+            return edit;
+        }
+        if let Some(edit) = edit {
+            self.dab = Some((space.to_owned(), edit));
+        }
+        self.radius = controls.radius;
+        if let Some((_, edit)) = &mut self.dab {
+            match edit {
+                BrushEdit::Height(delta) => *delta = controls.delta,
+                BrushEdit::Smooth(strength) => *strength = controls.strength,
+                BrushEdit::Paint(_) => {}
+            }
+        }
+        None
+    }
+
+    pub(super) fn intent(&self, space: &str) -> Option<(f32, super::mod_target::BrushEdit)> {
+        let (room, edit) = self.dab.as_ref()?;
+        (self.enabled && room == space).then(|| (self.radius, edit.clone()))
+    }
+}
+
 pub(crate) struct BrushControls {
     room: String,
     center: [f32; 2],
@@ -499,6 +561,7 @@ pub(crate) fn browse_tools(
     mut stream: ResMut<Stream>,
     pilot: Res<Pilot>,
     mut controls: Local<Option<BrushControls>>,
+    mut brush: ResMut<ViewportBrush>,
     mut contexts: EguiContexts,
     viewport: super::workbench::UiViewport,
     tab: Res<super::workbench::Tab>,
@@ -514,7 +577,9 @@ pub(crate) fn browse_tools(
             return;
         };
         let controls = controls.get_or_insert_with(BrushControls::new);
-        if let Some(edit) = controls.tools(ui, &pilot, &room.palette, |_| true) {
+        brush.tools(ui, &pilot.space);
+        let edit = controls.tools(ui, &pilot, &room.palette, |_| true);
+        if let Some(edit) = brush.take_intent(&pilot.space, controls, edit) {
             controls.error = dispatch_brush(
                 None,
                 &mut mode,
@@ -541,6 +606,7 @@ pub(crate) fn panel(
     mut contexts: EguiContexts,
     viewport: super::workbench::UiViewport,
     tab: Option<Res<super::workbench::Tab>>,
+    mut brush: Option<ResMut<ViewportBrush>>,
 ) -> Result {
     if tab
         .as_deref()
@@ -571,9 +637,17 @@ pub(crate) fn panel(
         }
         let source = editor.source.clone();
         let controls = &mut editor.controls;
-        if let Some(edit) = controls.tools(ui, &pilot, &room.palette, |layer| {
+        if let Some(brush) = &mut brush {
+            brush.tools(ui, &pilot.space);
+        }
+        let edit = controls.tools(ui, &pilot, &room.palette, |layer| {
             source.can_reference_layer(layer)
-        }) {
+        });
+        let edit = match &mut brush {
+            Some(brush) => brush.take_intent(&pilot.space, controls, edit),
+            None => edit,
+        };
+        if let Some(edit) = edit {
             let (center, radius) = (controls.center, controls.radius);
             let result = editor.apply_intent(&pilot.space, center, radius, edit, &mut stream);
             editor.report(result);

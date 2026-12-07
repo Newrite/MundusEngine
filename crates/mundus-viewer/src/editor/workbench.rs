@@ -5,6 +5,10 @@ use bevy_egui::egui;
 use crate::{main_view::EditorViewport, render::MainEye};
 
 mod camera_input;
+mod navigation;
+pub(crate) use camera_input::PickGesture;
+pub(super) use camera_input::PlacementEvent;
+pub(crate) use navigation::navigate;
 pub(crate) mod records_window;
 pub(crate) use camera_input::{CameraInput, camera_input};
 

@@ -31,6 +31,7 @@ struct Request {
 enum Location {
     Physical(UVec2),
     Placement(UVec2),
+    Navigation(UVec2),
     Viewport {
         uv: Vec2,
         hdr_control: Option<UVec2>,
@@ -70,6 +71,7 @@ pub(crate) struct ViewportDepth {
     sequence: u64,
     diagnostic: Readback,
     placement: Readback,
+    navigation: Readback,
 }
 
 impl ViewportDepth {
@@ -79,6 +81,18 @@ impl ViewportDepth {
 
     pub(crate) fn submit_placement(&mut self, camera: Entity, pixel: UVec2) -> u64 {
         self.request(camera, Location::Placement(pixel))
+    }
+
+    pub(crate) fn submit_navigation(&mut self, camera: Entity, pixel: UVec2) -> u64 {
+        self.request(camera, Location::Navigation(pixel))
+    }
+
+    pub(crate) fn clear_navigation(&mut self) {
+        self.navigation = Readback::default();
+    }
+
+    pub(crate) fn take_navigation_result(&mut self) -> Option<DepthResult> {
+        self.navigation.result.take()
     }
 
     /// Project two authored world points into the same main-eye depth/HDR request.
@@ -126,10 +140,10 @@ impl ViewportDepth {
     fn request(&mut self, camera: Entity, location: Location) -> u64 {
         self.sequence = self.sequence.wrapping_add(1);
         let id = self.sequence;
-        let lane = if matches!(location, Location::Placement(_)) {
-            &mut self.placement
-        } else {
-            &mut self.diagnostic
+        let lane = match location {
+            Location::Placement(_) => &mut self.placement,
+            Location::Navigation(_) => &mut self.navigation,
+            _ => &mut self.diagnostic,
         };
         lane.latest = Some(Request {
             id,
@@ -157,19 +171,13 @@ impl ViewportDepth {
     }
 
     fn finish(&mut self, result: DepthResult) {
-        let lane = if self
-            .placement
-            .latest
-            .is_some_and(|request| request.id == result.id)
-        {
-            &mut self.placement
-        } else if self
-            .diagnostic
-            .latest
-            .is_some_and(|request| request.id == result.id)
-        {
-            &mut self.diagnostic
-        } else {
+        let Some(lane) = [
+            &mut self.placement,
+            &mut self.navigation,
+            &mut self.diagnostic,
+        ]
+        .into_iter()
+        .find(|lane| lane.latest.is_some_and(|request| request.id == result.id)) else {
             return;
         };
         lane.latest = None;
@@ -222,6 +230,7 @@ fn exchange(mut main: ResMut<MainWorld>, mut requests: ResMut<RenderRequests>) {
         let depth = main.resource::<ViewportDepth>();
         let latest = depth.diagnostic.latest.map(|r| r.id);
         if depth.placement.latest.is_none()
+            && depth.navigation.latest.is_none()
             && latest.is_some()
             && requests.pending.map(|r| r.id) == latest
         {
@@ -271,7 +280,12 @@ fn exchange(mut main: ResMut<MainWorld>, mut requests: ResMut<RenderRequests>) {
         main.resource_mut::<ViewportDepth>().finish(result);
     }
     let depth = main.resource::<ViewportDepth>();
-    if let Some(request) = depth.placement.latest.or(depth.diagnostic.latest) {
+    if let Some(request) = depth
+        .placement
+        .latest
+        .or(depth.navigation.latest)
+        .or(depth.diagnostic.latest)
+    {
         if main.get::<MainEye>(request.camera).is_some() {
             requests.pending = Some(request);
         } else {
@@ -415,7 +429,7 @@ fn sample(
     }
     let pixel = match request.location {
         Location::Physical(pixel) => pixel,
-        Location::Placement(pixel) => {
+        Location::Placement(pixel) | Location::Navigation(pixel) => {
             let Some(pixel) = placement_pixel(pixel, viewport_min, view.viewport.zw(), size) else {
                 return;
             };
@@ -440,7 +454,10 @@ fn sample(
         requests.unavailable = Some("main_depth_view");
         return;
     };
-    let receiver = matches!(request.location, Location::Viewport { .. });
+    let receiver = matches!(
+        request.location,
+        Location::Viewport { .. } | Location::Navigation(_)
+    );
     let picking = matches!(request.location, Location::Placement(_));
     let source_view = if receiver || picking {
         // A portal draws source-plane frag_depth and destination-room color only in

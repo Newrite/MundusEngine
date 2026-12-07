@@ -328,12 +328,14 @@ pub fn fly(
     {
         return;
     }
-    let (look_delta, controls) = if let Some(input) = editor_input {
-        (
-            (input.look_delta != Vec2::ZERO).then_some(input.look_delta),
-            input.keyboard.then_some(input.controls),
-        )
-    } else {
+    if let Some(input) = editor_input {
+        if input.toggle_portals {
+            pilot.open = !pilot.open;
+        }
+        motion.0 = input.motion;
+        return;
+    }
+    let (look_delta, controls) = {
         let look = buttons.pressed(MouseButton::Right)
             && !gui
                 .as_ref()
@@ -372,8 +374,8 @@ pub fn fly(
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FlightControls {
     pub(crate) local: Vec3,
-    fast: bool,
-    toggle_portals: bool,
+    pub(crate) fast: bool,
+    pub(crate) toggle_portals: bool,
 }
 
 impl FlightControls {

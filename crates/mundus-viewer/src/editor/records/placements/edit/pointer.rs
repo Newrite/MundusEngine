@@ -93,6 +93,10 @@ fn intersection(ray: Ray3d, point: Vec3, normal: Vec3) -> Option<Vec3> {
 }
 
 impl Browser {
+    pub(in crate::editor) fn cancel_pointer(&mut self) -> bool {
+        self.edit.drag.take().is_some()
+    }
+
     pub(in crate::editor) fn pointer(
         &mut self,
         view: &Viewport,
@@ -101,7 +105,7 @@ impl Browser {
         ready: bool,
     ) -> Result<bool, String> {
         match event {
-            Event::Cancel => Ok(self.edit.drag.take().is_some()),
+            Event::Cancel => Ok(self.cancel_pointer()),
             Event::Press(point) => {
                 if !ready || self.edit.save.is_some() {
                     return Ok(false);
@@ -139,6 +143,7 @@ impl Browser {
                         }),
                         Some(view.source),
                     )?;
+                    debug!(from = ?drag.start, to = ?drag.current, "placement gizmo draft committed");
                     self.edit.number_pose = None;
                 }
                 Ok(true)

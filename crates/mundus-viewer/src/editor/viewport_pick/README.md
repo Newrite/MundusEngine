@@ -1,7 +1,8 @@
 # Editor viewport picking
 
-Alt-click selects the authored placement that owns the opaque or alpha-tested
-surface at the clicked main-view pixel. An empty pixel, terrain or a merged
+In the installed Editor, left click selects the authored placement that owns
+the opaque or alpha-tested surface at the clicked main-view pixel. A short
+Alt + left click also selects. The loose source Editor uses Alt + left click. An empty pixel, terrain or a merged
 forest surface leaves the current selection in place. The portal image is
 an aperture in the current room. Cross it to pick in the destination room.
 Alpha-blended surfaces leave the opaque selection underneath available.
@@ -44,8 +45,9 @@ A superseding gesture or a changed camera, viewport, portal, room
 generation, page publication or main-view forest cut invalidates a pending
 result. The authoring Editor retains the accepted placement ID for editing
 and Undo. For a registered bulk placement, the installed Records Editor
-opens the Placement inspector using the stable key from the accepted
-placement projection. A newer search or list selection supersedes pending
+updates the World inspector using the stable key from the accepted placement
+projection. The camera and active tab stay in place. Follow the base record
+link explicitly to inspect the definition. A newer search or list selection supersedes pending
 pixel results. Selecting a room-local row clears the stable-key history and
 keeps the visible ID and room for material inspection.
 A move can change that room and its GPU tag while preserving the PlacementKey.
@@ -56,15 +58,15 @@ For automation, run Editor with `--headless --capture-spawn <png>` and repeat
 `--pick-pixel X,Y` for physical output coordinates measured from the upper-left.
 The capture waits for its world and optional fixture to settle before admitting
 requests in argument order. The picker shares the placement readback and Editor
-selection path with Alt-click. If view or scene validity changes during a
+selection path with native viewport clicks. If view or scene validity changes during a
 readback, the capture waits and samples that request again.
 
 Each `VIEWPORT_PICK_RECEIPT` reports the command ID, GPU request ID, physical
 pixel, room, sampled render frame, raw and accepted placement tags, depth, and
 outcome. For a registered placement it includes the placement key and winning
 package. The capture saves a final PNG after the last result and returns a
-failure when the viewport or GPU sample is unavailable. Windowed Alt-click
-retains its native focus, DPI and UI ownership checks. In the installed Editor,
+failure when the viewport or GPU sample is unavailable. Native clicks require
+a focused viewport and a release inside it within the click travel threshold. In the installed Editor,
 measure coordinates from the upper-left of the full output, including the
 workbench. The picker rejects a pixel on the header or inspector before GPU
 submission.

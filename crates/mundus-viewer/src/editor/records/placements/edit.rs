@@ -368,6 +368,18 @@ impl Browser {
         }))
     }
 
+    pub(in crate::editor::records) fn preview_bounds(
+        &self,
+        active: Option<&PackageId>,
+        world: &NativeWorld,
+        room: &str,
+    ) -> Option<mundus_world::Bounds> {
+        let preview = self.preview(active, world).ok()??;
+        (preview.room == room)
+            .then(|| bounds(world, room, &preview.record).ok())
+            .flatten()
+    }
+
     pub(super) fn leave_preview(&mut self) {
         self.edit.cancel_drag();
         self.edit.number_pose = None;
@@ -528,6 +540,7 @@ impl Browser {
                 {
                     if matches!(command, Command::Undo) {
                         draft.undo();
+                        debug!(%key, %target, operation = ?draft.current, "placement draft undone");
                     } else {
                         draft.redo();
                     }

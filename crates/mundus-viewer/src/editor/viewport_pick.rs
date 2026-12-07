@@ -20,7 +20,10 @@ use crate::{
     stream::{PlacementPickContext, Stream},
 };
 
-use super::Editor;
+use super::{
+    Editor,
+    workbench::{CameraInput, PickGesture},
+};
 
 const CLICK_TRAVEL: f32 = 4.;
 
@@ -84,6 +87,7 @@ pub(crate) struct ViewportClicks<C> {
     right: bool,
     popup_open: bool,
     press: Option<Press<C>>,
+    installed_press: Option<Press<C>>,
     pending: Option<DepthPick<C>>,
 }
 
@@ -97,6 +101,7 @@ impl<C> Default for ViewportClicks<C> {
             right: false,
             popup_open: false,
             press: None,
+            installed_press: None,
             pending: None,
         }
     }
@@ -245,6 +250,39 @@ impl<C: Copy + PartialEq> ViewportClicks<C> {
         !matches!(intent, ClickIntent::Keep)
     }
 
+    fn installed(
+        &mut self,
+        gestures: &[PickGesture],
+        view: Option<View<C>>,
+        space: &str,
+    ) -> (Option<Vec2>, bool) {
+        let mut click = None;
+        for gesture in gestures {
+            match *gesture {
+                PickGesture::Begin(position) => {
+                    self.installed_press = view.map(|view| Press {
+                        position,
+                        space: space.to_owned(),
+                        view,
+                    });
+                    click = None;
+                }
+                PickGesture::Cancel => {
+                    self.installed_press = None;
+                    click = None;
+                }
+                PickGesture::Release => {
+                    click = self
+                        .installed_press
+                        .take()
+                        .filter(|press| Some(press.view) == view && press.space == space)
+                        .map(|press| press.position);
+                }
+            }
+        }
+        (click, !gestures.is_empty() || view.is_none())
+    }
+
     fn cancel_input(&mut self) {
         self.alt = [false; 2];
         self.right = false;
@@ -271,6 +309,7 @@ pub(crate) fn pick(
     main: Query<PickCamera, With<MainEye>>,
     mut ui: Query<(&mut EguiContext, &EguiZoomFactor), With<PrimaryEguiContext>>,
     tab: Option<Res<super::workbench::Tab>>,
+    mut input: Option<ResMut<CameraInput>>,
     pilot: Res<Pilot>,
     index: Res<SceneIndex>,
     stream: Res<Stream>,
@@ -362,7 +401,14 @@ pub(crate) fn pick(
     });
     let script_request = scripted.as_deref().and_then(ScriptedPicks::next);
     let mut click = None;
-    let superseded = if let Some((window_entity, window)) = window {
+    let superseded = if let Some(input) = &mut input {
+        events.clear();
+        let (position, superseded) =
+            clicks.installed(&input.pick, view.map(|view| view.view), &pilot.space);
+        input.pick.clear();
+        click = position;
+        superseded
+    } else if let Some((window_entity, window)) = window {
         let mut ui = ui.single_mut().ok();
         let ui = ui.as_mut().map(|(context, zoom)| {
             (
@@ -458,11 +504,14 @@ pub(crate) fn pick(
             let started = std::time::Instant::now();
             let request_id = depth.submit_placement(view.view.camera, pixel);
             debug!(
-                request_id, space = %pilot.space, pixel_x = pixel.x, pixel_y = pixel.y,
-                input = pick_input(command_id), ?command_id, "viewport depth submitted"
+                request_id, space = %pilot.space, pose = ?pilot.pose, ?tab,
+                streaming = ?stream.placement_inspection_counters(),
+                pixel_x = pixel.x, pixel_y = pixel.y,
+                input = pick_input(command_id, input.is_some()), ?command_id, "viewport depth submitted"
             );
             clicks.pending = Some(DepthPick {
                 request_id,
+                installed: input.is_some(),
                 pixel,
                 command_id,
                 selection_revision: records
@@ -525,14 +574,15 @@ pub(crate) fn pick(
         };
         let identity = placement.as_ref().and_then(|(_, identity)| *identity);
         debug!(
-            request_id = result.id, space = %pending.space, sampled_depth = ?result.depth,
+            request_id = result.id, space = %pending.space, pose = ?pilot.pose, ?tab,
+            streaming = ?stream.placement_inspection_counters(), sampled_depth = ?result.depth,
             render_frame = ?result.submitted_render_frame, placement_tag = ?result.placement_tag,
             placement = ?placement.as_ref().map(|(id, _)| id),
             placement_key = ?identity.map(|(key, _)| key.to_string()),
             placement_provider = ?identity.map(|(_, provider)| provider.as_str()),
             elapsed_us = pending.started.elapsed().as_micros() as u64,
             pixel_x = pending.pixel.x, pixel_y = pending.pixel.y,
-            input = pick_input(pending.command_id), command_id = ?pending.command_id,
+            input = pick_input(pending.command_id, input.is_some()), command_id = ?pending.command_id,
             outcome,
             "viewport depth resolved"
         );
@@ -560,11 +610,15 @@ pub(crate) fn pick(
     }
 }
 
-fn pick_input(command_id: Option<usize>) -> &'static str {
+fn pick_input(command_id: Option<usize>, installed: bool) -> &'static str {
     if command_id.is_some() {
         "programmatic_pixel"
     } else {
-        "physical_alt_click"
+        if installed {
+            "viewport_click"
+        } else {
+            "physical_alt_click"
+        }
     }
 }
 
@@ -585,7 +639,7 @@ fn print_scripted_result(
     println!(
         "VIEWPORT_PICK_RECEIPT {}",
         serde_json::json!({
-            "input": pick_input(Some(command_id)),
+            "input": pick_input(Some(command_id), false),
             "command_id": command_id,
             "request_id": request_id,
             "pixel": pixel.to_array(),
@@ -612,6 +666,7 @@ struct DepthView<C> {
 
 struct DepthPick<C> {
     request_id: u64,
+    installed: bool,
     pixel: UVec2,
     command_id: Option<usize>,
     selection_revision: Option<u64>,
@@ -661,7 +716,7 @@ fn cancel_pending<C>(depth: &mut ViewportDepth, pending: DepthPick<C>) {
     debug!(
         request_id = pending.request_id,
         pixel_x = pending.pixel.x, pixel_y = pending.pixel.y,
-        input = pick_input(pending.command_id), command_id = ?pending.command_id,
+        input = pick_input(pending.command_id, pending.installed), command_id = ?pending.command_id,
         outcome = "stale",
         "viewport depth cancelled"
     );
@@ -860,6 +915,7 @@ mod depth_tests {
         let (_, view) = test_view();
         let current = DepthPick {
             request_id: 8,
+            installed: false,
             pixel: UVec2::ZERO,
             command_id: None,
             selection_revision: Some(31),
@@ -909,6 +965,39 @@ mod depth_tests {
         assert!(take_matching_pick(&mut pending, 7).is_none());
         assert_eq!(take_matching_pick(&mut pending, 8).unwrap().request_id, 8);
         assert!(take_matching_pick(&mut pending, 8).is_none());
+    }
+
+    #[test]
+    fn installed_click_rejects_a_changed_camera_or_canceled_gesture() {
+        let (_, view) = test_view();
+        let press = PickGesture::Begin(view.view.viewport.center());
+        let release = PickGesture::Release;
+        let mut clicks = ViewportClicks::default();
+        assert_eq!(
+            clicks.installed(&[press], Some(view.view), SPACE),
+            (None, true)
+        );
+
+        let changed = View {
+            crossings: view.view.crossings + 1,
+            ..view.view
+        };
+        assert_eq!(
+            clicks.installed(&[release], Some(changed), SPACE),
+            (None, true)
+        );
+        assert_eq!(
+            clicks.installed(
+                &[press, PickGesture::Cancel, release],
+                Some(view.view),
+                SPACE
+            ),
+            (None, true),
+        );
+        assert_eq!(
+            clicks.installed(&[press, release], Some(view.view), SPACE),
+            (Some(view.view.viewport.center()), true),
+        );
     }
 
     #[test]

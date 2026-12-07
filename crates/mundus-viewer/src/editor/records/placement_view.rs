@@ -1,5 +1,5 @@
 //! Bind the active edit to the current installed room and egui viewport.
-use bevy::{prelude::*, window::PrimaryWindow};
+use bevy::{ecs::system::SystemParam, prelude::*, window::PrimaryWindow};
 use bevy_egui::{EguiContexts, egui};
 use serde_json::{Value, json};
 
@@ -82,6 +82,55 @@ pub(crate) fn update_placement_preview(
     }
 }
 
+#[derive(SystemParam)]
+pub(crate) struct PlacementGesture<'w, 's> {
+    workspace: ResMut<'w, Workspace>,
+    pilot: Res<'w, Pilot>,
+    index: Res<'w, SceneIndex>,
+    stream: Res<'w, Stream>,
+    eye: Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<MainEye>>,
+}
+
+impl PlacementGesture<'_, '_> {
+    pub(in crate::editor) fn apply(
+        &mut self,
+        event: crate::editor::workbench::PlacementEvent,
+        window_scale: f32,
+        egui_scale: f32,
+    ) -> bool {
+        use crate::editor::workbench::PlacementEvent;
+        let active = self.workspace.active.clone();
+        let Some(browser) = &mut self.workspace.placement_browser else {
+            return false;
+        };
+        let event = match event {
+            PlacementEvent::Cancel => return browser.cancel_pointer(),
+            PlacementEvent::Press(point) => PointerEvent::Press(point * window_scale),
+            PlacementEvent::Move(point) => PointerEvent::Move(point * window_scale),
+            PlacementEvent::Release(point) => PointerEvent::Release(point * window_scale),
+        };
+        if !matches!(event, PointerEvent::Press(_)) && !browser.moving_placement() {
+            return false;
+        }
+        let Ok(Some(preview)) = browser.preview(active.as_ref(), &self.index.0) else {
+            return browser.cancel_pointer();
+        };
+        let Ok((camera, view)) = self.eye.single() else {
+            return browser.cancel_pointer();
+        };
+        let ready = preview.room == self.pilot.space
+            && self.stream.ready(&preview.room)
+            && self.stream.placement_preview_binding(&preview.room);
+        match browser.pointer(&PointerViewport { camera, view }, event, egui_scale, ready) {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                self.workspace.status = error;
+                false
+            }
+        }
+    }
+}
+
 pub(crate) fn placement_pointer(
     mut contexts: EguiContexts,
     mut workspace: ResMut<Workspace>,
@@ -125,7 +174,13 @@ pub(crate) fn placement_pointer(
         return Ok(());
     }
     let owns_pointer = context.is_pointer_over_egui() || context.egui_wants_pointer_input();
-    let events = context.input(|state| state.events.clone());
+    // The automated placement proof injects egui events into this context.
+    // Native input is dispatched only by the viewport's gesture owner.
+    let events = if pointer.awaiting {
+        context.input(|state| state.events.clone())
+    } else {
+        Vec::new()
+    };
     for event in events {
         let physical = |position: egui::Pos2| Vec2::new(position.x, position.y) * scale;
         let sample = match event {

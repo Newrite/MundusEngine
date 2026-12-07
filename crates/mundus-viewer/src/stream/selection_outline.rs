@@ -1,7 +1,7 @@
 //! Resolve the Editor's stable selection against the current draw publication.
 
 use super::{PlacementDraws, PlacementPageId, StaticDraws, Stream, authoring::DrawLayout};
-use bevy::pbr::SelectionDepthDraw;
+use bevy::{math::Vec3, pbr::SelectionDepthDraw};
 use std::sync::Arc;
 
 pub(crate) enum OutlinePlacement<'a> {
@@ -111,11 +111,39 @@ impl Stream {
         placement: OutlinePlacement<'_>,
         draws: &mut Vec<SelectionDepthDraw>,
     ) -> Option<()> {
+        self.visit_outline_rows(space, placement, |owners, row| {
+            owners.outline_parts(row, draws);
+        })
+    }
+
+    pub(crate) fn selection_bounds(
+        &self,
+        space: &str,
+        placement: OutlinePlacement<'_>,
+    ) -> Option<[Vec3; 2]> {
+        let mut result = None;
+        self.visit_outline_rows(space, placement, |owners, row| {
+            if row < owners.index.placement_count() {
+                let [lo, hi] = owners.index.placement_bounds(row).world_bounds();
+                result = Some(
+                    result.map_or([lo, hi], |[min, max]: [Vec3; 2]| [min.min(lo), max.max(hi)]),
+                );
+            }
+        })?;
+        result
+    }
+
+    fn visit_outline_rows(
+        &self,
+        space: &str,
+        placement: OutlinePlacement<'_>,
+        mut visit: impl FnMut(&PlacementDraws, usize),
+    ) -> Option<()> {
         let room = self.resident.get(space)?;
         match placement {
             OutlinePlacement::Preview => {
                 self.placement_preview_root(space)?;
-                room.placements.outline_parts(0, draws);
+                visit(&room.placements, 0);
             }
             OutlinePlacement::Authored(ordinal) => {
                 let owners = match &room.pages {
@@ -123,7 +151,7 @@ impl Stream {
                     None => &room.placements,
                 };
                 let row = owners.outline_parts.authored_row(ordinal)?;
-                owners.outline_parts(row, draws);
+                visit(owners, row);
             }
             OutlinePlacement::Published { id, page } => {
                 let mut collect = |owners: &PlacementDraws| {
@@ -132,7 +160,7 @@ impl Stream {
                         .as_ref()
                         .and_then(|rows| rows.find(id))
                     {
-                        owners.outline_parts(row, draws);
+                        visit(owners, row);
                     }
                 };
                 match &room.pages {

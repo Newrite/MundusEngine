@@ -15,9 +15,23 @@ one physical rectangle. A UI-only camera composites across the same final
 output and supplies the primary egui context. Switching inspector tools keeps
 the viewport geometry and the admitted world and preview. Selecting a Put for
 editing explicitly opens its space. Returning to the profile restores the
-camera's saved room and pose. Right-drag ownership follows the native pointer
-position at the press and consumes the raw motion that follows it. A press
-in the toolbar, inspector, or a floating control belongs to the UI.
+camera's saved room and pose.
+
+The installed viewport claims each gesture at its native press position. A
+short left click selects. Alt + left click also selects and Alt + left drag
+orbits. Middle drag orbits about a stable point and F frames the selected
+placement's bounds. Right drag looks in place. Shift + middle or right drag
+pans. The wheel moves along the cursor ray using a qualified opaque depth
+sample or the plane through the orbit point. Hover over the viewport to fly
+with WASD and change world height with Q/E. Shift accelerates, with a higher
+speed in large spaces. Text input, popups and the detached Records window
+take precedence over flight. The header's **Controls** label shows the
+bindings.
+
+The gizmo and the armed Terrain brush reserve their own left gestures. The
+brush applies one dab on release. Escape, leaving the viewport and losing
+focus cancel an unfinished edit. Camera movement runs through the same
+terrain, streaming and portal checks as Game.
 
 - [hlod.rs](hlod.rs) stages derived products from current effective placement
   pages. [Editor HLOD](hlod/README.md)
@@ -25,7 +39,7 @@ in the toolbar, inspector, or a floating control belongs to the UI.
   sun remains world data saved through the world editor. [Profile validation](lighting/README.md)
 - [texture_retention.rs](texture_retention.rs) edits the streaming retention
   profile used by the texture owner.
-- [Viewport picking](viewport_pick/README.md) resolves an Alt-click to an
+- [Viewport picking](viewport_pick/README.md) resolves a click to an
   authored placement in the current room, including a member of an instanced draw.
 - The World viewport's **View** menu shows [frame diagnostics](../render/diagnostics/README.md) in builds with `render-debug`.
 - [Records](records/README.md) edits native and game definitions in the mounted

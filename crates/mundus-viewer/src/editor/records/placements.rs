@@ -328,7 +328,7 @@ impl Browser {
             ui.separator();
         } else {
             ui.heading("Selection");
-            ui.label("Alt + click a placement in the scene, or find it by key.");
+            ui.label("Click a placement in the scene, or find it by key.");
         }
         ui.horizontal(|ui| {
             let input =

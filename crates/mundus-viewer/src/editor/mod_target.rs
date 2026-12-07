@@ -378,6 +378,10 @@ impl Mode {
         })
     }
 
+    pub(super) fn blocks_viewport(&self) -> bool {
+        self.picker.is_some()
+    }
+
     pub(super) fn editing(&self) -> bool {
         self.preparing.is_some() || self.saving.is_some() || self.switching
     }
@@ -555,6 +559,11 @@ pub(crate) fn panel(
                         widgets.note_named("render_view", name, response, clip);
                     }
                 });
+            }
+            if tab.shows_world_view() {
+                ui.label("Controls").on_hover_text(
+                    "Left click: select · F: frame\nMiddle drag or Alt + left drag: orbit\nRight drag: look · Shift + middle/right drag: pan\nWheel: move toward or away from cursor\nWASD: fly · Q/E: down/up · Shift: fast",
+                );
             }
             if ui
                 .add_enabled(!mode.editing(), egui::Button::new("Choose active mod…"))

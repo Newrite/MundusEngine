@@ -55,6 +55,7 @@ mod placement_records;
 mod placement_view;
 mod placements;
 mod workspace_view;
+pub(crate) use placement_view::PlacementGesture;
 pub(crate) use placement_view::{
     HostGrant, PlacementPointer, placement_pointer, update_placement_preview,
 };
@@ -595,6 +596,26 @@ impl Workspace {
                 id: &selection.id,
                 page: selection.page,
             })
+    }
+
+    pub(super) fn selection_bounds(
+        &self,
+        space: &str,
+        index: &SceneIndex,
+        stream: &Stream,
+    ) -> Option<[Vec3; 2]> {
+        let placement = self.outline_placement(space)?;
+        match placement {
+            crate::stream::OutlinePlacement::Preview => {
+                let bounds = self.placement_browser.as_ref()?.preview_bounds(
+                    self.active.as_ref(),
+                    &index.0,
+                    space,
+                )?;
+                Some([bounds.min.into(), bounds.max.into()])
+            }
+            _ => stream.selection_bounds(space, placement),
+        }
     }
 
     #[cfg(feature = "render-debug")]
