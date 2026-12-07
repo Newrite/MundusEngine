@@ -7,21 +7,37 @@ tiles. The main viewport retains camera controls in image views. An
 unavailable channel leaves the world visible and explains its state. A
 failed request has bounded automatic retries and a **Retry View** action.
 
-The live image belongs to one main-eye render frame and physical viewport.
-Ordinary image channels render to reusable GPU textures and the displayed
-texture stays in use until its replacement is ready. A mode or viewport
-change shows the live scene while the next image prepares. Hover shows the
-raw value and placement key when available for that pixel in the displayed
-frame. Image views target a refresh every 100 ms. Open-world tables target
-220 ms. An unavailable source is checked once a second while its channel
-is open because visibility and residency can change. Selected vertex views target 350 ms and use the full point raster
-to preserve nearest-marker selection. Live scene schedules no View passes
-or readbacks.
+A diagnostic image carries the camera, physical viewport and render frame that
+produced it. The previous valid image remains visible while a refresh is in
+flight. An acknowledged unavailable source restores the live scene and is
+checked once a second. Only failed or lost requests use the bounded retry limit.
+Image channels target a refresh every 100 ms. Open-world tables target 220 ms.
+Selected vertex views target 350 ms and use the full point raster to preserve
+nearest-marker selection. Live scene schedules no View passes or readbacks.
+Compare reports a shared MainEye frame when every displayed tile has the same
+current main-eye source. Individual tiles report their own availability and
+source frame, including retained light-space depth and mirror exports.
+
+Hover a channel to see its raw value and placement key. Compare probes use
+the physical output cell center and prefer the lower texel on an exact tie.
+**Shift+P** pins the
+channel and pixel. The viewport marks the pin and **Clear probe** releases it.
+For a cascade or mirror the pin records the actual source plane and texel.
+A switch to a different View, viewport, eye, space or selected source clears
+the pin. The separate **P** shortcut pins a Main LOD group.
 
 **Save frame capture** samples the next available frame and saves its images
 and raw probe receipts under `Screenshots/render-debug`. It can run from
-Live scene (Final frame) or from any channel or comparison, and uses the
-current camera and the last hovered channel pixel when present.
+Live scene (Final frame), a channel, or a comparison. It uses the pinned
+probe or last hovered pixel. The JSON `editor_probe` records the originating
+channel, raw viewport/target coordinate or producer texel, and the displayed
+frame when the point was chosen. Each control records where the new capture
+actually sampled. An expanded vertex marker records both the raw anchor
+(`viewport_pixel` and `target_pixel`) and the nearest covered position in the diagnostic image
+(`sample_viewport_pixel` and `sample_target_pixel`). The `raster_pixel`
+identifies the actual attachment texel, including when the main pass renders
+at a different resolution. If the producer
+plane changed, the control reports it as uncovered. The selected-geometry\nreceipt also names the published placement or authored preview sampled. A\nplacement change before the new raster is captured invalidates the save.
 
 Development Game can take a capture with F9 after a launch with
 `--render-debug-runtime Screenshots/Diagnostics`. Set the available channels at
@@ -34,8 +50,9 @@ Game.exe --headless --render-debug Screenshots/Diagnostics --render-debug-modes 
 
 Add `--editor-browse` to use the installed Editor's actual viewport and a preset
 profile. The optional pixel argument is repeatable and uses coordinates relative
-to the physical viewport with its origin at the top left. The default control
-is the center pixel. The default channels are the four in the example. The
+to the physical viewport with its origin at the top left. Explicit pixels sample
+the exact raster coordinate, including on expanded vertex markers. The default
+control is the center pixel. The default channels are the four in the example. The
 default depth visualization spans 0 to 50 metres. Installed output paths are
 relative to the install unless given as absolute paths inside it.
 

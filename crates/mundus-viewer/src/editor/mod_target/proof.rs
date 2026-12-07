@@ -80,6 +80,20 @@ enum Step {
     WorkbenchHover {
         position: [f32; 2],
     },
+    #[cfg(feature = "render-debug")]
+    WorkbenchClick {
+        position: [f32; 2],
+    },
+    #[cfg(feature = "render-debug")]
+    WorkbenchKey {
+        key: String,
+        #[serde(default)]
+        shift: bool,
+        #[serde(default)]
+        ctrl: bool,
+        #[serde(default)]
+        alt: bool,
+    },
     ObserveWorkbench {
         name: String,
     },
@@ -625,6 +639,53 @@ fn run(
     if let Step::WorkbenchHover { position } = proof.steps[step] {
         if let Ok((mut input, ..)) = workbench.input.single_mut() {
             input.0.events.push(egui::Event::PointerMoved(position.into()));
+            mode.proof_step += 1;
+        }
+        return;
+    }
+    #[cfg(feature = "render-debug")]
+    if let Step::WorkbenchClick { position } = proof.steps[step] {
+        let rect = egui::Rect::from_center_size(position.into(), egui::Vec2::splat(1.));
+        if let Ok((input, ..)) = workbench.input.single_mut()
+            && click_widget(&mut proof, Some(rect), input)
+        {
+            mode.proof_step += 1;
+        }
+        return;
+    }
+    #[cfg(feature = "render-debug")]
+    if let Step::WorkbenchKey {
+        ref key,
+        shift,
+        ctrl,
+        alt,
+    } = proof.steps[step]
+    {
+        let Some(key) = egui::Key::from_name(key) else {
+            let _ = append(
+                &proof.dir,
+                json!({"error":format!("unknown workbench key {key}"),"step":step}),
+            );
+            exit.write(AppExit::error());
+            return;
+        };
+        if let Ok((mut input, ..)) = workbench.input.single_mut() {
+            let modifiers = egui::Modifiers {
+                shift,
+                ctrl,
+                alt,
+                command: ctrl,
+                ..Default::default()
+            };
+            for pressed in [true, false] {
+                input.0.events.push(egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                });
+            }
             mode.proof_step += 1;
         }
         return;

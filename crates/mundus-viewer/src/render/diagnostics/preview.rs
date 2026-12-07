@@ -38,6 +38,16 @@ impl Viewport {
         egui::Rect::from_min_max(point(self.rect.min), point(self.rect.max))
     }
 
+    pub(super) fn matches_frame(self, camera: &CameraAtFrame) -> bool {
+        self.matches(
+            Entity::from_bits(camera.entity),
+            camera.target_size.into(),
+            UVec2::from_array(camera.viewport_origin)
+                .extend(camera.viewport_size[0])
+                .extend(camera.viewport_size[1]),
+        )
+    }
+
     pub(super) fn matches(self, eye: Entity, target: UVec2, viewport: UVec4) -> bool {
         self.eye == eye
             && self.target == target
@@ -107,6 +117,14 @@ impl Texture {
         Self {
             image,
             user_texture,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test(index: usize) -> Self {
+        Self {
+            image: Handle::default(),
+            user_texture: index as u64,
         }
     }
 

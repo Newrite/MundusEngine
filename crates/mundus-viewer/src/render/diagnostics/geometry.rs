@@ -14,7 +14,7 @@ use bevy_pbr::{GeometryDiagnosticRaster, GeometryDiagnosticReplay, SelectionDept
 use super::*;
 
 pub(super) struct Selection {
-    pub key: Option<String>,
+    pub placement: Option<GeometryPlacement<'static>>,
     pub pending: bool,
     pub draws: Vec<SelectionDepthDraw>,
 }
@@ -49,6 +49,7 @@ impl Receipt {
 #[derive(Serialize)]
 struct SelectionReceipt {
     placement_key: Option<String>,
+    placement: Option<GeometryPlacement<'static>>,
     parts: Vec<SelectionPart>,
     submitted_meshes: Vec<SelectionMesh>,
 }
@@ -132,7 +133,9 @@ pub(super) fn raster(
             },
             pass: gpu_mode.pass(),
             selection: selection.map(|selection| SelectionReceipt {
-                placement_key: selection.key.clone(),
+                placement_key: selection.placement.as_ref()
+                    .and_then(GeometryPlacement::key).map(ToString::to_string),
+                placement: selection.placement.clone(),
                 parts: selection
                     .draws
                     .iter()
@@ -335,6 +338,18 @@ pub(super) fn marker_offsets(radius: i32) -> impl Iterator<Item = (IVec2, u8)> {
             let distance_squared = offset.length_squared();
             (distance_squared <= radius * radius).then_some((offset, distance_squared as u8))
         })
+}
+
+/// Coordinates used by the geometry readback's depth_pixel texture lookup.
+pub(super) fn raster_pixel(frame: &Frame, pixel: UVec2) -> Option<UVec2> {
+    let size = frame.size();
+    if !pixel.cmplt(size).all() {
+        return None;
+    }
+    let fraction = (pixel.as_vec2() + Vec2::splat(0.5)) / size.as_vec2();
+    let main_pass_size = UVec2::from_array(frame.camera.main_pass_size);
+    let origin = UVec2::from_array(frame.camera.viewport_origin);
+    Some(origin + (fraction * main_pass_size.as_vec2()).as_uvec2())
 }
 
 pub(super) fn marker_source(frame: &Frame, plane: &Plane, pixel: UVec2) -> UVec2 {

@@ -18,6 +18,13 @@ pub(super) fn write(
     frame: &Frame,
     stream: &Stream,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let (exact, probe) = match &job.controls {
+        CaptureControls::Exact(pixels) => (pixels.as_slice(), None),
+        CaptureControls::Editor(capture) => {
+            capture.validate(frame).map_err(io::Error::other)?;
+            (&[][..], capture.probe)
+        }
+    };
     fs::create_dir_all(&job.output)?;
     let staging = tempfile::Builder::new()
         .prefix("writing-")
@@ -33,11 +40,8 @@ pub(super) fn write(
             Rgba([23, 30, 37, 255]),
         )
     });
-    let pixels = if job.pixels.is_empty() {
-        vec![size / 2]
-    } else {
-        job.pixels.clone()
-    };
+    let default = [probe.map_or(size / 2, |probe| probe.point.pixel)];
+    let pixels = if exact.is_empty() { &default } else { exact };
     let mut modes = Vec::new();
     for (index, &mode) in job.modes.iter().enumerate() {
         let plane = frame
@@ -54,24 +58,8 @@ pub(super) fn write(
             .iter()
             .filter(|_| !mode.world() || mode.producer_image())
             .map(|&pixel| {
-                let sample = frame.sample(plane, pixel);
-                let physical = (!mode.producer_image()).then(|| checked_target_pixel(pixel, frame.camera.viewport_origin)).flatten();
-                let source_pixel = plane.producer.and_then(|source| producers::texel(pixel, size, source.size()));
-                let placement = if mode.producer_image() {
-                    None
-                } else if mode.geometry().is_some_and(|mode| mode.selected()) {
-                    (sample.availability.status == Status::Ready)
-                        .then(|| plane.geometry.as_ref()?.placement_key().map(str::to_owned))
-                        .flatten()
-                } else {
-                    frame.placement_key(stream, pixel)
-                };
-                serde_json::json!({
-                    "viewport_pixel": pixel.to_array(),
-                    "target_pixel": physical.map(|pixel| pixel.to_array()),
-                    "producer_pixel": source_pixel.map(|pixel| pixel.to_array()),
-                    "sample": sample,
-                    "placement_key": placement,
+                control(frame, plane, pixel, probe, |at| {
+                    frame.placement_key(stream, at)
                 })
             })
             .collect::<Vec<_>>();
@@ -117,7 +105,7 @@ pub(super) fn write(
         write_png(
             &staging.path().join(filename),
             &image,
-            &metadata(frame, size, std::slice::from_ref(&receipt)),
+            &metadata(job, frame, size, probe, std::slice::from_ref(&receipt)),
         )?;
         if let Some(tiles) = &mut tiles {
             image::imageops::replace(tiles, &image, i64::from(tile.x), i64::from(tile.y));
@@ -125,12 +113,17 @@ pub(super) fn write(
                 Mode::Depth => format!("{} · {}", mode.label(), job.depth_range.label()),
                 _ => mode.label().to_owned(),
             };
-            let caption = format!(
-                "{name} · {} · {} frame {}",
-                plane.availability.status.label(),
-                frame.camera.name,
-                frame.frame,
-            );
+            let status = plane.availability.status.label();
+            let caption = match plane.source_frame {
+                Some(source) if frame.is_current_main_eye(plane) => {
+                    format!("{name} · {status} · MainEye frame {source}")
+                }
+                Some(source) if source != frame.frame => {
+                    format!("{name} · {status} · historical source frame {source}")
+                }
+                Some(source) => format!("{name} · {status} · source frame {source}"),
+                None => format!("{name} · {status}"),
+            };
             write_caption(tiles, origin, size.x, &caption);
         }
         modes.push(receipt);
@@ -140,13 +133,13 @@ pub(super) fn write(
         write_png(
             &staging.path().join("tiles.png"),
             &tiles,
-            &metadata(frame, size, &modes),
+            &metadata(job, frame, size, probe, &modes),
         )?;
         Some("tiles.png")
     } else {
         None
     };
-    let mut receipt = metadata(frame, size, &modes);
+    let mut receipt = metadata(job, frame, size, probe, &modes);
     receipt["tile_image"] = serde_json::json!(tiled_image);
     if let Some(world) = &frame.world {
         receipt["open_world"] = serde_json::to_value(world)?;
@@ -165,13 +158,98 @@ pub(super) fn write(
     Ok(path)
 }
 
-fn metadata(frame: &Frame, size: UVec2, modes: &[serde_json::Value]) -> serde_json::Value {
+fn control(
+    frame: &Frame,
+    plane: &Plane,
+    pixel: UVec2,
+    probe: Option<EditorProbe>,
+    placement_at: impl FnOnce(UVec2) -> Option<String>,
+) -> serde_json::Value {
+    let probe = probe.filter(|probe| probe.point.mode == plane.mode);
+    let sample_pixel = if probe.is_some()
+        && pixel.cmplt(frame.size()).all()
+        && plane.availability.status == Status::Ready
+    {
+        geometry::marker_source(frame, plane, pixel)
+    } else {
+        pixel
+    };
+    let is_producer = plane.mode.producer_image();
+    let source = ProducerProbe::at(frame, plane, sample_pixel);
+    let source_changed = plane.availability.status == Status::Ready
+        && probe
+            .and_then(|probe| probe.producer)
+            .is_some_and(|anchor| !source.is_some_and(|actual| anchor.matches(actual)));
+    let sample = if source_changed {
+        Sample::empty(Availability::new(
+            Status::Uncovered,
+            Some("probe producer plane changed before capture"),
+        ))
+    } else {
+        frame.sample(plane, sample_pixel)
+    };
+    let viewport_sample = (plane.availability.status == Status::Ready
+        && !source_changed
+        && sample_pixel.cmplt(frame.size()).all()
+        && (!is_producer || source.is_some()))
+    .then_some(sample_pixel.to_array());
+    let target_pixel =
+        |pixel| checked_target_pixel(pixel, frame.camera.viewport_origin).map(|p| p.to_array());
+    let raster_pixel = (preview::full_readback(plane.mode) && viewport_sample.is_some())
+        .then(|| geometry::raster_pixel(frame, sample_pixel).map(|p| p.to_array()))
+        .flatten();
+    let placement = if is_producer {
+        None
+    } else if preview::full_readback(plane.mode) {
+        (sample.availability.status == Status::Ready)
+            .then(|| plane.geometry.as_ref()?.placement_key().map(str::to_owned))
+            .flatten()
+    } else {
+        placement_at(sample_pixel)
+    };
+    serde_json::json!({
+        "viewport_pixel": pixel.to_array(),
+        "target_pixel": (!is_producer).then(|| target_pixel(pixel)).flatten(),
+        "sample_viewport_pixel": viewport_sample,
+        "sample_target_pixel": (!is_producer && viewport_sample.is_some()).then(|| target_pixel(sample_pixel)).flatten(),
+        "raster_pixel": raster_pixel,
+        "producer_pixel": source.filter(|_| !source_changed).map(|source| source.texel),
+        "sample": sample,
+        "placement_key": placement,
+    })
+}
+
+fn metadata(
+    job: &CaptureJob,
+    frame: &Frame,
+    size: UVec2,
+    probe: Option<EditorProbe>,
+    modes: &[serde_json::Value],
+) -> serde_json::Value {
+    let shared = job.modes.len() > 1
+        && job.modes.iter().all(|&mode| {
+            frame
+                .plane(mode)
+                .is_some_and(|plane| frame.is_current_main_eye(plane))
+        });
+    let editor_probe = probe.map(|probe| serde_json::json!({
+        "mode": probe.point.mode,
+        "pinned": probe.pinned,
+        "displayed_render_frame": probe.displayed_frame,
+        "viewport_pixel": probe.point.pixel.to_array(),
+        "target_pixel": (!probe.point.mode.producer_image()).then(|| {
+            checked_target_pixel(probe.point.pixel, frame.camera.viewport_origin).map(|pixel| pixel.to_array())
+        }).flatten(),
+        "producer": probe.producer,
+    }));
     serde_json::json!({
         "schema_version": 1,
         "request": frame.request,
         "render_frame": frame.frame,
         "camera": frame.camera,
         "image_size": size.to_array(),
+        "shared_main_eye_render_frame": shared.then_some(frame.frame),
+        "editor_probe": editor_probe,
         "modes": modes,
         "timing": frame.timing,
     })
@@ -637,6 +715,7 @@ mod tests {
                 exposure: 1.,
             },
             placement: None,
+            selected_placement: None,
             planes: Vec::new(),
             timing: None,
             world: None,
@@ -647,7 +726,8 @@ mod tests {
     #[test]
     fn selected_markers_use_the_same_nearest_point_as_hover() {
         let size = UVec2::new(24, 8);
-        let frame = test_frame(size);
+        let mut frame = test_frame(size);
+        frame.camera.main_pass_size = [12, 4];
         let first = UVec2::new(10, 3);
         let second = UVec2::new(13, 3);
         let tie_lower = UVec2::new(10, 4);
@@ -683,6 +763,34 @@ mod tests {
                 frame.sample(&plane, middle).availability.status,
                 Status::Uncovered
             );
+            let probe = EditorProbe {
+                point: Probe {
+                    mode: plane.mode,
+                    pixel: middle,
+                },
+                pinned: true,
+                displayed_frame: Some(frame.frame - 1),
+                producer: None,
+            };
+            let saved = control(&frame, &plane, middle, Some(probe), |_| None);
+            assert_eq!(saved["viewport_pixel"], serde_json::json!([11, 3]));
+            assert_eq!(saved["target_pixel"], serde_json::json!([21, 13]));
+            assert_eq!(
+                saved["sample_viewport_pixel"],
+                serde_json::json!(expected.to_array())
+            );
+            assert_eq!(
+                saved["sample_target_pixel"],
+                serde_json::json!((expected + UVec2::splat(10)).to_array())
+            );
+            assert_eq!(
+                saved["raster_pixel"],
+                serde_json::json!([10 + expected.x / 2, 10 + expected.y / 2])
+            );
+            assert_eq!(saved["sample"]["status"], "ready");
+            let exact = control(&frame, &plane, middle, None, |_| None);
+            assert_eq!(exact["sample_viewport_pixel"], serde_json::json!([11, 3]));
+            assert_eq!(exact["sample"]["status"], "uncovered");
             for (pixel, normal) in points.into_iter().zip(normals) {
                 assert_eq!(geometry::marker_source(&frame, &plane, pixel), pixel);
                 assert_eq!(
@@ -693,6 +801,137 @@ mod tests {
                     matches!(frame.sample(&plane, pixel).value, Some(Value::Vector(v)) if v == normal)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn editor_capture_rejects_reinterpreting_the_anchor_after_a_space_or_viewport_change() {
+        let size = UVec2::new(24, 8);
+        let mut frame = test_frame(size);
+        let eye = Entity::from_raw_u32(1).unwrap();
+        frame.camera.entity = eye.to_bits();
+        frame.camera.space = "courtyard".to_owned();
+        let viewport = preview::Viewport {
+            eye,
+            target: frame.camera.target_size.into(),
+            rect: URect::from_corners(UVec2::splat(10), UVec2::splat(10) + size),
+            scale: 1.0_f32.to_bits(),
+        };
+        let capture = EditorCapture {
+            viewport,
+            space: "courtyard".to_owned(),
+            selected_placement: None,
+            probe: None,
+        };
+        assert!(capture.validate(&frame).is_ok());
+        frame.camera.viewport_origin[0] += 1;
+        assert!(capture.validate(&frame).is_err());
+        frame.camera.viewport_origin[0] -= 1;
+        frame.camera.space = "observatory".to_owned();
+        assert!(capture.validate(&frame).is_err());
+        frame.camera.space = "courtyard".to_owned();
+        let keyed = |key: &str| GeometryPlacement::Keyed {
+            key: std::borrow::Cow::Owned(key.parse().unwrap()),
+        };
+        let placement_a = keyed("mundus.base:0x4");
+        let placement_b = keyed("mundus.base:0x5");
+        let capture = EditorCapture {
+            selected_placement: Some(placement_a),
+            ..capture
+        };
+        frame.selected_placement = Some(placement_b);
+        assert!(capture.validate(&frame).unwrap_err().contains("selected placement"));
+        frame.selected_placement = None;
+        assert!(capture.validate(&frame).unwrap_err().contains("selected placement"));
+        frame.selected_placement = capture.selected_placement.clone();
+        assert!(capture.validate(&frame).is_ok());
+    }
+
+    #[test]
+    fn anonymous_placement_capture_rejects_another_tree_or_a_cleared_selection() {
+        let size = UVec2::new(24, 8);
+        let mut frame = test_frame(size);
+        let eye = Entity::from_raw_u32(1).unwrap();
+        frame.camera.entity = eye.to_bits();
+        frame.camera.space = "coastal-highlands".to_owned();
+        let tree = |id: &'static str| GeometryPlacement::Published {
+            id: id.into(),
+            page: None,
+        };
+        let capture = EditorCapture {
+            viewport: preview::Viewport {
+                eye,
+                target: frame.camera.target_size.into(),
+                rect: URect::from_corners(UVec2::splat(10), UVec2::splat(10) + size),
+                scale: 1.0_f32.to_bits(),
+            },
+            space: frame.camera.space.clone(),
+            selected_placement: Some(tree("tree-a")),
+            probe: None,
+        };
+        frame.selected_placement = Some(tree("tree-a"));
+        assert!(capture.validate(&frame).is_ok());
+        frame.selected_placement = Some(tree("tree-b"));
+        assert!(capture.validate(&frame).is_err());
+        frame.selected_placement = None;
+        assert!(capture.validate(&frame).is_err());
+    }
+
+    #[test]
+    fn a_producer_pin_keeps_the_texel_across_frames_and_rejects_another_layer() {
+        use producers::{Receipt, ShadowKey, ShadowState};
+        let size = UVec2::new(8, 4);
+        let frame = test_frame(size);
+        let mut plane = Plane {
+            mode: Mode::ShadowLod,
+            availability: Availability::READY,
+            source_frame: Some(10),
+            gi: None,
+            geometry: None,
+            producer: None,
+            words: vec![0.7_f32.to_bits(); (size.x * size.y) as usize],
+        };
+        let producer = |layer, source_render_frame| Receipt::CasterDepth {
+            key: ShadowKey {
+                light: 23,
+                cascade: 3,
+                layer,
+            },
+            atlas_id: 7,
+            view: 27,
+            size: [10, 10],
+            clip_from_world: Mat4::IDENTITY.to_cols_array_2d(),
+            state: ShadowState::Retained {
+                source_render_frame,
+            },
+        };
+        let pixel = UVec2::new(4, 1);
+        plane.producer = Some(producer(3, 10));
+        let probe = EditorProbe {
+            point: Probe {
+                mode: plane.mode,
+                pixel,
+            },
+            pinned: true,
+            displayed_frame: Some(11),
+            producer: ProducerProbe::at(&frame, &plane, pixel),
+        };
+        plane.producer = Some(producer(3, 12));
+        plane.source_frame = Some(12);
+        let save = control(&frame, &plane, pixel, Some(probe), |_| None);
+        assert!(save["target_pixel"].is_null());
+        assert_eq!(save["producer_pixel"], serde_json::json!([6, 3]));
+        assert_eq!(save["sample"]["status"], "ready");
+        plane.producer = Some(producer(2, 12));
+        for pinned in [true, false] {
+            let probe = EditorProbe { pinned, ..probe };
+            let save = control(&frame, &plane, pixel, Some(probe), |_| None);
+            assert!(save["producer_pixel"].is_null());
+            assert_eq!(save["sample"]["status"], "uncovered");
+            assert_eq!(
+                save["sample"]["reason"],
+                "probe producer plane changed before capture"
+            );
         }
     }
 

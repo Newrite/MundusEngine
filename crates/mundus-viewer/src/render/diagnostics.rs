@@ -25,6 +25,7 @@ use serde::Serialize;
 
 use super::MainEye;
 use crate::{
+    editor::records::GeometryPlacement,
     startup,
     stream::{PlacementPickContext, Stream},
 };
@@ -549,6 +550,7 @@ struct Frame {
     frame: u32,
     camera: CameraAtFrame,
     placement: Option<PlacementPickContext>,
+    selected_placement: Option<GeometryPlacement<'static>>,
     planes: Vec<Plane>,
     timing: Option<serde_json::Value>,
     world: Option<world::Report>,
@@ -562,6 +564,13 @@ impl Frame {
 
     fn plane(&self, mode: Mode) -> Option<&Plane> {
         self.planes.iter().find(|plane| plane.mode == mode)
+    }
+
+    fn is_current_main_eye(&self, plane: &Plane) -> bool {
+        self.camera.name == "MainEye"
+            && plane.availability.status == Status::Ready
+            && plane.source_frame == Some(self.frame)
+            && !plane.mode.producer_image()
     }
 
     fn sample(&self, plane: &Plane, pixel: UVec2) -> Sample {
@@ -688,18 +697,107 @@ pub(crate) struct Diagnostics {
     selecting_placement: bool,
 }
 
+#[derive(Clone, Copy)]
+struct Probe {
+    mode: Mode,
+    pixel: UVec2,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct ProducerProbe {
+    plane: producers::ProbePlane,
+    texel: [u32; 2],
+    source_render_frame: u32,
+}
+
+impl ProducerProbe {
+    fn at(frame: &Frame, plane: &Plane, pixel: UVec2) -> Option<Self> {
+        (plane.availability.status == Status::Ready).then_some(())?;
+        let source = plane.producer?;
+        Some(Self {
+            plane: source.probe_plane(),
+            texel: producers::texel(pixel, frame.size(), source.size())?.to_array(),
+            source_render_frame: plane.source_frame?,
+        })
+    }
+
+    fn matches(self, other: Self) -> bool {
+        self.plane == other.plane && self.texel == other.texel
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EditorProbe {
+    point: Probe,
+    pinned: bool,
+    displayed_frame: Option<u32>,
+    producer: Option<ProducerProbe>,
+}
+
+struct EditorCapture {
+    viewport: preview::Viewport,
+    space: String,
+    selected_placement: Option<GeometryPlacement<'static>>,
+    probe: Option<EditorProbe>,
+}
+
+impl EditorCapture {
+    fn validate(&self, frame: &Frame) -> Result<(), &'static str> {
+        if !self.viewport.matches_frame(&frame.camera) || self.space != frame.camera.space {
+            return Err("camera, viewport or space changed before capture");
+        }
+        if self.selected_placement != frame.selected_placement {
+            return Err("selected placement changed before the point raster was captured");
+        }
+        Ok(())
+    }
+}
+
+enum CaptureControls {
+    Exact(Vec<UVec2>),
+    Editor(EditorCapture),
+}
+
+const CAPTURE_RECHECK: Duration = Duration::from_millis(100);
+
 struct CaptureJob {
     request: u64,
     deadline: Instant,
+    retry_at: Option<Instant>,
     output: PathBuf,
     depth_range: DepthRange,
-    pixels: Vec<UVec2>,
+    controls: CaptureControls,
     modes: Vec<Mode>,
     shadow: Option<producers::ShadowChoice>,
     exit: bool,
 }
 
+impl CaptureJob {
+    fn retry_due(&mut self, now: Instant) -> bool {
+        now >= *self.retry_at.get_or_insert(now + CAPTURE_RECHECK)
+    }
+}
+
 impl Diagnostics {
+    #[cfg(test)]
+    fn test() -> Self {
+        Self {
+            request: None,
+            latest: None,
+            preview_request: None,
+            preview_frame: None,
+            saved: None,
+            sequence: 0,
+            editor_output: None,
+            launch: Launch::default(),
+            job: None,
+            runtime_ids: false,
+            completed: false,
+            selecting_placement: false,
+        }
+    }
+
+
     fn submit(&mut self, modes: Vec<Mode>, shadow: Option<producers::ShadowChoice>) -> u64 {
         self.sequence = self.sequence.wrapping_add(1);
         let id = self.sequence;
@@ -733,12 +831,23 @@ impl Diagnostics {
         self.request.as_ref().or(self.preview_request.as_ref())
     }
 
+    fn attachment_modes(&self) -> impl Iterator<Item = Mode> {
+        // A Pending capture releases render work during its backoff, while its
+        // camera attachments stay resident for the next eligible request.
+        self.job
+            .iter()
+            .map(|job| job.modes.as_slice())
+            .chain(self.next_request().map(|request| request.modes.as_slice()))
+            .flatten()
+            .copied()
+    }
+
     fn start_capture(
         &mut self,
         output: PathBuf,
         modes: Vec<Mode>,
         depth_range: DepthRange,
-        pixels: Vec<UVec2>,
+        controls: CaptureControls,
         shadow: Option<producers::ShadowChoice>,
         exit: bool,
     ) {
@@ -747,9 +856,10 @@ impl Diagnostics {
         self.job = Some(CaptureJob {
             request,
             deadline: Instant::now() + Duration::from_secs(8),
+            retry_at: None,
             output,
             depth_range,
-            pixels,
+            controls,
             modes,
             shadow,
             exit,
@@ -842,26 +952,43 @@ fn drive(
             let modes = diagnostics.launch.modes().to_vec();
             let depth_range = diagnostics.launch.depth_range;
             let pixels = diagnostics.launch.pixels.clone();
-            let shadow = diagnostics.launch.shadow_layer.map(producers::ShadowChoice::Layer);
-            diagnostics.start_capture(path, modes, depth_range, pixels, shadow, exit);
+            let shadow = diagnostics
+                .launch
+                .shadow_layer
+                .map(producers::ShadowChoice::Layer);
+            diagnostics.start_capture(
+                path,
+                modes,
+                depth_range,
+                CaptureControls::Exact(pixels),
+                shadow,
+                exit,
+            );
         }
     }
-    if let Some(job) = diagnostics.job.take() {
+    if let Some(mut job) = diagnostics.job.take() {
         let frame = diagnostics
             .latest
             .as_ref()
             .filter(|frame| frame.request == job.request);
-        let expired = Instant::now() >= job.deadline;
+        let now = Instant::now();
+        let expired = now >= job.deadline;
         if let Some(frame) = frame {
             let pending = frame
                 .planes
                 .iter()
                 .any(|plane| plane.availability.status == Status::Pending);
-            if pending && !expired {
-                diagnostics.job = Some(CaptureJob {
-                    request: diagnostics.submit(job.modes.clone(), job.shadow),
-                    ..job
-                });
+            let matches_capture = match &job.controls {
+                CaptureControls::Exact(_) => true,
+                CaptureControls::Editor(capture) => capture.validate(frame).is_ok(),
+            };
+            if pending && !expired && matches_capture {
+                if job.retry_due(now) {
+                    job.request = diagnostics.submit(job.modes.clone(), job.shadow);
+                    job.retry_at = None;
+                    diagnostics.latest = None;
+                }
+                diagnostics.job = Some(job);
             } else {
                 let render_frame = frame.frame;
                 let output = capture::write(&job, frame, &stream);
@@ -904,17 +1031,9 @@ fn drive(
     }
 
     if let Ok((entity, mut camera, placement_prepass, original)) = cameras.single_mut() {
-        let modes = diagnostics
-            .next_request()
-            .map(|request| request.modes.as_slice());
-        let needs_id =
-            modes.is_some_and(|modes| modes.contains(&Mode::Id)) && diagnostics.runtime_ids;
+        let needs_id = diagnostics.runtime_ids && diagnostics.attachment_modes().any(|mode| mode == Mode::Id);
         let needs_depth = needs_id
-            || modes.is_some_and(|modes| {
-                modes
-                    .iter()
-                    .any(|mode| *mode == Mode::Depth || mode.deferred())
-            });
+            || diagnostics.attachment_modes().any(|mode| mode == Mode::Depth || mode.deferred());
         let current = TextureUsages::from(camera.depth_texture_usages);
         if needs_depth
             && original.is_none()
@@ -944,6 +1063,44 @@ fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_capture_keeps_camera_attachment_demand_between_requests() {
+        let mut diagnostics = Diagnostics::test();
+        diagnostics.start_capture(
+            PathBuf::new(),
+            vec![Mode::Id, Mode::Depth],
+            DepthRange::default(),
+            CaptureControls::Exact(Vec::new()),
+            None,
+            false,
+        );
+
+        diagnostics.request = None;
+        assert!(diagnostics.next_request().is_none());
+        assert_eq!(diagnostics.attachment_modes().collect::<Vec<_>>(), [Mode::Id, Mode::Depth]);
+        diagnostics.job = None;
+        assert_eq!(diagnostics.attachment_modes().next(), None);
+    }
+
+    #[test]
+    fn capture_recheck_is_paced_after_a_pending_frame() {
+        let start = Instant::now();
+        let mut job = CaptureJob {
+            request: 1,
+            deadline: start + Duration::from_secs(8),
+            retry_at: None,
+            output: PathBuf::new(),
+            depth_range: DepthRange::default(),
+            controls: CaptureControls::Exact(Vec::new()),
+            modes: vec![Mode::Final],
+            shadow: None,
+            exit: false,
+        };
+        assert!(!job.retry_due(start));
+        assert!(!job.retry_due(start + CAPTURE_RECHECK / 2));
+        assert!(job.retry_due(start + CAPTURE_RECHECK));
+    }
 
     #[test]
     fn diagnostic_depth_range_is_metric_and_does_not_change_raw_value() {

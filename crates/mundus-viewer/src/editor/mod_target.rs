@@ -626,7 +626,7 @@ pub(crate) fn panel(
             &mut images,
             &stream,
             &pilot.space,
-            workspace.geometry_placement(),
+            workspace.geometry_placement(&pilot.space),
         );
     }
     if !records_window.detached() || !mode.has_records_picker() {

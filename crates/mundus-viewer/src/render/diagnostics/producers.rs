@@ -147,6 +147,23 @@ impl ShadowState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum ProbePlane {
+    CasterDepth {
+        key: ShadowKey,
+        atlas_id: u32,
+        view: u64,
+        size: [u32; 2],
+    },
+    ReflectionExport {
+        view: u64,
+        camera: u64,
+        revision: u64,
+        size: [u32; 2],
+    },
+}
+
 impl Receipt {
     pub(super) fn title_lines(self, current: u32) -> Vec<String> {
         match self {
@@ -212,6 +229,35 @@ impl Receipt {
             } => {
                 "SSR input from MainEye · opaque donor RGB and depth · ray contributions vary by pixel"
             }
+        }
+    }
+
+    pub(super) fn probe_plane(self) -> ProbePlane {
+        match self {
+            Self::CasterDepth {
+                key,
+                atlas_id,
+                view,
+                size,
+                ..
+            } => ProbePlane::CasterDepth {
+                key,
+                atlas_id,
+                view,
+                size,
+            },
+            Self::ReflectionExport {
+                view,
+                camera,
+                revision,
+                size,
+                ..
+            } => ProbePlane::ReflectionExport {
+                view,
+                camera,
+                revision,
+                size,
+            },
         }
     }
 
@@ -389,17 +435,23 @@ pub(super) fn sample(plane: &Plane, index: usize) -> Sample {
     }
 }
 
+fn fitted_extent(viewport: Vec2, source: Vec2) -> Vec2 {
+    source * (viewport / source).min_element()
+}
+
 /// Coordinate fit shared by the preview, export and point probe labels.
 pub(super) fn fit(viewport: Vec2, source: UVec2) -> [Vec2; 2] {
-    let size = source.as_vec2();
-    let ratio = viewport / size;
-    let extent = size * ratio.min_element();
-    [(viewport - extent) / 2., (viewport + extent) / 2.]
+    let extent = fitted_extent(viewport, source.as_vec2());
+    let min = (viewport - extent) * 0.5;
+    [min, min + extent]
 }
 
 pub(super) fn texel(pixel: UVec2, viewport: UVec2, source: UVec2) -> Option<UVec2> {
-    let [min, max] = fit(viewport.as_vec2(), source);
-    let uv = (pixel.as_vec2() + Vec2::splat(0.5) - min) / (max - min);
+    let viewport = viewport.as_vec2();
+    let fitted = fitted_extent(viewport, source.as_vec2());
+    // Match producer_pixel in readback.wgsl. Subtracting the fitted corners
+    // instead can round the extent and change the selected integer texel.
+    let uv = (pixel.as_vec2() + Vec2::splat(0.5) - (viewport - fitted) * 0.5) / fitted;
     (uv.cmpge(Vec2::ZERO).all() && uv.cmplt(Vec2::ONE).all())
         .then(|| (uv * source.as_vec2()).as_uvec2().min(source - UVec2::ONE))
 }
@@ -506,6 +558,23 @@ mod tests {
         });
         assert!(state.has_current_rows());
         assert_eq!(state.source_frame(81), 81);
+    }
+
+    #[test]
+    fn producer_texels_match_the_shader_at_fractional_fit_edges() {
+        let wide = texel(
+            UVec2::new(124, 400),
+            UVec2::new(1050, 801),
+            UVec2::new(525, 401),
+        ).unwrap();
+        assert_eq!(wide.x, 62);
+
+        let tall = texel(
+            UVec2::new(250, 441),
+            UVec2::new(503, 883),
+            UVec2::new(252, 442),
+        ).unwrap();
+        assert_eq!(tall.y, 221);
     }
 
     #[test]

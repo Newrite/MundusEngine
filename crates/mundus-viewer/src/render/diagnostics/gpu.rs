@@ -193,6 +193,7 @@ fn exchange(world: &mut World) {
                     }
                 } else {
                     plane.availability = Availability::new(Status::Failed, Some("GPU staging map failed"));
+                    plane.source_frame = None;
                 }
             }
             readback.frame.timing = readback.timing.map(|timing| timing.finish());
@@ -285,13 +286,14 @@ fn exchange(world: &mut World) {
                 let selection = request.modes.iter().any(|mode| mode.geometry().is_some_and(|mode| mode.selected()))
                     .then(|| {
                         let workspace = main.get_resource::<crate::editor::records::Workspace>();
-                        let key = workspace.and_then(|workspace| workspace.geometry_placement())
-                            .map(ToString::to_string);
+                        let placement = workspace
+                            .and_then(|workspace| workspace.geometry_placement(&space))
+                            .map(GeometryPlacement::into_owned);
                         let outline = main.get_resource::<crate::render::selection_outline::SelectionOutline>()?;
                         let (draws, pending) = outline.geometry_selection(eye);
                         let pending = pending || workspace.is_some_and(|workspace| workspace.outline_lookup_pending());
-                        if key.is_none() && draws.is_empty() && !pending { return None; }
-                        Some(geometry::Selection { key, draws: draws.to_vec(), pending })
+                        if placement.is_none() && draws.is_empty() && !pending { return None; }
+                        Some(geometry::Selection { placement, draws: draws.to_vec(), pending })
                     }).flatten();
                 let world = world::Inputs::extract(&main, &request.modes, eye, &space);
                 exchange.request = Some(ExtractedRequest { request, eye, space, placement, id_enabled, ao, aperture, selection, timing, world });
@@ -874,6 +876,7 @@ fn read_frame(
                 exposure: camera.exposure,
             },
             placement: request.placement,
+            selected_placement: request.selection.as_ref().and_then(|selection| selection.placement.clone()),
             planes: Vec::new(),
             timing: None,
             world: None,

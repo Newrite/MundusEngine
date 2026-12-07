@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use bevy_egui::{EguiContexts, egui};
-use mundus_records::PlacementKey;
 
 use super::*;
 
@@ -70,48 +69,43 @@ impl Tile {
     }
 
     fn can_refresh(&self, now: Instant) -> bool {
-        self.attempts < ATTEMPTS
-            && match self.state.status {
-                Status::Disabled | Status::Unsupported => {
-                    self.recheck_at.is_some_and(|time| now >= time)
-                }
-                _ => true,
-            }
+        self.attempts < ATTEMPTS && self.recheck_at.is_none_or(|time| now >= time)
     }
 
     fn observe(&mut self, state: Availability, now: Instant) {
         self.state = state;
         self.attempts = 0;
-        // Source availability can change with visibility or residency while
-        // the camera, viewport and selected channel keep the same identity.
-        self.recheck_at = matches!(state.status, Status::Disabled | Status::Unsupported)
-            .then_some(now + AVAILABILITY_REFRESH);
+        // An acknowledged unavailable source can change with visibility or residency.
+        self.recheck_at = (state.status != Status::Ready).then_some(now + AVAILABILITY_REFRESH);
     }
 
-    fn retry(&mut self, state: Availability) {
+    fn retry(&mut self, reason: &'static str, now: Instant) {
         self.attempts += 1;
         self.state = if self.attempts >= ATTEMPTS {
-            Availability::new(Status::Failed, state.reason)
+            Availability::new(Status::Failed, Some(reason))
         } else {
-            state
+            Availability::pending(reason)
         };
+        self.recheck_at = Some(now + REFRESH);
+        self.current = None;
+        self.map_mesh = None;
     }
 
-    fn present_spatial(
+    fn retry_manually(&mut self) {
+        self.state = Availability::pending("waiting for the next render frame");
+        self.attempts = 0;
+        self.recheck_at = None;
+    }
+
+    fn present(
         &mut self,
         frame: &Arc<Frame>,
         availability: Availability,
-        shared_slot: Option<usize>,
+        slot: Option<usize>,
         now: Instant,
     ) {
-        if matches!(availability.status, Status::Pending | Status::Failed) {
-            if self.attempts < ATTEMPTS {
-                self.retry(availability);
-            }
-        } else {
-            self.observe(availability, now);
-        }
-        let slot = shared_slot.filter(|_| availability.status == Status::Ready);
+        self.observe(availability, now);
+        let slot = slot.filter(|_| availability.status == Status::Ready);
         if slot.is_none() {
             self.map_mesh = None;
         }
@@ -119,6 +113,13 @@ impl Tile {
             frame: Arc::clone(frame),
             slot,
         });
+    }
+
+    fn displayed(&self) -> Option<&Frame> {
+        self.current
+            .as_ref()
+            .filter(|current| current.slot.is_some())
+            .map(|current| current.frame.as_ref())
     }
 
     fn next_slot(&self) -> usize {
@@ -135,7 +136,7 @@ struct Selection {
     depth_range: DepthRange,
     viewport: preview::Viewport,
     space: String,
-    placement: Option<PlacementKey>,
+    placement: Option<GeometryPlacement<'static>>,
     shadow: Option<producers::ShadowKey>,
 }
 
@@ -156,6 +157,22 @@ struct LiveView {
 }
 
 impl LiveView {
+    fn shared_main_eye_frame(&self) -> Option<u32> {
+        let first = self.tiles.first()?.displayed()?;
+        self.tiles
+            .iter()
+            .all(|tile| {
+                tile.displayed().is_some_and(|frame| {
+                    frame.request == first.request
+                        && frame.frame == first.frame
+                        && frame
+                            .plane(tile.mode)
+                            .is_some_and(|plane| frame.is_current_main_eye(plane))
+                })
+            })
+            .then_some(first.frame)
+    }
+
     fn poll(&mut self, diagnostics: &mut Diagnostics, now: Instant) {
         let Some(waiting) = &mut self.in_flight else {
             return;
@@ -171,13 +188,9 @@ impl LiveView {
                     && frame.preview.as_ref().is_some_and(|request| {
                         request.generation == self.generation
                             && request.viewport == self.selection.viewport
-                            && request.viewport.matches(
-                                Entity::from_bits(frame.camera.entity),
-                                frame.camera.target_size.into(),
-                                UVec2::from_array(frame.camera.viewport_origin)
-                                    .extend(frame.camera.viewport_size[0])
-                                    .extend(frame.camera.viewport_size[1]),
-                            )
+                            && request.viewport.matches_frame(&frame.camera)
+                            && frame.camera.space == self.selection.space
+                            && frame.selected_placement == self.selection.placement
                     })
             })
             .map(Arc::new);
@@ -205,61 +218,67 @@ impl LiveView {
             if !waiting.modes.contains(&tile.mode) {
                 continue;
             }
-            if let Some(frame) = response.as_ref()
-                && let Some(plane) = frame.plane(tile.mode)
-            {
+            let Some((frame, plane)) = response
+                .as_ref()
+                .and_then(|frame| frame.plane(tile.mode).map(|plane| (frame, plane)))
+            else {
+                tile.retry(
+                    "the camera did not complete this viewport request in time",
+                    now,
+                );
+                continue;
+            };
+            if plane.availability.status == Status::Failed {
+                tile.retry(
+                    plane
+                        .availability
+                        .reason
+                        .unwrap_or("render diagnostic pass failed"),
+                    now,
+                );
+                continue;
+            }
+            let slot = if tile.mode.spatial() {
+                spatial_slot
+            } else {
+                tile.textures.as_ref().and_then(|textures| {
+                    let slot = tile.next_slot();
+                    frame
+                        .preview
+                        .as_ref()?
+                        .outputs
+                        .contains(&(tile.mode, textures[slot].target()))
+                        .then_some(slot)
+                })
+            };
+            if plane.availability.status == Status::Ready && slot.is_none() {
+                tile.retry(
+                    "completed request did not bind the diagnostic display texture",
+                    now,
+                );
+                continue;
+            }
+            tile.present(frame, plane.availability, slot, now);
+            if let Some(slot) = tile.current.as_ref().and_then(|current| current.slot) {
                 if tile.mode.spatial() {
-                    tile.present_spatial(frame, plane.availability, spatial_slot, now);
-                    if let Some(slot) = tile.current.as_ref().and_then(|current| current.slot) {
-                        debug!(request = frame.request, generation = self.generation, render_frame = frame.frame,
-                            mode = tile.mode.code(), slot, eye_position = ?frame.camera.world_from_view[3],
-                            "accepted editor spatial frame");
-                    }
-                } else if tile.mode.producer_image() && plane.availability.status != Status::Ready {
-                    if matches!(plane.availability.status, Status::Pending | Status::Failed) {
-                        tile.retry(plane.availability);
-                    } else {
-                        tile.observe(plane.availability, now);
-                    }
-                    // Restore the live scene when a producer becomes unavailable.
-                    tile.current = Some(Presented { frame: Arc::clone(frame), slot: None });
-                } else if matches!(plane.availability.status, Status::Pending | Status::Failed) {
-                    tile.retry(plane.availability);
+                    debug!(request = frame.request, generation = self.generation, render_frame = frame.frame,
+                        mode = tile.mode.code(), slot, eye_position = ?frame.camera.world_from_view[3],
+                        "accepted editor spatial frame");
                 } else {
-                    tile.observe(plane.availability, now);
-                    if plane.availability.status == Status::Ready {
-                        let slot = tile.textures.as_ref().map(|textures| {
-                            let slot = tile.next_slot();
-                            debug_assert!(
-                                frame
-                                    .preview
-                                    .as_ref()
-                                    .unwrap()
-                                    .outputs
-                                    .contains(&(tile.mode, textures[slot].target()))
-                            );
-                            slot
-                        });
-                        tile.current = Some(Presented {
-                            frame: Arc::clone(frame),
-                            slot,
-                        });
-                        debug!(request = frame.request, generation = self.generation, render_frame = frame.frame,
-                            mode = tile.mode.code(), slot, eye_position = ?frame.camera.world_from_view[3],
-                            "accepted editor view frame");
-                    }
+                    debug!(request = frame.request, generation = self.generation, render_frame = frame.frame,
+                        mode = tile.mode.code(), slot, eye_position = ?frame.camera.world_from_view[3],
+                        "accepted editor view frame");
                 }
             } else {
-                tile.retry(Availability::new(
-                    Status::Failed,
-                    Some("the camera did not complete this viewport request in time"),
-                ));
-                if tile.mode.spatial() || tile.mode.producer_image() {
-                    if let Some(presented) = &mut tile.current {
-                        presented.slot = None;
-                    }
-                    tile.map_mesh = None;
-                }
+                debug!(
+                    request = frame.request,
+                    generation = self.generation,
+                    render_frame = frame.frame,
+                    mode = tile.mode.code(),
+                    status = plane.availability.status.label(),
+                    reason = plane.availability.reason,
+                    "editor view source unavailable"
+                );
             }
         }
         diagnostics.cancel_preview();
@@ -286,13 +305,7 @@ impl LiveView {
             .tiles
             .iter()
             .any(|tile| tile.mode.spatial() && tile.can_refresh(now));
-        for tile in self.tiles.iter_mut().filter(|tile| {
-            if tile.mode.spatial() {
-                refresh_spatial
-            } else {
-                tile.can_refresh(now)
-            }
-        }) {
+        for tile in self.tiles.iter_mut().filter(|tile| tile.can_refresh(now)) {
             modes.push(tile.mode);
             if tile.mode.world() && !tile.mode.producer_image() {
                 continue;
@@ -355,7 +368,9 @@ pub(crate) struct ViewMenu {
     depth_range: DepthRange,
     live: Option<LiveView>,
     generation: u64,
-    last_pixel: Option<UVec2>,
+    last_hover: Option<EditorProbe>,
+    pinned_probe: Option<EditorProbe>,
+    save_requested: bool,
     shadow: Option<producers::ShadowKey>,
     show_details: bool,
     pinned_group: Option<(String, world::GroupKey)>,
@@ -368,7 +383,9 @@ impl Default for ViewMenu {
             depth_range: DepthRange::default(),
             live: None,
             generation: 0,
-            last_pixel: None,
+            last_hover: None,
+            pinned_probe: None,
+            save_requested: false,
             shadow: None,
             show_details: false,
             pinned_group: None,
@@ -445,7 +462,7 @@ impl ViewMenu {
                 }
             }
             if self.view != previous {
-                self.last_pixel = None;
+                self.clear_probe();
                 self.show_details = false;
                 self.pinned_group = None;
                 ui.close();
@@ -500,22 +517,23 @@ impl ViewMenu {
             egui::Button::new("Save frame capture"),
         );
         note("save", &save, ui.clip_rect());
-        if save.clicked()
-            && let Some(path) = diagnostics.editor_output.clone()
+        self.save_requested |= save.clicked();
+        if self.pinned_probe.is_some() {
+            if ui
+                .button("Clear probe")
+                .on_hover_text("Release the pinned channel and pixel")
+                .clicked()
+            {
+                self.pinned_probe = None;
+            }
+        } else if self
+            .view
+            .modes()
+            .iter()
+            .any(|mode| !mode.world() || mode.producer_image())
         {
-            let modes = if self.view == View::Scene {
-                vec![Mode::Final]
-            } else {
-                self.view.modes().to_vec()
-            };
-            diagnostics.start_capture(
-                path,
-                modes,
-                self.depth_range,
-                self.last_pixel.into_iter().collect(),
-                self.shadow.filter(|_| self.view.modes().contains(&Mode::ShadowLod)).map(producers::ShadowChoice::Exact),
-                false,
-            );
+            ui.label("Shift+P pins probe")
+                .on_hover_text("Hover a channel to pin its pixel for Save frame capture");
         }
         if diagnostics.job.is_some() {
             ui.label("Saving next frame…");
@@ -540,10 +558,49 @@ impl ViewMenu {
                 .iter_mut()
                 .filter(|tile| tile.attempts >= ATTEMPTS)
             {
-                tile.attempts = 0;
-                tile.state = Availability::pending("waiting for the next render frame");
+                tile.retry_manually();
             }
         }
+    }
+
+    fn clear_probe(&mut self) {
+        self.last_hover = None;
+        self.pinned_probe = None;
+    }
+
+    fn start_save(
+        &mut self,
+        diagnostics: &mut Diagnostics,
+        viewport: preview::Viewport,
+        space: &str,
+    ) {
+        let Some(path) = diagnostics.editor_output.clone() else {
+            return;
+        };
+        let modes = if self.view == View::Scene {
+            vec![Mode::Final]
+        } else {
+            self.view.modes().to_vec()
+        };
+        let selected_placement = self.live.as_mut().and_then(|live| {
+            live.in_flight = None;
+            diagnostics.cancel_preview();
+            live.selection.placement.clone()
+        });
+        let shadow = self.shadow.filter(|_| modes.contains(&Mode::ShadowLod));
+        diagnostics.start_capture(
+            path,
+            modes,
+            self.depth_range,
+            CaptureControls::Editor(EditorCapture {
+                viewport,
+                space: space.to_owned(),
+                selected_placement,
+                probe: self.pinned_probe.or(self.last_hover),
+            }),
+            shadow.map(producers::ShadowChoice::Exact),
+            false,
+        );
     }
 
     pub(crate) fn draw(
@@ -555,19 +612,28 @@ impl ViewMenu {
         images: &mut Assets<Image>,
         stream: &Stream,
         space: &str,
-        placement: Option<&PlacementKey>,
+        placement: Option<GeometryPlacement<'_>>,
     ) {
+        let save_requested = std::mem::take(&mut self.save_requested);
         let viewport = camera.and_then(|(eye, camera)| {
             preview::Viewport::from_camera(eye, camera, context.pixels_per_point())
         });
-        let Some(viewport) = viewport.filter(|_| self.view != View::Scene) else {
+        let Some(viewport_for_view) = viewport.filter(|_| self.view != View::Scene) else {
             if let Some(old) = self.live.take() {
                 release(old, contexts);
                 diagnostics.cancel_preview();
             }
-            self.last_pixel = None;
+            self.clear_probe();
+            if save_requested {
+                if let Some(viewport) = viewport {
+                    self.start_save(diagnostics, viewport, space);
+                } else {
+                    diagnostics.saved = Some(Err("main camera viewport is unavailable".to_owned()));
+                }
+            }
             return;
         };
+        let viewport = viewport_for_view;
 
         let placement = placement.filter(|_| {
             self.view
@@ -578,14 +644,15 @@ impl ViewMenu {
         });
         let shadow = self.shadow.filter(|_| self.view.modes().contains(&Mode::ShadowLod));
         let now = Instant::now();
-        if self.live.as_ref().is_none_or(|live| {
+        let selection_changed = self.live.as_ref().is_none_or(|live| {
             live.selection.view != self.view
                 || live.selection.depth_range != self.depth_range
                 || live.selection.viewport != viewport
                 || live.selection.space != space
-                || live.selection.placement.as_ref() != placement
+                || live.selection.placement.as_ref() != placement.as_ref()
                 || live.selection.shadow != shadow
-        }) {
+        });
+        if selection_changed {
             let mut next_refresh = now;
             if let Some(old) = self.live.take() {
                 if old.selection.viewport != viewport {
@@ -601,7 +668,7 @@ impl ViewMenu {
                     depth_range: self.depth_range,
                     viewport,
                     space: space.to_owned(),
-                    placement: placement.cloned(),
+                    placement: placement.map(GeometryPlacement::into_owned),
                     shadow,
                 },
                 generation: self.generation,
@@ -611,7 +678,18 @@ impl ViewMenu {
                 scene_textures: None,
                 scene_slot: None,
             });
-            self.last_pixel = None;
+        }
+        if save_requested {
+            if selection_changed && (self.pinned_probe.is_some() || self.last_hover.is_some()) {
+                diagnostics.saved = Some(Err(
+                    "view, camera, viewport or space changed before saving the probe".to_owned(),
+                ));
+            } else {
+                self.start_save(diagnostics, viewport, space);
+            }
+        }
+        if selection_changed {
+            self.clear_probe();
         }
         let live = self.live.as_mut().expect("active View");
         let bounds = viewport.points();
@@ -628,24 +706,70 @@ impl ViewMenu {
                 if tile.mode.world() && !tile.mode.producer_image() {
                     return None;
                 }
-                sample_pixel(tile_rect(bounds, tiles, index), size, pointer)
-                    .map(|pixel| (tile.mode, pixel))
+                sample_pixel(
+                    tile_rect(bounds, tiles, index),
+                    size,
+                    pointer,
+                    f32::from_bits(viewport.scale),
+                ).map(|pixel| Probe {
+                    mode: tile.mode,
+                    pixel,
+                })
             })
         });
-        if let Some((_, pixel)) = hovered {
-            self.last_pixel = Some(pixel);
-        }
         live.poll(diagnostics, now);
+        let hover_probe = hovered.map(|point| {
+            let frame = live
+                .tiles
+                .iter()
+                .find(|tile| tile.mode == point.mode)
+                .and_then(Tile::displayed);
+            EditorProbe {
+                point,
+                pinned: false,
+                displayed_frame: frame.map(|frame| frame.frame),
+                producer: frame.and_then(|frame| {
+                    ProducerProbe::at(frame, frame.plane(point.mode)?, point.pixel)
+                }),
+            }
+        });
+        if let Some(probe) = hover_probe {
+            if self.pinned_probe.is_none() {
+                self.last_hover = Some(probe);
+            }
+        }
+        if hover.is_some()
+            && !context.egui_wants_keyboard_input()
+            && context.input(|input| {
+                input.events.iter().any(|event| matches!(event,
+                egui::Event::Key { key: egui::Key::P, pressed: true, repeat: false, modifiers, .. }
+                    if *modifiers == egui::Modifiers::SHIFT
+            ))
+            })
+        {
+            if self.pinned_probe.is_some() {
+                self.pinned_probe = None;
+            } else if let Some(mut probe) = hover_probe
+                && (!probe.point.mode.producer_image() || probe.producer.is_some())
+            {
+                probe.pinned = true;
+                debug!(mode = probe.point.mode.code(), pixel = ?probe.point.pixel,
+                    displayed_frame = probe.displayed_frame, "pinned editor probe");
+                self.pinned_probe = Some(probe);
+            }
+        }
+        let active_probe = self.pinned_probe.or(hover_probe);
         live.refresh(
             diagnostics,
             contexts,
             images,
-            hovered.map(|(_, pixel)| pixel),
+            active_probe.map(|probe| probe.point.pixel),
             now,
         );
         if let View::Channel(mode) = self.view
             && mode.submission_table()
             && self.show_details
+            && live.tiles[0].state.status == Status::Ready
             && let Some(current) = &live.tiles[0].current
         {
             let frame = Arc::clone(&current.frame);
@@ -662,6 +786,10 @@ impl ViewMenu {
             .and_then(|tile| tile.current.as_ref())
             .filter(|current| current.slot.is_some())
             .map(|current| current.frame.request);
+        let shared_frame = match self.view {
+            View::Compare(_, _) => live.shared_main_eye_frame(),
+            _ => None,
+        };
         for (index, tile) in live.tiles.iter_mut().enumerate() {
             let rect = tile_rect(bounds, tiles, index);
             let title = if tile.mode == Mode::Depth {
@@ -670,6 +798,24 @@ impl ViewMenu {
                 tile.mode.label().to_owned()
             };
             let mut lines = vec![title];
+            if index == 0
+                && let Some(frame) = shared_frame
+            {
+                lines.push(format!("Same MainEye frame {frame}"));
+            }
+            let probe = active_probe.filter(|probe| probe.point.mode == tile.mode);
+            if let Some(probe) = probe.filter(|probe| probe.pinned) {
+                let coord = if let Some(source) = probe.producer {
+                    format!(
+                        "Source texel {}, {} · pinned from frame {}",
+                        source.texel[0], source.texel[1], source.source_render_frame
+                    )
+                } else {
+                    let target = probe.point.pixel + viewport.rect.min;
+                    format!("Pinned target {}, {}", target.x, target.y)
+                };
+                lines.push(coord);
+            }
             if let Some(current) = &tile.current {
                 let frame = &current.frame;
                 let plane = frame
@@ -695,16 +841,19 @@ impl ViewMenu {
                         egui::Color32::WHITE,
                     );
                 }
-                if (tile.mode.spatial() || tile.mode.producer_image()) && current.slot.is_none() {
+                if current.slot.is_none() {
                     lines.push(format!("Live scene · {}", status_text(tile.state)));
-                } else {
-                    lines[0].push_str(&format!(" · frame {}", frame.frame));
-                    if tile.state.status != Status::Ready {
-                        lines.push(format!("Previous frame · {}", status_text(tile.state)));
+                } else if frame.is_current_main_eye(plane) {
+                    if shared_frame.is_none() {
+                        lines[0].push_str(&format!(" · MainEye frame {}", frame.frame));
                     }
+                } else if plane.producer.is_none()
+                    && let Some(source) = plane.source_frame
+                {
+                    lines[0].push_str(&format!(" · historical source frame {source}"));
                 }
                 if let Some(receipt) = plane.producer.filter(|_| current.slot.is_some()) {
-                    lines.extend(receipt.title_lines(frame.frame));
+                    lines.extend(receipt.title_lines(plane.source_frame.unwrap_or(frame.frame)));
                     if let Some(report) = &frame.world
                         && let Some(witness) = report.shadow_witness(receipt)
                     {
@@ -822,44 +971,35 @@ impl ViewMenu {
                         });
                     }
                 }
-                if let Some(key) = plane
-                    .geometry
-                    .as_ref()
-                    .and_then(|receipt| receipt.placement_key())
-                {
-                    lines.push(format!("Placement {key}"));
-                }
-                if let Some(generation) = plane.gi.and_then(|gi| gi.runtime_generation) {
-                    lines.push(format!("Bound runtime GI generation {generation}"));
-                }
-                if let Some((_, pixel)) = hovered.filter(|(mode, _)| tile.mode == *mode) {
-                    if preview::full_readback(tile.mode)
-                        || frame
-                            .preview
-                            .as_ref()
-                            .is_some_and(|preview| preview.pixel == Some(pixel))
+                if current.slot.is_some() {
+                    if let Some(key) = plane
+                        .geometry
+                        .as_ref()
+                        .and_then(|receipt| receipt.placement_key())
                     {
-                        let pixel = geometry::marker_source(frame, plane, pixel);
-                        let sample = frame.sample(plane, pixel);
-                        let source = pixel + UVec2::from_array(frame.camera.viewport_origin);
-                        if let Some(receipt) = plane.producer {
-                            if let Some(texel) = producers::texel(pixel, frame.size(), receipt.size()) {
-                                lines.push(format!("Source {}, {} · {}", texel.x, texel.y, describe(tile.mode, sample)));
-                            }
-                        } else {
-                            lines.push(format!("Target {}, {} · {}", source.x, source.y, describe(tile.mode, sample)));
-                        }
-                        if !tile.mode.producer_image() && !preview::full_readback(tile.mode)
-                            && let Some(key) = frame.placement_key(stream, pixel)
-                        {
-                            lines.push(key);
-                        }
-                    } else {
-                        lines.push("Sampling cursor…".to_owned());
+                        lines.push(format!("Placement {key}"));
+                    } else if let Some(GeometryPlacement::Published { id, .. }) =
+                        &frame.selected_placement
+                    {
+                        lines.push(format!("Placement {id}"));
+                    }
+                    if let Some(generation) = plane.gi.and_then(|gi| gi.runtime_generation) {
+                        lines.push(format!("Bound runtime GI generation {generation}"));
+                    }
+                    if let Some(probe) = probe {
+                        annotate_probe(&mut lines, frame, plane, probe, stream);
                     }
                 }
             } else {
                 lines.push(format!("Live scene · {}", status_text(tile.state)));
+            }
+            if let Some(probe) = probe.filter(|probe| probe.pinned) {
+                let fraction = (probe.point.pixel.as_vec2() + Vec2::splat(0.5)) / size.as_vec2();
+                let point =
+                    rect.min + egui::vec2(fraction.x * rect.width(), fraction.y * rect.height());
+                let painter = painter.with_clip_rect(rect);
+                painter.circle_stroke(point, 5., egui::Stroke::new(3., egui::Color32::BLACK));
+                painter.circle_stroke(point, 5., egui::Stroke::new(1.5, egui::Color32::WHITE));
             }
             let clipped = painter.with_clip_rect(rect);
             annotate(&clipped, rect, &lines);
@@ -1059,17 +1199,91 @@ fn tile_rect(viewport: egui::Rect, count: usize, index: usize) -> egui::Rect {
     egui::Rect::from_min_size(position, size)
 }
 
-fn sample_pixel(tile: egui::Rect, size: UVec2, pointer: egui::Pos2) -> Option<UVec2> {
-    if pointer.x < tile.min.x
-        || pointer.y < tile.min.y
-        || pointer.x >= tile.max.x
-        || pointer.y >= tile.max.y
-    {
+fn sample_pixel(
+    tile: egui::Rect,
+    size: UVec2,
+    pointer: egui::Pos2,
+    pixels_per_point: f32,
+) -> Option<UVec2> {
+    let physical = |point: egui::Pos2| Vec2::new(point.x, point.y) * pixels_per_point;
+    // The nearest texture lookup uses the physical output cell's center. In
+    // Compare the same cell can cover multiple diagnostic pixels.
+    let center = physical(pointer).floor() + Vec2::splat(0.5);
+    let min = physical(tile.min);
+    let max = physical(tile.max);
+    if !center.cmpge(min).all() || !center.cmplt(max).all() {
         return None;
     }
-    let local = pointer - tile.min;
-    let pixel = Vec2::new(local.x / tile.width(), local.y / tile.height()) * size.as_vec2();
-    Some(pixel.floor().as_uvec2().min(size - UVec2::ONE))
+    let pixel = (center - min) * size.as_vec2() / (max - min);
+    // Compare can put a fragment center exactly between source texels.
+    // Prefer the lower coordinate in that tie.
+    Some((pixel.ceil() - Vec2::ONE).as_uvec2().min(size - UVec2::ONE))
+}
+
+fn annotate_probe(
+    lines: &mut Vec<String>,
+    frame: &Frame,
+    plane: &Plane,
+    probe: EditorProbe,
+    stream: &Stream,
+) {
+    let pixel = probe.point.pixel;
+    let producer = ProducerProbe::at(frame, plane, pixel);
+    if probe.pinned
+        && probe
+            .producer
+            .is_some_and(|anchor| !producer.is_some_and(|actual| anchor.matches(actual)))
+    {
+        lines.push("Pinned producer changed · clear and pin again".to_owned());
+        return;
+    }
+    if !preview::full_readback(plane.mode)
+        && frame
+            .preview
+            .as_ref()
+            .is_none_or(|preview| preview.pixel != Some(pixel))
+    {
+        lines.push(
+            if probe.pinned {
+                "Sampling pinned probe…"
+            } else {
+                "Sampling cursor…"
+            }
+            .to_owned(),
+        );
+        return;
+    }
+    let at = geometry::marker_source(frame, plane, pixel);
+    let sample = frame.sample(plane, at);
+    let value = describe(plane.mode, sample);
+    if plane.mode.producer_image() {
+        if let Some(source) = producer {
+            lines.push(format!(
+                "Source {}, {} · {value}",
+                source.texel[0], source.texel[1]
+            ));
+        }
+    } else {
+        let origin = UVec2::from_array(frame.camera.viewport_origin);
+        let target = pixel + origin;
+        let coordinate = match preview::full_readback(plane.mode)
+            .then(|| geometry::raster_pixel(frame, at))
+            .flatten()
+            .filter(|&raster| raster != target)
+        {
+            Some(raster) => format!(
+                "Target {}, {} · raster {}, {}",
+                target.x, target.y, raster.x, raster.y
+            ),
+            None => format!("Target {}, {}", target.x, target.y),
+        };
+        lines.push(format!("{coordinate} · {value}"));
+        if !preview::full_readback(plane.mode)
+            && let Some(key) = frame.placement_key(stream, at)
+        {
+            lines.push(key);
+        }
+    }
 }
 
 fn status_text(availability: Availability) -> String {
@@ -1186,108 +1400,50 @@ mod tests {
         let viewport = egui::Rect::from_min_size(egui::pos2(15., 70.), egui::vec2(800., 600.));
         let tile = tile_rect(viewport, 4, 3);
         assert_eq!(
-            sample_pixel(tile, UVec2::new(1000, 750), tile.center()),
-            Some(UVec2::new(500, 375))
+            sample_pixel(tile, UVec2::new(1000, 750), tile.center(), 1.),
+            Some(UVec2::new(501, 376))
         );
-        assert_eq!(sample_pixel(tile, UVec2::new(1000, 750), tile.max), None);
-        assert_eq!(
-            sample_pixel(tile, UVec2::new(1000, 750), viewport.min),
-            None
-        );
+        assert_eq!(sample_pixel(tile, UVec2::new(1000, 750), tile.max, 1.), None);
+        assert_eq!(sample_pixel(tile, UVec2::new(1000, 750), viewport.min, 1.), None);
     }
+
+    #[test]
+    fn cursor_samples_the_same_visible_fragment_across_dpi_and_subpixel_motion() {
+        let size = UVec2::new(1050, 810);
+        let full = egui::Rect::from_min_size(egui::pos2(0., 70.), egui::vec2(1050., 810.));
+        let half = tile_rect(full, 4, 1);
+        for at in [egui::pos2(825., 370.1), egui::pos2(825.9, 370.9)] {
+            assert_eq!(sample_pixel(half, size, at, 1.), Some(UVec2::new(600, 600)));
+            assert_eq!(sample_pixel(full, size, at, 1.), Some(UVec2::new(825, 300)));
+        }
+        let scaled = egui::Rect::from_min_size(egui::pos2(20., 56.), egui::vec2(840., 648.));
+        let half = tile_rect(scaled, 4, 1);
+        for at in [egui::pos2(850.1, 370.2), egui::pos2(850.9, 370.8)] {
+            assert_eq!(
+                sample_pixel(half, size, egui::pos2(at.x / 1.25, at.y / 1.25), 1.25),
+                Some(UVec2::new(600, 600))
+            );
+        }
+    }
+
 }
 
 #[cfg(test)]
 mod request_tests {
     use super::*;
 
-    #[test]
-    fn unavailable_channels_can_recover_without_a_view_change() {
-        let now = Instant::now();
-        for (mode, status) in [
-            (Mode::ReflectionLod, Status::Disabled),
-            (Mode::Wireframe, Status::Unsupported),
-        ] {
-            let mut tile = Tile::new(mode);
-            tile.observe(Availability::new(status, None), now);
-            assert!(!tile.can_refresh(now));
-            let later = now + AVAILABILITY_REFRESH;
-            assert!(tile.can_refresh(later));
-            tile.observe(Availability::READY, later);
-            assert!(tile.can_refresh(later));
-            assert_eq!(tile.state.status, Status::Ready);
-        }
-    }
-
-    #[test]
-    fn unavailable_spatial_tile_releases_shared_image_but_keeps_report_frame() {
-        let now = Instant::now();
-        let frame = |request| Arc::new(Frame {
-            request,
-            frame: request as u32,
-            camera: CameraAtFrame {
-                name: "MainEye",
-                entity: 0,
-                space: "observatory".to_owned(),
-                world_from_view: Mat4::IDENTITY.to_cols_array_2d(),
-                clip_from_view: Mat4::IDENTITY.to_cols_array_2d(),
-                target_size: [700, 500],
-                viewport_origin: [0, 70],
-                viewport_size: [450, 430],
-                main_pass_size: [450, 430],
-                exposure: 1.,
-            },
-            placement: None,
-            planes: Vec::new(),
-            timing: None,
-            world: None,
-            preview: None,
-        });
-        let mut main = Tile::new(Mode::MainLod);
-        let mut terrain = Tile::new(Mode::TerrainResidency);
-        for tile in [&mut main, &mut terrain] {
-            tile.present_spatial(&frame(1), Availability::READY, Some(0), now);
-            assert_eq!(tile.current.as_ref().unwrap().slot, Some(0));
-        }
-
-        for (frame_id, slot, status) in [(2, 1, Status::Disabled), (3, 0, Status::Pending)] {
-            let frame = frame(frame_id);
-            main.present_spatial(&frame, Availability::READY, Some(slot), now);
-            terrain.present_spatial(&frame, Availability::new(status, None), Some(slot), now);
-            assert_eq!(main.current.as_ref().unwrap().slot, Some(slot));
-            let unavailable = terrain.current.as_ref().unwrap();
-            assert_eq!(unavailable.slot, None);
-            assert!(Arc::ptr_eq(&unavailable.frame, &frame));
-        }
-        let recovered = frame(4);
-        terrain.present_spatial(&recovered, Availability::READY, Some(1), now);
-        assert_eq!(terrain.current.as_ref().unwrap().slot, Some(1));
-    }
-
-    #[test]
-    fn lost_or_mismatched_response_releases_only_its_live_channel() {
-        let mut diagnostics = Diagnostics {
-            request: None,
-            latest: None,
-            preview_request: None,
-            preview_frame: None,
-            saved: None,
-            sequence: 0,
-            editor_output: None,
-            launch: Launch::default(),
-            job: None,
-            runtime_ids: false,
-            completed: false,
-            selecting_placement: false,
-        };
-        let eye = Entity::from_raw_u32(1).unwrap();
+    fn live(now: Instant) -> LiveView {
         let viewport = preview::Viewport {
-            eye,
+            eye: Entity::from_raw_u32(1).unwrap(),
             target: UVec2::new(700, 500),
             rect: URect::from_corners(UVec2::new(0, 70), UVec2::new(450, 500)),
             scale: 1.25_f32.to_bits(),
         };
-        let mut live = LiveView {
+        let mut final_tile = Tile::new(Mode::Final);
+        final_tile.textures = Some(std::array::from_fn(preview::Texture::test));
+        let mut depth = Tile::new(Mode::Depth);
+        depth.textures = Some(std::array::from_fn(|slot| preview::Texture::test(2 + slot)));
+        LiveView {
             selection: Selection {
                 view: View::Compare("Frame", &Mode::DEFAULT),
                 depth_range: DepthRange::default(),
@@ -1297,72 +1453,243 @@ mod request_tests {
                 shadow: None,
             },
             generation: 3,
-            tiles: vec![Tile::new(Mode::Final), Tile::new(Mode::Depth)],
+            tiles: vec![final_tile, depth],
             in_flight: None,
-            next_refresh: Instant::now(),
+            next_refresh: now,
             scene_textures: None,
             scene_slot: None,
-        };
+        }
+    }
+
+    fn request(
+        live: &mut LiveView,
+        diagnostics: &mut Diagnostics,
+        modes: &[Mode],
+        now: Instant,
+    ) -> Frame {
+        let viewport = live.selection.viewport;
         let request = preview::Request {
             generation: live.generation,
             viewport,
             depth_range: DepthRange::default(),
             pixel: None,
             shadow: None,
-            outputs: Vec::new(),
+            outputs: live
+                .tiles
+                .iter()
+                .filter(|tile| modes.contains(&tile.mode))
+                .map(|tile| {
+                    (
+                        tile.mode,
+                        tile.textures.as_ref().unwrap()[tile.next_slot()].target(),
+                    )
+                })
+                .collect(),
         };
+        let id = diagnostics.submit_preview(modes.to_vec(), request.clone());
+        live.in_flight = Some(RequestInFlight {
+            id,
+            modes: modes.to_vec(),
+            expires: now + TIMEOUT,
+        });
+        let render_frame = id as u32 + 100;
+        Frame {
+            request: id,
+            frame: render_frame,
+            camera: CameraAtFrame {
+                name: "MainEye",
+                entity: viewport.eye.to_bits(),
+                space: live.selection.space.clone(),
+                world_from_view: Mat4::IDENTITY.to_cols_array_2d(),
+                clip_from_view: Mat4::IDENTITY.to_cols_array_2d(),
+                target_size: viewport.target.to_array(),
+                viewport_origin: viewport.rect.min.to_array(),
+                viewport_size: viewport.rect.size().to_array(),
+                main_pass_size: viewport.rect.size().to_array(),
+                exposure: 1.,
+            },
+            placement: None,
+            selected_placement: live.selection.placement.clone(),
+            planes: modes
+                .iter()
+                .map(|&mode| Plane {
+                    mode,
+                    availability: Availability::READY,
+                    source_frame: Some(render_frame),
+                    gi: None,
+                    geometry: None,
+                    producer: None,
+                    words: Vec::new(),
+                })
+                .collect(),
+            timing: None,
+            world: None,
+            preview: Some(request),
+        }
+    }
+
+    #[test]
+    fn acknowledged_pending_cannot_exhaust_transport_and_recovers_by_itself() {
+        let mut now = Instant::now();
+        let mut diagnostics = Diagnostics::test();
+        let mut live = live(now);
+        for _ in 0..(ATTEMPTS + 2) {
+            assert!(live.tiles[0].can_refresh(now));
+            let mut frame = request(&mut live, &mut diagnostics, &[Mode::Final], now);
+            frame.planes[0].availability = Availability::pending("waiting for the source");
+            frame.planes[0].source_frame = None;
+            diagnostics.preview_frame = Some(frame);
+            live.poll(&mut diagnostics, now);
+            assert!(live.in_flight.is_none());
+            assert_eq!(live.tiles[0].attempts, 0);
+            assert_eq!(live.tiles[0].state.status, Status::Pending);
+            assert!(!live.tiles[0].can_refresh(now + REFRESH));
+            assert!(live.tiles[0].displayed().is_none());
+            now += AVAILABILITY_REFRESH;
+        }
+        let ready = request(&mut live, &mut diagnostics, &[Mode::Final], now);
+        let frame = ready.frame;
+        diagnostics.preview_frame = Some(ready);
+        live.poll(&mut diagnostics, now);
+        assert_eq!(live.tiles[0].displayed().unwrap().frame, frame);
+    }
+
+    #[test]
+    fn ordinary_tiles_evict_explicit_unavailability_in_compare_and_recover() {
+        let mut now = Instant::now();
+        let mut diagnostics = Diagnostics::test();
+        let mut live = live(now);
+        let modes = [Mode::Final, Mode::Depth];
+        let first = request(&mut live, &mut diagnostics, &modes, now);
+        let first_frame = first.frame;
+        diagnostics.preview_frame = Some(first);
+        live.poll(&mut diagnostics, now);
+        assert_eq!(live.shared_main_eye_frame(), Some(first_frame));
+        for status in [Status::Disabled, Status::Unsupported] {
+            let mut unavailable = request(&mut live, &mut diagnostics, &modes, now);
+            unavailable.planes[0].availability = Availability::new(status, Some("source reason"));
+            unavailable.planes[0].source_frame = None;
+            // Keep the valid image while a possible replacement is genuinely in flight.
+            live.poll(&mut diagnostics, now);
+            assert!(live.tiles[0].displayed().is_some());
+            diagnostics.preview_frame = Some(unavailable);
+            live.poll(&mut diagnostics, now);
+            assert!(live.tiles[0].displayed().is_none());
+            assert_eq!(live.tiles[0].state.status, status);
+            assert!(!live.tiles[0].can_refresh(now + REFRESH));
+            assert!(live.tiles[1].displayed().is_some());
+            assert_eq!(live.shared_main_eye_frame(), None);
+            now += AVAILABILITY_REFRESH;
+            let newer = request(&mut live, &mut diagnostics, &[Mode::Final], now);
+            let newer_frame = newer.frame;
+            diagnostics.preview_frame = Some(newer);
+            live.poll(&mut diagnostics, now);
+            assert_eq!(live.tiles[0].displayed().unwrap().frame, newer_frame);
+            assert_eq!(live.shared_main_eye_frame(), None);
+        }
+        let mut historical = request(&mut live, &mut diagnostics, &modes, now);
+        historical.planes[0].source_frame = Some(historical.frame - 1);
+        diagnostics.preview_frame = Some(historical);
+        live.poll(&mut diagnostics, now);
+        assert!(live.tiles[0].displayed().is_some());
+        assert_eq!(live.shared_main_eye_frame(), None);
+    }
+
+    #[test]
+    fn response_from_an_older_request_never_paints_the_new_request() {
         let now = Instant::now();
-        for index in 0..ATTEMPTS {
-            let id = diagnostics.submit_preview(vec![Mode::Final], request.clone());
-            live.in_flight = Some(RequestInFlight {
-                id,
-                modes: vec![Mode::Final],
-                expires: now + TIMEOUT,
-            });
-            if index == 0 {
-                diagnostics.preview_frame = Some(Frame {
-                    request: id,
-                    frame: 2,
-                    camera: CameraAtFrame {
-                        name: "MainEye",
-                        entity: eye.to_bits(),
-                        space: live.selection.space.clone(),
-                        world_from_view: Mat4::IDENTITY.to_cols_array_2d(),
-                        clip_from_view: Mat4::IDENTITY.to_cols_array_2d(),
-                        target_size: viewport.target.to_array(),
-                        viewport_origin: [1, 70],
-                        viewport_size: viewport.rect.size().to_array(),
-                        main_pass_size: viewport.rect.size().to_array(),
-                        exposure: 1.,
-                    },
-                    placement: None,
-                    planes: vec![Plane {
-                        mode: Mode::Final,
-                        availability: Availability::READY,
-                        source_frame: Some(2),
-                        gi: None,
-                        geometry: None,
-                        producer: None,
-                        words: Vec::new(),
-                    }],
-                    timing: None,
-                    world: None,
-                    preview: Some(request.clone()),
-                });
-                live.poll(&mut diagnostics, now);
-                assert!(live.in_flight.is_some() && live.tiles[0].current.is_none());
+        let mut diagnostics = Diagnostics::test();
+        let mut live = live(now);
+        let older = request(&mut live, &mut diagnostics, &[Mode::Final], now);
+        diagnostics.cancel_preview();
+        let newer = request(&mut live, &mut diagnostics, &[Mode::Final], now);
+        diagnostics.preview_frame = Some(older);
+        live.poll(&mut diagnostics, now);
+        assert!(live.in_flight.is_some());
+        assert!(live.tiles[0].displayed().is_none());
+
+        let expected = newer.frame;
+        diagnostics.preview_frame = Some(newer);
+        live.poll(&mut diagnostics, now);
+        assert_eq!(live.tiles[0].displayed().unwrap().frame, expected);
+    }
+
+    #[test]
+    fn lost_or_mismatched_response_requires_manual_retry_and_only_affects_its_tile() {
+        let mut now = Instant::now();
+        let mut diagnostics = Diagnostics::test();
+        let mut live = live(now);
+        for attempt in 0..ATTEMPTS {
+            let mut frame = request(&mut live, &mut diagnostics, &[Mode::Final], now);
+            match attempt {
+                0 => frame.camera.viewport_origin[0] += 1,
+                1 => frame.preview.as_mut().unwrap().generation += 1,
+                2 => frame.camera.space = "other room".to_owned(),
+                _ => frame.camera.entity = Entity::from_raw_u32(2).unwrap().to_bits(),
             }
-            live.poll(&mut diagnostics, now + TIMEOUT);
+            if attempt != ATTEMPTS - 1 {
+                diagnostics.preview_frame = Some(frame);
+            }
+            live.poll(&mut diagnostics, now + TIMEOUT / 2);
+            assert!(live.in_flight.is_some() && live.tiles[0].displayed().is_none());
+            now += TIMEOUT;
+            live.poll(&mut diagnostics, now);
             assert!(live.in_flight.is_none() && diagnostics.preview_request.is_none());
+            now += REFRESH;
         }
         assert!(!live.tiles[0].can_refresh(now));
         assert_eq!(live.tiles[0].state.status, Status::Failed);
+        assert!(live.tiles[0].state.reason.unwrap().contains("in time"));
         assert!(live.tiles[1].can_refresh(now));
 
-        let live_id = diagnostics.submit_preview(vec![Mode::Depth], request);
-        assert_eq!(diagnostics.next_request().unwrap().id, live_id);
+        live.tiles[0].retry_manually();
+        assert!(live.tiles[0].can_refresh(now));
+        let mut frame = request(&mut live, &mut diagnostics, &[Mode::Final], now);
+        frame.preview.as_mut().unwrap().outputs.clear();
+        diagnostics.preview_frame = Some(frame);
+        live.poll(&mut diagnostics, now);
+        assert!(live.tiles[0].displayed().is_none());
+        assert!(live.tiles[0].state.reason.unwrap().contains("bind"));
+
+        let frame = request(&mut live, &mut diagnostics, &[Mode::Final], now);
+        diagnostics.preview_frame = Some(frame);
+        live.poll(&mut diagnostics, now);
+        assert!(live.tiles[0].displayed().is_some());
+
+        let _ = request(&mut live, &mut diagnostics, &[Mode::Depth], now);
         let save_id = diagnostics.submit(vec![Mode::Final], None);
         diagnostics.cancel_preview();
         assert_eq!(diagnostics.next_request().unwrap().id, save_id);
+    }
+
+    #[test]
+    fn unavailable_spatial_tile_releases_shared_image_but_keeps_report_frame() {
+        let now = Instant::now();
+        let mut live = live(now);
+        let mut diagnostics = Diagnostics::test();
+        let frame = |live: &mut LiveView, diagnostics: &mut Diagnostics| {
+            Arc::new(request(live, diagnostics, &[Mode::Final], now))
+        };
+        let mut main = Tile::new(Mode::MainLod);
+        let mut terrain = Tile::new(Mode::TerrainResidency);
+        for tile in [&mut main, &mut terrain] {
+            tile.present(
+                &frame(&mut live, &mut diagnostics),
+                Availability::READY,
+                Some(0),
+                now,
+            );
+            assert_eq!(tile.current.as_ref().unwrap().slot, Some(0));
+        }
+
+        for (slot, status) in [(1, Status::Disabled), (0, Status::Pending)] {
+            let frame = frame(&mut live, &mut diagnostics);
+            main.present(&frame, Availability::READY, Some(slot), now);
+            terrain.present(&frame, Availability::new(status, None), Some(slot), now);
+            assert_eq!(main.current.as_ref().unwrap().slot, Some(slot));
+            let unavailable = terrain.current.as_ref().unwrap();
+            assert_eq!(unavailable.slot, None);
+            assert!(Arc::ptr_eq(&unavailable.frame, &frame));
+        }
     }
 }

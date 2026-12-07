@@ -321,7 +321,7 @@ impl Browser {
         }
     }
 
-    pub(super) fn editing_version(
+    pub(in crate::editor::records) fn editing_version(
         &self,
         active: Option<&PackageId>,
     ) -> Option<(&PackageId, &PackageId, &SpaceKey, &PlacementPut)> {

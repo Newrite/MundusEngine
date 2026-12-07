@@ -4,6 +4,9 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(feature = "render-debug")]
+use std::borrow::Cow;
+
 use bevy::{
     prelude::*,
     tasks::{IoTaskPool, Task, block_on, poll_once},
@@ -68,6 +71,51 @@ use commands::CopyCommand;
 pub(super) use commands::{CellEdit, CopyDestination};
 pub(super) use draft::FieldPath;
 use draft::{DraftFields, RecordDetail};
+
+#[cfg(feature = "render-debug")]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum GeometryPlacement<'a> {
+    Keyed {
+        key: Cow<'a, PlacementKey>,
+    },
+    Published {
+        id: Cow<'a, str>,
+        page: Option<mundus_world::PlacementPageId>,
+    },
+    Preview {
+        key: Cow<'a, PlacementKey>,
+        target: Cow<'a, PackageId>,
+        source: Cow<'a, PackageId>,
+    },
+}
+
+#[cfg(feature = "render-debug")]
+impl GeometryPlacement<'_> {
+    pub(crate) fn key(&self) -> Option<&PlacementKey> {
+        match self {
+            Self::Keyed { key } | Self::Preview { key, .. } => Some(key.as_ref()),
+            Self::Published { .. } => None,
+        }
+    }
+
+    pub(crate) fn into_owned(self) -> GeometryPlacement<'static> {
+        match self {
+            Self::Keyed { key } => GeometryPlacement::Keyed {
+                key: Cow::Owned(key.into_owned()),
+            },
+            Self::Published { id, page } => GeometryPlacement::Published {
+                id: Cow::Owned(id.into_owned()),
+                page,
+            },
+            Self::Preview { key, target, source } => GeometryPlacement::Preview {
+                key: Cow::Owned(key.into_owned()),
+                target: Cow::Owned(target.into_owned()),
+                source: Cow::Owned(source.into_owned()),
+            },
+        }
+    }
+}
 
 #[derive(Resource)]
 pub(crate) struct Workspace {
@@ -623,17 +671,37 @@ impl Workspace {
     }
 
     #[cfg(feature = "render-debug")]
-    pub(crate) fn geometry_placement(&self) -> Option<&PlacementKey> {
+    pub(crate) fn geometry_placement(&self, space: &str) -> Option<GeometryPlacement<'_>> {
         if let Some(browser) = &self.placement_browser
             && let Some(key) = browser.key()
         {
-            return Some(key);
+            let key = Cow::Borrowed(key);
+            return Some(match browser.editing_version(self.active.as_ref()) {
+                Some((target, source, ..)) => GeometryPlacement::Preview {
+                    key,
+                    target: Cow::Borrowed(target),
+                    source: Cow::Borrowed(source),
+                },
+                None => GeometryPlacement::Keyed { key },
+            });
         }
-        self.placement_selection
-            .as_ref()?
-            .identity
+        if let Some((key, _)) = self
+            .placement_selection
             .as_ref()
-            .map(|(key, _)| key)
+            .and_then(|selection| selection.identity.as_ref())
+        {
+            return Some(GeometryPlacement::Keyed {
+                key: Cow::Borrowed(key),
+            });
+        }
+        let crate::stream::OutlinePlacement::Published { id, page } = self.outline_placement(space)?
+        else {
+            return None;
+        };
+        Some(GeometryPlacement::Published {
+            id: Cow::Borrowed(id),
+            page,
+        })
     }
 
     pub(crate) fn outline_lookup_pending(&self) -> bool {
