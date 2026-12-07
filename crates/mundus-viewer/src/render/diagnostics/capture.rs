@@ -208,16 +208,16 @@ fn control_with_range(
     .then_some(sample_pixel.to_array());
     let target_pixel =
         |pixel| checked_target_pixel(pixel, frame.camera.viewport_origin).map(|p| p.to_array());
-    let raster_pixel = (preview::full_readback(plane.mode) && viewport_sample.is_some())
+    let raster_pixel = (preview::selected_points(plane.mode) && viewport_sample.is_some())
         .then(|| geometry::raster_pixel(frame, sample_pixel).map(|p| p.to_array()))
         .flatten();
     let main_pass_pixel = (viewport_sample.is_some() && plane.mode.has_main_pass_sample())
         .then(|| geometry::raster_pixel(frame, sample_pixel))
         .flatten();
-    let main_surface_key = (!is_producer && !preview::full_readback(plane.mode))
+    let main_surface_key = (!is_producer && !preview::selected_points(plane.mode))
         .then(|| placement_at(sample_pixel))
         .flatten();
-    let placement = if preview::full_readback(plane.mode) {
+    let placement = if preview::selected_points(plane.mode) {
         (sample.availability.status == Status::Ready)
             .then(|| plane.geometry.as_ref()?.placement_key().map(str::to_owned))
             .flatten()

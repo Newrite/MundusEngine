@@ -18,29 +18,61 @@ fn gray(value: f32) -> vec3f {
     return vec3f(clamp(value, 0.0, 1.0));
 }
 
+// A physical output cell selects the center texel, choosing the lower
+// texel when its center lands exactly on a source-pixel boundary.
+fn display_source(pixel: vec2u, size: vec2u) -> vec2u {
+    return ((2u * pixel + 1u) * params.viewport.zw - 1u) / (2u * size);
+}
+
+fn depth_rgb(pixel: vec2u, metres: f32) -> vec3f {
+    if metres == 0.0 { return checkerboard(pixel); }
+    return gray(1.0 - (metres - display.near) / (display.far - display.near));
+}
+
+fn placement_rgb(pixel: vec2u, sample: vec2u) -> vec3f {
+    let association = sample.y;
+    if association == 3u || association == 4u { return vec3f(0.35, 0.37, 0.40); }
+    if association == 2u { return vec3f(0.50, 0.37, 0.17); }
+    if association != 1u { return checkerboard(pixel); }
+    let mixed = sample.x * 0x9e3779b9u;
+    let value = mixed ^ ((mixed >> 17u) | (mixed << 15u));
+    let rgb = (vec3u(value, value >> 8u, value >> 16u) & vec3u(255u)) / 2u + 96u;
+    return vec3f(rgb) / 255.0;
+}
+
+@compute @workgroup_size(8, 8)
+fn display_final(@builtin(global_invocation_id) id: vec3u) {
+    let size = textureDimensions(image);
+    if any(id.xy >= size) { return; }
+    let srgb_color = final_sample(display_source(id.xy, size)).rgb;
+    var rgb = srgb_color;
+    if display.encoding == 13u {
+        rgb = gray(dot(srgb_color, vec3f(0.2126, 0.7152, 0.0722)) * 0.68 + 0.06);
+    }
+    textureStore(image, id.xy, vec4f(rgb, 1.0));
+}
+
+@compute @workgroup_size(8, 8)
+fn display_depth(@builtin(global_invocation_id) id: vec3u) {
+    let size = textureDimensions(image);
+    if any(id.xy >= size) { return; }
+    let pixel = display_source(id.xy, size);
+    textureStore(image, id.xy, vec4f(depth_rgb(pixel, depth_sample(pixel)), 1.0));
+}
+
+@compute @workgroup_size(8, 8)
+fn display_id(@builtin(global_invocation_id) id: vec3u) {
+    let size = textureDimensions(image);
+    if any(id.xy >= size) { return; }
+    let pixel = display_source(id.xy, size);
+    textureStore(image, id.xy, vec4f(placement_rgb(pixel, id_sample(pixel)), 1.0));
+}
+
 fn diagnostic_rgb(pixel: vec2u, size: vec2u) -> vec3f {
     let start = (pixel.y * size.x + pixel.x) * display.stride;
     let first = samples[start];
     let x = bitcast<f32>(first);
     switch display.encoding {
-        case 0u: { return unpack4x8unorm(first).xyz; } // Final
-        case 13u: { // Neutral scene behind spatial overlays
-            return gray(dot(unpack4x8unorm(first).xyz, vec3f(0.2126, 0.7152, 0.0722)) * 0.68 + 0.06);
-        }
-        case 1u: { // Linear depth
-            if first == 0u { return checkerboard(pixel); }
-            return gray(1.0 - (x - display.near) / (display.far - display.near));
-        }
-        case 2u: { // Placement ID
-            let association = samples[start + 1u];
-            if association == 3u || association == 4u { return vec3f(0.35, 0.37, 0.40); }
-            if association == 2u { return vec3f(0.50, 0.37, 0.17); }
-            if association != 1u { return checkerboard(pixel); }
-            let mixed = first * 0x9e3779b9u;
-            let value = mixed ^ ((mixed >> 17u) | (mixed << 15u));
-            let rgb = (vec3u(value, value >> 8u, value >> 16u) & vec3u(255u)) / 2u + 96u;
-            return vec3f(rgb) / 255.0;
-        }
         case 3u: { // Resolved AO on surfaces; the clear-depth resolve's neutral is metadata.
             if samples[start + 1u] != 0u { return checkerboard(pixel); }
             return gray(x);
@@ -98,5 +130,5 @@ fn diagnostic_rgb(pixel: vec2u, size: vec2u) -> vec3f {
 fn display_preview(@builtin(global_invocation_id) id: vec3u) {
     let size = textureDimensions(image);
     if any(id.xy >= size) { return; }
-    textureStore(image, id.xy, vec4f(diagnostic_rgb(id.xy, size), 1.0));
+    textureStore(image, id.xy, vec4f(diagnostic_rgb(display_source(id.xy, size), params.viewport.zw), 1.0));
 }

@@ -79,11 +79,9 @@ fn oklab_to_linear(c: vec3<f32>) -> vec3<f32> {
     );
 }
 
-@compute @workgroup_size(8, 8)
-fn final_color(@builtin(global_invocation_id) id: vec3<u32>) {
-    if any(id.xy >= params.viewport.zw) { return; }
+fn final_sample(pixel: vec2u) -> vec4f {
     // The Bevy output blit samples nearest at the center of the physical target pixel.
-    let fraction = (vec2<f32>(id.xy + params.viewport.xy) + 0.5) / vec2<f32>(params.extents.zw);
+    let fraction = (vec2<f32>(pixel + params.viewport.xy) + 0.5) / vec2<f32>(params.extents.zw);
     let texel = vec2<u32>(fraction * vec2<f32>(textureDimensions(float_source)));
     let color = textureLoad(float_source, texel, 0);
     var rgb = color.rgb;
@@ -92,32 +90,39 @@ fn final_color(@builtin(global_invocation_id) id: vec3<u32>) {
         case 2u: { rgb = srgb(oklab_to_linear(rgb)); }
         default: { rgb = srgb(rgb); }
     }
-    samples[index(id.xy)] = pack4x8unorm(vec4(rgb, color.a));
+    return vec4(rgb, color.a);
 }
 
 @compute @workgroup_size(8, 8)
-fn linear_depth(@builtin(global_invocation_id) id: vec3<u32>) {
-    if any(id.xy >= params.viewport.zw) { return; }
-    let texel = depth_pixel(id.xy);
+fn final_color(@builtin(global_invocation_id) id: vec3<u32>) {
+    let probe = params.probe.z != 0u;
+    if any(id.xy >= params.viewport.zw) || (probe && any(id.xy != vec2u(0))) { return; }
+    samples[index(id.xy)] = pack4x8unorm(final_sample(select(id.xy, params.probe.xy, probe)));
+}
+
+fn depth_sample(pixel: vec2u) -> f32 {
+    let texel = depth_pixel(pixel);
     let z = textureLoad(main_depth, texel, 0);
     var metres = 0.0;
     if z > 0.0 {
         let point = params.clip_to_view * vec4(depth_ndc(texel), z, 1.0);
         metres = max(0.0, -point.z / point.w);
     }
-    samples[index(id.xy)] = bitcast<u32>(metres);
+    return metres;
 }
 
 @compute @workgroup_size(8, 8)
-fn instance_id(@builtin(global_invocation_id) id: vec3<u32>) {
+fn linear_depth(@builtin(global_invocation_id) id: vec3<u32>) {
     let probe = params.probe.z != 0u;
     if any(id.xy >= params.viewport.zw) || (probe && any(id.xy != vec2u(0))) { return; }
-    let texel = depth_pixel(select(id.xy, params.probe.xy, probe));
+    samples[index(id.xy)] = bitcast<u32>(depth_sample(select(id.xy, params.probe.xy, probe)));
+}
+
+fn id_sample(pixel: vec2u) -> vec2u {
+    let texel = depth_pixel(pixel);
     let main_z = textureLoad(main_depth, texel, 0);
     let prepass_z = textureLoad(prepass_depth, texel, 0);
     let tag = textureLoad(uint_source, texel, 0).x;
-    let offset = index(id.xy) * 2u;
-    samples[offset] = tag;
     var coverage = 0u; // clear main depth
     if main_z > 0.0 {
         if tag == 0u {
@@ -128,7 +133,17 @@ fn instance_id(@builtin(global_invocation_id) id: vec3<u32>) {
             coverage = select(1u, 2u, aperture_covers_placement(texel, main_z));
         }
     }
-    samples[offset + 1u] = coverage;
+    return vec2u(tag, coverage);
+}
+
+@compute @workgroup_size(8, 8)
+fn instance_id(@builtin(global_invocation_id) id: vec3<u32>) {
+    let probe = params.probe.z != 0u;
+    if any(id.xy >= params.viewport.zw) || (probe && any(id.xy != vec2u(0))) { return; }
+    let sample = id_sample(select(id.xy, params.probe.xy, probe));
+    let offset = index(id.xy) * 2u;
+    samples[offset] = sample.x;
+    samples[offset + 1u] = sample.y;
 }
 
 @compute @workgroup_size(8, 8)

@@ -44,13 +44,14 @@ struct Presented {
 struct Tile {
     mode: Mode,
     textures: Option<[preview::Texture; 2]>,
+    direct_texture: Option<preview::Texture>,
     current: Option<Presented>,
     state: Availability,
     recheck_at: Option<Instant>,
     attempts: u8,
     painted: Option<u64>,
     pinned_logged: Option<u64>,
-    map_mesh: Option<(u64, egui::Rect, egui::Shape)>,
+    map_overlay: Option<overlay::Overlay>,
 }
 
 impl Tile {
@@ -58,13 +59,14 @@ impl Tile {
         Self {
             mode,
             textures: None,
+            direct_texture: None,
             current: None,
             state: Availability::pending("waiting for the next render frame"),
             recheck_at: None,
             attempts: 0,
             painted: None,
             pinned_logged: None,
-            map_mesh: None,
+            map_overlay: None,
         }
     }
 
@@ -88,7 +90,7 @@ impl Tile {
         };
         self.recheck_at = Some(now + REFRESH);
         self.current = None;
-        self.map_mesh = None;
+        self.map_overlay = None;
     }
 
     fn retry_manually(&mut self) {
@@ -107,7 +109,7 @@ impl Tile {
         self.observe(availability, now);
         let slot = slot.filter(|_| availability.status == Status::Ready);
         if slot.is_none() {
-            self.map_mesh = None;
+            self.map_overlay = None;
         }
         self.current = Some(Presented {
             frame: Arc::clone(frame),
@@ -218,6 +220,21 @@ impl LiveView {
             if !waiting.modes.contains(&tile.mode) {
                 continue;
             }
+            if preview::current_camera(tile.mode) {
+                // The compositor keeps updating the tile while its sparse
+                // probe waits, retries or reports a transport failure.
+                match response.as_ref().and_then(|frame| frame.plane(tile.mode).map(|plane| (frame, plane))) {
+                    Some((frame, plane)) if plane.availability.status != Status::Failed => {
+                        tile.observe(plane.availability, now);
+                        tile.current = Some(Presented { frame: Arc::clone(frame), slot: None });
+                    }
+                    Some((_, plane)) => tile.retry(
+                        plane.availability.reason.unwrap_or("render diagnostic probe failed"), now,
+                    ),
+                    None => tile.retry("the camera did not complete this probe request in time", now),
+                }
+                continue;
+            }
             let Some((frame, plane)) = response
                 .as_ref()
                 .and_then(|frame| frame.plane(tile.mode).map(|plane| (frame, plane)))
@@ -285,6 +302,39 @@ impl LiveView {
         self.in_flight = None;
     }
 
+    fn activate_current(
+        &mut self,
+        diagnostics: &mut Diagnostics,
+        contexts: &mut EguiContexts,
+        images: &mut Assets<Image>,
+    ) {
+        if diagnostics.active_preview.as_ref().is_some_and(|active| active.generation == self.generation) {
+            return;
+        }
+        let viewport = self.selection.viewport;
+        let count = self.tiles.len();
+        let outputs = self.tiles.iter_mut().enumerate().filter_map(|(index, tile)| {
+            if !preview::current_camera(tile.mode) {
+                return None;
+            }
+            let size = viewport.tile(count, index).size();
+            if size.min_element() == 0 {
+                return None;
+            }
+            let target = (count != 1 || tile.mode != Mode::Final).then(|| {
+                tile.direct_texture.get_or_insert_with(|| preview::Texture::new(size, images, contexts)).target()
+            });
+            Some((tile.mode, target))
+        }).collect::<Vec<_>>();
+        diagnostics.active_preview = (!outputs.is_empty()).then_some(preview::Active {
+            generation: self.generation,
+            viewport,
+            ranges: self.selection.ranges,
+            space: self.selection.space.clone(),
+            outputs,
+        });
+    }
+
     fn refresh(
         &mut self,
         diagnostics: &mut Diagnostics,
@@ -305,7 +355,14 @@ impl LiveView {
             .tiles
             .iter()
             .any(|tile| tile.mode.spatial() && tile.can_refresh(now));
-        for tile in self.tiles.iter_mut().filter(|tile| tile.can_refresh(now)) {
+        let count = self.tiles.len();
+        for (index, tile) in self.tiles.iter_mut().enumerate().filter(|(_, tile)| tile.can_refresh(now)) {
+            let size = viewport.tile(count, index).size();
+            if size.min_element() == 0 { continue; }
+            if preview::current_camera(tile.mode) {
+                if pixel.is_some() { modes.push(tile.mode); }
+                continue;
+            }
             modes.push(tile.mode);
             if tile.mode.world() && !tile.mode.producer_image() {
                 continue;
@@ -313,7 +370,7 @@ impl LiveView {
             let slot = tile.next_slot();
             let textures = tile.textures.get_or_insert_with(|| {
                 std::array::from_fn(|_| {
-                    preview::Texture::new(viewport.rect.size(), images, contexts)
+                    preview::Texture::new(size, images, contexts)
                 })
             });
             outputs.push((tile.mode, textures[slot].target()));
@@ -322,15 +379,17 @@ impl LiveView {
             return;
         }
         if refresh_spatial {
+            let size = self.tiles.iter().enumerate()
+                .filter(|(_, tile)| tile.mode.spatial())
+                .map(|(index, _)| viewport.tile(count, index).size())
+                .fold(UVec2::ZERO, UVec2::max);
             let textures = self.scene_textures.get_or_insert_with(|| {
-                std::array::from_fn(|_| {
-                    preview::Texture::new(viewport.rect.size(), images, contexts)
-                })
+                std::array::from_fn(|_| preview::Texture::new(size, images, contexts))
             });
             let slot = self.scene_slot.map_or(0, |slot| 1 - slot);
             outputs.push((Mode::Final, textures[slot].target()));
         }
-        let cadence = if modes.iter().any(|mode| preview::full_readback(*mode)) {
+        let cadence = if modes.iter().any(|mode| preview::selected_points(*mode)) {
             POINT_REFRESH
         } else if !refresh_spatial && modes.iter().any(|mode| mode.world()) {
             TABLE_REFRESH
@@ -402,7 +461,8 @@ impl ViewMenu {
     ) {
         let response = ui.menu_button("View", |ui| {
             let previous = self.view;
-            ui.selectable_value(&mut self.view, View::Scene, "Live scene");
+            let live = ui.selectable_value(&mut self.view, View::Scene, "Live scene");
+            note("live", &live, ui.clip_rect());
             for (label, modes) in [
                 ("Frame", Mode::DEFAULT.as_slice()),
                 (
@@ -672,6 +732,7 @@ impl ViewMenu {
             preview::Viewport::from_camera(eye, camera, context.pixels_per_point())
         });
         let Some(viewport_for_view) = viewport.filter(|_| self.view != View::Scene) else {
+            diagnostics.active_preview = None;
             if let Some(old) = self.live.take() {
                 release(old, contexts);
                 diagnostics.cancel_preview();
@@ -693,7 +754,7 @@ impl ViewMenu {
                 .modes()
                 .iter()
                 .copied()
-                .any(preview::full_readback)
+                .any(preview::selected_points)
         });
         let shadow = self.shadow.filter(|_| self.view.modes().contains(&Mode::ShadowLod));
         let now = Instant::now();
@@ -715,6 +776,7 @@ impl ViewMenu {
                 release(old, contexts);
             }
             diagnostics.cancel_preview();
+            diagnostics.active_preview = None;
             self.generation = self.generation.wrapping_add(1);
             self.live = Some(LiveView {
                 selection: Selection {
@@ -747,6 +809,7 @@ impl ViewMenu {
         }
         let live = self.live.as_mut().expect("active View");
         let bounds = viewport.points();
+        live.activate_current(diagnostics, contexts, images);
         let size = viewport.rect.size();
         let hover = context.pointer_hover_pos().filter(|&pointer| {
             !context.any_popup_open()
@@ -760,18 +823,16 @@ impl ViewMenu {
                 if tile.mode.world() && !tile.mode.producer_image() {
                     return None;
                 }
-                sample_pixel(
-                    tile_rect(bounds, tiles, index),
-                    size,
-                    pointer,
-                    f32::from_bits(viewport.scale),
-                ).map(|pixel| Probe {
+                viewport.sample(viewport.tile(tiles, index), pointer).map(|pixel| Probe {
                     mode: tile.mode,
                     pixel,
                 })
             })
         });
         live.poll(diagnostics, now);
+        let presented = |mode: Mode| diagnostics.presented_previews.iter().find(|frame| {
+            frame.generation == live.generation && frame.mode == mode
+        });
         let hover_probe = hovered.map(|point| {
             let frame = live
                 .tiles
@@ -781,7 +842,9 @@ impl ViewMenu {
             EditorProbe {
                 point,
                 pinned: false,
-                displayed_frame: frame.map(|frame| frame.frame),
+                displayed_frame: frame.map(|frame| frame.frame).or_else(|| {
+                    presented(point.mode).filter(|frame| frame.availability.status == Status::Ready).map(|frame| frame.frame)
+                }),
                 producer: frame.and_then(|frame| {
                     ProducerProbe::at(frame, frame.plane(point.mode)?, point.pixel)
                 }),
@@ -845,7 +908,7 @@ impl ViewMenu {
             _ => None,
         };
         for (index, tile) in live.tiles.iter_mut().enumerate() {
-            let rect = tile_rect(bounds, tiles, index);
+            let rect = viewport.points_for(viewport.tile(tiles, index));
             let title = self.ranges.label(tile.mode).map_or_else(
                 || tile.mode.label().to_owned(),
                 |range| format!("{} · {range}", tile.mode.label()),
@@ -869,7 +932,33 @@ impl ViewMenu {
                 };
                 lines.push(coord);
             }
-            if let Some(current) = &tile.current {
+            if preview::current_camera(tile.mode) {
+                let presented = diagnostics.presented_previews.iter().find(|frame| {
+                    frame.generation == live.generation && frame.mode == tile.mode
+                });
+                if let Some(presented) = presented.filter(|frame| frame.availability.status == Status::Ready) {
+                    lines[0].push_str(" · Current MainEye");
+                    if let Some(texture) = &tile.direct_texture {
+                        painter.image(texture.id(), rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)), egui::Color32::WHITE);
+                    }
+                    if let Some(probe) = probe {
+                        if let Some(current) = tile.current.as_ref().filter(|_| tile.state.status == Status::Ready) {
+                            let frame = &current.frame;
+                            if let Some(plane) = frame.plane(tile.mode) {
+                                if frame.frame != presented.frame {
+                                    lines.push(format!("Probe sampled MainEye frame {}", frame.frame));
+                                }
+                                annotate_probe(&mut lines, frame, plane, probe, stream, self.ranges);
+                            }
+                        } else {
+                            lines.push(format!("Probe · {}", status_text(tile.state)));
+                        }
+                    }
+                } else {
+                    let state = presented.map_or(tile.state, |frame| frame.availability);
+                    lines.push(format!("Live scene · {}", status_text(state)));
+                }
+            } else if let Some(current) = &tile.current {
                 let frame = &current.frame;
                 let plane = frame
                     .plane(tile.mode)
@@ -898,7 +987,7 @@ impl ViewMenu {
                     lines.push(format!("Live scene · {}", status_text(tile.state)));
                 } else if frame.is_current_main_eye(plane) {
                     if shared_frame.is_none() {
-                        lines[0].push_str(&format!(" · MainEye frame {}", frame.frame));
+                        lines[0].push_str(&format!(" · sampled MainEye frame {}", frame.frame));
                     }
                 } else if plane.producer.is_none()
                     && let Some(source) = plane.source_frame
@@ -927,32 +1016,9 @@ impl ViewMenu {
                     && let Some(report) = &frame.world
                     && let Some(map) = report.map(tile.mode)
                 {
-                    if tile
-                        .map_mesh
-                        .as_ref()
-                        .is_none_or(|(request, cached_rect, _)| {
-                            *request != frame.request || *cached_rect != rect
-                        })
-                    {
-                        let started = Instant::now();
-                        let mut mesh = egui::Mesh::default();
-                        for &mark in &map.marks {
-                            add_mark(&mut mesh, map, mark, rect, false);
-                        }
-                        debug!(
-                            request = frame.request,
-                            render_frame = frame.frame,
-                            mode = tile.mode.code(),
-                            marks = map.marks.len(),
-                            projection_cpu_us = map.projection_cpu_us,
-                            mesh_cpu_us = started.elapsed().as_micros(),
-                            vertices = mesh.vertices.len(),
-                            "prepared editor spatial overlay"
-                        );
-                        tile.map_mesh = Some((frame.request, rect, egui::Shape::mesh(mesh)));
-                    }
-                    if let Some((_, _, mesh)) = &tile.map_mesh {
-                        painter.with_clip_rect(rect).add(mesh.clone());
+                    let overlay = tile.map_overlay.get_or_insert_with(overlay::Overlay::default);
+                    if let Some(callback) = overlay.paint(frame.request, map, rect) {
+                        painter.with_clip_rect(rect).add(callback);
                     }
                     if tile.mode == Mode::MainLod
                         && caster_request == Some(frame.request)
@@ -1135,14 +1201,10 @@ impl ViewMenu {
 }
 
 fn release(live: LiveView, contexts: &mut EguiContexts) {
-    for textures in live
-        .scene_textures
-        .into_iter()
-        .chain(live.tiles.into_iter().filter_map(|tile| tile.textures))
-    {
-        for texture in textures {
-            contexts.remove_image(texture.image.id());
-        }
+    for texture in live.scene_textures.into_iter().flatten().chain(live.tiles.into_iter().flat_map(|tile| {
+        tile.textures.into_iter().flatten().chain(tile.direct_texture)
+    })) {
+        contexts.remove_image(texture.image.id());
     }
 }
 
@@ -1153,21 +1215,31 @@ fn add_mark(
     rect: egui::Rect,
     selected: bool,
 ) {
-    let style = mark.class.style();
+    for edge in map.edges(mark) {
+        add_edge(mesh, edge, mark.class, rect, selected);
+    }
+}
+
+pub(super) fn add_edge(
+    mesh: &mut egui::Mesh,
+    edge: [Vec2; 2],
+    class: spatial::Class,
+    rect: egui::Rect,
+    selected: bool,
+) {
+    let style = class.style();
     let [r, g, b] = style.rgb;
     let color = egui::Color32::from_rgba_unmultiplied(r, g, b, if selected { 255 } else { 205 });
     let size = Vec2::new(rect.width(), rect.height());
     let width = if selected { 3.5 } else { style.width };
-    for edge in map.edges(mark) {
-        for [start, end] in spatial::strokes(edge.map(|point| point * size), style.dashed) {
-            let normal = (end - start).perp().normalize_or_zero() * (width * 0.5);
-            let first = mesh.vertices.len() as u32;
-            for point in [start + normal, start - normal, end - normal, end + normal] {
-                mesh.colored_vertex(rect.min + egui::vec2(point.x, point.y), color);
-            }
-            mesh.add_triangle(first, first + 1, first + 2);
-            mesh.add_triangle(first, first + 2, first + 3);
+    for [start, end] in spatial::strokes(edge.map(|point| point * size), style.dashed) {
+        let normal = (end - start).perp().normalize_or_zero() * (width * 0.5);
+        let first = mesh.vertices.len() as u32;
+        for point in [start + normal, start - normal, end - normal, end + normal] {
+            mesh.colored_vertex(rect.min + egui::vec2(point.x, point.y), color);
         }
+        mesh.add_triangle(first, first + 1, first + 2);
+        mesh.add_triangle(first, first + 2, first + 3);
     }
 }
 
@@ -1247,37 +1319,6 @@ fn draw_legend(painter: &egui::Painter, rect: egui::Rect, mode: Mode) {
     }
 }
 
-fn tile_rect(viewport: egui::Rect, count: usize, index: usize) -> egui::Rect {
-    if count == 1 {
-        return viewport;
-    }
-    let size = viewport.size() * 0.5;
-    let position =
-        viewport.min + egui::vec2(size.x * (index % 2) as f32, size.y * (index / 2) as f32);
-    egui::Rect::from_min_size(position, size)
-}
-
-fn sample_pixel(
-    tile: egui::Rect,
-    size: UVec2,
-    pointer: egui::Pos2,
-    pixels_per_point: f32,
-) -> Option<UVec2> {
-    let physical = |point: egui::Pos2| Vec2::new(point.x, point.y) * pixels_per_point;
-    // The nearest texture lookup uses the physical output cell's center. In
-    // Compare the same cell can cover multiple diagnostic pixels.
-    let center = physical(pointer).floor() + Vec2::splat(0.5);
-    let min = physical(tile.min);
-    let max = physical(tile.max);
-    if !center.cmpge(min).all() || !center.cmplt(max).all() {
-        return None;
-    }
-    let pixel = (center - min) * size.as_vec2() / (max - min);
-    // Compare can put a fragment center exactly between source texels.
-    // Prefer the lower coordinate in that tie.
-    Some((pixel.ceil() - Vec2::ONE).as_uvec2().min(size - UVec2::ONE))
-}
-
 fn annotate_probe(
     lines: &mut Vec<String>,
     frame: &Frame,
@@ -1296,8 +1337,7 @@ fn annotate_probe(
         lines.push("Pinned producer changed · clear and pin again".to_owned());
         return;
     }
-    if !preview::full_readback(plane.mode)
-        && frame
+    if frame
             .preview
             .as_ref()
             .is_none_or(|preview| preview.pixel != Some(pixel))
@@ -1340,7 +1380,7 @@ fn annotate_probe(
             None => format!("Target {}, {}", target.x, target.y),
         };
         lines.push(format!("{coordinate} · {value}"));
-        if !preview::full_readback(plane.mode)
+        if !preview::selected_points(plane.mode)
             && let Some(key) = frame.placement_key(stream, at)
         {
             lines.push(format!("Visible main surface {key}"));
@@ -1470,32 +1510,33 @@ mod tests {
     #[test]
     fn cursor_uses_one_channel_tile_and_excludes_its_right_bottom_edge() {
         let viewport = egui::Rect::from_min_size(egui::pos2(15., 70.), egui::vec2(800., 600.));
-        let tile = tile_rect(viewport, 4, 3);
-        assert_eq!(
-            sample_pixel(tile, UVec2::new(1000, 750), tile.center(), 1.),
-            Some(UVec2::new(501, 376))
-        );
-        assert_eq!(sample_pixel(tile, UVec2::new(1000, 750), tile.max, 1.), None);
-        assert_eq!(sample_pixel(tile, UVec2::new(1000, 750), viewport.min, 1.), None);
+        let viewport = test_viewport(UVec2::new(1000, 750), 1.);
+        let tile = viewport.tile(4, 3);
+        assert_eq!(viewport.sample(tile, viewport.points_for(tile).center()), Some(UVec2::new(500, 374)));
+        assert_eq!(viewport.sample(tile, viewport.points_for(tile).max), None);
+        assert_eq!(viewport.sample(tile, viewport.points().min), None);
     }
 
     #[test]
-    fn cursor_samples_the_same_visible_fragment_across_dpi_and_subpixel_motion() {
-        let size = UVec2::new(1050, 810);
-        let full = egui::Rect::from_min_size(egui::pos2(0., 70.), egui::vec2(1050., 810.));
-        let half = tile_rect(full, 4, 1);
-        for at in [egui::pos2(825., 370.1), egui::pos2(825.9, 370.9)] {
-            assert_eq!(sample_pixel(half, size, at, 1.), Some(UVec2::new(600, 600)));
-            assert_eq!(sample_pixel(full, size, at, 1.), Some(UVec2::new(825, 300)));
+    fn comparison_samples_the_display_cell_at_fractional_dpi() {
+        let size = UVec2::new(1051, 811);
+        for scale in [1.0, 1.25, 1.5, 1.75] {
+            let viewport = test_viewport(size, scale);
+            let tile = viewport.tile(4, 1);
+            assert_eq!(tile.size(), UVec2::new(526, 405));
+            for cell in [UVec2::ZERO, UVec2::new(300, 312), tile.size() - UVec2::ONE] {
+                let physical = (tile.min + cell).as_vec2() + Vec2::splat(0.25);
+                let point = egui::pos2(physical.x / scale, physical.y / scale);
+                let source = |out, full, display| ((2 * out + 1) * full - 1) / (2 * display);
+                let expected = UVec2::new(source(cell.x, size.x, tile.width()), source(cell.y, size.y, tile.height()));
+                assert_eq!(viewport.sample(tile, point), Some(expected));
+            }
         }
-        let scaled = egui::Rect::from_min_size(egui::pos2(20., 56.), egui::vec2(840., 648.));
-        let half = tile_rect(scaled, 4, 1);
-        for at in [egui::pos2(850.1, 370.2), egui::pos2(850.9, 370.8)] {
-            assert_eq!(
-                sample_pixel(half, size, egui::pos2(at.x / 1.25, at.y / 1.25), 1.25),
-                Some(UVec2::new(600, 600))
-            );
-        }
+    }
+
+    fn test_viewport(size: UVec2, scale: f32) -> preview::Viewport {
+        let origin = UVec2::new(14, 53);
+        preview::Viewport { eye: Entity::PLACEHOLDER, target: origin + size, rect: URect::from_corners(origin, origin + size), scale: scale.to_bits() }
     }
 
 }
@@ -1511,9 +1552,9 @@ mod request_tests {
             rect: URect::from_corners(UVec2::new(0, 70), UVec2::new(450, 500)),
             scale: 1.25_f32.to_bits(),
         };
-        let mut final_tile = Tile::new(Mode::Final);
+        let mut final_tile = Tile::new(Mode::Ao);
         final_tile.textures = Some(std::array::from_fn(preview::Texture::test));
-        let mut depth = Tile::new(Mode::Depth);
+        let mut depth = Tile::new(Mode::BaseColor);
         depth.textures = Some(std::array::from_fn(|slot| preview::Texture::test(2 + slot)));
         LiveView {
             selection: Selection {
@@ -1550,11 +1591,8 @@ mod request_tests {
                 .tiles
                 .iter()
                 .filter(|tile| modes.contains(&tile.mode))
-                .map(|tile| {
-                    (
-                        tile.mode,
-                        tile.textures.as_ref().unwrap()[tile.next_slot()].target(),
-                    )
+                .filter_map(|tile| {
+                    Some((tile.mode, tile.textures.as_ref()?[tile.next_slot()].target()))
                 })
                 .collect(),
         };
@@ -1608,7 +1646,7 @@ mod request_tests {
         let mut live = live(now);
         for _ in 0..(ATTEMPTS + 2) {
             assert!(live.tiles[0].can_refresh(now));
-            let mut frame = request(&mut live, &mut diagnostics, &[Mode::Final], now);
+            let mut frame = request(&mut live, &mut diagnostics, &[Mode::Ao], now);
             frame.planes[0].availability = Availability::pending("waiting for the source");
             frame.planes[0].source_frame = None;
             diagnostics.preview_frame = Some(frame);
@@ -1620,7 +1658,7 @@ mod request_tests {
             assert!(live.tiles[0].displayed().is_none());
             now += AVAILABILITY_REFRESH;
         }
-        let ready = request(&mut live, &mut diagnostics, &[Mode::Final], now);
+        let ready = request(&mut live, &mut diagnostics, &[Mode::Ao], now);
         let frame = ready.frame;
         diagnostics.preview_frame = Some(ready);
         live.poll(&mut diagnostics, now);
@@ -1632,7 +1670,7 @@ mod request_tests {
         let mut now = Instant::now();
         let mut diagnostics = Diagnostics::test();
         let mut live = live(now);
-        let modes = [Mode::Final, Mode::Depth];
+        let modes = [Mode::Ao, Mode::BaseColor];
         let first = request(&mut live, &mut diagnostics, &modes, now);
         let first_frame = first.frame;
         diagnostics.preview_frame = Some(first);
@@ -1653,7 +1691,7 @@ mod request_tests {
             assert!(live.tiles[1].displayed().is_some());
             assert_eq!(live.shared_main_eye_frame(), None);
             now += AVAILABILITY_REFRESH;
-            let newer = request(&mut live, &mut diagnostics, &[Mode::Final], now);
+            let newer = request(&mut live, &mut diagnostics, &[Mode::Ao], now);
             let newer_frame = newer.frame;
             diagnostics.preview_frame = Some(newer);
             live.poll(&mut diagnostics, now);
@@ -1673,9 +1711,9 @@ mod request_tests {
         let now = Instant::now();
         let mut diagnostics = Diagnostics::test();
         let mut live = live(now);
-        let older = request(&mut live, &mut diagnostics, &[Mode::Final], now);
+        let older = request(&mut live, &mut diagnostics, &[Mode::Ao], now);
         diagnostics.cancel_preview();
-        let newer = request(&mut live, &mut diagnostics, &[Mode::Final], now);
+        let newer = request(&mut live, &mut diagnostics, &[Mode::Ao], now);
         diagnostics.preview_frame = Some(older);
         live.poll(&mut diagnostics, now);
         assert!(live.in_flight.is_some());
@@ -1693,7 +1731,7 @@ mod request_tests {
         let mut diagnostics = Diagnostics::test();
         let mut live = live(now);
         for attempt in 0..ATTEMPTS {
-            let mut frame = request(&mut live, &mut diagnostics, &[Mode::Final], now);
+            let mut frame = request(&mut live, &mut diagnostics, &[Mode::Ao], now);
             match attempt {
                 0 => frame.camera.viewport_origin[0] += 1,
                 1 => frame.preview.as_mut().unwrap().generation += 1,
@@ -1717,22 +1755,56 @@ mod request_tests {
 
         live.tiles[0].retry_manually();
         assert!(live.tiles[0].can_refresh(now));
-        let mut frame = request(&mut live, &mut diagnostics, &[Mode::Final], now);
+        let mut frame = request(&mut live, &mut diagnostics, &[Mode::Ao], now);
         frame.preview.as_mut().unwrap().outputs.clear();
         diagnostics.preview_frame = Some(frame);
         live.poll(&mut diagnostics, now);
         assert!(live.tiles[0].displayed().is_none());
         assert!(live.tiles[0].state.reason.unwrap().contains("bind"));
 
-        let frame = request(&mut live, &mut diagnostics, &[Mode::Final], now);
+        let frame = request(&mut live, &mut diagnostics, &[Mode::Ao], now);
         diagnostics.preview_frame = Some(frame);
         live.poll(&mut diagnostics, now);
         assert!(live.tiles[0].displayed().is_some());
 
-        let _ = request(&mut live, &mut diagnostics, &[Mode::Depth], now);
-        let save_id = diagnostics.submit(vec![Mode::Final], None);
+        let _ = request(&mut live, &mut diagnostics, &[Mode::BaseColor], now);
+        let save_id = diagnostics.submit(vec![Mode::Ao], None);
         diagnostics.cancel_preview();
         assert_eq!(diagnostics.next_request().unwrap().id, save_id);
+    }
+
+    #[test]
+    fn current_camera_probe_retries_then_recovers_without_a_retained_texture() {
+        let mut now = Instant::now();
+        let mut diagnostics = Diagnostics::test();
+        let mut live = live(now);
+        live.tiles = vec![Tile::new(Mode::Id)];
+        let pending = request(&mut live, &mut diagnostics, &[Mode::Id], now);
+        diagnostics.preview_frame = Some(pending);
+        live.poll(&mut diagnostics, now);
+        assert_eq!(live.tiles[0].state.status, Status::Ready);
+        assert!(live.tiles[0].current.is_some());
+        assert!(live.shared_main_eye_frame().is_none());
+
+        for attempt in 1..=ATTEMPTS {
+            let _lost = request(&mut live, &mut diagnostics, &[Mode::Id], now);
+            now += TIMEOUT;
+            live.poll(&mut diagnostics, now);
+            assert_eq!(live.tiles[0].attempts, attempt);
+            assert!(live.tiles[0].current.is_none(), "a lost probe cannot display an older value");
+            now += REFRESH;
+        }
+        assert_eq!(live.tiles[0].state.status, Status::Failed);
+        assert!(live.tiles[0].state.reason.unwrap().contains("probe request"));
+        assert!(!live.tiles[0].can_refresh(now));
+        live.tiles[0].retry_manually();
+        assert!(live.tiles[0].can_refresh(now));
+        let ready = request(&mut live, &mut diagnostics, &[Mode::Id], now);
+        diagnostics.preview_frame = Some(ready);
+        live.poll(&mut diagnostics, now);
+        assert_eq!(live.tiles[0].state.status, Status::Ready);
+        assert!(live.tiles[0].current.is_some());
+        assert!(live.tiles[0].displayed().is_none(), "the probe does not set the compositor image source");
     }
 
     #[test]
@@ -1741,7 +1813,7 @@ mod request_tests {
         let mut live = live(now);
         let mut diagnostics = Diagnostics::test();
         let frame = |live: &mut LiveView, diagnostics: &mut Diagnostics| {
-            Arc::new(request(live, diagnostics, &[Mode::Final], now))
+            Arc::new(request(live, diagnostics, &[Mode::Ao], now))
         };
         let mut main = Tile::new(Mode::MainLod);
         let mut terrain = Tile::new(Mode::TerrainResidency);

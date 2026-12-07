@@ -7,16 +7,21 @@ tiles. The main viewport retains camera controls in image views. An
 unavailable channel leaves the world visible and explains its state. A
 failed request has bounded automatic retries and a **Retry View** action.
 
-A diagnostic image carries the camera, physical viewport and render frame that
-produced it. The previous valid image remains visible while a refresh is in
-flight. An acknowledged unavailable source restores the live scene and is
-checked once a second. Only failed or lost requests use the bounded retry limit.
-Image channels target a refresh every 100 ms. Open-world tables target 220 ms.
-Selected vertex views target 350 ms and use the full point raster to preserve
-nearest-marker selection. Live scene schedules no View passes or readbacks.
-Compare reports a shared MainEye frame when every displayed tile has the same
-current main-eye source. Individual tiles report their own availability and
-source frame, including retained light-space depth and mirror exports.
+Final, Linear depth and Instance ID follow the current camera. Final on its
+own uses the ordinary completed scene. In Compare, Final and the other current
+views sample the existing main-eye attachments into a GPU texture at the
+physical tile size on each render, before egui composes the viewport. The raw
+cursor sample travels separately and names its sampled frame.
+
+Other image views retain the last valid texture while a refresh is in flight.
+A retained tile reports the render frame and camera of that image. An
+acknowledged unavailable source restores the live scene and is checked once
+a second. Only failed or lost requests use the bounded retry limit. Image
+refreshes target 100 ms, open-world tables 220 ms, and selected vertex views
+350 ms. Compare reports a shared MainEye frame when every displayed tile has
+the same retained main-eye source. Individual tiles report their own
+availability and source, including retained light-space depth and mirror
+exports. Live scene schedules no View passes or readbacks.
 
 Hover a channel to see its raw value and placement key. Compare probes use
 the physical output cell center and prefer the lower texel on an exact tie.
@@ -139,17 +144,23 @@ neutral resolve value in the control. Lighting settings govern whether AO
 runs. The control records the attachment texel used by the lighting fragment,
 including when physical viewport and main-pass sizes differ.
 
-All entry points use a single bounded asynchronous readback of the active
-main eye. The renderer samples its current attachments after postprocessing
-and leaves the view target untouched. Display refresh is throttled and
-allows one capture in flight. Device storage limits can make full-resolution
-capture unavailable. An explicit Game session requesting instance IDs
+Exact capture uses a single bounded asynchronous readback of the active
+main eye. The renderer samples its attachments after postprocessing and
+leaves the view target untouched. Current-camera display does not allocate a
+full raw sample plane or wait for the probe. Retained display refresh allows
+one capture in flight. Device storage limits can make full-resolution capture
+unavailable. An explicit Game session requesting instance IDs
 prepares the existing packed model row tags at normal placement publication,
 then enables the ID attachment only for its captures. Installed Editor
 already uses that attachment for picking. A Game launch without a diagnostic
 request does not install the diagnostic capture systems, allocate their GPU
 buffers, enable the ID attachment, or prepare the diagnostic row tags.
 
+
+The Editor retains spatial overlay vertex and index buffers while their ordered
+projected edges and tile size match. The egui callback draws those buffers at
+the map's layer. Pointer hit-testing still uses the current report's projected
+map, and the selected outline is drawn above the retained bounds.
 
 ### Geometry channels
 
@@ -198,7 +209,10 @@ order. CLI controls use their exact requested
 pixel. In installed headless
 Editor, `--render-debug-placement PACKAGE:0xID` selects via the same stable-key
 lookup used by the Editor's placement browser. Their receipts identify the
-published model row, source mesh and submitted mesh for each drawn part.
+published model row, source mesh and submitted mesh for each drawn part. The Editor resolves expanded marker ownership on the GPU. Its sparse probe
+reads the raw value and the winning viewport coordinate together, so its
+expanded marker hit matches the displayed point. Save and explicit CLI
+captures keep their full-resolution selected raster.
 
 Transparent, transmissive, water, sky and other custom materials do not
 contribute dedicated samples. The visible geometry modes are scoped to

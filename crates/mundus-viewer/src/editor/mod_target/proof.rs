@@ -1,4 +1,7 @@
 //! Headless route through the same command handlers as the active mod UI.
+
+#[cfg(feature = "render-debug")]
+mod view_route;
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -108,6 +111,12 @@ enum Step {
         #[serde(default)]
         alt: bool,
     },
+    #[cfg(feature = "render-debug")]
+    MeasureWorkbenchView { name: String, frames: u32, yaw_pixels: f32 },
+    #[cfg(feature = "render-debug")]
+    FinishWorkbenchMeasurements,
+    #[cfg(feature = "render-debug")]
+    CaptureWorkbenchFrame { name: String, modes: String, pixels: Vec<[u32; 2]> },
     ObserveWorkbench {
         name: String,
     },
@@ -503,6 +512,10 @@ pub(crate) struct Proof {
     requested: bool,
     baseline: Option<RenderWitness>,
     click: Option<Click>,
+    #[cfg(feature = "render-debug")]
+    view_motion: Option<view_route::Motion>,
+    #[cfg(feature = "render-debug")]
+    witness_planes: Option<PathBuf>,
     gesture_anchor: Option<Vec2>,
     pointer_pending: bool,
     pick_pending: bool,
@@ -525,6 +538,9 @@ pub(crate) fn install(
     }
     #[cfg(feature = "render-debug")]
     {
+        if steps.iter().any(|step| matches!(step, Step::MeasureWorkbenchView { .. })) {
+            view_route::install(app)?;
+        }
         if steps.iter().any(|step| matches!(step, Step::SetMainPassSize { .. })) {
             app.sub_app_mut(bevy::render::RenderApp)
                 .add_systems(bevy::render::ExtractSchedule, extract_main_pass_size);
@@ -547,6 +563,10 @@ pub(crate) fn install(
         requested: false,
         baseline: None,
         click: None,
+        #[cfg(feature = "render-debug")]
+        view_motion: None,
+        #[cfg(feature = "render-debug")]
+        witness_planes: None,
         gesture_anchor: None,
         pointer_pending: false,
         pick_pending: false,
@@ -604,6 +624,14 @@ struct WorkbenchProof<'w, 's> {
     main_output: Res<'w, MainViewOutput>,
     keys: Res<'w, ButtonInput<KeyCode>>,
     picks: Option<ResMut<'w, ScriptedPicks>>,
+    #[cfg(feature = "render-debug")]
+    view_witness: Option<ResMut<'w, view_route::Witness>>,
+    #[cfg(feature = "render-debug")]
+    diagnostics: Option<ResMut<'w, crate::render::diagnostics::Diagnostics>>,
+    #[cfg(feature = "render-debug")]
+    streaming_phase: Option<Res<'w, crate::frame_budget::StreamingPhase>>,
+    #[cfg(feature = "render-debug")]
+    frame: Res<'w, bevy::diagnostic::FrameCount>,
 }
 
 fn run(
@@ -1099,6 +1127,82 @@ impl WorkbenchProof<'_, '_> {
         stream: &Stream,
     ) -> Option<Result<bool, String>> {
         let step = &proof.steps[index];
+        #[cfg(feature = "render-debug")]
+        if let Step::CaptureWorkbenchFrame { name, modes, pixels } = step {
+            return Some((|| {
+                if !matches!(self.main_output.as_ref(), MainViewOutput::Image { .. }) {
+                    return Err("Workbench frame witnesses require --headless".into());
+                }
+                let diagnostics = self.diagnostics.as_deref_mut().ok_or("Missing workbench diagnostics")?;
+                if !proof.requested {
+                    let path = capture_path(&proof.dir, name)?;
+                    let planes = proof.dir.join(format!("{name}-planes"));
+                    let request = diagnostics.start_workbench_witness(planes, modes, pixels.iter().copied().map(UVec2::from_array).collect())?;
+                    proof.requested = true;
+                    append(&proof.dir, json!({"workbench_frame_requested": name, "app_frame": self.frame.0, "diagnostic_request": request}))?;
+                    crate::main_view::screenshot(commands).observe(
+                        move |event: On<ScreenshotCaptured>, mut proof: ResMut<Proof>| {
+                            proof.captured = Some(write_capture(&event.image, &path));
+                        },
+                    );
+                    return Ok(false);
+                }
+                if let Some(result) = diagnostics.workbench_witness() {
+                    proof.witness_planes = Some(result?);
+                }
+                if proof.captured.is_none() || proof.witness_planes.is_none() {
+                    return Ok(false);
+                }
+                proof.captured.take().expect("observed workbench screenshot")?;
+                let planes = proof.witness_planes.take().expect("observed diagnostic planes");
+                append(&proof.dir, json!({"workbench_frame": name, "planes": planes}))?;
+                proof.requested = false;
+                Ok(true)
+            })());
+        }
+        #[cfg(feature = "render-debug")]
+        if let Step::MeasureWorkbenchView { name, frames, yaw_pixels } = step {
+            return Some((|| {
+                if !matches!(self.main_output.as_ref(), MainViewOutput::Image { .. }) {
+                    return Err("Workbench measurements require --headless".into());
+                }
+                if self.streaming_phase.as_deref().is_some_and(|phase| phase.is_initial_loading()) {
+                    return Ok(false);
+                }
+                let Ok((_, eye)) = self.eye.single() else { return Ok(false); };
+                let Some(viewport) = eye.physical_viewport_rect() else { return Ok(false); };
+                let witness = self.view_witness.as_deref_mut().ok_or("Missing workbench measurement witness")?;
+                let name = name.clone();
+                let frames = *frames;
+                let yaw_pixels = *yaw_pixels;
+                let data = || json!({"scene": pilot.space, "pose": pilot.pose,
+                    "viewport": [viewport.min.to_array(), viewport.max.to_array()],
+                    "streaming": stream.placement_inspection_counters()});
+                if proof.view_motion.is_none() {
+                    append(&proof.dir, json!({"view_phase_begin": name, "frame": self.frame.0, "world": data()}))?;
+                    let window = commands.spawn((Window { focused: true, ..default() }, bevy::window::PrimaryWindow)).id();
+                    proof.view_motion = Some(view_route::Motion::new(window, frames, yaw_pixels)?);
+                    witness.begin(name);
+                    return Ok(false);
+                }
+                let motion = proof.view_motion.as_mut().expect("view motion started");
+                witness.update(self.frame.0, pilot);
+                if !motion.step(commands, viewport) {
+                    return Ok(false);
+                }
+                commands.entity(motion.window).despawn();
+                proof.view_motion = None;
+                witness.end();
+                append(&proof.dir, json!({"view_phase_end": name, "frame": self.frame.0, "world": data()}))?;
+                return Ok(true);
+            })());
+        }
+        #[cfg(feature = "render-debug")]
+        if matches!(step, Step::FinishWorkbenchMeasurements) {
+            return Some(self.view_witness.as_ref().ok_or_else(|| "Missing workbench measurement witness".to_owned())
+                .and_then(|witness| witness.finish(&proof.dir)));
+        }
+
         #[cfg(feature = "render-debug")]
         if let Step::SetMainPassSize { size } = step {
             return Some((|| {

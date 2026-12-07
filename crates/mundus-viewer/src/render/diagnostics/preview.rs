@@ -30,12 +30,43 @@ impl Viewport {
     }
 
     pub(super) fn points(self) -> egui::Rect {
+        self.points_for(self.rect)
+    }
+
+    pub(super) fn tile(self, count: usize, index: usize) -> URect {
+        if count == 1 {
+            return self.rect;
+        }
+        let middle = self.rect.min + self.rect.size() / 2;
+        let (left, top) = (index % 2 == 0, index / 2 == 0);
+        URect::from_corners(
+            UVec2::new(if left { self.rect.min.x } else { middle.x }, if top { self.rect.min.y } else { middle.y }),
+            UVec2::new(if left { middle.x } else { self.rect.max.x }, if top { middle.y } else { self.rect.max.y }),
+        )
+    }
+
+    pub(super) fn sample(self, tile: URect, pointer: egui::Pos2) -> Option<UVec2> {
+        let scale = f32::from_bits(self.scale);
+        let cell = (Vec2::new(pointer.x, pointer.y) * scale).floor().as_ivec2();
+        let cell = UVec2::try_from(cell).ok()?;
+        if !cell.cmpge(tile.min).all() || !cell.cmplt(tile.max).all() {
+            return None;
+        }
+        let cell = cell - tile.min;
+        let size = self.rect.size();
+        let tile_size = tile.size();
+        // Sample the output cell center. On an exact texel boundary, use the
+        // lower texel. preview.wgsl uses the same integer calculation.
+        Some(((2 * cell + UVec2::ONE) * size - UVec2::ONE) / (2 * tile_size))
+    }
+
+    pub(super) fn points_for(self, rect: URect) -> egui::Rect {
         let scale = f32::from_bits(self.scale);
         let point = |pixel: UVec2| {
             let point = pixel.as_vec2() / scale;
             egui::pos2(point.x, point.y)
         };
-        egui::Rect::from_min_max(point(self.rect.min), point(self.rect.max))
+        egui::Rect::from_min_max(point(rect.min), point(rect.max))
     }
 
     pub(super) fn matches_frame(self, camera: &CameraAtFrame) -> bool {
@@ -56,6 +87,28 @@ impl Viewport {
     }
 }
 
+pub(super) fn current_camera(mode: Mode) -> bool {
+    matches!(mode, Mode::Final | Mode::Depth | Mode::Id)
+}
+
+/// These tiles are painted by the same queue submission that consumes them.
+/// A standalone Final tile uses the ordinary output blit below the UI.
+#[derive(Clone, PartialEq)]
+pub(super) struct Active {
+    pub generation: u64,
+    pub viewport: Viewport,
+    pub space: String,
+    pub ranges: DisplayRanges,
+    pub outputs: Vec<(Mode, Option<Target>)>,
+}
+
+pub(super) struct Presented {
+    pub generation: u64,
+    pub frame: u32,
+    pub mode: Mode,
+    pub availability: Availability,
+}
+
 #[derive(Clone)]
 pub(super) struct Request {
     pub generation: u64,
@@ -72,7 +125,7 @@ pub(super) struct Target {
     pub user_texture: u64,
 }
 
-pub(super) fn full_readback(mode: Mode) -> bool {
+pub(super) fn selected_points(mode: Mode) -> bool {
     mode.geometry().is_some_and(|mode| mode.selected())
 }
 
@@ -99,8 +152,7 @@ impl Texture {
         );
         image.texture_descriptor.label = Some("mundus.editor.diagnostic_preview");
         image.texture_descriptor.usage = TextureUsages::STORAGE_BINDING
-            | TextureUsages::TEXTURE_BINDING
-            | TextureUsages::COPY_DST;
+            | TextureUsages::TEXTURE_BINDING;
         image.texture_descriptor.view_formats = &[TextureFormat::Rgba8UnormSrgb];
         image.texture_view_descriptor = Some(wgpu::TextureViewDescriptor {
             format: Some(TextureFormat::Rgba8UnormSrgb),

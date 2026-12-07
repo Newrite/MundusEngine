@@ -250,14 +250,14 @@ pub(super) fn raster(
                     ));
                 }
             }
-            let device = ctx.render_device();
-            let limits = device.limits();
-            let bytes = u64::from(view.viewport.z) * u64::from(view.viewport.w) * mode.words() * 4;
-            if bytes > limits.max_buffer_size
-                || bytes > u64::from(limits.max_storage_buffer_binding_size)
-            {
+            if !geometry_buffer_fits(
+                mode,
+                view.viewport.zw(),
+                request.request.preview.is_some(),
+                &ctx.render_device().limits(),
+            ) {
                 return Err(Availability::unsupported(
-                    "geometry diagnostic image exceeds this device's readback limits",
+                    "geometry diagnostic image exceeds this device's sample buffer limits",
                 ));
             }
             let started = bevy_pbr::replay_geometry_diagnostic(
@@ -332,6 +332,22 @@ pub(super) fn raster(
             "geometry diagnostics replay recorded");
         outputs.geometry.push((mode, Output { result, receipt }));
     }
+}
+
+pub(super) fn point_owner_bytes(size: UVec2) -> u64 {
+    u64::from(size.x) * u64::from(size.y) * 4
+}
+
+fn geometry_buffer_fits(mode: Mode, size: UVec2, preview: bool, limits: &wgpu::Limits) -> bool {
+    // Selected previews allocate one owner word per physical viewport pixel.
+    // Their source replay may have a different main-pass resolution, and the
+    // exact export still stages every word in the physical viewport.
+    let bytes = if preview && preview::selected_points(mode) {
+        point_owner_bytes(size)
+    } else {
+        point_owner_bytes(size) * mode.words()
+    };
+    bytes <= limits.max_buffer_size && bytes <= u64::from(limits.max_storage_buffer_binding_size)
 }
 
 pub(super) fn sample(plane: &Plane, index: usize) -> Sample {
@@ -436,7 +452,13 @@ pub(super) fn raster_pixel(frame: &Frame, pixel: UVec2) -> Option<UVec2> {
 }
 
 pub(super) fn marker_source(frame: &Frame, plane: &Plane, pixel: UVec2) -> UVec2 {
-    if !plane.mode.geometry().is_some_and(|mode| mode.selected()) {
+    if !preview::selected_points(plane.mode) {
+        return pixel;
+    }
+    if let Some(request) = &frame.preview {
+        if request.pixel == Some(pixel) && let [_, _, _, _, x, y] = plane.words.as_slice() {
+            return UVec2::new(*x, *y);
+        }
         return pixel;
     }
     marker_offsets(marker_radius(frame, plane))
@@ -507,6 +529,17 @@ pub(super) fn qualify_output(plane: &mut Plane) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn widescreen_selected_preview_checks_owner_buffer_and_full_export_checks_all_words() {
+        let limits = wgpu::Limits { max_storage_buffer_binding_size: 128 << 20, ..default() };
+        let size = UVec2::new(4096, 2160);
+        assert!(geometry_buffer_fits(Mode::VertexNormals, size, true, &limits));
+        assert!(!geometry_buffer_fits(Mode::VertexNormals, size, false, &limits));
+        let too_wide = UVec2::new(8192, 8192);
+        assert!(!geometry_buffer_fits(Mode::VertexNormals, too_wide, true, &limits));
+    }
+
 
     #[test]
     fn wire_interior_is_covered_and_unmeasured_pixels_have_no_producer() {

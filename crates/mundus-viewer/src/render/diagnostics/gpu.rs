@@ -1,3 +1,5 @@
+mod point_preview;
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -19,7 +21,7 @@ use bevy::{
         diagnostic::RecordDiagnostics,
         render_asset::RenderAssets,
         render_resource::{PipelineCache, ShaderType, encase::UniformBuffer},
-        renderer::{RenderContext, RenderQueue, ViewQuery},
+        renderer::{RenderContext, ViewQuery},
         texture::GpuImage,
         view::{
             ExtractedView, ResolvedCompositingSpace, RetainedViewEntity, ViewDepthStencilTexture,
@@ -68,7 +70,7 @@ pub(super) fn install(app: &mut App, timing: bool) {
                 .after(deferred_lighting)
                 .after(crate::render::selection_outline::SelectionOutlinePass)
                 .before(bevy_egui::render::egui_pass)
-                .run_if(has_request),
+                .run_if(has_display_or_request),
         );
 }
 
@@ -102,6 +104,8 @@ struct UnrelatedShaderProbe(bevy::render::render_resource::CachedComputePipeline
 pub(super) struct Exchange {
     pub request: Option<ExtractedRequest>,
     pub in_flight: Option<Readback>,
+    active: Option<preview::Active>,
+    presented: Vec<preview::Presented>,
 }
 
 #[derive(Clone, Copy)]
@@ -120,6 +124,8 @@ pub(super) struct ExtractedRequest {
     space: String,
     placement: Option<PlacementPickContext>,
     id_enabled: bool,
+    implicit_id: bool,
+    prepass_needed: bool,
     ao: AoSource,
     aperture: Option<Aperture>,
     world: Option<world::Inputs>,
@@ -140,11 +146,14 @@ pub(super) struct Readback {
     pub timing: Option<super::geometry_timing::Pending>,
     maps: Vec<(usize, Mapping)>,
     world: Option<world::Pending>,
-    point_images: Vec<(usize, wgpu::Texture)>,
 }
 
 fn has_request(exchange: Res<Exchange>) -> bool {
-    exchange.request.is_some()
+    exchange.request.as_ref().is_some_and(|request| request.request.id != 0)
+}
+
+fn has_display_or_request(exchange: Res<Exchange>) -> bool {
+    exchange.request.is_some() || exchange.active.is_some()
 }
 
 fn has_geometry_request(exchange: Res<Exchange>) -> bool {
@@ -162,16 +171,28 @@ fn prepare_deferred(world: &mut World) {
     }
 }
 
+fn implicit_id(request: &Request) -> bool {
+    !request.modes.contains(&Mode::Id)
+        && request.modes.iter().any(|&mode| !mode.world() && !preview::selected_points(mode))
+        && request.preview.as_ref().is_none_or(|preview| preview.pixel.is_some())
+}
+
 fn exchange(world: &mut World) {
+    if let Some(mut overlays) = world.get_resource_mut::<overlay::Prepared>() {
+        overlays.retire();
+    }
     world.remove_resource::<bevy::render::render_phase::SubmittedGeometry>();
     if world.contains_resource::<DeferredFrameDiagnostic>() {
         world.remove_resource::<DeferredFrameDiagnostic>();
     }
     world.resource_scope(|world, mut main: Mut<MainWorld>| {
-        let queue = world.resource::<RenderQueue>().clone();
         let mut exchange = world.resource_mut::<Exchange>();
         exchange.request = None;
-        let wanted = main.resource::<Diagnostics>().next_request().map(|request| request.id);
+        let mut diagnostics = main.resource_mut::<Diagnostics>();
+        exchange.active.clone_from(&diagnostics.active_preview);
+        std::mem::swap(&mut diagnostics.presented_previews, &mut exchange.presented);
+        exchange.presented.clear();
+        let wanted = diagnostics.next_request().map(|request| request.id);
         if exchange.in_flight.as_ref().is_some_and(|readback| {
             Some(readback.frame.request) != wanted
         }) {
@@ -190,7 +211,7 @@ fn exchange(world: &mut World) {
                 let result = map.lock().expect("GPU callback does not unwind").take().and_then(Result::ok);
                 if let Some(words) = result {
                     plane.words = words;
-                    if readback.frame.preview.is_none() || preview::full_readback(plane.mode) {
+                    if readback.frame.preview.is_none() {
                         geometry::qualify_output(plane);
                     }
                 } else {
@@ -233,24 +254,7 @@ fn exchange(world: &mut World) {
                 debug!(request = readback.frame.request, render_frame = readback.frame.frame,
                     origin = ?readback.frame.camera.viewport_origin, size = ?readback.frame.camera.viewport_size,
                     "render diagnostic request completed");
-                if let Some(preview) = &readback.frame.preview {
-                    for (index, image) in readback.point_images {
-                        let plane = &readback.frame.planes[index];
-                        if plane.availability.status == Status::Ready {
-                            let pixels = capture::visualize(&readback.frame, plane, preview.ranges);
-                            let size = readback.frame.size();
-                            queue.write_texture(
-                                image.as_image_copy(),
-                                pixels.as_raw(),
-                                wgpu::TexelCopyBufferLayout {
-                                    offset: 0,
-                                    bytes_per_row: Some(size.x * 4),
-                                    rows_per_image: Some(size.y),
-                                },
-                                image.size(),
-                            );
-                        }
-                    }
+                if readback.frame.preview.is_some() {
                     diagnostics.preview_frame = Some(readback.frame);
                     diagnostics.preview_request = None;
                 } else {
@@ -262,11 +266,18 @@ fn exchange(world: &mut World) {
         let diagnostics = main.resource::<Diagnostics>();
         let request = exchange.in_flight.is_none().then(|| diagnostics.next_request()).flatten().cloned();
         let timing = diagnostics.launch.timing && request.as_ref().is_some_and(|request| request.preview.is_none());
-        if let Some(request) = request {
+        if request.is_some() || exchange.active.is_some() {
             let mut cameras = main.query_filtered::<(Entity, Has<PlacementIdPrepass>, Option<&EffectiveLighting>), With<MainEye>>();
             if let Ok((eye, id_enabled, effective)) = cameras.single(&main) {
                 let space = main.resource::<crate::Pilot>().space.clone();
-                let placement = main.resource::<Stream>().placement_pick_context(&space, eye);
+                let request = request.unwrap_or(Request { id: 0, modes: Vec::new(), shadow: None, preview: None });
+                let implicit_id = id_enabled && implicit_id(&request);
+                let requested_id = id_enabled && (implicit_id || request.modes.contains(&Mode::Id));
+                let current_id = id_enabled && exchange.active.as_ref().is_some_and(|active| {
+                    active.outputs.iter().any(|(mode, _)| *mode == Mode::Id)
+                });
+                let prepass_needed = requested_id || current_id || request.modes.iter().any(|mode| mode.deferred());
+                let placement = requested_id.then(|| main.resource::<Stream>().placement_pick_context(&space, eye)).flatten();
                 let ao = match effective.map(|light| light.applied.ambient_occlusion) {
                     None => AoSource::Pending,
                     Some(AppliedAmbientOcclusion::Disabled) => AoSource::Disabled,
@@ -274,7 +285,7 @@ fn exchange(world: &mut World) {
                     Some(AppliedAmbientOcclusion::Multisampled) => AoSource::Unsupported("the ambient occlusion producer requires a single-sampled camera"),
                     Some(AppliedAmbientOcclusion::Vbao(_)) => AoSource::Enabled,
                 };
-                let aperture = main.get_resource::<crate::render::Surface>().filter(|surface| {
+                let aperture = prepass_needed.then(|| main.get_resource::<crate::render::Surface>()).flatten().filter(|surface| {
                     surface.main_camera == eye && main.get::<Visibility>(surface.entity) == Some(&Visibility::Visible)
                 }).and_then(|surface| {
                     let material = main.resource::<Assets<crate::render::Aperture>>().get(&surface.material)?;
@@ -298,7 +309,7 @@ fn exchange(world: &mut World) {
                         Some(geometry::Selection { placement, draws: draws.to_vec(), pending })
                     }).flatten();
                 let world = world::Inputs::extract(&main, &request.modes, eye, &space);
-                exchange.request = Some(ExtractedRequest { request, eye, space, placement, id_enabled, ao, aperture, selection, timing, world });
+                exchange.request = Some(ExtractedRequest { request, eye, space, placement, id_enabled, implicit_id, prepass_needed, ao, aperture, selection, timing, world });
             }
         }
         let ao_view = exchange.request.as_ref().filter(|request| {
@@ -354,6 +365,8 @@ struct Params {
 struct Pipelines {
     shader: Option<wgpu::ShaderModule>,
     modes: HashMap<Mode, wgpu::ComputePipeline>,
+    direct: HashMap<Mode, wgpu::ComputePipeline>,
+    points: Option<point_preview::Pipelines>,
     preview: Option<wgpu::ComputePipeline>,
     terrain: [Option<wgpu::ComputePipeline>; 2],
 }
@@ -368,7 +381,7 @@ impl Pipelines {
                 device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("mundus render diagnostics"),
                     source: wgpu::ShaderSource::Wgsl(
-                        concat!(include_str!("readback.wgsl"), include_str!("preview.wgsl")).into(),
+                        concat!(include_str!("readback.wgsl"), include_str!("preview.wgsl"), include_str!("gpu/point_preview.wgsl")).into(),
                     ),
                 })
             })
@@ -435,6 +448,10 @@ impl Pipelines {
     }
 
     fn get(&mut self, device: &wgpu::Device, mode: Mode) -> &wgpu::ComputePipeline {
+        self.pipeline(device, mode, false)
+    }
+
+    fn pipeline(&mut self, device: &wgpu::Device, mode: Mode, direct: bool) -> &wgpu::ComputePipeline {
         let shader = Self::shader(&mut self.shader, device);
         // The producer offset and arity are uniforms, so all of its channels
         // share the compute module entry point and the exact bind group layout.
@@ -443,7 +460,8 @@ impl Pipelines {
             Mode::ScreenReflectionSource => Mode::ReflectionLod,
             _ => mode,
         };
-        self.modes.entry(mode).or_insert_with(|| {
+        let pipelines = if direct { &mut self.direct } else { &mut self.modes };
+        pipelines.entry(mode).or_insert_with(|| {
             let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -464,10 +482,24 @@ impl Pipelines {
                 },
                 count: None,
             };
-            let mut entries = vec![
-                buffer(0, wgpu::BufferBindingType::Uniform),
-                buffer(1, wgpu::BufferBindingType::Storage { read_only: false }),
-            ];
+            let mut entries = vec![buffer(0, wgpu::BufferBindingType::Uniform)];
+            if direct {
+                if mode != Mode::Id {
+                    entries.push(buffer(9, wgpu::BufferBindingType::Uniform));
+                }
+                entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                });
+            } else {
+                entries.push(buffer(1, wgpu::BufferBindingType::Storage { read_only: false }));
+            }
             let depth = wgpu::TextureSampleType::Depth;
             let mut add_deferred_depth = || {
                 entries.extend([
@@ -530,6 +562,14 @@ impl Pipelines {
                     "deferred_channel"
                 }
             };
+            let name = if direct {
+                match mode {
+                    Mode::Final => "display_final",
+                    Mode::Depth => "display_depth",
+                    Mode::Id => "display_id",
+                    _ => unreachable!("direct image uses an existing texture source"),
+                }
+            } else { name };
             let inputs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("render diagnostic inputs"),
                 entries: &entries,
@@ -842,7 +882,7 @@ fn read_frame(
     geometry_outputs: Res<geometry::Outputs>,
     submitted_geometry: Option<Res<bevy::render::render_phase::SubmittedGeometry>>,
     gpu_images: Res<RenderAssets<GpuImage>>,
-    egui_bindings: Option<Res<EguiTextureBindGroups>>,
+    mut egui_bindings: Option<ResMut<EguiTextureBindGroups>>,
     mut ctx: RenderContext,
 ) {
     let Some(request) = exchange.request.as_ref() else {
@@ -878,12 +918,10 @@ fn read_frame(
     }
     let viewport = view.viewport;
     let preview = request.request.preview.as_ref();
-    if let Some(preview) = preview
-        && !preview.viewport.matches(request.eye, target_size, viewport)
-    {
+    let capture_matches = preview.is_none_or(|preview| preview.viewport.matches(request.eye, target_size, viewport));
+    if let Some(preview) = preview.filter(|_| !capture_matches) {
         debug!(request = request.request.id, generation = preview.generation, ?viewport, ?target_size,
             expected = ?preview.viewport, "editor view viewport has not reached the render world");
-        return;
     }
     let main_size = resolution.map_or(viewport.zw(), |resolution| resolution.0);
     let mut clip = view.clip_from_view;
@@ -903,9 +941,7 @@ fn read_frame(
         diagnostic: deferred_receipt.as_deref(),
         publication: publication.as_deref(),
         probes,
-        prepass_readiness: if request.id_enabled
-            || request.request.modes.iter().any(|mode| mode.deferred())
-        {
+        prepass_readiness: if request.prepass_needed {
             if view_uniform {
                 id_source.ready(&cache, &view.retained_view_entity, deferred)
             } else {
@@ -922,7 +958,7 @@ fn read_frame(
     let aperture = request.aperture.filter(|aperture| {
         id_source.draws_aperture(&cache, &view.retained_view_entity, aperture.entity)
     });
-    if request.id_enabled {
+    if request.prepass_needed {
         debug!(render_frame = frame.0, visible = ?request.aperture, qualified = aperture.is_some(),
             "render diagnostic aperture source");
     }
@@ -950,6 +986,40 @@ fn read_frame(
         aperture_up: aperture.map_or(Vec4::ZERO, |aperture| aperture.up_extent),
         probe: UVec4::ZERO,
     };
+    let mut uniforms = Uniforms::default();
+    let mut presented = Vec::new();
+    if let Some(active) = &exchange.active {
+        let matches_eye = active.space == request.space && active.viewport.matches(request.eye, target_size, viewport);
+        for &(mode, output) in &active.outputs {
+            let availability = if matches_eye {
+                inputs.source(request, mode, frame.0).and_then(|source| {
+                    if let Some(output) = output {
+                        let image = display_image(output, &gpu_images, egui_bindings.as_deref())?;
+                        encode_direct(&mut ctx, &mut pipelines, &params, &mut uniforms, mode, &source, image, active.ranges, false)?;
+                    }
+                    Ok(Availability::READY)
+                }).unwrap_or_else(|status| status)
+            } else {
+                Availability::pending("viewport or space has not reached the render eye")
+            };
+            if availability.status == Status::Ready {
+                debug!(render_frame = frame.0, mode = mode.code(), eye = ?world_from_view.w_axis,
+                    "encoded current Editor channel image");
+            } else if let Some(output) = output
+                && let Some(bindings) = egui_bindings.as_deref_mut()
+            {
+                // The main-world paint list was built before render readiness
+                // was known. Hide this tile for this composition only, so an
+                // obsolete texture cannot cover the current ordinary scene.
+                bindings.0.remove(&EguiTextureId::User(output.user_texture));
+            }
+            presented.push(preview::Presented { generation: active.generation, frame: frame.0, mode, availability });
+        }
+    }
+    if request.request.id == 0 || !capture_matches {
+        exchange.presented = presented;
+        return;
+    }
     let mut out = Readback {
         frame: Frame {
             request: request.request.id,
@@ -978,18 +1048,13 @@ fn read_frame(
         timing: request
             .timing
             .then(|| super::geometry_timing::Pending::new(frame.0, request.eye)),
-        point_images: Vec::new(),
     };
     let mut modes = request.request.modes.clone();
     let scene_backdrop = modes.iter().any(|mode| mode.spatial());
     if scene_backdrop && !modes.contains(&Mode::Final) {
         modes.push(Mode::Final);
     }
-    if request.id_enabled
-        && request.request.modes.iter().any(|mode| !mode.world())
-        && !modes.contains(&Mode::Id)
-        && preview.is_none_or(|preview| preview.pixel.is_some())
-    {
+    if request.implicit_id {
         modes.push(Mode::Id);
     }
     let observed = submitted_geometry.as_ref().map(|geometry| geometry.take());
@@ -1007,7 +1072,6 @@ fn read_frame(
     });
     let geometry::Rendered { mut geometry, terrain } = geometry_outputs.take();
     let mut scratch = None;
-    let mut uniforms = Uniforms::default();
     for mode in modes {
         let index = out.frame.planes.len();
         let mut plane = Plane {
@@ -1073,44 +1137,27 @@ fn read_frame(
                     .iter()
                     .find(|(output, _)| *output == mode)
                     .map(|&(_, target)| {
-                        let image = gpu_images
-                            .get(target.image)
-                            .filter(|_| {
-                                egui_bindings.as_ref().is_some_and(|bindings| {
-                                    bindings.contains_key(&EguiTextureId::User(target.user_texture))
-                                })
-                            })
-                            .ok_or(Availability::pending(
-                                "diagnostic display texture is preparing",
-                            ))?;
-                        Ok((&*image.texture, preview.ranges))
+                        let image = display_image(target, &gpu_images, egui_bindings.as_deref())?;
+                        Ok((image, preview.ranges))
                     })
                     .transpose()?,
                 None => None,
             };
-            let output = Output::new(
-                mode,
-                preview,
-                display,
-                scene_backdrop && mode == Mode::Final,
-            );
-            if let Some(map) = encode(
-                &mut ctx,
-                &mut pipelines,
-                &params,
-                &mut uniforms,
-                &mut scratch,
-                mode,
-                &source,
-                output,
-                camera.exposure,
-            )? {
-                out.maps.push((index, map));
+            let mute = scene_backdrop && mode == Mode::Final;
+            let mut output = Output::new(mode, preview, display, mute);
+            if let Some(preview) = preview.filter(|_| preview::current_camera(mode)) {
+                if let Some((image, range)) = display {
+                    encode_direct(&mut ctx, &mut pipelines, &params, &mut uniforms, mode, &source, image, range, mute)?;
+                }
+                output = preview.pixel.filter(|_| !mute).map_or(Output::None, Output::Probe);
             }
-            if preview::full_readback(mode)
-                && let Some((image, _)) = display
-            {
-                out.point_images.push((index, image.clone()));
+            let mapping = if let Some((image, _)) = display.filter(|_| preview::selected_points(mode)) {
+                point_preview::encode(&mut ctx, &mut pipelines, &params, &mut uniforms, mode, &source, image, preview.and_then(|preview| preview.pixel))?
+            } else {
+                encode(&mut ctx, &mut pipelines, &params, &mut uniforms, &mut scratch, mode, &source, output, camera.exposure)?
+            };
+            if let Some(map) = mapping {
+                out.maps.push((index, map));
             }
             plane.source_frame = Some(source.frame);
             plane.gi = source.gi;
@@ -1146,12 +1193,14 @@ fn read_frame(
         scene_backdrop,
         "encoded render diagnostic request"
     );
+    exchange.presented = presented;
     exchange.in_flight = Some(out);
     exchange.request = None;
 }
 
 #[derive(Clone, Copy)]
 enum Output<'a> {
+    None,
     Full,
     Display {
         image: &'a wgpu::Texture,
@@ -1170,7 +1219,7 @@ impl<'a> Output<'a> {
         mute: bool,
     ) -> Self {
         match (preview, display) {
-            (Some(preview), Some((image, range))) if !preview::full_readback(mode) => {
+            (Some(preview), Some((image, range))) if !preview::selected_points(mode) => {
                 Self::Display {
                     image,
                     range,
@@ -1179,7 +1228,7 @@ impl<'a> Output<'a> {
                 }
             }
             (Some(preview), None) => {
-                Self::Probe(preview.pixel.expect("implicit ID requires a probe"))
+                preview.pixel.map_or(Self::None, Self::Probe)
             }
             _ => Self::Full,
         }
@@ -1190,6 +1239,94 @@ impl<'a> Output<'a> {
 struct Uniforms {
     full: Option<wgpu::Buffer>,
     probe: Option<wgpu::Buffer>,
+}
+
+fn display_image<'a>(
+    target: preview::Target,
+    images: &'a RenderAssets<GpuImage>,
+    egui_bindings: Option<&EguiTextureBindGroups>,
+) -> Result<&'a wgpu::Texture, Availability> {
+    images.get(target.image)
+        .filter(|_| egui_bindings.is_some_and(|bindings| bindings.contains_key(&EguiTextureId::User(target.user_texture))))
+        .map(|image| &*image.texture)
+        .ok_or(Availability::pending("diagnostic display texture is preparing"))
+}
+
+fn frame_uniform<'a>(
+    device: &wgpu::Device,
+    buffer: &'a mut Option<wgpu::Buffer>,
+    params: &Params,
+    pixel: Option<UVec2>,
+) -> &'a wgpu::Buffer {
+    buffer.get_or_insert_with(|| {
+        let mut params = *params;
+        if let Some(pixel) = pixel {
+            params.probe = pixel.extend(1).extend(0);
+        }
+        let mut data = UniformBuffer::new(Vec::new());
+        data.write(&params).expect("fixed render diagnostic uniforms");
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("render diagnostic parameters"),
+            contents: data.as_ref(),
+            usage: wgpu::BufferUsages::UNIFORM,
+        })
+    })
+}
+
+fn encode_direct(
+    ctx: &mut RenderContext,
+    pipelines: &mut Pipelines,
+    params: &Params,
+    uniforms: &mut Uniforms,
+    mode: Mode,
+    source: &Source,
+    image: &wgpu::Texture,
+    ranges: DisplayRanges,
+    mute: bool,
+) -> Result<(), Availability> {
+    let device = ctx.render_device().wgpu_device();
+    let groups = UVec2::new(image.width().div_ceil(8), image.height().div_ceil(8));
+    if groups.max_element() > device.limits().max_compute_workgroups_per_dimension {
+        return Err(Availability::unsupported("diagnostic tile exceeds this device's dispatch limits"));
+    }
+    let uniform = frame_uniform(device, &mut uniforms.full, params, None);
+    let display = (mode != Mode::Id).then(|| display_parameters(device, mode, 0.0, ranges, mute));
+    let output = image.create_view(&wgpu::TextureViewDescriptor {
+        usage: Some(wgpu::TextureUsages::STORAGE_BINDING),
+        ..default()
+    });
+    let mut entries = Vec::with_capacity(2 + source.textures.len());
+    entries.push(wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() });
+    if let Some(display) = &display {
+        entries.push(wgpu::BindGroupEntry { binding: 9, resource: display.as_entire_binding() });
+    }
+    entries.push(wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&output) });
+    entries.extend(source.textures.iter().map(|&(binding, view)| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) }));
+    let pipeline = pipelines.pipeline(device, mode, true);
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("render diagnostic direct display attachments"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &entries,
+    });
+    let diagnostics = ctx.diagnostic_recorder();
+    let encoder = ctx.command_encoder();
+    let diagnostics = diagnostics.as_deref();
+    let span = diagnostics.time_span(encoder, match mode {
+        Mode::Final => "render_debug_display_final",
+        Mode::Depth => "render_debug_display_depth",
+        Mode::Id => "render_debug_display_id",
+        _ => unreachable!("direct diagnostic display"),
+    });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("render diagnostic direct display"), ..default()
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(groups.x, groups.y, 1);
+    }
+    span.end(encoder);
+    Ok(())
 }
 
 fn encode(
@@ -1203,6 +1340,7 @@ fn encode(
     output: Output,
     exposure: f32,
 ) -> Result<Option<Mapping>, Availability> {
+    if matches!(output, Output::None) { return Ok(None); }
     let device = ctx.render_device().wgpu_device();
     let size = params.viewport.zw();
     let word_bytes = mode.words() * 4;
@@ -1227,20 +1365,7 @@ fn encode(
         Output::Probe(pixel) => (&mut uniforms.probe, Some(pixel)),
         _ => (&mut uniforms.full, None),
     };
-    let uniform = uniform.get_or_insert_with(|| {
-        let mut params = *params;
-        if let Some(pixel) = pixel {
-            params.probe = pixel.extend(1).extend(0);
-        }
-        let mut data = UniformBuffer::new(Vec::new());
-        data.write(&params)
-            .expect("fixed render diagnostic uniforms");
-        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("render diagnostic parameters"),
-            contents: data.as_ref(),
-            usage: wgpu::BufferUsages::UNIFORM,
-        })
-    });
+    let uniform = frame_uniform(device, uniform, params, pixel);
     if scratch.as_ref().is_none_or(|buffer| buffer.size() < bytes) {
         *scratch = Some(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("render diagnostic samples"),
@@ -1256,9 +1381,10 @@ fn encode(
         image, range, mute, ..
     } = output
     {
-        Some(prepare_display(
-            device, pipelines, mode, exposure, samples, image, range, mute,
-        ))
+        let bindings = prepare_display(
+            device, pipelines, mode, exposure, uniform, samples, image, range, mute,
+        );
+        Some((bindings, UVec2::new(image.width().div_ceil(8), image.height().div_ceil(8))))
     } else {
         None
     };
@@ -1356,12 +1482,7 @@ fn encode(
         (
             start,
             length,
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("render diagnostic staging"),
-                size: length,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            }),
+            staging_buffer(device, length),
         )
     });
     let diagnostics = ctx.diagnostic_recorder();
@@ -1395,7 +1516,7 @@ fn encode(
         encoder.copy_buffer_to_buffer(samples, *start, staging, 0, *length);
     }
     span.end(encoder);
-    if let Some((pipeline, group)) = display {
+    if let Some(((pipeline, group), groups)) = display {
         let name = if mode.producer_image() { "render_debug_producer_display" } else { "render_debug_display" };
         let span = diagnostics.time_span(encoder, name);
         {
@@ -1412,6 +1533,19 @@ fn encode(
     let Some((_, _, staging)) = read else {
         return Ok(None);
     };
+    Ok(Some(map_staging(encoder, staging)))
+}
+
+fn staging_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("render diagnostic staging"),
+        size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    })
+}
+
+fn map_staging(encoder: &mut wgpu::CommandEncoder, staging: wgpu::Buffer) -> Mapping {
     let result = Arc::new(Mutex::new(None));
     let return_slot = result.clone();
     let staging_for_map = staging.clone();
@@ -1431,18 +1565,16 @@ fn encode(
         }
         *return_slot.lock().expect("GPU callback does not unwind") = Some(data);
     });
-    Ok(Some(result))
+    result
 }
-fn prepare_display(
+
+fn display_parameters(
     device: &wgpu::Device,
-    pipelines: &mut Pipelines,
     mode: Mode,
     exposure: f32,
-    samples: &wgpu::Buffer,
-    image: &wgpu::Texture,
     range: DisplayRanges,
     mute: bool,
-) -> (wgpu::ComputePipeline, wgpu::BindGroup) {
+) -> wgpu::Buffer {
     let encoding: u32 = match mode {
         Mode::Final if mute => 13,
         Mode::Final => 0,
@@ -1456,6 +1588,8 @@ fn prepare_display(
         Mode::Shadow => 8,
         Mode::Wireframe => 9,
         Mode::VertexColor => 10,
+        Mode::Vertices => 16,
+        Mode::VertexNormals => 17,
         Mode::TriangleDensity => 11,
         Mode::Overdraw => 12,
         Mode::ShadowLod => 14,
@@ -1472,11 +1606,25 @@ fn prepare_display(
     ]
     .map(u32::to_le_bytes)
     .concat();
-    let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("render diagnostic display parameters"),
         contents: &contents,
         usage: wgpu::BufferUsages::UNIFORM,
-    });
+    })
+}
+
+fn prepare_display(
+    device: &wgpu::Device,
+    pipelines: &mut Pipelines,
+    mode: Mode,
+    exposure: f32,
+    params: &wgpu::Buffer,
+    samples: &wgpu::Buffer,
+    image: &wgpu::Texture,
+    range: DisplayRanges,
+    mute: bool,
+) -> (wgpu::ComputePipeline, wgpu::BindGroup) {
+    let uniform = display_parameters(device, mode, exposure, range, mute);
     let view = image.create_view(&wgpu::TextureViewDescriptor {
         usage: Some(wgpu::TextureUsages::STORAGE_BINDING),
         ..default()
@@ -1486,6 +1634,7 @@ fn prepare_display(
         label: Some("render diagnostic display attachments"),
         layout: &pipeline.get_bind_group_layout(0),
         entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: samples.as_entire_binding(),

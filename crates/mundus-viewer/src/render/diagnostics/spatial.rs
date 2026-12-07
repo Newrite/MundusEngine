@@ -135,6 +135,10 @@ pub(super) struct Map {
 }
 
 impl Map {
+    pub(super) fn paint_edges(&self) -> impl Iterator<Item = (Class, [Vec2; 2])> + '_ {
+        self.marks.iter().flat_map(|&mark| self.edges(mark).map(move |edge| (mark.class, edge)))
+    }
+
     pub(super) fn edges(&self, mark: Mark) -> impl Iterator<Item = [Vec2; 2]> + '_ {
         self.edges[mark.first_edge..mark.first_edge + mark.edge_count]
             .iter()

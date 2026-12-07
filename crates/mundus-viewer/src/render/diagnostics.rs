@@ -5,6 +5,7 @@ mod geometry;
 mod geometry_timing;
 mod gpu;
 mod id_source;
+mod overlay;
 mod preview;
 mod producers;
 mod spatial;
@@ -628,10 +629,9 @@ impl Frame {
                 Some("outside viewport"),
             ));
         }
-        let index = if let Some(preview) = &self.preview
-            && !preview::full_readback(plane.mode)
-        {
-            if preview.pixel != Some(pixel) || plane.words.is_empty() {
+        let index = if let Some(preview) = &self.preview {
+            let at = preview.pixel.map(|anchor| geometry::marker_source(self, plane, anchor));
+            if at != Some(pixel) || plane.words.is_empty() {
                 return Sample::empty(Availability::new(
                     Status::Uncovered,
                     Some("pixel was not probed in this frame"),
@@ -754,6 +754,8 @@ pub(crate) struct Diagnostics {
     latest: Option<Frame>,
     preview_request: Option<Request>,
     preview_frame: Option<Frame>,
+    active_preview: Option<preview::Active>,
+    presented_previews: Vec<preview::Presented>,
     saved: Option<Result<PathBuf, String>>,
     sequence: u64,
     editor_output: Option<PathBuf>,
@@ -853,6 +855,8 @@ impl Diagnostics {
             latest: None,
             preview_request: None,
             preview_frame: None,
+            active_preview: None,
+            presented_previews: Vec::new(),
             saved: None,
             sequence: 0,
             editor_output: None,
@@ -901,12 +905,41 @@ impl Diagnostics {
     fn attachment_modes(&self) -> impl Iterator<Item = Mode> {
         // A Pending capture releases render work during its backoff, while its
         // camera attachments stay resident for the next eligible request.
-        self.job
+        self.active_preview
+            .iter()
+            .flat_map(|active| active.outputs.iter().map(|(mode, _)| *mode))
+            .chain(self.job
             .iter()
             .map(|job| job.modes.as_slice())
             .chain(self.next_request().map(|request| request.modes.as_slice()))
             .flatten()
-            .copied()
+            .copied())
+    }
+
+    pub(crate) fn start_workbench_witness(
+        &mut self,
+        output: PathBuf,
+        codes: &str,
+        pixels: Vec<UVec2>,
+    ) -> Result<u64, String> {
+        if self.job.is_some() {
+            return Err("A diagnostic capture is already in progress".into());
+        }
+        let mut launch = Launch::default();
+        launch.parse_modes(codes)?;
+        self.start_capture(
+            output,
+            launch.modes().to_vec(),
+            DisplayRanges::default(),
+            CaptureControls::Exact(pixels),
+            None,
+            false,
+        );
+        Ok(self.sequence)
+    }
+
+    pub(crate) fn workbench_witness(&mut self) -> Option<Result<PathBuf, String>> {
+        self.saved.take()
     }
 
     fn start_capture(
@@ -952,6 +985,8 @@ pub(crate) fn install(app: &mut App, launch: Launch, editor_output: Option<PathB
         latest: None,
         preview_request: None,
         preview_frame: None,
+        active_preview: None,
+        presented_previews: Vec::new(),
         saved: None,
         sequence: 0,
         editor_output,
