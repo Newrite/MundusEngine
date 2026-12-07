@@ -67,6 +67,7 @@ use bevy_water::water::material::StandardWaterMaterial;
 pub(crate) use demand::{PlacementDemand, ViewPixels, update_placement_demand};
 use forest_projection::ForestProjectionVisits;
 use forest_source::ForestPageResidual;
+use mundus_records::{PackageId, PlacementKey};
 use mundus_vfs::Vfs;
 use mundus_world::hlod::{HlodNode, donors::geometry::GroupPlacementBases};
 use mundus_world::records_native::{NativeCatalog, TextureVersion};
@@ -721,7 +722,7 @@ enum LoadedRoom {
 pub struct Stream {
     package_terrain: BTreeMap<String, crate::terrain::PackageTerrainBinding>,
     packed_editor_picking: bool,
-    editing_draw: Option<(String, Entity)>,
+    editing_draw: Option<placement_edit::PreviewDraw>,
     editing_exclusion: Option<PlacementExclusion>,
     pub(crate) ray_draw_allowance: Duration,
     pub(crate) ray_spot_id: Option<String>,
@@ -1062,6 +1063,13 @@ pub(crate) struct PlacementPickContext {
     revision: u64,
     camera: Entity,
     pages: u64,
+    preview: Option<(Entity, u64)>,
+}
+
+pub(crate) struct PlacementPick<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) identity: Option<(&'a PlacementKey, &'a PackageId)>,
+    pub(crate) page: Option<PlacementPageId>,
 }
 
 fn editor_pick_tag(ordinal: usize) -> Option<u32> {
@@ -1531,6 +1539,9 @@ impl Stream {
                 .pages
                 .as_ref()
                 .map_or(0, PageRoom::publication_revision),
+            preview: self
+                .placement_preview_draw(space)
+                .map(|draw| (draw.root, draw.source_revision)),
         })
     }
 
@@ -1555,22 +1566,39 @@ impl Stream {
         contains.then_some(ordinal)
     }
 
-    pub(crate) fn editor_pick_id(
+    pub(crate) fn editor_pick_placement(
         &self,
         space: &str,
         context: PlacementPickContext,
         tag: u32,
-    ) -> Option<&str> {
+    ) -> Option<PlacementPick<'_>> {
         if self.placement_pick_context(space, context.camera)? != context {
             return None;
         }
         let ordinal = tag.checked_sub(1)?;
         let room = self.resident.get(space)?;
-        if let Some(pages) = &room.pages {
-            pages.packed_pick_id(ordinal)
+        let (id, page) = if let Some(pages) = &room.pages {
+            if tag == packed_picking::PREVIEW_TAG {
+                let draw = self.placement_preview_draw(space)?;
+                return Some(PlacementPick {
+                    id: room.placements.packed_pick_rows.as_ref()?.id(ordinal)?,
+                    identity: Some((&draw.key, &draw.source)),
+                    page: None,
+                });
+            }
+            let (id, page) = pages.packed_pick(ordinal)?;
+            (id, Some(page))
         } else {
-            room.placements.packed_pick_rows.as_ref()?.id(ordinal)
-        }
+            (
+                room.placements.packed_pick_rows.as_ref()?.id(ordinal)?,
+                None,
+            )
+        };
+        Some(PlacementPick {
+            id,
+            identity: self.keyed_placement_identity(space, id),
+            page,
+        })
     }
 
     pub(crate) fn editor_pick_enabled(&self, root: Entity) -> bool {

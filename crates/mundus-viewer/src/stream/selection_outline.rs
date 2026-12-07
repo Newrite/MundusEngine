@@ -97,14 +97,6 @@ impl Stream {
         Some(self.resident.get(space)?.root)
     }
 
-    pub(crate) fn outline_pick_page(&self, space: &str, tag: u32) -> Option<PlacementPageId> {
-        self.resident
-            .get(space)?
-            .pages
-            .as_ref()?
-            .packed_pick_page(tag.checked_sub(1)?)
-    }
-
     pub(crate) fn outline_draws(
         &self,
         space: &str,

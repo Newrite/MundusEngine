@@ -4,6 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mundus_world::{Placement, PlacementPageId};
 
+// The installed editor reserves the highest tag for its singleton preview.
+pub(super) const PREVIEW_TAG: u32 = u32::MAX;
+const PAGE_CAPACITY: u32 = PREVIEW_TAG - 1;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Section {
     pub(super) page: PlacementPageId,
@@ -22,8 +26,8 @@ impl Default for PageSections {
     fn default() -> Self {
         Self {
             active: BTreeMap::new(),
-            free: BTreeMap::from([(0, u32::MAX)]),
-            free_by_size: BTreeSet::from([(u32::MAX, 0)]),
+            free: BTreeMap::from([(0, PAGE_CAPACITY)]),
+            free_by_size: BTreeSet::from([(PAGE_CAPACITY, 0)]),
         }
     }
 }
@@ -146,7 +150,9 @@ mod tests {
         assert_eq!(sections.allocate(primary, 2), Some(first));
         sections.release(second);
         sections.release(first);
-        assert_eq!(sections.allocate(primary, u32::MAX as usize), Some(0));
+        assert_eq!(sections.allocate(primary, PAGE_CAPACITY as usize), Some(0));
+        assert_eq!(sections.locate(PREVIEW_TAG - 2), Some(primary));
+        assert_eq!(sections.locate(PREVIEW_TAG - 1), None);
         assert_eq!(sections.allocate(donor, 1), None);
     }
 

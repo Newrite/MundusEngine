@@ -1055,7 +1055,7 @@ impl PageRoom {
         )
     }
 
-    pub(super) fn packed_pick_id(&self, ordinal: u32) -> Option<&str> {
+    pub(super) fn packed_pick(&self, ordinal: u32) -> Option<(&str, PlacementPageId)> {
         let section = self.packed_pick.as_ref()?.locate(ordinal)?;
         let page = self.current_forest_page(section.page)?;
         let draws = if section.donor {
@@ -1063,11 +1063,7 @@ impl PageRoom {
         } else {
             &page.draws
         };
-        draws.packed_pick_rows.as_ref()?.id(ordinal)
-    }
-
-    pub(super) fn packed_pick_page(&self, ordinal: u32) -> Option<PlacementPageId> {
-        Some(self.packed_pick.as_ref()?.locate(ordinal)?.page)
+        Some((draws.packed_pick_rows.as_ref()?.id(ordinal)?, section.page))
     }
 
     pub(super) fn authored_page(&self, ordinal: usize) -> Option<&PageDraws> {
@@ -3752,11 +3748,10 @@ mod tests {
     use super::*;
     use bevy::tasks::TaskPool;
 
-    #[test]
-    fn packed_editor_rejects_an_old_readback_after_recycling_a_page_tag() {
+    fn packed_pick_app() -> (tempfile::TempDir, App, String, PlacementPageId) {
         use super::super::placement_page_tests::{cooked_viewer_placements, until};
 
-        let (_scratch, mut app, space) =
+        let (scratch, mut app, space) =
             cooked_viewer_placements("sculpture-west", None, |_, placement| {
                 vec![placement.clone()]
             });
@@ -3781,6 +3776,12 @@ mod tests {
         app.world_mut()
             .resource_mut::<Stream>()
             .mark_test_view_ready(&space);
+        (scratch, app, space, page)
+    }
+
+    #[test]
+    fn packed_editor_rejects_an_old_readback_after_recycling_a_page_tag() {
+        let (_scratch, mut app, space, page) = packed_pick_app();
         let context = |app: &App| {
             app.world()
                 .resource::<Stream>()
@@ -3791,15 +3792,143 @@ mod tests {
         assert_eq!(
             app.world()
                 .resource::<Stream>()
-                .editor_pick_id(&space, first, 1),
+                .editor_pick_placement(&space, first, 1)
+                .map(|hit| hit.id),
             Some("sculpture-west"),
         );
         assert!(publish_test_page(app.world_mut(), &space, page, 0));
         let stream = app.world().resource::<Stream>();
-        assert_eq!(stream.editor_pick_id(&space, first, 1), None);
+        assert!(stream.editor_pick_placement(&space, first, 1).is_none());
         assert_eq!(
-            stream.editor_pick_id(&space, context(&app), 1),
+            stream
+                .editor_pick_placement(&space, context(&app), 1)
+                .map(|hit| hit.id),
             Some("sculpture-west"),
+        );
+    }
+
+    #[test]
+    fn preview_tag_resolves_its_authored_source_and_rejects_retired_contexts() {
+        use super::super::packed_picking::PREVIEW_TAG;
+        use mundus_records::{PackageId, PlacementKey};
+
+        fn spawn(
+            In((space, key, source)): In<(String, PlacementKey, PackageId)>,
+            mut commands: Commands,
+            mut stream: ResMut<Stream>,
+            index: Res<SceneIndex>,
+            mut meshes: ResMut<Assets<Mesh>>,
+            mut materials: ResMut<Assets<StandardMaterial>>,
+        ) {
+            assert!(
+                stream
+                    .spawn_placement_preview(
+                        &space,
+                        (key, source),
+                        Placement {
+                            id: "preview".into(),
+                            base: "sculpture".into(),
+                            pose: crate::pose(Transform::IDENTITY),
+                            marker: None,
+                            origin: None,
+                        },
+                        &index,
+                        &mut commands,
+                        &mut meshes,
+                        &mut materials,
+                    )
+                    .unwrap()
+            );
+        }
+
+        let (_scratch, mut app, space, page) = packed_pick_app();
+        let world = app.world_mut();
+        let key: PlacementKey = "mundus.base:0x4".parse().unwrap();
+        let a: PackageId = "acceptance.placement-a".parse().unwrap();
+        let b: PackageId = "acceptance.placement-b".parse().unwrap();
+        let context = |stream: &Stream| {
+            stream
+                .placement_pick_context(&space, Entity::PLACEHOLDER)
+                .unwrap()
+        };
+        let resident = context(world.resource::<Stream>());
+        let start = (space.clone(), key.clone(), a.clone());
+        world.run_system_cached_with(spawn, start.clone()).unwrap();
+        let stream = world.resource::<Stream>();
+        let preview = context(stream);
+        let draws = &stream.resident[&space].placements;
+        assert!(!draws.assets.is_empty());
+        for asset in &draws.assets {
+            assert_eq!(world.get::<MeshTag>(asset.0).unwrap().value, PREVIEW_TAG);
+        }
+        let stock = stream.editor_pick_placement(&space, preview, 1).unwrap();
+        assert_eq!((stock.id, stock.page), ("sculpture-west", Some(page)));
+        let hit = stream
+            .editor_pick_placement(&space, preview, PREVIEW_TAG)
+            .unwrap();
+        assert_eq!(
+            (hit.id, hit.identity, hit.page),
+            ("preview", Some((&key, &a)), None)
+        );
+        assert!(
+            stream
+                .editor_pick_placement(&space, resident, PREVIEW_TAG)
+                .is_none()
+        );
+        assert_eq!(preview.pages, resident.pages);
+
+        let root = stream.placement_preview_root(&space).unwrap();
+        assert_eq!(
+            world
+                .resource_mut::<Stream>()
+                .reuse_placement_preview(&space, &key, &b, "sculpture"),
+            Some(root),
+        );
+        let stream = world.resource::<Stream>();
+        let switched = context(stream);
+        assert!(
+            stream
+                .editor_pick_placement(&space, preview, PREVIEW_TAG)
+                .is_none()
+        );
+        assert_eq!(
+            stream
+                .editor_pick_placement(&space, switched, PREVIEW_TAG)
+                .unwrap()
+                .identity,
+            Some((&key, &b)),
+        );
+
+        world
+            .run_system_cached(|mut stream: ResMut<Stream>, mut commands: Commands| {
+                stream.clear_placement_preview(&mut commands);
+            })
+            .unwrap();
+        let stream = world.resource::<Stream>();
+        assert!(
+            stream
+                .editor_pick_placement(&space, switched, PREVIEW_TAG)
+                .is_none()
+        );
+        assert!(
+            stream
+                .editor_pick_placement(&space, context(stream), PREVIEW_TAG)
+                .is_none()
+        );
+        world.run_system_cached_with(spawn, start).unwrap();
+        let stream = world.resource::<Stream>();
+        assert_ne!(stream.placement_preview_root(&space), Some(root));
+        assert!(
+            stream
+                .editor_pick_placement(&space, preview, PREVIEW_TAG)
+                .is_none()
+        );
+        assert_eq!(
+            stream
+                .editor_pick_placement(&space, context(stream), PREVIEW_TAG)
+                .unwrap()
+                .identity,
+            Some((&key, &a)),
         );
     }
 

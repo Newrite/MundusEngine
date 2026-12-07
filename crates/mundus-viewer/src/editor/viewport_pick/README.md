@@ -29,7 +29,11 @@ slot of a model uses the same placement tag. The authoring Editor uses the
 scene ordinal plus one. The installed Records Editor tags resident draws in
 each room and resolves the tag to the placement ID. Each resident packed page
 section gets an independent tag range. Eviction frees the range for reuse, and
-the page publication revision prevents stale readbacks from using it.
+the page publication revision prevents stale readbacks from using it. The live
+Put preview uses a reserved tag and resolves to its authored key and source
+package. The pick context includes the preview draw root and source revision.
+Replacing or retiring the draw or switching its authored source invalidates
+pending samples.
 Zero is reserved for surfaces without an individual placement identity,
 including reconstructed HLOD. The Game uses the ordinary prepass. The
 attachment requires single-sample rendering and room in the device's MRT
@@ -63,8 +67,8 @@ readback, the capture waits and samples that request again.
 
 Each `VIEWPORT_PICK_RECEIPT` reports the command ID, GPU request ID, physical
 pixel, room, sampled render frame, raw and accepted placement tags, depth, and
-outcome. For a registered placement it includes the placement key and winning
-package. The capture saves a final PNG after the last result and returns a
+outcome. For a registered placement it includes the placement key and the
+package that supplied the sampled placement. The capture saves a final PNG after the last result and returns a
 failure when the viewport or GPU sample is unavailable. Native clicks require
 a focused viewport and a release inside it within the click travel threshold. In the installed Editor,
 measure coordinates from the upper-left of the full output, including the

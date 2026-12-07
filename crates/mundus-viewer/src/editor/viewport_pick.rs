@@ -557,15 +557,11 @@ pub(crate) fn pick(
             ) {
                 return None;
             }
-            let id = stream.editor_pick_id(&pending.space, scene, tag)?;
-            let identity = stream.keyed_placement_identity(&pending.space, id);
-            records.as_mut()?.select_placement(
-                &pending.space,
-                id,
-                identity,
-                stream.outline_pick_page(&pending.space, tag),
-            );
-            Some((id.to_owned(), identity))
+            let hit = stream.editor_pick_placement(&pending.space, scene, tag)?;
+            records
+                .as_mut()?
+                .select_placement(&pending.space, hit.id, hit.identity, hit.page);
+            Some((hit.id.to_owned(), hit.identity))
         });
         let outcome = match (result.depth, placement.as_ref()) {
             (None, _) => "unavailable",

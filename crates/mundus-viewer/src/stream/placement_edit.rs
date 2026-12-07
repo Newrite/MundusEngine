@@ -1,6 +1,16 @@
 //! One transient singleton shares the installed room's ordinary draw owners.
 use super::*;
+use mundus_records::{PackageId, PlacementKey};
 use mundus_world::Pose;
+
+pub(super) struct PreviewDraw {
+    pub(super) root: Entity,
+    pub(super) key: PlacementKey,
+    pub(super) source: PackageId,
+    pub(super) source_revision: u64,
+    space: String,
+    base: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PlacementExclusion {
@@ -47,27 +57,50 @@ impl Stream {
     }
 
     pub(crate) fn clear_placement_preview(&mut self, commands: &mut Commands) {
-        let Some((space, draw_root)) = self.editing_draw.take() else {
+        let Some(draw) = self.editing_draw.take() else {
             return;
         };
         let Some(room) = self
             .resident
-            .get_mut(&space)
-            .filter(|room| room.placements.root == draw_root)
+            .get_mut(&draw.space)
+            .filter(|room| room.placements.root == draw.root)
         else {
             return;
         };
         let removed = std::mem::replace(&mut room.placements, PlacementDraws::empty(room.root));
-        self.skin_installs.release_direct(&space);
-        self.release_draw_set(&space, &removed, commands);
-        commands.entity(draw_root).despawn();
+        self.skin_installs.release_direct(&draw.space);
+        self.release_draw_set(&draw.space, &removed, commands);
+        commands.entity(draw.root).despawn();
         self.placement_revision += 1;
     }
 
+    pub(super) fn placement_preview_draw(&self, space: &str) -> Option<&PreviewDraw> {
+        let draw = self.editing_draw.as_ref()?;
+        (draw.space == space && self.resident.get(space)?.placements.root == draw.root)
+            .then_some(draw)
+    }
+
     pub(crate) fn placement_preview_root(&self, space: &str) -> Option<Entity> {
-        let (draw_space, draw_root) = self.editing_draw.as_ref()?;
-        (*draw_space == space && self.resident.get(space)?.placements.root == *draw_root)
-            .then_some(*draw_root)
+        Some(self.placement_preview_draw(space)?.root)
+    }
+
+    pub(crate) fn reuse_placement_preview(
+        &mut self,
+        space: &str,
+        key: &PlacementKey,
+        source: &PackageId,
+        base: &str,
+    ) -> Option<Entity> {
+        let root = self.placement_preview_draw(space)?.root;
+        let draw = self.editing_draw.as_mut()?;
+        if &draw.key != key || draw.base != base {
+            return None;
+        }
+        if &draw.source != source {
+            draw.source.clone_from(source);
+            draw.source_revision += 1;
+        }
+        Some(root)
     }
 
     pub(crate) fn placement_preview_binding(&self, space: &str) -> bool {
@@ -82,6 +115,7 @@ impl Stream {
     pub(crate) fn spawn_placement_preview(
         &mut self,
         space: &str,
+        identity: (PlacementKey, PackageId),
         record: Placement,
         index: &SceneIndex,
         commands: &mut Commands,
@@ -97,6 +131,7 @@ impl Stream {
         {
             return Err("The space has no prepared installed placement pages.".into());
         }
+        let base = record.base.clone();
         let pose = record.pose;
         let mut local_record = record;
         local_record.pose = Pose {
@@ -125,7 +160,8 @@ impl Stream {
             &layers,
             None,
             None,
-            None,
+            // Packed rows encode base + row + 1. This one-row draw owns the reserved tag.
+            Some(packed_picking::PREVIEW_TAG - 1),
             prepared,
             batches::BatchPlan::default(),
             index,
@@ -155,7 +191,15 @@ impl Stream {
             );
         }
         room.placements = draws;
-        self.editing_draw = Some((space.to_owned(), root));
+        let (key, source) = identity;
+        self.editing_draw = Some(PreviewDraw {
+            root,
+            key,
+            source,
+            source_revision: 0,
+            space: space.to_owned(),
+            base,
+        });
         self.placement_revision += 1;
         Ok(true)
     }

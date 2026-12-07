@@ -30,7 +30,6 @@ pub(crate) fn update_placement_preview(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut transforms: Query<&mut Transform>,
-    mut shown: Local<Option<(String, String, String)>>,
 ) {
     let active = workspace.active.clone();
     let Some(browser) = &mut workspace.placement_browser else {
@@ -50,28 +49,28 @@ pub(crate) fn update_placement_preview(
             .and_then(|preview| preview.exclusion.clone()),
     );
     let Some(preview) = preview else {
-        *shown = None;
         stream.clear_placement_preview(&mut commands);
         return;
     };
-    let next = (
-        preview.room.clone(),
-        preview.record.id.clone(),
-        preview.record.base.clone(),
+    let root = stream.reuse_placement_preview(
+        &preview.room,
+        &preview.key,
+        &preview.source,
+        &preview.record.base,
     );
-    if shown.as_ref() != Some(&next) {
+    if root.is_none() {
         stream.clear_placement_preview(&mut commands);
-        *shown = Some(next);
     }
     if !stream.placement_exclusion_ready(&preview.room) {
         return;
     }
-    if let Some(root) = stream.placement_preview_root(&preview.room) {
+    if let Some(root) = root {
         if let Ok(mut current) = transforms.get_mut(root) {
             current.set_if_neq(transform(preview.record.pose));
         }
     } else if let Err(error) = stream.spawn_placement_preview(
         &preview.room,
+        (preview.key, preview.source),
         preview.record,
         &index,
         &mut commands,

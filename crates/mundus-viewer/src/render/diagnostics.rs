@@ -580,8 +580,8 @@ impl Frame {
             return None;
         };
         let space = &self.camera.space;
-        let id = stream.editor_pick_id(space, self.placement?, tag)?;
-        let (key, _) = stream.keyed_placement_identity(space, id)?;
+        let hit = stream.editor_pick_placement(space, self.placement?, tag)?;
+        let (key, _) = hit.identity?;
         Some(key.to_string())
     }
 }
