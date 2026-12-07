@@ -632,7 +632,7 @@ impl ViewMenu {
             .order(egui::Order::Middle)
             .show(context, |ui| {
                 ui.set_clip_rect(viewport);
-                egui::Frame::new().fill(egui::Color32::from_rgb(25, 34, 42))
+                egui::Frame::central_panel(ui.style())
                     .inner_margin(12)
                     .show(ui, |ui| {
                         ui.set_width((viewport.width() - 24.).max(0.));

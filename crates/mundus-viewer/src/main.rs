@@ -1788,6 +1788,13 @@ fn run(
         if let Some(mut workspace) = records.editor {
             if editor_browse {
                 editor::workbench::records_window::install(&mut app);
+                editor::workbench::install_layout(
+                    &mut app,
+                    installed
+                        .as_ref()
+                        .filter(|_| !headless)
+                        .map(|profile| profile.root.clone()),
+                );
                 app.add_systems(
                     editor::workbench::records_window::RecordsContextPass,
                     (
@@ -1825,7 +1832,6 @@ fn run(
                     )))
                     .init_resource::<editor::records::PlacementPointer>()
                     .init_resource::<editor::workbench::Tab>()
-                    .init_resource::<main_view::EditorViewport>()
                     .init_resource::<editor::workbench::CameraInput>()
                     .init_resource::<editor::terrain::ViewportBrush>()
                     .add_systems(
@@ -1870,7 +1876,7 @@ fn run(
                     .add_systems(
                         EguiPrimaryContextPass,
                         (
-                            editor::terrain::browse_tools,
+                            editor::terrain::browse_tools.after(editor::records::panel),
                             editor::mod_target::panel
                                 .before(editor::records::panel)
                                 .before(editor::terrain::browse_tools),
@@ -1934,7 +1940,10 @@ fn run(
             }
             app.add_systems(
                 EguiPrimaryContextPass,
-                editor::terrain::panel.after(editor::mod_target::panel),
+                editor::terrain::panel
+                    .after(editor::mod_target::panel)
+                    .after(editor::records::panel)
+                    .after(editor::terrain::browse_tools),
             );
         }
     }

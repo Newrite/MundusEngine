@@ -491,6 +491,7 @@ fn draw(
     mut widgets: Option<ResMut<proof::Widgets>>,
 ) -> bevy::prelude::Result {
     let context = contexts.ctx_mut()?;
+    super::workbench::use_dark_theme(context);
     if let Some(widgets) = &mut widgets {
         widgets.clear();
     }

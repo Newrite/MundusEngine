@@ -813,20 +813,27 @@ impl Row {
             } else {
                 let value = cell.label(field, inputs.store);
                 let access = (inputs.access)(&column.provider);
-                let response = ui
-                    .add_sized(
-                        [ui.available_width(), 21.],
-                        egui::Button::selectable(is_selected, &value).truncate(),
-                    )
-                    .on_hover_text(format!(
-                        "{}\n{}",
-                        value,
-                        if access.writable {
-                            format!("Edit {} / {}", column.provider, path.label())
-                        } else {
-                            format!("Select {} / {} for copying", column.provider, path.label())
-                        }
+                let mut text = egui::RichText::new(&value);
+                if matches!(cell, Cell::Value(value) if value.is_number()
+                    || value.as_array().is_some_and(|items| items.iter().all(Value::is_number)))
+                {
+                    text = text.monospace();
+                }
+                let button = egui::Button::selectable(is_selected, text)
+                    .truncate()
+                    .min_size(egui::vec2(
+                        ui.available_width(),
+                        ui.spacing().interact_size.y,
                     ));
+                let response = ui.add_enabled(!inputs.busy, button).on_hover_text(format!(
+                    "{}\n{}",
+                    value,
+                    if access.writable {
+                        format!("Edit {} / {}", column.provider, path.label())
+                    } else {
+                        format!("Select {} / {} for copying", column.provider, path.label())
+                    }
+                ));
                 if let Some(widgets) = &mut inputs.widgets {
                     widgets.note_named(
                         "record_presence",

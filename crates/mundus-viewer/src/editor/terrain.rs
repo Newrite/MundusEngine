@@ -564,14 +564,14 @@ pub(crate) fn browse_tools(
     mut brush: ResMut<ViewportBrush>,
     mut contexts: EguiContexts,
     viewport: super::workbench::UiViewport,
+    mut layout: ResMut<super::workbench::Layout>,
     tab: Res<super::workbench::Tab>,
 ) -> Result {
     if editor.is_some() || *tab != super::workbench::Tab::Terrain {
         return Ok(());
     }
     let context = contexts.ctx_mut()?;
-    super::workbench::inspector(context, &viewport, "terrain", |ui| {
-        ui.heading("Terrain");
+    super::workbench::inspector(context, &viewport, &mut layout, *tab, |ui| {
         let Some(room) = stream.package_terrain(&pilot.space).cloned() else {
             ui.label("This space has no terrain to edit.");
             return;
@@ -605,6 +605,7 @@ pub(crate) fn panel(
     pilot: Res<Pilot>,
     mut contexts: EguiContexts,
     viewport: super::workbench::UiViewport,
+    layout: Option<ResMut<super::workbench::Layout>>,
     tab: Option<Res<super::workbench::Tab>>,
     mut brush: Option<ResMut<ViewportBrush>>,
 ) -> Result {
@@ -619,9 +620,6 @@ pub(crate) fn panel(
     }
     let context = contexts.ctx_mut()?;
     let show = |ui: &mut egui::Ui| {
-        if tab.is_some() {
-            ui.heading("Terrain");
-        }
         let Some(room) = editor.rooms.get(&pilot.space).cloned() else {
             ui.label("This space has no terrain to edit.");
             return;
@@ -680,8 +678,8 @@ pub(crate) fn panel(
             });
         }
     };
-    if tab.is_some() {
-        super::workbench::inspector(context, &viewport, "terrain", show);
+    if let (Some(tab), Some(mut layout)) = (tab, layout) {
+        super::workbench::inspector(context, &viewport, &mut layout, *tab, show);
     } else {
         terrain_window(context).show(context, show);
     }

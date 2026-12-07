@@ -26,37 +26,24 @@ impl Workspace {
     pub(super) fn show_records_workspace(
         &mut self,
         ui: &mut egui::Ui,
+        layout: &mut workbench::Layout,
         busy: bool,
         mut widgets: Option<&mut Widgets>,
     ) -> Option<UiAction> {
-        let rect = ui.max_rect();
-        let width = (rect.width() * 0.26).clamp(205., 365.);
-        let divide = rect.left() + width + 10.;
-        let left = egui::Rect::from_min_max(rect.min, egui::pos2(divide - 10., rect.bottom()));
-        let right = egui::Rect::from_min_max(egui::pos2(divide + 13., rect.top()), rect.max);
-        ui.painter().rect_filled(
-            left.expand2(egui::vec2(6., 4.)),
-            0.,
-            egui::Color32::from_rgb(27, 38, 42),
-        );
-        ui.painter().vline(
-            divide,
-            rect.y_range(),
-            (1., egui::Color32::from_rgb(69, 84, 86)),
-        );
+        let (tree, detail) = workbench::records_columns(ui, layout);
         let selected = self
             .records_view
             .placement
             .as_ref()
             .map(|selection| catalog::Key::Placement(selection.key.clone()))
             .or_else(|| self.selected_key().map(catalog::Key::Record));
-        let current = ui
-            .scope_builder(
+        let current = tree.and_then(|tree| {
+            ui.scope_builder(
                 egui::UiBuilder::new()
                     .id_salt("records navigator")
-                    .max_rect(left),
+                    .max_rect(tree),
                 |ui| {
-                    ui.set_clip_rect(left);
+                    ui.set_clip_rect(tree);
                     self.records_view.catalog.show(
                         ui,
                         &self.visible,
@@ -69,7 +56,8 @@ impl Workspace {
                     )
                 },
             )
-            .inner;
+            .inner
+        });
         if let Some(key) = current.filter(|key| Some(key) != selected.as_ref()) {
             match key {
                 catalog::Key::Record(key) => return Some(UiAction::Select(key)),
@@ -79,9 +67,9 @@ impl Workspace {
         ui.scope_builder(
             egui::UiBuilder::new()
                 .id_salt("selected record")
-                .max_rect(right),
+                .max_rect(detail),
             |ui| {
-                ui.set_clip_rect(right);
+                ui.set_clip_rect(detail);
                 self.show_records_selection(ui, busy, widgets)
             },
         )

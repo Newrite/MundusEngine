@@ -1,4 +1,4 @@
-use bevy_egui::{EguiZoomFactor, PrimaryEguiContext};
+use crate::editor::workbench::EditorViewport;
 
 use bevy::{
     camera::{RenderTarget, Viewport},
@@ -81,8 +81,15 @@ pub(crate) fn screenshot<'a>(commands: &'a mut Commands) -> bevy::ecs::system::E
     entity
 }
 
-#[derive(Resource, Default)]
-pub(crate) struct EditorViewport;
+pub(crate) fn output_size(
+    output: Option<&MainViewOutput>,
+    window: Option<&Window>,
+) -> Option<UVec2> {
+    match output {
+        Some(MainViewOutput::Image { size, .. }) => Some(*size),
+        _ => window.map(Window::physical_size),
+    }
+}
 
 /// Main-eye viewport before Bevy updates camera target information.
 /// Installed Editor layout and its consumers use the same physical bounds.
@@ -90,20 +97,15 @@ pub(crate) struct EditorViewport;
 pub(crate) struct MainViewport<'w, 's> {
     output: Option<Res<'w, MainViewOutput>>,
     window: Query<'w, 's, (Entity, &'static Window), With<PrimaryWindow>>,
-    zoom: Query<'w, 's, &'static EguiZoomFactor, With<PrimaryEguiContext>>,
     workbench: Option<Res<'w, EditorViewport>>,
 }
 
 impl MainViewport<'_, '_> {
     pub(crate) fn output_size(&self) -> Option<UVec2> {
-        match self.output.as_deref() {
-            Some(MainViewOutput::Image { size, .. }) => Some(*size),
-            _ => self
-                .window
-                .single()
-                .ok()
-                .map(|(_, window)| window.physical_size()),
-        }
+        output_size(
+            self.output.as_deref(),
+            self.window.single().ok().map(|(_, window)| window),
+        )
     }
 
     pub(crate) fn size(&self) -> Option<UVec2> {
@@ -113,14 +115,7 @@ impl MainViewport<'_, '_> {
     }
 
     pub(crate) fn editor_rect(&self) -> Option<URect> {
-        self.workbench.as_ref()?;
-        let output = self.output_size()?;
-        let window_scale = self
-            .window
-            .single()
-            .map_or(1., |(_, window)| window.scale_factor());
-        let zoom = self.zoom.single().map_or(1., |zoom| zoom.zoom_factor);
-        Some(editor_rect(output, window_scale * zoom))
+        self.workbench.as_ref()?.rect
     }
 
     pub(crate) fn editor_viewport(&self) -> Option<Viewport> {
@@ -144,43 +139,35 @@ impl MainViewport<'_, '_> {
     }
 }
 
-fn editor_rect(output: UVec2, pixels_per_point: f32) -> URect {
-    let width = output.x as f32;
-    let height = output.y as f32;
-    let right_panel = (width * 0.30).clamp(280. * pixels_per_point, 390. * pixels_per_point);
-    let right_panel =
-        (right_panel.min(width * 0.52).round() as u32).min(output.x.saturating_sub(1));
-    let toolbar_points = if width < 540. * pixels_per_point {
-        96.
-    } else {
-        70.
-    };
-    let toolbar = (toolbar_points * pixels_per_point)
-        .min(height * 0.38)
-        .round() as u32;
-    URect::from_corners(
-        UVec2::new(0, toolbar),
-        UVec2::new(output.x - right_panel, output.y),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
 
     #[test]
-    fn editor_viewport_aligns_the_scaled_toolbar_and_inspector_to_output_pixels() {
-        let original = editor_rect(UVec2::new(1440, 900), 1.0);
-        assert_eq!(original.min, UVec2::new(0, 70));
-        assert_eq!(original.max, UVec2::new(1050, 900));
-        let resized = editor_rect(UVec2::new(1281, 841), 1.25);
-        assert_eq!(resized.min, UVec2::new(0, 88));
-        assert_eq!(resized.max, UVec2::new(897, 841));
-        let compact = editor_rect(UVec2::new(960, 600), 1.5);
-        assert_eq!(compact.min, UVec2::new(0, 105));
-        assert_eq!(compact.max, UVec2::new(540, 600));
-        assert_eq!(editor_rect(UVec2::ONE, 2.0).size().y, 1);
+    fn editor_viewport_aligns_dock_edges_to_output_pixels_at_fractional_scale() {
+        use crate::editor::workbench::{DockSide, scene_rect};
+        let resized = scene_rect(
+            UVec2::new(1281, 841),
+            1.25,
+            Some((DockSide::Left, Some(325.))),
+        );
+        assert_eq!(resized.min, UVec2::new(406, 88));
+        assert_eq!(resized.max, UVec2::new(1281, 841));
+        let reversed = scene_rect(
+            UVec2::new(1281, 841),
+            1.25,
+            Some((DockSide::Right, Some(325.))),
+        );
+        assert_eq!(reversed.min, UVec2::new(0, 88));
+        assert_eq!(reversed.max, UVec2::new(875, 841));
+        let hidden = scene_rect(UVec2::new(1281, 841), 1.25, None);
+        assert_eq!(hidden.min, UVec2::new(0, 88));
+        assert_eq!(hidden.max, UVec2::new(1281, 841));
+        assert_eq!(
+            scene_rect(UVec2::ONE, 2., Some((DockSide::Left, None))).size(),
+            UVec2::ONE
+        );
     }
 
     #[test]
@@ -244,7 +231,11 @@ mod tests {
         window_settings
             .resolution
             .set_physical_resolution(1281, 841);
-        let expected = editor_rect(UVec2::new(1281, 841), 1.25);
+        let expected = crate::editor::workbench::scene_rect(
+            UVec2::new(1281, 841),
+            1.25,
+            Some((crate::editor::workbench::DockSide::Left, Some(325.))),
+        );
         world.get_mut::<Camera>(installed).unwrap().viewport = Some(Viewport {
             physical_position: expected.min,
             physical_size: expected.size(),

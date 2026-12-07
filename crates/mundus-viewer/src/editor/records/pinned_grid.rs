@@ -118,25 +118,28 @@ fn cell(
     if !clip.is_positive() {
         return;
     }
+    let visuals = ui.visuals();
+    let header = visuals.widgets.noninteractive.bg_fill;
+    let stripe = visuals.panel_fill.blend(visuals.faint_bg_color);
     let (id, fill) = match address {
-        Cell::Corner => ((0, 0), [37, 52, 57]),
-        Cell::Header(column) => ((0, column + 1), [37, 52, 57]),
-        Cell::Label(row) => ((row + 1, 0), [33, 40, 43]),
+        Cell::Corner => ((0, 0), header),
+        Cell::Header(column) => ((0, column + 1), header),
+        Cell::Label(row) => ((row + 1, 0), header),
         Cell::Value { row, column } => (
             (row + 1, column + 1),
             if row % 2 == 0 {
-                [29, 34, 37]
+                visuals.panel_fill
             } else {
-                [33, 38, 41]
+                stripe
             },
         ),
     };
     let painter = ui.painter().with_clip_rect(clip);
-    painter.rect_filled(rect, 0., egui::Color32::from_rgb(fill[0], fill[1], fill[2]));
+    painter.rect_filled(rect, 0., fill);
     painter.hline(
         rect.x_range(),
         rect.bottom() - 0.5,
-        (1., egui::Color32::from_gray(53)),
+        visuals.widgets.noninteractive.bg_stroke,
     );
     let padding = if matches!(address, Cell::Corner | Cell::Header(_)) {
         5.

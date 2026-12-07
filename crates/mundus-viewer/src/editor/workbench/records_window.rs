@@ -152,7 +152,7 @@ fn maintain(
         .spawn((
             Camera2d,
             Camera {
-                clear_color: Color::srgb_u8(26, 30, 33).into(),
+                clear_color: Color::NONE.into(),
                 ..default()
             },
             target,

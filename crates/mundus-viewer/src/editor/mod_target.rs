@@ -513,6 +513,7 @@ pub(crate) fn panel(
     pilot: Res<Pilot>,
     index: Res<SceneIndex>,
     viewport: super::workbench::UiViewport,
+    mut layout: ResMut<super::workbench::Layout>,
     mut tab: ResMut<super::workbench::Tab>,
     mut widgets: Option<ResMut<proof::Widgets>>,
     mut records_window: ResMut<super::workbench::records_window::RecordsWindow>,
@@ -526,6 +527,7 @@ pub(crate) fn panel(
     use super::workbench::{self, Tab, records_window::RecordsWindowCommand};
 
     let context = &contexts.ctx_mut()?.clone();
+    workbench::use_dark_theme(context);
     let mut action = None;
     if let Some(widgets) = &mut widgets {
         widgets.clear();
@@ -551,6 +553,7 @@ pub(crate) fn panel(
                 }
             }
             ui.separator();
+            layout.menu(ui);
             #[cfg(feature = "render-debug")]
             if tab.shows_world_view()
                 && let Some(diagnostics) = &mut render_debug

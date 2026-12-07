@@ -1409,6 +1409,7 @@ pub(crate) fn panel(
     index: Res<SceneIndex>,
     budget: Option<Res<placement_view::HostGrant>>,
     viewport_layout: super::workbench::UiViewport,
+    mut layout: Option<ResMut<workbench::Layout>>,
     mut tab: Option<ResMut<Tab>>,
     terrain: Option<Res<super::terrain::PackageTerrainEditor>>,
     mut records_window: Option<ResMut<RecordsWindow>>,
@@ -1423,6 +1424,7 @@ pub(crate) fn panel(
     if let Some(tab) = tab.as_deref_mut()
         && *tab == Tab::Records
         && let Some(window) = records_window.as_deref_mut()
+        && let Some(layout) = layout.as_deref_mut()
     {
         if window.detached() {
             workbench::records(context, Some(&viewport_layout), |ui| {
@@ -1434,6 +1436,7 @@ pub(crate) fn panel(
             workspace.draw_installed(
                 context,
                 Some(&viewport_layout),
+                layout,
                 window,
                 tab,
                 mod_mode.as_deref_mut(),
@@ -1676,7 +1679,9 @@ pub(crate) fn panel(
             window.show(context, show);
         }
         Some(Tab::World) => {
-            workbench::inspector(context, &viewport_layout, "world selection", show);
+            if let Some(layout) = layout.as_deref_mut() {
+                workbench::inspector(context, &viewport_layout, layout, Tab::World, show);
+            }
         }
         Some(Tab::Records) => {}
         Some(Tab::Changes) => {
@@ -1877,6 +1882,7 @@ fn records_shortcut(
 
 pub(crate) fn detached_panel(
     mut context: Single<&mut EguiContext, With<RecordsContext>>,
+    mut layout: ResMut<workbench::Layout>,
     mut workspace: ResMut<Workspace>,
     mut window: ResMut<RecordsWindow>,
     mut tab: ResMut<Tab>,
@@ -1891,6 +1897,7 @@ pub(crate) fn detached_panel(
     workspace.draw_installed(
         context.get_mut(),
         None,
+        &mut layout,
         &mut window,
         &mut tab,
         Some(&mut mode),
@@ -1904,12 +1911,14 @@ impl Workspace {
         &mut self,
         context: &egui::Context,
         viewport: Option<&workbench::UiViewport>,
+        layout: &mut workbench::Layout,
         window: &mut RecordsWindow,
         tab: &mut Tab,
         mode: Option<&mut super::mod_target::Mode>,
         index: &SceneIndex,
         mut widgets: Option<&mut Widgets>,
     ) {
+        workbench::use_dark_theme(context);
         let text_focused_at_start = context.text_edit_focused();
         let picker_open = mode.as_ref().is_some_and(|mode| mode.has_records_picker());
         let busy = self.busy() || mode.as_ref().is_some_and(|mode| mode.editing());
@@ -1937,13 +1946,16 @@ impl Workspace {
                 if response.clicked() {
                     window.request(command);
                 }
-                if detached && let Some(active) = self.active.as_ref() {
-                    ui.label(format!("Active mod · {active}"));
+                if detached {
+                    layout.menu(ui);
+                    if let Some(active) = self.active.as_ref() {
+                        ui.label(format!("Active mod · {active}"));
+                    }
                 }
             });
             let body = egui::Rect::from_min_max(ui.cursor().min, ui.max_rect().max);
             ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
-                action = self.show_records_workspace(ui, busy, widgets.as_deref_mut());
+                action = self.show_records_workspace(ui, layout, busy, widgets.as_deref_mut());
             });
         });
         let dialog_open = self.copy_command.is_some() || picker_open;

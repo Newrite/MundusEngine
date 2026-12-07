@@ -74,6 +74,10 @@ allocation now reserved by the published ledger.
 
 ## Records window
 
+Drag the **Records tree** header to move it to either side. Its dotted divider
+resizes it in both the main and detached windows. Use **Layout** to show the
+tree again or restore its default position and width.
+
 Choose **Detach to window** in Records and move the native window by its title
 bar. The main window returns to World. Its **Records** tab focuses the detached
 window. **Reattach** or the native close button returns the workspace to the

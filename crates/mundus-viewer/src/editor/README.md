@@ -3,17 +3,20 @@
 [editor.rs](../editor.rs) coordinates the authoring session, egui panels, edit
 commands, and the separate writable user layer. [World editor model](../../../mundus-world/src/README.md)
 
-The installed Editor [workbench](workbench.rs) gives World, Changes, and
-Terrain a right inspector. Records uses the main workspace and its own input
-while the world view stays admitted at the same camera pose and size.
-[Records can detach](records/README.md#records-window) into a native window.
-The second egui context renders through a UI-only camera in the existing app.
-The main-camera controls and placement picking read input and capture ownership
-from the primary window and its context.
-`MainViewport` gives the world camera, projection, portal rendering and input
-one physical rectangle. A UI-only camera composites across the same final
-output and supplies the primary egui context. Switching inspector tools keeps
-the viewport geometry and the admitted world and preview. Selecting a Put for
+The installed Editor [workbench](workbench.rs) has separate World, Terrain,
+Records, and Changes workspaces. Drag the World inspector, Terrain tools, or
+Records tree by its header to the **Dock left** or **Dock right** target. Drag
+the dotted divider to resize. **Layout** shows or hides these panels and
+restores defaults. The Editor saves these preferences to `Editor/Layout.json`
+in the installation. Profiles and packages remain independent of this file.
+[Records can detach](records/README.md#records-window) into a native window and
+uses the same tree layout in both contexts.
+
+The main camera and picking share the pixel-aligned viewport published before
+rendering. The egui pass places panels and diagnostics against the applied
+camera rectangle and queues dock changes for the next frame. The main viewport
+keeps its camera pose and streaming working set behind Records and Changes.
+Selecting a Put for
 editing explicitly opens its space. Selecting another visible placement moves
 the inspector and outline while the Put stays in the scene. The inspector
 can reselect the edited placement to resume editing. **Return to profile
