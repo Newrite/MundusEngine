@@ -109,7 +109,12 @@ fn raw(delta: Vec2) -> WindowEvent {
 fn left_and_alt_short_click_select_but_alt_drag_orbits() {
     let mut fixture = Fixture::new();
     let left = MouseButton::Left;
-    let click = fixture.send([fixture.press(left), raw(Vec2::X), fixture.release(left)]);
+    let click = fixture.send([
+        fixture.press(left),
+        raw(Vec2::new(8., 0.)),
+        fixture.cursor(WORLD + Vec2::new(3., 0.)),
+        fixture.release(left),
+    ]);
     assert_eq!(
         click.pick,
         [
@@ -121,12 +126,25 @@ fn left_and_alt_short_click_select_but_alt_drag_orbits() {
     assert!(click.drag.is_none());
 
     let alt = fixture.down(KeyCode::AltLeft);
-    let compat = fixture.send([alt, fixture.press(left), fixture.release(left)]);
+    let compat = fixture.send([
+        fixture.cursor(WORLD),
+        alt,
+        fixture.press(left),
+        raw(Vec2::new(8., 0.)),
+        fixture.cursor(WORLD + Vec2::new(3., 0.)),
+        fixture.release(left),
+    ]);
     assert_eq!(compat.pick, click.pick);
     assert!(compat.drag.is_none());
 
     let delta = Vec2::new(20., 4.);
-    let orbit = fixture.send([fixture.press(left), raw(delta), fixture.release(left)]);
+    let orbit = fixture.send([
+        fixture.cursor(WORLD),
+        fixture.press(left),
+        raw(delta),
+        fixture.cursor(WORLD + delta),
+        fixture.release(left),
+    ]);
     assert_eq!(
         orbit.pick,
         [
@@ -171,16 +189,25 @@ fn camera_uses_press_order_and_ignores_chorded_buttons() {
         raw(Vec2::splat(900.)),
         fixture.press(right),
         raw(delta),
+        fixture.cursor(WORLD + delta),
         fixture.press(middle),
         fixture.release(right),
         fixture.release(middle),
     ]);
     assert_eq!(look.drag, Some((NavigationDrag::Look, delta)));
-    let orbit = fixture.send([fixture.press(middle), raw(delta), fixture.release(middle)]);
+    let orbit = fixture.send([
+        fixture.cursor(WORLD),
+        fixture.press(middle),
+        raw(delta),
+        fixture.cursor(WORLD + delta),
+        fixture.release(middle),
+    ]);
     assert_eq!(orbit.drag, Some((NavigationDrag::Orbit, delta)));
     let chord = fixture.send([
+        fixture.cursor(WORLD),
         fixture.press(right),
         raw(delta),
+        fixture.cursor(WORLD + delta),
         fixture.down(KeyCode::KeyW),
     ]);
     assert_eq!(chord.drag, Some((NavigationDrag::Look, delta)));
@@ -188,9 +215,11 @@ fn camera_uses_press_order_and_ignores_chorded_buttons() {
     fixture.send([fixture.release(right)]);
 
     let pan = fixture.send([
+        fixture.cursor(WORLD),
         fixture.down(KeyCode::ShiftRight),
         fixture.press(middle),
         raw(delta),
+        fixture.cursor(WORLD + delta),
         fixture.release(middle),
     ]);
     assert_eq!(pan.drag, Some((NavigationDrag::Pan, delta)));

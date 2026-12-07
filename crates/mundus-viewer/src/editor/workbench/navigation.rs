@@ -158,12 +158,10 @@ pub(crate) fn navigate(
         let action = dab
             .map(|pixel| (pixel, DepthAction::Dab))
             .or_else(|| wheel.map(|(pixel, ticks)| (pixel, DepthAction::Dolly(ticks))));
-        let old_eye = eye;
         if let Some((action, point)) = nav.depth_action(&mut depth, view, action, camera, pivot) {
             match action {
                 DepthAction::Dolly(ticks) => {
-                    eye.translation = dolly(eye.translation, point, ticks);
-                    pivot += eye.translation - old_eye.translation;
+                    (eye.translation, pivot) = dolly(eye.translation, pivot, point, ticks);
                     if let Some(anchor) = &mut nav.anchor {
                         anchor.view.eye = crate::pose(eye);
                     }
@@ -358,15 +356,15 @@ fn flight_step(eye: Transform, local: Vec3, fast: bool, room_size: f32, delta_se
     displacement.clamp_length_max(1.) * (delta_secs.min(0.1) * speed)
 }
 
-fn dolly(eye: Vec3, aim: Vec3, ticks: f32) -> Vec3 {
+fn dolly(eye: Vec3, pivot: Vec3, aim: Vec3, ticks: f32) -> (Vec3, Vec3) {
     let offset = eye - aim;
     let distance = offset.length();
     let factor = (-ticks.clamp(-6., 6.) * WHEEL_RATE).exp();
-    if distance > 0. {
-        aim + offset * ((distance * factor).clamp(0.35, 100_000.) / distance)
-    } else {
-        eye
+    if distance == 0. {
+        return (eye, pivot);
     }
+    let scale = (distance * factor).clamp(0.35, 100_000.) / distance;
+    (aim + offset * scale, aim + (pivot - aim) * scale)
 }
 
 #[cfg(test)]
@@ -431,16 +429,50 @@ mod tests {
     }
 
     #[test]
+    fn orbit_after_center_dolly_keeps_framed_pivot_at_the_shorter_radius() {
+        let (mut eye, pivot) = frame_selection(
+            Transform::IDENTITY,
+            [Vec3::new(0., -1., -8.), Vec3::new(2., 1., -6.)],
+            &PerspectiveProjection::default(),
+        );
+        let original_distance = eye.translation.distance(pivot);
+        let (closer, unchanged_pivot) = dolly(eye.translation, pivot, pivot, 1.);
+        assert!(unchanged_pivot.abs_diff_eq(pivot, 1e-6));
+        assert!(closer.distance(pivot) < original_distance);
+        eye.translation = closer;
+        let (orbit, orbit_pivot) = drag_view(
+            eye,
+            unchanged_pivot,
+            NavigationDrag::Orbit,
+            Vec2::new(80., 5.),
+            1.,
+            600,
+        );
+        assert_eq!(orbit_pivot, pivot);
+        assert!((orbit.translation.distance(pivot) - closer.distance(pivot)).abs() < 1e-5);
+        assert!(
+            orbit
+                .forward()
+                .abs_diff_eq((pivot - orbit.translation).normalize(), 1e-5)
+        );
+    }
+
+    #[test]
     fn wheel_moves_on_the_cursor_ray_in_both_directions() {
         let eye = Vec3::new(1., 0., 4.);
         let aim = Vec3::new(15., 3., -6.);
-        let closer = dolly(eye, aim, 1.);
+        let pivot = Vec3::new(0., 1., -8.);
+        let (closer, moved_pivot) = dolly(eye, pivot, aim, 1.);
         assert!(closer.distance(aim) < eye.distance(aim));
         assert!(
             (closer - eye)
                 .normalize()
                 .abs_diff_eq((aim - eye).normalize(), 1e-5)
         );
-        assert!(dolly(closer, aim, -1.).abs_diff_eq(eye, 1e-5));
+        let scale = closer.distance(aim) / eye.distance(aim);
+        assert!(moved_pivot.abs_diff_eq(aim + (pivot - aim) * scale, 1e-5));
+        let (restored, restored_pivot) = dolly(closer, moved_pivot, aim, -1.);
+        assert!(restored.abs_diff_eq(eye, 1e-5));
+        assert!(restored_pivot.abs_diff_eq(pivot, 1e-5));
     }
 }

@@ -130,50 +130,27 @@ impl Browser {
     }
 
     pub(super) fn select(&mut self, key: PlacementKey) {
-        if self.state.key.as_ref() != Some(&key) {
-            self.leave_preview();
-        }
+        self.lookup = self.lookup_for_selection(Some(&key));
         self.revision = self.revision.wrapping_add(1);
         self.input = key.to_string();
         self.state.key = Some(key);
         self.selection_message = None;
-        self.lookup = Some(Lookup::Requested);
     }
 
     pub(super) fn select_local(&mut self) {
-        self.leave_preview();
+        self.lookup = self.lookup_for_selection(None);
         self.revision = self.revision.wrapping_add(1);
         self.state.key = None;
         self.state.compare = false;
         self.input.clear();
-        self.lookup = None;
         self.selection_message = Some("The selected object has no PlacementKey.".into());
     }
 
     pub(super) fn poll(&mut self, stream: &Stream, memory: &Memory, snapshot: &Snapshot) {
-        let (Some(key), Some(lookup)) = (&self.state.key, &mut self.lookup) else {
-            return;
-        };
-        match lookup {
-            Lookup::Requested => {
-                *lookup = match stream.request_placement_key_lookup(
-                    memory,
-                    key,
-                    stream.placement_page_read_bytes,
-                    Some(snapshot),
-                ) {
-                    Ok(ticket) => Lookup::Pending(ticket),
-                    Err(PlacementLookupError::JobsFull) => return,
-                    Err(error) => Lookup::Complete(Err(error)),
-                };
-            }
-            Lookup::Pending(ticket) => {
-                if let Some(result) = ticket.poll(stream) {
-                    *lookup = Lookup::Complete(result);
-                }
-            }
-            Lookup::Complete(_) => {}
+        if let (Some(key), Some(lookup)) = (&self.state.key, &mut self.lookup) {
+            poll_lookup(key, lookup, stream, memory, snapshot);
         }
+        self.poll_preview_lookup(stream, memory, snapshot);
     }
 
     fn entry(&self) -> Option<&PlacementHistoryEntry> {
@@ -264,7 +241,7 @@ impl Browser {
         snapshot: &Snapshot,
         mut widgets: Option<&mut Widgets>,
     ) -> Option<Action> {
-        let mut action = None;
+        let mut action = self.show_other_preview(ui, active);
         if let Some(key) = &self.state.key {
             let entry = self.entry();
             let winner = entry.and_then(|entry| entry.versions.last());
@@ -444,6 +421,35 @@ fn version_location(world: &NativeWorld, version: Option<&PlacementVersion>) -> 
         Some(PlacementOperation::Put { space, .. }) => space_label(world, space),
         Some(PlacementOperation::Remove) => "Remove".into(),
         None => "No operation".into(),
+    }
+}
+
+fn poll_lookup(
+    key: &PlacementKey,
+    lookup: &mut Lookup,
+    stream: &Stream,
+    memory: &Memory,
+    snapshot: &Snapshot,
+) {
+    match lookup {
+        Lookup::Requested => {
+            *lookup = match stream.request_placement_key_lookup(
+                memory,
+                key,
+                stream.placement_page_read_bytes,
+                Some(snapshot),
+            ) {
+                Ok(ticket) => Lookup::Pending(ticket),
+                Err(PlacementLookupError::JobsFull) => return,
+                Err(error) => Lookup::Complete(Err(error)),
+            };
+        }
+        Lookup::Pending(ticket) => {
+            if let Some(result) = ticket.poll(stream) {
+                *lookup = Lookup::Complete(result);
+            }
+        }
+        Lookup::Complete(_) => {}
     }
 }
 

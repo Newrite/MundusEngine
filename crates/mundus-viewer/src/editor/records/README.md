@@ -100,7 +100,8 @@ link opens a definition in Records. This navigation uses the accepted placement
 history and leaves the World selection and admitted rooms alone.
 
 The World inspector can open the same history through **Compare**. It supports
-Alt-click, PlacementKey search, **Browse placements**, and **Affected by
+left-click and Alt-click selection, PlacementKey search, **Browse placements**,
+and **Affected by
 active mod**. The selected World locator supplies the effective World selection.
 **Inspect material** follows a visible placement's base surface in Records.
 

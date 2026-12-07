@@ -14,15 +14,18 @@ from the primary window and its context.
 one physical rectangle. A UI-only camera composites across the same final
 output and supplies the primary egui context. Switching inspector tools keeps
 the viewport geometry and the admitted world and preview. Selecting a Put for
-editing explicitly opens its space. Returning to the profile restores the
-camera's saved room and pose.
+editing explicitly opens its space. Selecting another visible placement moves
+the inspector and outline while the Put stays in the scene. The inspector
+can reselect the edited placement to resume editing. **Return to profile
+view** restores the saved room, camera pose, and portal state.
 
 The installed viewport claims each gesture at its native press position. A
 short left click selects. Alt + left click also selects and Alt + left drag
 orbits. Middle drag orbits about a stable point and F frames the selected
 placement's bounds. Right drag looks in place. Shift + middle or right drag
 pans. The wheel moves along the cursor ray using a qualified opaque depth
-sample or the plane through the orbit point. Hover over the viewport to fly
+sample or the plane through the orbit point. It scales the eye and orbit
+point about that cursor target. Hover over the viewport to fly
 with WASD and change world height with Q/E. Shift accelerates, with a higher
 speed in large spaces. Text input, popups and the detached Records window
 take precedence over flight. The header's **Controls** label shows the

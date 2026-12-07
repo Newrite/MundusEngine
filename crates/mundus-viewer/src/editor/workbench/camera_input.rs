@@ -213,10 +213,14 @@ impl Gestures {
                     if inside(event.position).is_none() {
                         self.cancel_pointer(&mut output, &mut placement);
                     } else if let Some(capture) = self.capture.as_mut() {
-                        capture.dragged |=
-                            capture.start.distance_squared(event.position) > CLICK_TRAVEL.powi(2);
-                        if capture.owner == Owner::Select && capture.dragged {
-                            output.pick.push(PickGesture::Cancel);
+                        if !capture.dragged
+                            && capture.start.distance_squared(event.position) > CLICK_TRAVEL.powi(2)
+                        {
+                            capture.dragged = true;
+                            if capture.owner == Owner::Select {
+                                output.pick.push(PickGesture::Cancel);
+                            }
+                            output.flush_drag(capture);
                         }
                         if capture.dragged && capture.owner == Owner::Placement {
                             placement(PlacementEvent::Move(event.position));
@@ -243,9 +247,12 @@ impl Gestures {
                     }
                 }
                 WindowEvent::MouseMotion(event) if self.focused && !blocked => {
-                    if let Some(capture) = self.capture.as_mut() {
+                    if let Some(capture) = self.capture.as_mut()
+                        && matches!(capture.owner, Owner::Camera(_) | Owner::AltSelect)
+                    {
+                        // Raw motion drives camera rotation after the logical cursor has
+                        // crossed the threshold. Raw device counts vary with sensitivity.
                         capture.motion += event.delta;
-                        capture.dragged |= capture.motion.length_squared() > CLICK_TRAVEL.powi(2);
                         if capture.dragged {
                             output.flush_drag(capture);
                         }
@@ -439,6 +446,9 @@ impl CameraInput {
             _ => return,
         };
         let motion = std::mem::take(&mut capture.motion);
+        if motion == Vec2::ZERO {
+            return;
+        }
         let motion = self
             .drag
             .filter(|(previous, _)| *previous == mode)

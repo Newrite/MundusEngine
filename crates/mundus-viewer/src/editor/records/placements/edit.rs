@@ -6,12 +6,17 @@ use bevy::tasks::{IoTaskPool, Task, block_on, poll_once};
 use bevy_egui::egui;
 use mundus_cook::placement_input::{PlacementOperation, PlacementPut};
 use mundus_cook::records::installation::{ModTarget, PlacementSave};
-use mundus_records::{PackageId, PlacementKey, SpaceKey};
+use mundus_records::{PackageId, PlacementKey, Snapshot, SpaceKey};
 use mundus_world::{KeyedPlacementLookupOutcome, NativeWorld, Placement, Pose};
 use serde::{Deserialize, Serialize};
 
-use super::{Browser, Lookup, space_label};
-use crate::{Pilot, SceneIndex, pose, stream::PlacementExclusion};
+use super::{Action, Browser, Lookup, poll_lookup, space_label};
+use crate::{
+    Pilot, SceneIndex,
+    memory::Memory,
+    pose,
+    stream::{PlacementExclusion, Stream},
+};
 
 pub(in crate::editor::records) mod pointer;
 
@@ -154,6 +159,9 @@ pub(in crate::editor) enum Command {
 pub(in crate::editor::records) struct Edit {
     pub(in crate::editor::records) carry: Carry,
     drag: Option<pointer::Drag>,
+    // The preview retains the active exclusion lookup when inspection changes.
+    // While both inspect the same key they use the same lookup.
+    preview_lookup: Option<Lookup>,
     pub(super) number_pose: Option<Pose>,
     pub(in crate::editor::records) status: Option<String>,
     save: Option<Saving>,
@@ -188,7 +196,10 @@ impl Browser {
     }
 
     fn draft(&self, target: &PackageId) -> Option<&Draft> {
-        let key = self.state.key.as_ref()?;
+        self.draft_for(self.state.key.as_ref()?, target)
+    }
+
+    fn draft_for(&self, key: &PlacementKey, target: &PackageId) -> Option<&Draft> {
         self.edit
             .carry
             .drafts
@@ -213,10 +224,13 @@ impl Browser {
     }
 
     fn operation(&self, target: &PackageId) -> Option<&PlacementOperation> {
-        if let Some(draft) = self.draft(target) {
-            draft.current.as_ref()
-        } else {
-            self.published(self.state.key.as_ref()?, target)
+        self.operation_for(self.state.key.as_ref()?, target)
+    }
+
+    fn operation_for(&self, key: &PlacementKey, target: &PackageId) -> Option<&PlacementOperation> {
+        match self.draft_for(key, target) {
+            Some(draft) => draft.current.as_ref(),
+            None => self.published(key, target),
         }
     }
 
@@ -290,7 +304,7 @@ impl Browser {
 
     fn current_put(&self, view: &View) -> Option<(&SpaceKey, &PlacementPut)> {
         let operation = self
-            .operation(&view.target)
+            .operation_for(&view.key, &view.target)
             .or_else(|| self.published(&view.key, &view.source))?;
         match operation {
             PlacementOperation::Put { space, put } => Some((space, put)),
@@ -314,9 +328,13 @@ impl Browser {
         active: Option<&PackageId>,
         world: &NativeWorld,
     ) -> Result<Option<Preview>, String> {
-        let Some(view) = self.edit.carry.view.as_ref().filter(|view| {
-            active == Some(&view.target) && self.state.key.as_ref() == Some(&view.key)
-        }) else {
+        let Some(view) = self
+            .edit
+            .carry
+            .view
+            .as_ref()
+            .filter(|view| active == Some(&view.target))
+        else {
             return Ok(None);
         };
         let Some((space, put)) = self.current_put(view) else {
@@ -327,7 +345,12 @@ impl Browser {
             .ok_or("The version's space is outside this world.")?;
         let base = mundus_cook::placement_projection::base_alias(world, put)
             .map_err(|error| error.to_string())?;
-        let exclusion = match &self.lookup {
+        let lookup = if self.state.key.as_ref() == Some(&view.key) {
+            &self.lookup
+        } else {
+            &self.edit.preview_lookup
+        };
+        let exclusion = match lookup {
             Some(Lookup::Complete(Ok(reply))) => match &reply.outcome {
                 KeyedPlacementLookupOutcome::Found {
                     room,
@@ -380,7 +403,74 @@ impl Browser {
             .flatten()
     }
 
+    pub(super) fn lookup_for_selection(&mut self, next: Option<&PlacementKey>) -> Option<Lookup> {
+        let Some(view) = &self.edit.carry.view else {
+            return next.map(|_| Lookup::Requested);
+        };
+        let was_preview = self.state.key.as_ref() == Some(&view.key);
+        let will_be_preview = next == Some(&view.key);
+        if was_preview {
+            if will_be_preview {
+                return self.lookup.take().or(Some(Lookup::Requested));
+            }
+            self.edit.cancel_drag();
+            self.edit.number_pose = None;
+            self.edit.preview_lookup = self.lookup.take();
+        }
+        if will_be_preview {
+            self.edit.preview_lookup.take().or(Some(Lookup::Requested))
+        } else {
+            next.map(|_| Lookup::Requested)
+        }
+    }
+
+    pub(super) fn poll_preview_lookup(
+        &mut self,
+        stream: &Stream,
+        memory: &Memory,
+        snapshot: &Snapshot,
+    ) {
+        if let Some(view) = &self.edit.carry.view
+            && self.state.key.as_ref() != Some(&view.key)
+        {
+            poll_lookup(
+                &view.key,
+                self.edit.preview_lookup.get_or_insert(Lookup::Requested),
+                stream,
+                memory,
+                snapshot,
+            );
+        }
+    }
+
+    pub(super) fn show_other_preview(
+        &self,
+        ui: &mut egui::Ui,
+        active: Option<&PackageId>,
+    ) -> Option<Action> {
+        let view = self.edit.carry.view.as_ref().filter(|view| {
+            active == Some(&view.target) && self.state.key.as_ref() != Some(&view.key)
+        })?;
+        ui.label(format!("Previewing {}", view.key));
+        let action = ui
+            .horizontal(|ui| {
+                let select = ui.button("Select edited placement").clicked();
+                let close = ui.button("Return to profile view").clicked();
+                if select {
+                    Some(Action::Select(view.key.clone()))
+                } else if close {
+                    Some(Action::Edit(Command::Profile))
+                } else {
+                    None
+                }
+            })
+            .inner;
+        ui.separator();
+        action
+    }
+
     pub(super) fn leave_preview(&mut self) {
+        self.edit.preview_lookup = None;
         self.edit.cancel_drag();
         self.edit.number_pose = None;
         if let Some(view) = self.edit.carry.view.take() {
@@ -419,6 +509,11 @@ impl Browser {
     ) -> Result<(), String> {
         if self.edit.save.is_some() {
             return Err("Placement save in progress.".into());
+        }
+        if matches!(command, Command::Profile) {
+            self.leave_preview();
+            self.restore_navigation(pilot);
+            return Ok(());
         }
         let key = self.state.key.clone().ok_or("Select a placement first.")?;
         match command {
@@ -474,12 +569,10 @@ impl Browser {
                 self.state.compare = false;
                 self.edit.cancel_drag();
                 self.edit.number_pose = None;
+                self.edit.preview_lookup = None;
                 self.edit.carry.view = Some(view);
             }
-            Command::Profile => {
-                self.leave_preview();
-                self.restore_navigation(pilot);
-            }
+            Command::Profile => unreachable!("profile command handled before selection"),
             Command::ApplyPose(pose) => {
                 if !pose.is_valid() {
                     return Err(
@@ -491,7 +584,7 @@ impl Browser {
                     .carry
                     .view
                     .as_ref()
-                    .filter(|view| &view.target == target)
+                    .filter(|view| &view.target == target && view.key == key)
                     .ok_or("Show a placement version before editing its pose.")?;
                 let (space, put) = self
                     .current_put(view)
@@ -525,8 +618,10 @@ impl Browser {
                     return Err("The active mod has no operation to drop.".into());
                 }
                 self.change(target, change, None)?;
-                self.leave_preview();
-                self.restore_navigation(pilot);
+                if self.viewing_placement_edit(Some(target)) {
+                    self.leave_preview();
+                    self.restore_navigation(pilot);
+                }
             }
             Command::Undo | Command::Redo => {
                 self.edit.cancel_drag();
@@ -545,7 +640,9 @@ impl Browser {
                         draft.redo();
                     }
                 }
-                if self.operation(target) == Some(&PlacementOperation::Remove) {
+                if self.viewing_placement_edit(Some(target))
+                    && self.operation(target) == Some(&PlacementOperation::Remove)
+                {
                     self.leave_preview();
                     self.restore_navigation(pilot);
                 }
@@ -819,4 +916,91 @@ fn bounds(
         |key| world.base_slot(key).map(|slot| &world.render_bases()[slot]),
         |key| world.mesh_slot(key).map(|slot| &world.meshes()[slot]),
     )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mundus_cook::placement_input::PlacementHistory;
+    use mundus_world::KeyedPlacementLookup;
+
+    #[test]
+    fn changing_inspection_keeps_the_preview_draft_and_its_completed_lookup() {
+        let target: PackageId = "acceptance.placement-a".parse().unwrap();
+        let key: PlacementKey = "mundus.base:0x4".parse().unwrap();
+        let other: PlacementKey = "mundus.base:0x8".parse().unwrap();
+        let mut pilot = Pilot {
+            space: "observatory".into(),
+            pose: pose(Transform::from_xyz(3., 2., 1.)),
+            open: false,
+            crossings: 0,
+            blocked: 0,
+        };
+        let previous = Navigation::capture(&pilot);
+        let mut browser = Browser::new(PlacementHistory::default(), None);
+        browser.select(key.clone());
+        browser.edit.carry.view = Some(View {
+            target: target.clone(),
+            key: key.clone(),
+            source: target.clone(),
+            previous: previous.clone(),
+        });
+        let preview_eye = pose(Transform::from_xyz(-1.6, 2., 8.));
+        pilot.space = "courtyard".into();
+        pilot.pose = preview_eye;
+        pilot.open = true;
+        let edited_pose = pose(Transform::from_xyz(-1., 0.65, 7.7));
+        browser
+            .change(
+                &target,
+                Some(PlacementOperation::Put {
+                    space: "mundus.base:0xa1".parse().unwrap(),
+                    put: PlacementPut {
+                        definition: "mundus.base:0x11".parse().unwrap(),
+                        pose: edited_pose,
+                        marker: None,
+                        base_alias: None,
+                        origin: None,
+                    },
+                }),
+                Some(target.clone()),
+            )
+            .unwrap();
+        browser.lookup = Some(Lookup::Complete(Ok(KeyedPlacementLookup::missing())));
+
+        browser.select(other);
+        assert!(matches!(browser.lookup, Some(Lookup::Requested)));
+        assert!(matches!(
+            browser.edit.preview_lookup,
+            Some(Lookup::Complete(Ok(_)))
+        ));
+        assert!(!browser.viewing_placement_edit(Some(&target)));
+
+        browser.select_local();
+        browser.restore_navigation(&mut pilot);
+        assert_eq!(pilot.space, "courtyard");
+        assert_eq!(pilot.pose, preview_eye);
+        assert!(pilot.open);
+        assert!(browser.lookup.is_none());
+        let view = browser.edit.carry.view.as_ref().unwrap();
+        assert_eq!(browser.current_put(view).unwrap().1.pose, edited_pose);
+
+        browser.select(key.clone());
+        assert!(browser.viewing_placement_edit(Some(&target)));
+        assert!(matches!(browser.lookup, Some(Lookup::Complete(Ok(_)))));
+        assert!(browser.edit.preview_lookup.is_none());
+        browser.select_local();
+
+        let carried =
+            serde_json::from_slice(&serde_json::to_vec(&browser.carry()).unwrap()).unwrap();
+        let mut reopened = Browser::new(PlacementHistory::default(), Some(carried));
+        let view = reopened.edit.carry.view.as_ref().unwrap();
+        assert_eq!(reopened.current_put(view).unwrap().1.pose, edited_pose);
+        reopened.leave_preview();
+        reopened.restore_navigation(&mut pilot);
+        assert_eq!(pilot.space, previous.space);
+        assert_eq!(pilot.pose, previous.pose);
+        assert_eq!(pilot.open, previous.open);
+        assert!(reopened.edit.carry.view.is_none());
+        assert!(reopened.draft_for(&key, &target).unwrap().changed());
+    }
 }

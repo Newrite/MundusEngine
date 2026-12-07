@@ -112,6 +112,9 @@ impl PlacementGesture<'_, '_> {
         if !matches!(event, PointerEvent::Press(_)) && !browser.moving_placement() {
             return false;
         }
+        if !browser.viewing_placement_edit(active.as_ref()) {
+            return browser.cancel_pointer();
+        }
         let Ok(Some(preview)) = browser.preview(active.as_ref(), &self.index.0) else {
             return browser.cancel_pointer();
         };
@@ -149,6 +152,9 @@ pub(crate) fn placement_pointer(
     let Some(browser) = &mut workspace.placement_browser else {
         return Ok(());
     };
+    if !browser.viewing_placement_edit(active.as_ref()) {
+        return Ok(());
+    }
     let Ok(Some(preview)) = browser.preview(active.as_ref(), &index.0) else {
         return Ok(());
     };
