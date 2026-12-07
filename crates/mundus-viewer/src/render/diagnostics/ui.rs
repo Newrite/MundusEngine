@@ -7,6 +7,7 @@ use super::*;
 
 const REFRESH: Duration = Duration::from_millis(100);
 const TABLE_REFRESH: Duration = Duration::from_millis(220);
+const WORLD_AVAILABILITY_REFRESH: Duration = Duration::from_secs(1);
 const POINT_REFRESH: Duration = Duration::from_millis(350);
 const TIMEOUT: Duration = Duration::from_secs(2);
 const ATTEMPTS: u8 = 4;
@@ -46,6 +47,7 @@ struct Tile {
     textures: Option<[preview::Texture; 2]>,
     current: Option<Presented>,
     state: Availability,
+    recheck_at: Option<Instant>,
     attempts: u8,
     painted: Option<u64>,
 }
@@ -57,14 +59,29 @@ impl Tile {
             textures: None,
             current: None,
             state: Availability::pending("waiting for the next render frame"),
+            recheck_at: None,
             attempts: 0,
             painted: None,
         }
     }
 
-    fn can_refresh(&self) -> bool {
-        !matches!(self.state.status, Status::Unsupported | Status::Disabled)
-            && self.attempts < ATTEMPTS
+    fn can_refresh(&self, now: Instant) -> bool {
+        self.attempts < ATTEMPTS
+            && match self.state.status {
+                Status::Unsupported => false,
+                Status::Disabled => self.recheck_at.is_some_and(|time| now >= time),
+                _ => true,
+            }
+    }
+
+    fn observe(&mut self, state: Availability, now: Instant) {
+        self.state = state;
+        self.attempts = 0;
+        // A linked mirror or directional layer can enter this camera's view
+        // without changing rooms or replacing its viewport.
+        self.recheck_at = (state.status == Status::Disabled
+            && matches!(self.mode, Mode::ReflectionLod | Mode::ShadowLod))
+        .then_some(now + WORLD_AVAILABILITY_REFRESH);
     }
 
     fn retry(&mut self, state: Availability) {
@@ -146,8 +163,7 @@ impl LiveView {
                 if matches!(plane.availability.status, Status::Pending | Status::Failed) {
                     tile.retry(plane.availability);
                 } else {
-                    tile.state = plane.availability;
-                    tile.attempts = 0;
+                    tile.observe(plane.availability, now);
                     if plane.availability.status == Status::Ready
                         || tile.mode.world() && frame.world.is_some()
                     {
@@ -197,7 +213,7 @@ impl LiveView {
         let mut modes = Vec::new();
         let mut outputs = Vec::new();
         let viewport = self.selection.viewport;
-        for tile in self.tiles.iter_mut().filter(|tile| tile.can_refresh()) {
+        for tile in self.tiles.iter_mut().filter(|tile| tile.can_refresh(now)) {
             modes.push(tile.mode);
             if tile.mode.world() {
                 continue;
@@ -810,6 +826,23 @@ mod request_tests {
     use super::*;
 
     #[test]
+    fn disabled_view_dependent_world_channels_can_recover() {
+        let now = Instant::now();
+        for mode in [Mode::ReflectionLod, Mode::ShadowLod] {
+            let mut tile = Tile::new(mode);
+            tile.observe(Availability::new(Status::Disabled, None), now);
+            assert!(!tile.can_refresh(now));
+            let later = now + WORLD_AVAILABILITY_REFRESH;
+            assert!(tile.can_refresh(later));
+            tile.observe(Availability::READY, later);
+            assert!(tile.can_refresh(later));
+        }
+        let mut tile = Tile::new(Mode::Ao);
+        tile.observe(Availability::new(Status::Disabled, None), now);
+        assert!(!tile.can_refresh(now + WORLD_AVAILABILITY_REFRESH));
+    }
+
+    #[test]
     fn lost_or_mismatched_response_releases_only_its_live_channel() {
         let mut diagnostics = Diagnostics {
             request: None,
@@ -895,9 +928,9 @@ mod request_tests {
             live.poll(&mut diagnostics, now + TIMEOUT);
             assert!(live.in_flight.is_none() && diagnostics.preview_request.is_none());
         }
-        assert!(!live.tiles[0].can_refresh());
+        assert!(!live.tiles[0].can_refresh(now));
         assert_eq!(live.tiles[0].state.status, Status::Failed);
-        assert!(live.tiles[1].can_refresh());
+        assert!(live.tiles[1].can_refresh(now));
 
         let live_id = diagnostics.submit_preview(vec![Mode::Depth], request);
         assert_eq!(diagnostics.next_request().unwrap().id, live_id);
