@@ -29,6 +29,7 @@ pub enum GeometryDiagnostic {
     VertexColor,
     TriangleDensity,
     Overdraw,
+    TerrainSurface { base_color: bool, shading_normal: bool },
 }
 
 impl GeometryDiagnostic {
@@ -40,6 +41,7 @@ impl GeometryDiagnostic {
             Self::VertexColor => "diagnostic vertex color replay",
             Self::TriangleDensity => "diagnostic triangle density replay",
             Self::Overdraw => "diagnostic overdraw replay",
+            Self::TerrainSurface { .. } => "diagnostic terrain surface replay",
         }
     }
 
@@ -49,6 +51,20 @@ impl GeometryDiagnostic {
 
     pub fn visible_surface(self) -> bool {
         matches!(self, Self::Wireframe | Self::TriangleDensity)
+    }
+
+    fn uses_primary_depth(self) -> bool {
+        self.visible_surface() || matches!(self, Self::TerrainSurface { .. })
+    }
+
+    fn secondary_format(self) -> Option<TextureFormat> {
+        match self {
+            Self::VertexColor => Some(TextureFormat::R32Float),
+            Self::TerrainSurface { base_color: true, shading_normal: true } => {
+                Some(TextureFormat::Rgba32Float)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -113,7 +129,7 @@ pub struct GeometryDiagnosticCommands {
 
 pub struct GeometryDiagnosticRaster {
     pub color: TextureView,
-    pub color_coverage: Option<TextureView>,
+    pub secondary: Option<TextureView>,
     pub selected_meshes: Vec<MeshDrawReceipt>,
     pub static_scene_route: &'static str,
     pub commands: GeometryDiagnosticCommands,
@@ -149,7 +165,12 @@ pub fn replay_geometry_diagnostic(
         return Err("device lacks nonperspective fragment barycentrics");
     }
     let overdraw = mode == GeometryDiagnostic::Overdraw;
-    let (format, maximum_exact_count) = if !overdraw {
+    let (format, maximum_exact_count) = if matches!(
+        mode,
+        GeometryDiagnostic::TerrainSurface { base_color: false, shading_normal: false }
+    ) {
+        (TextureFormat::R32Float, None)
+    } else if !overdraw {
         (TextureFormat::Rgba32Float, None)
     } else if features.contains(WgpuFeatures::FLOAT32_BLENDABLE) {
         (TextureFormat::R32Float, Some(1 << 24))
@@ -175,21 +196,27 @@ pub fn replay_geometry_diagnostic(
         format,
         TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
     );
-    let color_coverage = (mode == GeometryDiagnostic::VertexColor).then(|| {
+    let secondary_format = mode.secondary_format();
+    if secondary_format == Some(TextureFormat::Rgba32Float)
+        && device.limits().max_color_attachment_bytes_per_sample < 32
+    {
+        return Err("device cannot attach both float32 terrain surface values");
+    }
+    let secondary = secondary_format.map(|format| {
         texture(
-            "geometry diagnostic vertex color coverage",
-            TextureFormat::R32Float,
+            "geometry diagnostic secondary output",
+            format,
             TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
         )
     });
-    let depth = (!overdraw && !mode.visible_surface()).then(|| {
+    let depth = (!overdraw && !mode.uses_primary_depth()).then(|| {
         texture(
             "geometry diagnostic private depth",
             CORE_3D_DEPTH_FORMAT,
             TextureUsages::RENDER_ATTACHMENT,
         )
     });
-    let depth_attachment = if mode.visible_surface() {
+    let depth_attachment = if mode.uses_primary_depth() {
         if main_depth.texture().format() != CORE_3D_DEPTH_FORMAT {
             return Err("visible geometry replay requires the primary 3D depth format");
         }
@@ -220,7 +247,7 @@ pub fn replay_geometry_diagnostic(
         resolve_target: None,
         ops: Operations {
             // Positive alpha names a covered producer. -1 means missing attribute.
-            load: LoadOp::Clear(if overdraw {
+            load: LoadOp::Clear(if overdraw || matches!(mode, GeometryDiagnostic::TerrainSurface { .. }) {
                 LinearRgba::NONE.into()
             } else {
                 LinearRgba::new(0., 0., 0., -2.).into()
@@ -228,7 +255,7 @@ pub fn replay_geometry_diagnostic(
             store: StoreOp::Store,
         },
     });
-    let coverage_attachment = color_coverage
+    let coverage_attachment = secondary
         .as_ref()
         .map(|view| RenderPassColorAttachment {
             view,
@@ -240,7 +267,7 @@ pub fn replay_geometry_diagnostic(
             },
         });
     let attachments = [primary_attachment, coverage_attachment];
-    let attachments = &attachments[..if color_coverage.is_some() { 2 } else { 1 }];
+    let attachments = &attachments[..if secondary.is_some() { 2 } else { 1 }];
 
     let variants = &replay.variants;
     let counts = RefCell::new(GeometryDiagnosticCommands::default());
@@ -304,6 +331,10 @@ pub fn replay_geometry_diagnostic(
             &mut pass,
         )
         .map(|parts| selected_resolved_parts = parts)
+    } else if matches!(mode, GeometryDiagnostic::TerrainSurface { .. }) {
+        replay_forward::<Opaque3d>(world, eye, view, &mut pass).map(|()| {
+            forward_commands = pass.draw_census().expect("replay census").draws;
+        })
     } else {
         replay_forward::<Opaque3d>(world, eye, view, &mut pass)
             .and_then(|_| replay_forward::<AlphaMask3d>(world, eye, view, &mut pass))
@@ -331,7 +362,7 @@ pub fn replay_geometry_diagnostic(
     commands.selected_resolved_parts = selected_resolved_parts;
     Ok(GeometryDiagnosticRaster {
         color,
-        color_coverage,
+        secondary,
         selected_meshes,
         static_scene_route: deferred_static::gpu_scene::diagnostic_route(world, eye),
         commands,
@@ -410,7 +441,8 @@ fn specialize(
     let grass = is_grass(shaders, base);
     let known_opaque = (mode.visible_surface() || mode == GeometryDiagnostic::Overdraw)
         && (terrain || grass);
-    if !standard && !known_opaque {
+    let terrain_surface = matches!(mode, GeometryDiagnostic::TerrainSurface { .. });
+    if if terrain_surface { !terrain } else { !standard && !known_opaque } {
         tracing::debug!(target: "bevy_pbr::geometry_diagnostics",
             pipeline = ?base.label,
             vertex = ?base.vertex.shader.path(),
@@ -432,7 +464,6 @@ fn specialize(
     let mut variant = base.clone();
     variant.label = Some(mode.pass().into());
     let fragment = variant.fragment.as_mut().expect("standard fragment");
-    fragment.shader = shaders.diagnostic.clone();
     let entry = match mode {
         GeometryDiagnostic::Wireframe => "DIAGNOSTIC_WIRE",
         GeometryDiagnostic::Vertices => "DIAGNOSTIC_VERTICES",
@@ -440,7 +471,20 @@ fn specialize(
         GeometryDiagnostic::VertexColor => "DIAGNOSTIC_COLOR",
         GeometryDiagnostic::TriangleDensity => "DIAGNOSTIC_DENSITY",
         GeometryDiagnostic::Overdraw => "DIAGNOSTIC_OVERDRAW",
+        GeometryDiagnostic::TerrainSurface { base_color, shading_normal } => {
+            if base_color {
+                fragment.shader_defs.push("WILDERNESS_DIAGNOSTIC_BASE_COLOR".into());
+            }
+            if shading_normal {
+                fragment.shader_defs.push("WILDERNESS_DIAGNOSTIC_SHADING_NORMAL".into());
+            }
+            fragment.entry_point = Some("diagnostic_streamed_surface".into());
+            "WILDERNESS_DIAGNOSTIC_SURFACE"
+        }
     };
+    if !terrain_surface {
+        fragment.shader = shaders.diagnostic.clone();
+    }
     fragment.shader_defs.push(entry.into());
     if known_opaque {
         // These exact producer fragments have no discard or depth override.
@@ -476,7 +520,7 @@ fn specialize(
         _ => {}
     }
     if let Some(depth) = &mut variant.depth_stencil {
-        if mode.visible_surface() {
+        if mode.uses_primary_depth() {
             depth.depth_write_enabled = Some(false);
             depth.depth_compare = Some(CompareFunction::Equal);
         } else {
@@ -490,9 +534,9 @@ fn specialize(
         blend,
         write_mask: ColorWrites::ALL,
     })];
-    if mode == GeometryDiagnostic::VertexColor {
+    if let Some(format) = mode.secondary_format() {
         fragment.targets.push(Some(ColorTargetState {
-            format: TextureFormat::R32Float,
+            format,
             blend: None,
             write_mask: ColorWrites::ALL,
         }));

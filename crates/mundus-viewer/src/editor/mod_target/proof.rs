@@ -79,6 +79,18 @@ enum Step {
     #[cfg(feature = "render-debug")]
     OmitMainEyeGrass,
     #[cfg(feature = "render-debug")]
+    SetMainPassSize { size: [u32; 2] },
+    #[cfg(feature = "render-debug")]
+    MaterialProofQuad {
+        eye_position: [f32; 3],
+        size: [f32; 2],
+        linear_rgba: [f32; 4],
+        #[serde(default)]
+        unlit: bool,
+        #[serde(default)]
+        blended: bool,
+    },
+    #[cfg(feature = "render-debug")]
     WorkbenchHover {
         position: [f32; 2],
     },
@@ -466,6 +478,22 @@ impl RenderWitness {
     }
 }
 
+#[cfg(feature = "render-debug")]
+#[derive(Component)]
+struct ProofMainPassSize(UVec2);
+
+#[cfg(feature = "render-debug")]
+fn extract_main_pass_size(
+    mut commands: Commands,
+    eyes: bevy::render::Extract<
+        Query<(&bevy::render::sync_world::RenderEntity, &ProofMainPassSize), With<MainEye>>,
+    >,
+) {
+    for (eye, size) in &eyes {
+        commands.entity(eye.id()).insert(bevy::camera::MainPassResolutionOverride(size.0));
+    }
+}
+
 #[derive(Resource)]
 pub(crate) struct Proof {
     dir: PathBuf,
@@ -497,6 +525,10 @@ pub(crate) fn install(
     }
     #[cfg(feature = "render-debug")]
     {
+        if steps.iter().any(|step| matches!(step, Step::SetMainPassSize { .. })) {
+            app.sub_app_mut(bevy::render::RenderApp)
+                .add_systems(bevy::render::ExtractSchedule, extract_main_pass_size);
+        }
         if steps.iter().skip(1).any(|step| matches!(step, Step::OmitMainEyeGrass)) {
             return Err("omit_main_eye_grass must be the first proof step".into());
         }
@@ -1067,6 +1099,71 @@ impl WorkbenchProof<'_, '_> {
         stream: &Stream,
     ) -> Option<Result<bool, String>> {
         let step = &proof.steps[index];
+        #[cfg(feature = "render-debug")]
+        if let Step::SetMainPassSize { size } = step {
+            return Some((|| {
+                if !self.windows.is_empty() {
+                    return Err("The scaled main-pass proof requires --headless".into());
+                }
+                let (entity, eye) = self.eye.single().map_err(|err| err.to_string())?;
+                let viewport = eye.physical_viewport_size().ok_or("MainEye viewport is unavailable")?;
+                let size = UVec2::from_array(*size);
+                if size.min_element() == 0 || !size.cmple(viewport).all() || size == viewport {
+                    return Err("Expected a nonempty main pass smaller than the physical viewport".into());
+                }
+                commands.entity(entity).insert(ProofMainPassSize(size));
+                append(&proof.dir, json!({
+                    "main_pass_size": size.to_array(),
+                    "physical_viewport_size": viewport.to_array(),
+                }))?;
+                Ok(true)
+            })());
+        }
+        #[cfg(feature = "render-debug")]
+        if let Step::MaterialProofQuad { eye_position, size, linear_rgba, unlit, blended } = step {
+            return Some((|| {
+                if !self.windows.is_empty() {
+                    return Err("The material proof requires --headless".into());
+                }
+                let (eye, _) = self.eye.single().map_err(|err| err.to_string())?;
+                let local = Vec3::from_array(*eye_position);
+                let size = Vec2::from_array(*size);
+                let [r, g, b, a] = *linear_rgba;
+                if !local.is_finite() || local.z >= 0. || !size.is_finite()
+                    || size.min_element() <= 0. || !linear_rgba.iter().all(|v| (0. ..=1.).contains(v))
+                {
+                    return Err("Expected positive size, linear RGBA fractions and a point in front of MainEye".into());
+                }
+                let unlit = *unlit;
+                let blended = *blended;
+                commands.queue(move |world: &mut World| {
+                    let Some(camera) = world.get::<GlobalTransform>(eye).copied() else {
+                        return;
+                    };
+                    let mesh = world.resource_mut::<Assets<Mesh>>().add(Rectangle::from_size(size));
+                    let opaque_render_method = if world
+                        .get::<bevy::core_pipeline::prepass::DeferredPrepass>(eye)
+                        .is_some()
+                    {
+                        bevy::material::OpaqueRendererMethod::Deferred
+                    } else {
+                        bevy::material::OpaqueRendererMethod::Forward
+                    };
+                    let material = world.resource_mut::<Assets<StandardMaterial>>().add(
+                        StandardMaterial {
+                            base_color: Color::linear_rgba(r, g, b, a),
+                            unlit,
+                            alpha_mode: if blended { AlphaMode::Blend } else { AlphaMode::Opaque },
+                            opaque_render_method,
+                            ..default()
+                        },
+                    );
+                    let pose = camera.compute_transform().mul_transform(Transform::from_translation(local));
+                    world.spawn((Mesh3d(mesh), MeshMaterial3d(material), pose));
+                });
+                Ok(true)
+            })());
+        }
         if !matches!(
             step,
             Step::ResizeWorkbench { .. }

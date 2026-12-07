@@ -149,7 +149,7 @@ fn has_request(exchange: Res<Exchange>) -> bool {
 
 fn has_geometry_request(exchange: Res<Exchange>) -> bool {
     exchange.request.as_ref().is_some_and(|request| {
-        request.request.modes.iter().any(|mode| mode.geometry().is_some())
+        request.request.modes.iter().any(|mode| mode.terrain_surface() || mode.geometry().is_some())
     })
 }
 
@@ -237,7 +237,7 @@ fn exchange(world: &mut World) {
                     for (index, image) in readback.point_images {
                         let plane = &readback.frame.planes[index];
                         if plane.availability.status == Status::Ready {
-                            let pixels = capture::visualize(&readback.frame, plane, preview.depth_range);
+                            let pixels = capture::visualize(&readback.frame, plane, preview.ranges);
                             let size = readback.frame.size();
                             queue.write_texture(
                                 image.as_image_copy(),
@@ -355,6 +355,7 @@ struct Pipelines {
     shader: Option<wgpu::ShaderModule>,
     modes: HashMap<Mode, wgpu::ComputePipeline>,
     preview: Option<wgpu::ComputePipeline>,
+    terrain: [Option<wgpu::ComputePipeline>; 2],
 }
 
 impl Pipelines {
@@ -382,6 +383,51 @@ impl Pipelines {
                 layout: None,
                 module: &shader,
                 entry_point: Some("display_preview"),
+                compilation_options: default(),
+                cache: None,
+            })
+        })
+    }
+
+    fn terrain(&mut self, device: &wgpu::Device, normal: bool) -> &wgpu::ComputePipeline {
+        let shader = Self::shader(&mut self.shader, device);
+        self.terrain[usize::from(normal)].get_or_insert_with(|| {
+            let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            };
+            let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Texture {
+                    sample_type,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            };
+            let inputs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("terrain diagnostic inputs"),
+                entries: &[
+                    buffer(0, wgpu::BufferBindingType::Uniform),
+                    buffer(1, wgpu::BufferBindingType::Storage { read_only: false }),
+                    texture(2, wgpu::TextureSampleType::Float { filterable: false }),
+                    texture(3, wgpu::TextureSampleType::Depth),
+                    buffer(7, wgpu::BufferBindingType::Uniform),
+                ],
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("terrain diagnostic layout"),
+                bind_group_layouts: &[Some(&inputs)],
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("render diagnostic terrain samples"),
+                layout: Some(&layout),
+                module: &shader,
+                entry_point: Some(if normal { "terrain_geometric_normal" } else { "terrain_channel" }),
                 compilation_options: default(),
                 cache: None,
             })
@@ -451,6 +497,7 @@ impl Pipelines {
                     if mode == Mode::Final {
                         "final_color"
                     } else {
+                        entries.push(texture(3, depth));
                         "ambient_visibility"
                     }
                 }
@@ -525,13 +572,20 @@ struct Source<'a> {
     frame: u32,
     producer: Option<Producer<'a>>,
     gi: Option<deferred::GiReceipt>,
+    terrain: Option<TerrainSource<'a>>,
+}
+
+struct TerrainSource<'a> {
+    material: &'a wgpu::TextureView,
+    depth: &'a wgpu::TextureView,
+    marker_in_red: bool,
 }
 
 struct Producer<'a> {
     words: &'a wgpu::Buffer,
     stride: u32,
     offset: u32,
-    light_only: bool,
+    requires_lit_material: bool,
 }
 
 impl<'a> Inputs<'a> {
@@ -664,11 +718,6 @@ impl<'a> Inputs<'a> {
                     }
                     AoSource::Enabled => {}
                 }
-                if self.main_size != self.viewport.zw() {
-                    return Err(Availability::unsupported(
-                        "ambient occlusion mapping for scaled main passes is unavailable",
-                    ));
-                }
                 let ao = self.ao.ok_or(Availability::pending(
                     "ambient visibility has no prepared attachment",
                 ))?;
@@ -678,14 +727,13 @@ impl<'a> Inputs<'a> {
                     ),
                 )?;
                 let texture = &ao.screen_space_ambient_occlusion_texture;
-                if UVec2::new(texture.texture.width(), texture.texture.height())
-                    != self.viewport.zw()
+                if !self.main_size.cmple(UVec2::new(texture.texture.width(), texture.texture.height())).all()
                 {
                     return Err(Availability::unsupported(
-                        "ambient visibility extent differs from the viewport",
+                        "ambient visibility does not cover the main render extent",
                     ));
                 }
-                vec![(2, &*texture.default_view)]
+                vec![(2, &*texture.default_view), (3, self.depth()?)]
             }
             mode => {
                 let textures = self.deferred_depth()?;
@@ -724,7 +772,8 @@ impl<'a> Inputs<'a> {
                         words: &output.words,
                         stride: diagnostic.stride,
                         offset: diagnostic.offsets[slot],
-                        light_only: Mode::LIGHTING.contains(&mode),
+                        requires_lit_material: Mode::LIGHTING.contains(&mode)
+                            || matches!(mode, Mode::Roughness | Mode::Metallic | Mode::ShadingNormal),
                     });
                 }
                 textures
@@ -735,7 +784,47 @@ impl<'a> Inputs<'a> {
             frame: source_frame,
             producer,
             gi,
+            terrain: None,
         })
+    }
+
+    fn surface(
+        &self,
+        request: &ExtractedRequest,
+        mode: Mode,
+        frame: u32,
+        terrain: Option<&'a Result<bevy_pbr::GeometryDiagnosticRaster, Availability>>,
+    ) -> Result<Source<'a>, Availability> {
+        let deferred = self.source(request, mode, frame);
+        let raster = match terrain {
+            Some(Ok(raster)) => raster,
+            Some(Err(error)) if error.status == Status::Pending => return Err(*error),
+            Some(Err(error)) if deferred.is_err() => return Err(*error),
+            _ => return deferred,
+        };
+        let mut source = match deferred {
+            Ok(source) => source,
+            Err(error) if error.status == Status::Unsupported => Source {
+                textures: Vec::new(),
+                frame,
+                producer: None,
+                gi: None,
+                terrain: None,
+            },
+            Err(error) => return Err(error),
+        };
+        let material = if mode == Mode::ShadingNormal {
+            raster.secondary.as_ref().unwrap_or(&raster.color)
+        } else {
+            &raster.color
+        };
+        let modes = &request.request.modes;
+        source.terrain = Some(TerrainSource {
+            material,
+            depth: self.depth()?,
+            marker_in_red: !modes.contains(&Mode::BaseColor) && !modes.contains(&Mode::ShadingNormal),
+        });
+        Ok(source)
     }
 }
 
@@ -916,7 +1005,7 @@ fn read_frame(
             world,
         }
     });
-    let mut geometry = geometry_outputs.take();
+    let geometry::Rendered { mut geometry, terrain } = geometry_outputs.take();
     let mut scratch = None;
     let mut uniforms = Uniforms::default();
     for mode in modes {
@@ -926,6 +1015,7 @@ fn read_frame(
             availability: Availability::READY,
             source_frame: None,
             gi: None,
+            terrain_source_availability: None,
             geometry: None,
             producer: None,
             words: Vec::new(),
@@ -948,6 +1038,7 @@ fn read_frame(
                     frame: source.frame,
                     producer: None,
                     gi: None,
+                    terrain: None,
                 }
             }).map_err(|status| *status)
         } else if mode.geometry().is_some() {
@@ -957,15 +1048,21 @@ fn read_frame(
                 raster = Some(output.result);
                 raster.as_ref().expect("geometry raster").as_ref().map(|raster| Source {
                     textures: std::iter::once((2, &*raster.color))
-                        .chain(raster.color_coverage.as_ref().map(|coverage| (8, &**coverage)))
+                        .chain(raster.secondary.as_ref().map(|coverage| (8, &**coverage)))
                         .collect(),
                     frame: frame.0,
                     producer: None,
                     gi: None,
+                    terrain: None,
                 }).map_err(|availability| *availability)
             } else {
                 Err(Availability::pending("main eye geometry replay did not run"))
             }
+        } else if mode.terrain_surface() {
+            plane.terrain_source_availability = terrain.as_ref().map(|terrain| {
+                terrain.as_ref().map_or_else(|error| *error, |_| Availability::READY)
+            });
+            inputs.surface(request, mode, frame.0, terrain.as_ref())
         } else {
             inputs.source(request, mode, frame.0)
         };
@@ -986,7 +1083,7 @@ fn read_frame(
                             .ok_or(Availability::pending(
                                 "diagnostic display texture is preparing",
                             ))?;
-                        Ok((&*image.texture, preview.depth_range))
+                        Ok((&*image.texture, preview.ranges))
                     })
                     .transpose()?,
                 None => None,
@@ -1058,7 +1155,7 @@ enum Output<'a> {
     Full,
     Display {
         image: &'a wgpu::Texture,
-        range: DepthRange,
+        range: DisplayRanges,
         probe: Option<UVec2>,
         mute: bool,
     },
@@ -1069,7 +1166,7 @@ impl<'a> Output<'a> {
     fn new(
         mode: Mode,
         preview: Option<&preview::Request>,
-        display: Option<(&'a wgpu::Texture, DepthRange)>,
+        display: Option<(&'a wgpu::Texture, DisplayRanges)>,
         mute: bool,
     ) -> Self {
         match (preview, display) {
@@ -1165,7 +1262,34 @@ fn encode(
     } else {
         None
     };
-    let pipeline = pipelines.get(device, mode);
+    let terrain_pass = source.terrain.as_ref().map(|terrain| {
+        let pipeline = pipelines.terrain(device, mode == Mode::GeometricNormal).clone();
+        let contents = [
+            u32::from(!source.textures.is_empty()),
+            u32::from(terrain.marker_in_red),
+            0,
+            0,
+        ].map(u32::to_le_bytes).concat();
+        let flags = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("terrain diagnostic flags"),
+            contents: &contents,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terrain diagnostic attachments"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: samples.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(terrain.material) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(terrain.depth) },
+                wgpu::BindGroupEntry { binding: 7, resource: flags.as_entire_binding() },
+            ],
+        });
+        (pipeline, group)
+    });
+    let primary_pass = (!source.textures.is_empty()).then(|| {
+    let pipeline = pipelines.get(device, mode).clone();
     let mut entries = vec![
         wgpu::BindGroupEntry {
             binding: 0,
@@ -1190,7 +1314,7 @@ fn encode(
             producer.stride,
             producer.offset,
             mode.words() as u32,
-            u32::from(producer.light_only),
+            u32::from(producer.requires_lit_material),
         ];
         let contents = fields.map(u32::to_le_bytes).concat();
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1215,6 +1339,8 @@ fn encode(
         label: Some("render diagnostic attachments"),
         layout: &pipeline.get_bind_group_layout(0),
         entries: &entries,
+    });
+    (pipeline, group)
     });
     let read = match output {
         Output::Display {
@@ -1256,13 +1382,13 @@ fn encode(
             sample_bytes = bytes, readback_bytes = read.as_ref().map_or(0, |(_, bytes, _)| *bytes),
             displays = display_count, "encoded diagnostic producer samples");
     }
-    {
+    for (pipeline, group) in primary_pass.iter().chain(terrain_pass.iter()) {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("render diagnostic readback"),
             ..default()
         });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[]);
+        pass.set_bind_group(0, group, &[]);
         pass.dispatch_workgroups(groups.x, groups.y, 1);
     }
     if let Some((start, length, staging)) = &read {
@@ -1314,7 +1440,7 @@ fn prepare_display(
     exposure: f32,
     samples: &wgpu::Buffer,
     image: &wgpu::Texture,
-    range: DepthRange,
+    range: DisplayRanges,
     mute: bool,
 ) -> (wgpu::ComputePipeline, wgpu::BindGroup) {
     let encoding: u32 = match mode {
@@ -1336,11 +1462,12 @@ fn prepare_display(
         Mode::ReflectionLod | Mode::ScreenReflectionSource => 15,
         _ => unreachable!("preview image uses GPU pixel visualization"),
     };
+    let [minimum, maximum] = range.endpoints(mode).unwrap_or_default();
     let contents = [
         encoding,
         mode.words() as u32,
-        range.near.to_bits(),
-        range.far.to_bits(),
+        minimum.to_bits(),
+        maximum.to_bits(),
         exposure.to_bits(),
     ]
     .map(u32::to_le_bytes)

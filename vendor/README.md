@@ -21,6 +21,9 @@ qualify against read-only primary depth. Overdraw counts admitted covered
 samples before depth. Primary passes retain ownership of draw receipts and
 the usual coverage updates.
 [Geometry channels](../crates/mundus-viewer/src/render/diagnostics/README.md#geometry-channels).
+A separate request-scoped Wilderness surface variant reuses its prepared forward
+draw, real depth and the forward material-input helper for color and normal.
+It adds one replay for all requested terrain values, with no terrain lighting replay.
 
 An open-world diagnostic request observes the ordinary opaque, deferred,
 directional and linked mirror passes. The collector records native draws and

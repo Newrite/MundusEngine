@@ -27,7 +27,7 @@ use super::MainEye;
 use crate::{
     editor::records::GeometryPlacement,
     startup,
-    stream::{PlacementPickContext, Stream},
+    stream::{PlacementPickContext, Stream, TERRAIN_PICK_TAG},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize)]
@@ -57,6 +57,14 @@ pub(crate) enum Mode {
     ReflectionLod,
     ScreenReflectionSource,
     TerrainResidency,
+}
+
+#[derive(Serialize)]
+struct ChannelContract {
+    source: &'static str,
+    applies_to: &'static str,
+    zero_or_clear: &'static str,
+    missing: &'static str,
 }
 
 impl Mode {
@@ -182,61 +190,28 @@ impl Mode {
         }
     }
 
-    fn source(self) -> &'static str {
-        match self {
-            Self::Final => "postprocessed main-eye color before workbench UI",
-            Self::Depth => "main opaque depth, positive distance along camera forward axis",
-            Self::Id => {
-                "placement prepass R32Uint, with current main and prepass depth association"
-            }
-            Self::Ao => "resolved screen-space ambient visibility consumed by lighting",
-            Self::BaseColor => "effective deferred material base RGB decoded by lighting",
-            Self::Roughness => {
-                "effective deferred material perceptual roughness decoded by lighting"
-            }
-            Self::Metallic => "effective deferred material metallic factor decoded by lighting",
-            Self::GeometricNormal => {
-                "camera-facing face normal estimated from current deferred depth and a guarded pixel neighborhood"
-            }
-            Self::ShadingNormal => {
-                "normal used by deferred lighting, decoded from the current G-buffer"
-            }
-            Self::Direct => {
-                "material-weighted deferred PBR direct diffuse and specular contribution after visibility, before exposure"
-            }
-            Self::Indirect => {
-                "material-weighted deferred PBR indirect diffuse and specular accumulator before exposure, excluding packed lightmaps and post-lighting reflections"
-            }
-            Self::GiCoverage => {
-                "diffuse fallback replacement fraction returned by the real irradiance-volume sampler"
-            }
-            Self::Shadow => {
-                "visibility applied to the first directional light with shadow maps in the selected view's light order"
-            }
-            Self::Wireframe => {
-                "edges at primary opaque depth for stock materials, Wilderness terrain and grass. Water, transparency and other custom draws are outside the replay"
-            }
-            Self::Vertices => {
-                "x-ray points at world-space vertices of the selected placement's submitted mesh, including vertices behind scene surfaces"
-            }
-            Self::VertexNormals => {
-                "x-ray normals at the selected placement's submitted vertex points, including vertices behind scene surfaces"
-            }
-            Self::VertexColor => {
-                "interpolated raw vertex RGBA on the nearest replayed primary StandardMaterial triangle"
-            }
-            Self::TriangleDensity => {
-                "reciprocal triangle area at primary opaque depth for stock materials, Wilderness terrain and grass. Water, transparency and other custom draws are outside the replay"
-            }
-            Self::Overdraw => {
-                "pre-depth triangle layers from stock materials, Wilderness terrain and grass after cull, mask and dither. Water, transparency and other custom draws are outside the replay"
-            }
-            Self::MainLod => "native main-eye opaque and G-buffer mesh commands",
-            Self::ShadowLod => "directional atlas layers consumed by the selected camera",
-            Self::ReflectionLod => "opaque geometry from the reciprocal linked mirror export bound by this eye",
-            Self::ScreenReflectionSource => "opaque radiance and depth exported from the main eye for screen-space water reflections",
-            Self::TerrainResidency => "current terrain allocations joined to native main-eye mesh commands",
-        }
+    fn contract(self) -> &'static ChannelContract {
+        static CONTRACTS: std::sync::OnceLock<[ChannelContract; Mode::ALL.len()]> =
+            std::sync::OnceLock::new();
+        let contracts = CONTRACTS.get_or_init(|| {
+            Mode::ALL.map(|mode| {
+                include_str!("diagnostics/channels.md")
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("| "))
+                    .find_map(|line| {
+                        let mut cells = line.split('|').map(str::trim);
+                        (cells.next()? == mode.code()).then_some(())?;
+                        Some(ChannelContract {
+                            source: cells.next()?,
+                            applies_to: cells.next()?,
+                            zero_or_clear: cells.next()?,
+                            missing: cells.next()?,
+                        })
+                    })
+                    .expect("documented diagnostic channel")
+            })
+        });
+        &contracts[self as usize]
     }
 
     fn units(self) -> &'static str {
@@ -265,7 +240,7 @@ impl Mode {
 
     fn words(self) -> u64 {
         match self {
-            Self::Id | Self::Roughness | Self::Metallic | Self::GiCoverage => 2,
+            Self::Id | Self::Ao | Self::Roughness | Self::Metallic | Self::GiCoverage => 2,
             Self::Shadow => 6,
             Self::BaseColor
             | Self::ShadingNormal
@@ -280,6 +255,16 @@ impl Mode {
             Self::Wireframe | Self::TriangleDensity => 2,
             _ => 1,
         }
+    }
+
+    fn has_main_pass_sample(self) -> bool {
+        matches!(self, Self::Depth | Self::Id | Self::Ao)
+            || self.deferred()
+            || self.geometry().is_some()
+    }
+
+    fn terrain_surface(self) -> bool {
+        matches!(self, Self::BaseColor | Self::ShadingNormal | Self::GeometricNormal)
     }
 
     fn deferred(self) -> bool {
@@ -329,7 +314,8 @@ impl Mode {
             Self::Final | Self::BaseColor => "sRGB",
             Self::Depth => "grayscale, near white and far black",
             Self::Id => "categorical color",
-            Self::Ao | Self::Roughness | Self::Metallic | Self::GiCoverage | Self::Shadow => {
+            Self::Ao => "linear grayscale on opaque depth, checkerboard on clear depth",
+            Self::Roughness | Self::Metallic | Self::GiCoverage | Self::Shadow => {
                 "linear grayscale"
             }
             Self::GeometricNormal | Self::ShadingNormal => "RGB = 0.5 + 0.5 * (X, Y, Z)",
@@ -340,8 +326,8 @@ impl Mode {
             Self::Vertices => "amber vertex points",
             Self::VertexNormals => "RGB = 0.5 + 0.5 * (X, Y, Z)",
             Self::VertexColor => "sRGB of the RGB components, raw alpha in controls",
-            Self::TriangleDensity => "linear grayscale of clamped log2(1 + 65536 * density) / 12",
-            Self::Overdraw => "linear grayscale of clamped log2(1 + count) / 5",
+            Self::TriangleDensity => "linear grayscale of log2(1 + 65536 * density), white at range maximum",
+            Self::Overdraw => "linear grayscale of log2(1 + count), white at range maximum",
             Self::MainLod => "colored submitted group bounds over neutral scene",
             Self::TerrainResidency => "colored streamed page bounds over neutral scene",
             Self::ShadowLod => "light-space reverse-Z grayscale, checkerboard for clear depth",
@@ -357,17 +343,16 @@ pub(crate) struct DepthRange {
 }
 
 impl DepthRange {
-    pub(crate) const PRESETS: [Self; 4] = [
+    pub(crate) const PRESETS: [Self; 6] = [
         Self { near: 0., far: 10. },
         Self { near: 0., far: 50. },
         Self {
             near: 0.,
             far: 250.,
         },
-        Self {
-            near: 0.,
-            far: 1000.,
-        },
+        Self { near: 0., far: 1000. },
+        Self { near: 0., far: 2500. },
+        Self { near: 0., far: 10000. },
     ];
 
     pub(crate) fn new(near: f32, far: f32) -> Result<Self, &'static str> {
@@ -388,6 +373,59 @@ impl DepthRange {
 impl Default for DepthRange {
     fn default() -> Self {
         Self::PRESETS[1]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct DisplayRanges {
+    depth: DepthRange,
+    density_max: f32,
+    overdraw_max: u32,
+}
+
+impl Default for DisplayRanges {
+    fn default() -> Self {
+        Self {
+            depth: DepthRange::default(),
+            density_max: 4095. / 65536.,
+            overdraw_max: 31,
+        }
+    }
+}
+
+impl DisplayRanges {
+    fn endpoints(self, mode: Mode) -> Option<[f32; 2]> {
+        match mode {
+            Mode::Depth => Some([self.depth.near, self.depth.far]),
+            Mode::TriangleDensity => Some([0., self.density_max]),
+            Mode::Overdraw => Some([0., self.overdraw_max as f32]),
+            _ => None,
+        }
+    }
+
+    fn density_limit_label(limit: f64) -> String {
+        format!("{limit:.4e}")
+    }
+
+    fn label(self, mode: Mode) -> Option<String> {
+        match mode {
+            Mode::Depth => Some(format!("{} · near white, far black", self.depth.label())),
+            Mode::TriangleDensity => Some(format!(
+                "0–{} px⁻² · log, white at limit",
+                Self::density_limit_label(f64::from(self.density_max))
+            )),
+            Mode::Overdraw => Some(format!("0–{} layers/pixel · log, white at limit", self.overdraw_max)),
+            _ => None,
+        }
+    }
+
+    fn clamps(self, mode: Mode, value: Value) -> bool {
+        match (mode, value) {
+            (Mode::Depth, Value::Scalar(depth)) => depth <= self.depth.near || depth >= self.depth.far,
+            (Mode::TriangleDensity, Value::Scalar(density)) => density >= self.density_max,
+            (Mode::Overdraw, Value::Count(layers)) => layers >= self.overdraw_max,
+            _ => false,
+        }
     }
 }
 
@@ -482,6 +520,7 @@ enum Status {
     Pending,
     Unsupported,
     Uncovered,
+    MissingAttribute,
     Failed,
 }
 
@@ -493,6 +532,7 @@ impl Status {
             Self::Pending => "Pending",
             Self::Unsupported => "Unsupported",
             Self::Uncovered => "Uncovered",
+            Self::MissingAttribute => "Missing attribute",
             Self::Failed => "Failed",
         }
     }
@@ -526,6 +566,7 @@ struct Plane {
     availability: Availability,
     source_frame: Option<u32>,
     gi: Option<deferred::GiReceipt>,
+    terrain_source_availability: Option<Availability>,
     geometry: Option<geometry::Receipt>,
     producer: Option<producers::Receipt>,
     words: Vec<u32>,
@@ -604,26 +645,38 @@ impl Frame {
         let value = plane.words[index];
         match plane.mode {
             Mode::Final => Sample::new(Value::Color(value.to_le_bytes())),
-            Mode::Depth if value == 0 => Sample {
-                availability: Availability::new(Status::Uncovered, Some("opaque depth clear")),
-                value: Some(Value::Scalar(0.)),
-            },
-            Mode::Depth | Mode::Ao => Sample::new(Value::Scalar(f32::from_bits(value))),
+            Mode::Depth if value == 0 => Sample::new(Value::Scalar(0.))
+                .with_availability(Status::Uncovered, "opaque depth clear"),
+            Mode::Depth => Sample::new(Value::Scalar(f32::from_bits(value))),
+            Mode::Ao => {
+                let sample = Sample::new(Value::Scalar(f32::from_bits(value)));
+                if plane.words[index + 1] == 0 {
+                    sample.with_source("screen_space_ambient_visibility")
+                } else {
+                    sample.with_source("clear_depth_resolve")
+                        .with_availability(Status::Uncovered, "clear-depth AO resolve without an opaque surface")
+                }
+            }
             Mode::ShadowLod | Mode::ReflectionLod | Mode::ScreenReflectionSource => {
                 producers::sample(plane, index)
             }
-            Mode::Id if plane.words[index + 1] != 1 => Sample {
-                availability: Availability::new(
-                    Status::Uncovered,
-                    Some(if plane.words[index + 1] == 2 {
-                        "source placement and portal share depth inside the aperture"
-                    } else {
-                        "no placement tag associated with the main opaque surface"
-                    }),
-                ),
-                value: Some(Value::Id(value)),
-            },
-            Mode::Id => Sample::new(Value::Id(value)),
+            Mode::Id => {
+                let sample = Sample::new(Value::Id(value));
+                let (class, reason) = match plane.words[index + 1] {
+                    1 if value == TERRAIN_PICK_TAG => ("terrain", None),
+                    1 => ("placement", None),
+                    2 => ("ambiguous_portal", Some("source placement and portal share depth inside the aperture")),
+                    3 => ("untagged_surface", Some("visible opaque surface has no authoring ID")),
+                    4 => ("different_prepass_surface", Some("placement tag belongs to a different prepass depth")),
+                    _ => ("clear_depth", Some("opaque depth clear")),
+                };
+                let sample = sample.with_source(class);
+                if let Some(reason) = reason {
+                    sample.with_availability(Status::Uncovered, reason)
+                } else {
+                    sample
+                }
+            }
             mode if mode.geometry().is_some() => geometry::sample(plane, index),
             mode => deferred::sample(mode, &plane.words[index..][..mode.words() as usize]),
         }
@@ -663,6 +716,8 @@ struct Sample {
     #[serde(flatten)]
     availability: Availability,
     value: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'static str>,
 }
 
 impl Sample {
@@ -670,6 +725,7 @@ impl Sample {
         Self {
             availability,
             value: None,
+            source: None,
         }
     }
 
@@ -677,7 +733,18 @@ impl Sample {
         Self {
             availability: Availability::READY,
             value: Some(value),
+            source: None,
         }
+    }
+
+    fn with_source(mut self, source: &'static str) -> Self {
+        self.source = Some(source);
+        self
+    }
+
+    fn with_availability(mut self, status: Status, reason: &'static str) -> Self {
+        self.availability = Availability::new(status, Some(reason));
+        self
     }
 }
 
@@ -765,7 +832,7 @@ struct CaptureJob {
     deadline: Instant,
     retry_at: Option<Instant>,
     output: PathBuf,
-    depth_range: DepthRange,
+    ranges: DisplayRanges,
     controls: CaptureControls,
     modes: Vec<Mode>,
     shadow: Option<producers::ShadowChoice>,
@@ -846,7 +913,7 @@ impl Diagnostics {
         &mut self,
         output: PathBuf,
         modes: Vec<Mode>,
-        depth_range: DepthRange,
+        ranges: DisplayRanges,
         controls: CaptureControls,
         shadow: Option<producers::ShadowChoice>,
         exit: bool,
@@ -858,7 +925,7 @@ impl Diagnostics {
             deadline: Instant::now() + Duration::from_secs(8),
             retry_at: None,
             output,
-            depth_range,
+            ranges,
             controls,
             modes,
             shadow,
@@ -959,7 +1026,7 @@ fn drive(
             diagnostics.start_capture(
                 path,
                 modes,
-                depth_range,
+                DisplayRanges { depth: depth_range, ..default() },
                 CaptureControls::Exact(pixels),
                 shadow,
                 exit,
@@ -1033,7 +1100,9 @@ fn drive(
     if let Ok((entity, mut camera, placement_prepass, original)) = cameras.single_mut() {
         let needs_id = diagnostics.runtime_ids && diagnostics.attachment_modes().any(|mode| mode == Mode::Id);
         let needs_depth = needs_id
-            || diagnostics.attachment_modes().any(|mode| mode == Mode::Depth || mode.deferred());
+            || diagnostics
+                .attachment_modes()
+                .any(|mode| matches!(mode, Mode::Depth | Mode::Ao) || mode.deferred());
         let current = TextureUsages::from(camera.depth_texture_usages);
         if needs_depth
             && original.is_none()
@@ -1070,7 +1139,7 @@ mod tests {
         diagnostics.start_capture(
             PathBuf::new(),
             vec![Mode::Id, Mode::Depth],
-            DepthRange::default(),
+            DisplayRanges::default(),
             CaptureControls::Exact(Vec::new()),
             None,
             false,
@@ -1091,7 +1160,7 @@ mod tests {
             deadline: start + Duration::from_secs(8),
             retry_at: None,
             output: PathBuf::new(),
-            depth_range: DepthRange::default(),
+            ranges: DisplayRanges::default(),
             controls: CaptureControls::Exact(Vec::new()),
             modes: vec![Mode::Final],
             shadow: None,
@@ -1100,6 +1169,26 @@ mod tests {
         assert!(!job.retry_due(start));
         assert!(!job.retry_due(start + CAPTURE_RECHECK / 2));
         assert!(job.retry_due(start + CAPTURE_RECHECK));
+    }
+
+    #[test]
+    fn diagnostic_density_limit_label_keeps_the_smallest_editable_value_visible() {
+        let limits = DisplayRanges { density_max: 0.000001, ..default() };
+        assert_eq!(
+            limits.label(Mode::TriangleDensity).as_deref(),
+            Some("0–1.0000e-6 px⁻² · log, white at limit"),
+        );
+    }
+
+    #[test]
+    fn all_modes_have_a_complete_channel_contract() {
+        assert_eq!(Mode::ALL.len(), 24);
+        for (index, mode) in Mode::ALL.into_iter().enumerate() {
+            assert_eq!(mode as usize, index);
+            let contract = mode.contract();
+            assert!([contract.source, contract.applies_to, contract.zero_or_clear, contract.missing]
+                .iter().all(|cell| !cell.is_empty()));
+        }
     }
 
     #[test]

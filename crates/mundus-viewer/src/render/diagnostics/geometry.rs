@@ -20,7 +20,13 @@ pub(super) struct Selection {
 }
 
 #[derive(Resource, Default)]
-pub(super) struct Outputs(Mutex<Vec<(Mode, Output)>>);
+pub(super) struct Outputs(Mutex<Rendered>);
+
+#[derive(Default)]
+pub(super) struct Rendered {
+    pub geometry: Vec<(Mode, Output)>,
+    pub terrain: Option<Result<GeometryDiagnosticRaster, Availability>>,
+}
 
 pub(super) struct Output {
     pub result: Result<GeometryDiagnosticRaster, Availability>,
@@ -38,6 +44,8 @@ pub(super) struct Receipt {
     cpu_encode_us: Option<u64>,
     pub maximum_exact_count: Option<u32>,
     pub covered_output_pixels: Option<usize>,
+    raster_hit_output_pixels: Option<usize>,
+    value_available_output_pixels: Option<usize>,
     pub missing_attribute_output_pixels: Option<usize>,
     visible_output_pixels: Option<VisibleOutputPixels>,
     wire_edge_output_pixels: Option<usize>,
@@ -54,6 +62,14 @@ pub(super) enum VisibleSource {
 }
 
 impl VisibleSource {
+    fn source(self) -> &'static str {
+        match self {
+            Self::StandardMaterial => "standard_material",
+            Self::StreamedTerrain => "streamed_terrain",
+            Self::ProceduralGrass => "procedural_grass",
+        }
+    }
+
     fn from_tag(tag: f32) -> Option<Self> {
         match tag {
             1. => Some(Self::StandardMaterial),
@@ -115,7 +131,7 @@ struct CommandsReceipt {
 }
 
 impl Outputs {
-    pub fn take(&self) -> Vec<(Mode, Output)> {
+    pub fn take(&self) -> Rendered {
         std::mem::take(&mut *self.0.lock().expect("diagnostic render results"))
     }
 }
@@ -146,7 +162,27 @@ pub(super) fn raster(
         return;
     }
     let mut outputs = outputs.0.lock().expect("diagnostic render results");
-    outputs.clear();
+    outputs.geometry.clear();
+    let modes = &request.request.modes;
+    let base_color = modes.contains(&Mode::BaseColor);
+    let shading_normal = modes.contains(&Mode::ShadingNormal);
+    outputs.terrain = (base_color || shading_normal || modes.contains(&Mode::GeometricNormal))
+        .then(|| {
+            let mode = bevy_pbr::GeometryDiagnostic::TerrainSurface { base_color, shading_normal };
+            let raster = bevy_pbr::replay_geometry_diagnostic(
+                world, eye, view, camera, resolution, depth, mode, &[], &mut replay, &mut ctx,
+            )
+            .map_err(Availability::unsupported)?;
+            let commands = &raster.commands;
+            if commands.pipeline_pending != 0 {
+                return Err(Availability::pending("terrain surface shader is preparing"));
+            }
+            if commands.pipeline_failures != 0 {
+                return Err(Availability::new(Status::Failed, Some("terrain surface shader failed")));
+            }
+            Ok((commands.forward_commands != 0).then_some(raster))
+        })
+        .and_then(Result::transpose);
     for &mode in &request.request.modes {
         let Some(gpu_mode) = mode.geometry() else {
             continue;
@@ -190,6 +226,8 @@ pub(super) fn raster(
             cpu_encode_us: None,
             maximum_exact_count: None,
             covered_output_pixels: None,
+            raster_hit_output_pixels: None,
+            value_available_output_pixels: None,
             missing_attribute_output_pixels: None,
             visible_output_pixels: None,
             wire_edge_output_pixels: None,
@@ -292,7 +330,7 @@ pub(super) fn raster(
         debug!(render_frame = frame.0, mode = mode.code(), cpu_encode_us = ?receipt.cpu_encode_us,
             status = ?result.as_ref().map(|_| Status::Ready).unwrap_or_else(|a| a.status),
             "geometry diagnostics replay recorded");
-        outputs.push((mode, Output { result, receipt }));
+        outputs.geometry.push((mode, Output { result, receipt }));
     }
 }
 
@@ -322,22 +360,23 @@ pub(super) fn sample(plane: &Plane, index: usize) -> Sample {
             } else {
                 Availability::READY
             };
-            Sample {
-                availability,
-                value: Some(Value::Count(count)),
-            }
+            Sample { availability, ..Sample::new(Value::Count(count)).with_source("aggregate_replay_layers") }
         }
         Mode::Wireframe | Mode::TriangleDensity if VisibleSource::from_tag(tag).is_none() => {
             uncovered("no supported triangle matches the primary opaque depth at this pixel")
         }
         _ if tag == -2. => uncovered("no raster sample from the requested replay at this pixel"),
-        _ if tag == -1. => {
-            uncovered("sampled triangle or vertex lacks the requested vertex attribute")
-        }
+        _ if tag == -1. => Sample::empty(Availability::new(
+            Status::MissingAttribute,
+            Some("sampled triangle or vertex lacks the requested attribute"),
+        )),
         Mode::TriangleDensity if !value(0).is_finite() || value(0) <= 0. => {
             uncovered("raster barycentrics did not yield a finite positive triangle area")
         }
-        Mode::Wireframe | Mode::TriangleDensity => Sample::new(Value::Scalar(value(0))),
+        Mode::Wireframe | Mode::TriangleDensity => {
+            let sample = Sample::new(Value::Scalar(value(0)));
+            VisibleSource::from_tag(tag).map_or(sample, |source| sample.with_source(source.source()))
+        }
         Mode::Vertices | Mode::VertexNormals => {
             let xyz = [value(0), value(1), value(2)];
             if !xyz.iter().all(|component| component.is_finite())
@@ -426,16 +465,25 @@ pub(super) fn qualify_output(plane: &mut Plane) {
     if let Some(receipt) = &mut plane.geometry {
         let mut covered = 0;
         let mut missing = 0;
+        let mut available = 0;
         let mut visible = VisibleOutputPixels::default();
         let mut wire_edges = 0;
         let depth_qualified = matches!(plane.mode, Mode::Wireframe | Mode::TriangleDensity);
         for words in plane.words.chunks_exact(plane.mode.words() as usize) {
             if plane.mode == Mode::Overdraw {
                 covered += usize::from(f32::from_bits(words[0]) > 0.);
+                available += 1;
             } else {
                 let tag = f32::from_bits(*words.last().expect("geometry receipt word width"));
                 covered += usize::from(tag != -2.);
                 missing += usize::from(tag == -1.);
+                available += usize::from(match plane.mode {
+                    Mode::TriangleDensity => VisibleSource::from_tag(tag).is_some()
+                        && f32::from_bits(words[0]).is_finite()
+                        && f32::from_bits(words[0]) > 0.,
+                    Mode::VertexNormals => tag >= 0. && words[..3].iter().any(|&v| f32::from_bits(v) != 0.),
+                    _ => tag >= 0.,
+                });
                 if depth_qualified {
                     match VisibleSource::from_tag(tag) {
                         Some(VisibleSource::StandardMaterial) => visible.standard_material += 1,
@@ -448,6 +496,8 @@ pub(super) fn qualify_output(plane: &mut Plane) {
             }
         }
         receipt.covered_output_pixels = Some(covered);
+        receipt.raster_hit_output_pixels = Some(covered);
+        receipt.value_available_output_pixels = Some(available);
         receipt.missing_attribute_output_pixels = Some(missing);
         receipt.visible_output_pixels = depth_qualified.then_some(visible);
         receipt.wire_edge_output_pixels = (plane.mode == Mode::Wireframe).then_some(wire_edges);
@@ -465,6 +515,7 @@ mod tests {
             availability: Availability::READY,
             source_frame: Some(1),
             gi: None,
+            terrain_source_availability: None,
             geometry: None,
             producer: None,
             words: [0.0_f32, 2.0, 1.0, 3.0, 0.0, -2.0]
@@ -477,12 +528,24 @@ mod tests {
     }
 
     #[test]
+    fn vertex_color_distinguishes_a_missing_attribute_from_a_raster_miss() {
+        let plane = Plane {
+            mode: Mode::VertexColor, availability: Availability::READY, source_frame: Some(1),
+            gi: None, terrain_source_availability: None, geometry: None, producer: None,
+            words: [0_f32, 0., 0., 0., -1., 0., 0., 0., 0., -2.].map(f32::to_bits).to_vec(),
+        };
+        assert_eq!(sample(&plane, 0).availability.status, Status::MissingAttribute);
+        assert_eq!(sample(&plane, 5).availability.status, Status::Uncovered);
+    }
+
+    #[test]
     fn zero_alpha_black_is_a_covered_raw_vertex_color() {
         let plane = Plane {
             mode: Mode::VertexColor,
             availability: Availability::READY,
             source_frame: Some(1),
             gi: None,
+            terrain_source_availability: None,
             geometry: None,
             producer: None,
             words: [0.0_f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0]
@@ -495,6 +558,6 @@ mod tests {
             Some(Value::VertexColor([0., 0., 0., 0.]))
         ));
         assert_eq!(observed.availability.status, Status::Ready);
-        assert_eq!(sample(&plane, 5).availability.status, Status::Uncovered);
+        assert_eq!(sample(&plane, 5).availability.status, Status::MissingAttribute);
     }
 }

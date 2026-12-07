@@ -58,19 +58,18 @@ pub(super) fn write(
             .iter()
             .filter(|_| !mode.world() || mode.producer_image())
             .map(|&pixel| {
-                control(frame, plane, pixel, probe, |at| {
+                control_with_range(frame, plane, pixel, probe, job.ranges, |at| {
                     frame.placement_key(stream, at)
                 })
             })
             .collect::<Vec<_>>();
-        let range = match mode {
-            Mode::Depth => Some([job.depth_range.near, job.depth_range.far]),
+        let range = job.ranges.endpoints(mode).or(match mode {
             Mode::Ao | Mode::Roughness | Mode::Metallic | Mode::GiCoverage | Mode::Shadow | Mode::ShadowLod => {
                 Some([0., 1.])
             }
             Mode::GeometricNormal | Mode::ShadingNormal => Some([-1., 1.]),
             _ => None,
-        };
+        });
         let map = frame.world.as_ref().and_then(|report| report.map(mode));
         let spatial_legend = mode.spatial().then(|| {
             let (title, entries) = spatial::legend(mode);
@@ -81,11 +80,13 @@ pub(super) fn write(
         });
         let receipt = serde_json::json!({
             "mode": mode,
-            "source": mode.source(),
+            "source": mode.contract().source,
+            "contract": mode.contract(),
             "units": mode.units(),
             "range": range,
             "display_encoding": mode.display_encoding(),
             "irradiance_volume": plane.gi,
+            "terrain_source_availability": plane.terrain_source_availability,
             "geometry_replay": plane.geometry,
             "producer": plane.producer,
             "producer_legend": plane.producer.map(producers::Receipt::legend),
@@ -101,7 +102,7 @@ pub(super) fn write(
             "tile_origin": tile.to_array(),
             "controls": controls,
         });
-        let image = visualize(frame, plane, job.depth_range);
+        let image = visualize(frame, plane, job.ranges);
         write_png(
             &staging.path().join(filename),
             &image,
@@ -109,10 +110,10 @@ pub(super) fn write(
         )?;
         if let Some(tiles) = &mut tiles {
             image::imageops::replace(tiles, &image, i64::from(tile.x), i64::from(tile.y));
-            let name = match mode {
-                Mode::Depth => format!("{} · {}", mode.label(), job.depth_range.label()),
-                _ => mode.label().to_owned(),
-            };
+            let name = job.ranges.label(mode).map_or_else(
+                || mode.label().to_owned(),
+                |range| format!("{} · {range}", mode.label()),
+            );
             let status = plane.availability.status.label();
             let caption = match plane.source_frame {
                 Some(source) if frame.is_current_main_eye(plane) => {
@@ -158,11 +159,23 @@ pub(super) fn write(
     Ok(path)
 }
 
+#[cfg(test)]
 fn control(
     frame: &Frame,
     plane: &Plane,
     pixel: UVec2,
     probe: Option<EditorProbe>,
+    placement_at: impl FnOnce(UVec2) -> Option<String>,
+) -> serde_json::Value {
+    control_with_range(frame, plane, pixel, probe, DisplayRanges::default(), placement_at)
+}
+
+fn control_with_range(
+    frame: &Frame,
+    plane: &Plane,
+    pixel: UVec2,
+    probe: Option<EditorProbe>,
+    ranges: DisplayRanges,
     placement_at: impl FnOnce(UVec2) -> Option<String>,
 ) -> serde_json::Value {
     let probe = probe.filter(|probe| probe.point.mode == plane.mode);
@@ -198,14 +211,20 @@ fn control(
     let raster_pixel = (preview::full_readback(plane.mode) && viewport_sample.is_some())
         .then(|| geometry::raster_pixel(frame, sample_pixel).map(|p| p.to_array()))
         .flatten();
-    let placement = if is_producer {
-        None
-    } else if preview::full_readback(plane.mode) {
+    let main_pass_pixel = (viewport_sample.is_some() && plane.mode.has_main_pass_sample())
+        .then(|| geometry::raster_pixel(frame, sample_pixel))
+        .flatten();
+    let main_surface_key = (!is_producer && !preview::full_readback(plane.mode))
+        .then(|| placement_at(sample_pixel))
+        .flatten();
+    let placement = if preview::full_readback(plane.mode) {
         (sample.availability.status == Status::Ready)
             .then(|| plane.geometry.as_ref()?.placement_key().map(str::to_owned))
             .flatten()
+    } else if matches!(plane.mode, Mode::VertexColor | Mode::Overdraw) {
+        None
     } else {
-        placement_at(sample_pixel)
+        main_surface_key.clone()
     };
     serde_json::json!({
         "viewport_pixel": pixel.to_array(),
@@ -213,10 +232,17 @@ fn control(
         "sample_viewport_pixel": viewport_sample,
         "sample_target_pixel": (!is_producer && viewport_sample.is_some()).then(|| target_pixel(sample_pixel)).flatten(),
         "raster_pixel": raster_pixel,
+        "main_pass_pixel": main_pass_pixel.map(|p| p.to_array()),
+        "attachment_pixel": main_pass_pixel.map(|p| {
+            if plane.mode == Mode::Ao { p - UVec2::from_array(frame.camera.viewport_origin) } else { p }
+        }).map(|p| p.to_array()),
         "producer_pixel": source.filter(|_| !source_changed).map(|source| source.texel),
         "sample": sample,
         "visible_geometry_source": viewport_sample.and_then(|_| geometry::visible_source_at(frame, plane, sample_pixel)),
         "placement_key": placement,
+        "main_surface_placement_key": main_surface_key,
+        "display_clamped": (sample.availability.status == Status::Ready && ranges.endpoints(plane.mode).is_some())
+            .then(|| sample.value.is_some_and(|value| ranges.clamps(plane.mode, value))),
     })
 }
 
@@ -448,7 +474,7 @@ fn write_caption(image: &mut RgbaImage, origin: UVec2, width: u32, text: &str) {
     }
 }
 
-pub(super) fn visualize(frame: &Frame, plane: &Plane, depth_range: DepthRange) -> RgbaImage {
+pub(super) fn visualize(frame: &Frame, plane: &Plane, ranges: DisplayRanges) -> RgbaImage {
     let size = frame.size();
     if plane.mode.spatial() {
         return visualize_spatial(frame, plane);
@@ -506,21 +532,29 @@ pub(super) fn visualize(frame: &Frame, plane: &Plane, depth_range: DepthRange) -
         match plane.mode {
             Mode::Final => Rgba(plane.words[index].to_le_bytes()),
             Mode::Depth if plane.words[index] == 0 => uncovered(x, y),
-            Mode::Depth => gray(1. - depth_range.unit(f32::from_bits(plane.words[index]))),
-            Mode::Id if plane.words[2 * index + 1] != 1 => uncovered(x, y),
-            Mode::Id => Rgba(id_color(plane.words[2 * index])),
-            Mode::Ao => gray(f32::from_bits(plane.words[index])),
+            Mode::Depth => gray(1. - ranges.depth.unit(f32::from_bits(plane.words[index]))),
+            Mode::Id => match plane.words[2 * index + 1] {
+                1 => Rgba(id_color(plane.words[2 * index])),
+                2 => Rgba([128, 94, 43, 255]),
+                3 | 4 => Rgba([89, 94, 102, 255]),
+                _ => uncovered(x, y),
+            },
+            Mode::Ao if plane.words[2 * index + 1] != 0 => uncovered(x, y),
+            Mode::Ao => gray(f32::from_bits(plane.words[2 * index])),
             mode if mode.geometry().is_some() => {
                 let start = index * mode.words() as usize;
                 match geometry::sample(plane, start).value {
                     Some(Value::Scalar(value)) if mode == Mode::TriangleDensity => {
-                        gray((1. + 65536. * value).log2() / 12.)
+                        gray(log_display(value, ranges.density_max, 65536.))
                     }
                     Some(Value::Scalar(value)) => gray(value),
-                    Some(Value::Count(value)) => gray((1. + value as f32).log2() / 5.),
+                    Some(Value::Count(value)) => gray(log_display(value as f32, ranges.overdraw_max as f32, 1.)),
                     Some(Value::Vector(value)) => vector_color(mode, value, frame.camera.exposure),
                     Some(Value::VertexColor([r, g, b, _])) => {
                         vector_color(mode, [r, g, b], frame.camera.exposure)
+                    }
+                    _ if mode == Mode::VertexColor && f32::from_bits(plane.words[start + 4]) == -1. => {
+                        Rgba([69, 46, 63, 255])
                     }
                     _ => uncovered(x, y),
                 }
@@ -536,6 +570,10 @@ pub(super) fn visualize(frame: &Frame, plane: &Plane, depth_range: DepthRange) -
             }
         }
     })
+}
+
+fn log_display(value: f32, max: f32, scale: f32) -> f32 {
+    (1. + scale * value).log2() / (1. + scale * max).log2()
 }
 
 fn visualize_producer(frame: &Frame, plane: &Plane, receipt: producers::Receipt) -> RgbaImage {
@@ -725,6 +763,84 @@ mod tests {
     }
 
     #[test]
+    fn numeric_ranges_only_change_the_image_and_saturation_flag() {
+        let frame = test_frame(UVec2::new(1, 1));
+        for (mode, words) in [
+            (Mode::Depth, vec![1400_f32.to_bits()]),
+            (Mode::TriangleDensity, vec![0.05_f32.to_bits(), 2_f32.to_bits()]),
+            (Mode::Overdraw, vec![32_f32.to_bits()]),
+        ] {
+            let plane = Plane {
+                mode, words, availability: Availability::READY, source_frame: Some(frame.frame),
+                gi: None, terrain_source_availability: None, geometry: None, producer: None,
+            };
+            let narrow = DisplayRanges { depth: DepthRange::new(0., 1000.).unwrap(), density_max: 0.02, overdraw_max: 31 };
+            let wide = DisplayRanges { depth: DepthRange::new(0., 2500.).unwrap(), density_max: 2., overdraw_max: 128 };
+            let first = control_with_range(&frame, &plane, UVec2::ZERO, None, narrow, |_| Some("base:0x1".into()));
+            let second = control_with_range(&frame, &plane, UVec2::ZERO, None, wide, |_| Some("base:0x1".into()));
+            assert_eq!(first["sample"], second["sample"]);
+            assert_eq!(first["display_clamped"], true);
+            assert_eq!(second["display_clamped"], false);
+            assert_ne!(visualize(&frame, &plane, narrow), visualize(&frame, &plane, wide));
+            if mode == Mode::Overdraw {
+                assert!(first["placement_key"].is_null());
+                assert_eq!(first["main_surface_placement_key"], "base:0x1");
+            }
+        }
+    }
+
+    #[test]
+    fn vertex_color_does_not_assign_the_main_surface_key_to_the_replay() {
+        let frame = test_frame(UVec2::ONE);
+        let plane = Plane {
+            mode: Mode::VertexColor, words: [0_f32, 0., 0., 0., 1.].map(f32::to_bits).to_vec(),
+            availability: Availability::READY, source_frame: Some(frame.frame),
+            gi: None, terrain_source_availability: None, geometry: None, producer: None,
+        };
+        let report = control(&frame, &plane, UVec2::ZERO, None, |_| Some("base:0x1".into()));
+        assert!(report["placement_key"].is_null());
+        assert_eq!(report["main_surface_placement_key"], "base:0x1");
+        assert_eq!(report["sample"]["status"], "ready");
+    }
+
+    #[test]
+    fn probes_distinguish_id_background_untagged_and_portal_with_same_raw_tag() {
+        let frame = test_frame(UVec2::new(4, 1));
+        let plane = Plane {
+            mode: Mode::Id, words: vec![0, 0, 0, 3, 5, 2, u32::MAX - 1, 1],
+            availability: Availability::READY, source_frame: Some(frame.frame),
+            gi: None, terrain_source_availability: None, geometry: None, producer: None,
+        };
+        let image = visualize(&frame, &plane, DisplayRanges::default());
+        let classes = ["clear_depth", "untagged_surface", "ambiguous_portal", "terrain"];
+        for (x, class) in classes.into_iter().enumerate() {
+            assert_eq!(frame.sample(&plane, UVec2::new(x as u32, 0)).source, Some(class));
+        }
+        assert_ne!(image.get_pixel(0, 0), image.get_pixel(1, 0));
+        assert_eq!(image.get_pixel(3, 0).0, [131, 150, 203, 255]);
+    }
+
+    #[test]
+    fn ao_keeps_neutral_resolve_and_maps_the_actual_local_attachment_texel() {
+        let mut frame = test_frame(UVec2::new(4, 2));
+        frame.camera.main_pass_size = [2, 1];
+        let mut plane = Plane {
+            mode: Mode::Ao, words: [1_f32.to_bits(), 1].repeat(8),
+            availability: Availability::READY, source_frame: Some(frame.frame),
+            gi: None, terrain_source_availability: None, geometry: None, producer: None,
+        };
+        let pixel = UVec2::new(3, 1);
+        let clear = control(&frame, &plane, pixel, None, |_| None);
+        assert_eq!(clear["sample"]["source"], "clear_depth_resolve");
+        assert_eq!(clear["sample"]["status"], "uncovered");
+        assert_eq!(clear["sample"]["value"], 1.0);
+        assert_eq!(clear["attachment_pixel"], serde_json::json!([1, 0]));
+        assert_eq!(clear["main_pass_pixel"], serde_json::json!([11, 10]));
+        plane.words[15] = 0;
+        assert_eq!(frame.sample(&plane, pixel).availability.status, Status::Ready);
+    }
+
+    #[test]
     fn selected_markers_use_the_same_nearest_point_as_hover() {
         let size = UVec2::new(24, 8);
         let mut frame = test_frame(size);
@@ -744,6 +860,7 @@ mod tests {
                 availability: Availability::READY,
                 source_frame: Some(frame.frame),
                 gi: None,
+                terrain_source_availability: None,
                 geometry: None,
                 producer: None,
                 words: [0.0_f32, 0.0, 0.0, -2.0]
@@ -754,7 +871,7 @@ mod tests {
                 let index = ((pixel.y * size.x + pixel.x) * 4) as usize;
                 plane.words[index..index + 4].copy_from_slice(&[x, y, z, 1.0].map(f32::to_bits));
             }
-            let image = visualize(&frame, &plane, DepthRange::default());
+            let image = visualize(&frame, &plane, DisplayRanges::default());
             assert_eq!(geometry::marker_source(&frame, &plane, middle), expected);
             assert_eq!(
                 image.get_pixel(middle.x, middle.y),
@@ -888,6 +1005,7 @@ mod tests {
             availability: Availability::READY,
             source_frame: Some(10),
             gi: None,
+            terrain_source_availability: None,
             geometry: None,
             producer: None,
             words: vec![0.7_f32.to_bits(); (size.x * size.y) as usize],
@@ -944,15 +1062,16 @@ mod tests {
             availability: Availability::READY,
             source_frame: Some(frame.frame),
             gi: None,
+            terrain_source_availability: None,
             geometry: None,
             producer: None,
-            words: vec![0],
+            words: vec![0, 0],
         };
         let sample = frame.sample(&plane, UVec2::ZERO);
         assert!(matches!(sample.value, Some(Value::Scalar(0.))));
         assert_eq!(sample.availability.status, Status::Ready);
         assert_eq!(
-            *visualize(&frame, &plane, DepthRange::default()).get_pixel(0, 0),
+            *visualize(&frame, &plane, DisplayRanges::default()).get_pixel(0, 0),
             Rgba([0, 0, 0, 255])
         );
         for status in [Status::Disabled, Status::Pending, Status::Unsupported] {
@@ -961,7 +1080,7 @@ mod tests {
             assert_eq!(sample.availability.status, status);
             assert!(sample.value.is_none());
             assert_ne!(
-                *visualize(&frame, &plane, DepthRange::default()).get_pixel(0, 0),
+                *visualize(&frame, &plane, DisplayRanges::default()).get_pixel(0, 0),
                 Rgba([0, 0, 0, 255])
             );
         }

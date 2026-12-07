@@ -37,7 +37,8 @@ actually sampled. An expanded vertex marker records both the raw anchor
 (`sample_viewport_pixel` and `sample_target_pixel`). The `raster_pixel`
 identifies the actual attachment texel, including when the main pass renders
 at a different resolution. If the producer
-plane changed, the control reports it as uncovered. The selected-geometry\nreceipt also names the published placement or authored preview sampled. A\nplacement change before the new raster is captured invalidates the save.
+plane changed, the control reports it as uncovered. The selected-geometry receipt names the published placement or authored
+preview sampled. A selection change before the new raster invalidates the save.
 
 Development Game can take a capture with F9 after a launch with
 `--render-debug-runtime Screenshots/Diagnostics`. Set the available channels at
@@ -64,30 +65,37 @@ source render frames, availability, scale, and raw control samples.
 Camera matrices use column-major order. Tile offsets identify the start
 of each unmodified image below its caption.
 
-| Channel | Source and coverage |
-| --- | --- |
-| Final | The main eye's postprocessed color before the UI. Output is sRGB RGBA8 using the normal nearest sample coordinates. |
-| Linear depth | The main pass's opaque depth reconstructed as forward-axis distance in metres. The visualization maps the selected near bound to white and the far bound to black. A depth clear has no surface. |
-| Instance ID | The existing unsigned 32-bit placement prepass. The current camera's forward and deferred prepass queues qualify the source. A raw tag is associated with a placement where the main and source depths agree and the tag is nonzero. Equal depth inside a rendered portal aperture leaves ownership unresolved and preserves the raw tag. Transparent surfaces and untagged draws do not provide their own placement IDs. The resident publication revision must still match when resolving a key. |
-| Ambient occlusion | The resolved pre-lighting ambient visibility read by the shading path. Zero visualizes as black and one as white. A resolve receipt identifies the frame that actually ran the producer. |
+The [24-channel contract matrix](channels.md) defines the sources, scope, zero
+values and availability. The View menu uses those contracts as hover help
+and each export includes the corresponding row. Raw depth and ID use the main
+opaque texel. Current placement publication and prepass ownership qualify the
+visible key. With Vertex color's private raster and Overdraw's aggregate,
+the visible key is only contextual. It appears as "Visible main surface" in
+the probe and as `main_surface_placement_key` in JSON, with a null
+`placement_key`. The diagnostic ID classification leaves normal Editor
+picking unchanged.
+
+**Display range** sets the near and far depth in metres, with presets for
+interior and exterior distances. Triangle density uses main-pass px⁻².
+Overdraw counts layers per main-pass pixel, with no single owner. Both use a
+logarithmic display from black at zero to white at the editable limit. The
+pinned probe retains its pixel during range changes. The export records the
+display endpoints and whether a raw control falls at or beyond them. Each
+mode keeps its original measurement precision.
 
 ### Surface and lighting channels
 
-Use **Compare surface tiles** for four G-buffer channels and **Compare lighting
+Use **Compare surface tiles** for four material channels and **Compare lighting
 tiles** for the four lighting channels. Select either normal individually.
 Command-line batches can mix any channels on a single frame.
 
-| Channel | Control value |
-| --- | --- |
-| `base-color` | Linear RGB decoded by the current deferred shader. Lit colors are gamma-2.2 packed and quantized in the G-buffer. The unlit path decodes its effective color from RGB9E5. |
-| `roughness` | Quantized perceptual roughness in [0, 1], read before the BRDF remaps it. |
-| `metallic` | Quantized material metallic factor in [0, 1]. |
-| `shading-normal` | World-space unit normal decoded from the current G-buffer. It includes the effect of normal maps where the material writes them. |
-| `geometric-normal` | Camera-facing world-space face normal estimated from the selected opaque surface's reverse-Z depth. The center and four neighbors must pass depth, deferred ID and aperture checks. Opposite step lengths and independently reconstructed normals must agree. Discontinuities, unstable slopes and one-pixel borders can be uncovered. |
-| `direct` | RGB of the real PBR direct diffuse and specular accumulator after applied shadow visibility, before camera exposure. |
-| `indirect` | RGB of the real PBR indirect accumulator before exposure. It includes the sampled irradiance, ambient and environment terms used by this shader. Deferred lightmaps packed with emissive, transmission, separate SSR and later fog/composition are outside this accumulator. |
-| `gi-coverage` | Fraction in [0, 1] of the diffuse environment fallback replaced by the irradiance-volume sampler. This is aggregate shader coverage. The receipt counts real atlas bindings and marks active slots using a fallback because their image is unavailable. It reports a runtime generation, probe entity, physical slot and intensity only when the current active probe's atlas was bound to this view for the captured frame. Single-image layouts use physical slot zero. A zero value can coexist with a bound generation. |
-| `shadow` | Final receiving visibility used by PBR for the first shadow-map directional light in the selected view's GPU order. The sample identifies its zero-based light index, view-depth-selected primary cascade and next-cascade blend weight. Zero keeps only the primary cascade. Certified ray segments and beyond-range fallback have no cascade. Visibility includes contact modulation when this directional branch actually applies it. |
+The deferred draw decodes quantized base color, roughness, metallic and
+material normal from the current G-buffer. Its unlit path decodes base color
+from RGB9E5. Irradiance coverage records the actual bound atlas layout and
+missing-image slots. Runtime generation, entity, physical slot and intensity
+require a binding match. Single-image layouts use physical slot zero.
+Directional visibility reports the selected zero-based light index, primary
+cascade and next-cascade blend weight where cascades were sampled.
 
 Normal components encode as `0.5 + 0.5*N` in the PNG. The light maps visualize
 the exposure-scaled terms with `x/(1+x)` followed by sRGB encoding. Controls and
@@ -101,23 +109,35 @@ coverage requires the actual deferred lighting ID, matching current main
 opaque depth, and unambiguous ownership at a portal aperture. Sky, forward-only
 opaque writes, aperture ties and unlit PBR lighting are distinguished under
 the cursor. The map describes the opaque producer under any later transparent
-composition. A forward-only view reports the source as unsupported. An
-unconfigured irradiance-volume source reports disabled. Missing bound runtime
-data reports pending.
+composition. Mundus opts individual stock draws into deferred rendering and currently
+queues grass forward. Its blades provide geometry and opaque depth. The blade
+bridge also supports a global deferred default. A blade that writes the
+deferred lighting pass ID can supply its actual packed material and lighting
+values. An unconfigured irradiance-volume source reports disabled.
+Missing bound runtime data reports pending.
 
 The requested surface and lighting values are written by a temporary pipeline
 variant of the ordinary deferred light draw. The variant reuses its G-buffer,
 light, shadow and probe bindings. No mesh or lighting replay is needed. It
 writes only selected fields into a view-sized buffer after checking the actual
-deferred pass ID. The geometry channel uses the current depth directly.
-Unsupported device layout, storage size or failed specialization leave the
-ordinary light draw active. The ordinary pipeline and scene geometry are also
+deferred pass ID. For streamed Wilderness terrain, one request-scoped replay
+evaluates the same material input as the ordinary forward fragment, including
+the far-grass tint where applicable. It reuses the prepared draw and matches
+main opaque depth. The material normal comes from that input. Geometric
+normal uses the center and four neighbors of a recognized depth producer,
+rejecting borders, aperture ambiguity and inconsistent opposite slopes.
+In a mixed view, a Wilderness source failure is shown beside the usable
+deferred tile and recorded under `terrain_source_availability`. Unsupported
+device layout, storage size or failed specialization leave the ordinary
+light draw active. The ordinary pipeline and scene geometry are also
 used when a diagnostic request is absent.
 
 The CPU visualizations distinguish uncovered pixels from ready values. A
-nonready channel reports a reason, shows a status pattern, and carries no
-control value. Lighting settings govern whether AO runs. Diagnostics do not
-enable AO or override its quality.
+nonready channel reports a reason and shows a status pattern. An unassociated
+ID retains its raw tag. Clear-depth AO is checkerboard and may retain the
+neutral resolve value in the control. Lighting settings govern whether AO
+runs. The control records the attachment texel used by the lighting fragment,
+including when physical viewport and main-pass sizes differ.
 
 All entry points use a single bounded asynchronous readback of the active
 main eye. The renderer samples its current attachments after postprocessing
@@ -141,8 +161,8 @@ individually and in arbitrary command-line batches.
 | --- | --- |
 | `wireframe` | An edge within one main-pass pixel on the visible side of a submitted triangle. A sample is 1 on an edge, 0 in a covered interior, and uncovered when no supported triangle matches primary opaque depth. Nonperspective fragment barycentrics are required. |
 | `vertices` | A one-pixel point for each admitted vertex reference of the selected placement's currently submitted mesh parts. Controls give the producer's float32 world position in metres. Shared indices can land on the same pixel. |
-| `vertex-normals` | The world-space mesh normal at a selected vertex point, including the stock vertex decoder and normal transform. Color encodes XYZ as `0.5 + 0.5*N`. A missing attribute or invalid normal is uncovered. |
-| `vertex-color` | Perspective-interpolated linear mesh RGBA of the nearest supported replay triangle before PBR material or texture modulation. Coverage has its own attachment, preserving black and zero alpha. Missing vertex color is uncovered. |
+| `vertex-normals` | The world-space mesh normal at a selected vertex point, including the stock vertex decoder and normal transform. Color encodes XYZ as `0.5 + 0.5*N`. The probe distinguishes a missing attribute from an uncovered or invalid sample. |
+| `vertex-color` | Perspective-interpolated linear mesh RGBA of the nearest supported replay triangle before PBR material or texture modulation. Coverage has its own attachment, preserving black and zero alpha. A covered triangle without a vertex color attribute is marked Missing attribute. JSON gives raster-hit, value-available and missing-attribute pixel counts. |
 | `triangle-density` | Reciprocal area in main-pass pixels squared of a supported triangle matching current primary opaque depth. With affine barycentrics `b`, the value is `2 * abs(det(dFdx(b.xy), dFdy(b.xy)))`. An affine triangle spanning 100 square pixels reports 0.01. Geometry leaving the viewport is measured using the raster gradient of the submitted triangle; the image exposes only pixels covered inside the viewport. The source requires nonperspective fragment barycentrics. |
 | `overdraw` | Number of clipped, face-culled, alpha-tested, visibility-dithered primary triangle samples at the main-pass pixel, accumulated with no depth test. An opaque triangle behind another adds a sample wherever it also covers the pixel. A clear pixel reports zero. The additive target counts exactly below its stated float precision limit. A value at the limit is a lower bound. |
 

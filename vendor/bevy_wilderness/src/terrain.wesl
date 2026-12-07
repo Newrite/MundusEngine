@@ -885,8 +885,7 @@ fn ground_sun_visibility(uv: vec2<f32>) -> f32 {
 }
 
 @if(WILDERNESS_STREAMED && !PREPASS_PIPELINE)
-@fragment
-fn fragment(input: StreamedVertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
+fn streamed_surface(input: StreamedVertexOutput, is_front: bool) -> pbr_types::PbrInput {
     var in: VertexOutput;
     in.position = input.position;
     in.world_position = input.world_position;
@@ -903,9 +902,44 @@ fn fragment(input: StreamedVertexOutput, @builtin(front_facing) is_front: bool) 
         }
     }
     pbr.material.base_color = vec4(color, 1.0);
+    return pbr;
+}
+
+@if(WILDERNESS_STREAMED && !PREPASS_PIPELINE && !WILDERNESS_DIAGNOSTIC_SURFACE)
+@fragment
+fn fragment(input: StreamedVertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
+    let pbr = streamed_surface(input, is_front);
     var out: FragmentOutput;
     out.color = main_pass_post_lighting_processing(pbr, terrain_apply_lighting(pbr, 1.0, no_baked_light()));
     return out;
+}
+
+@if(WILDERNESS_DIAGNOSTIC_SURFACE)
+struct StreamedSurfaceOutput {
+    @location(0) primary: vec4f,
+    @if(WILDERNESS_DIAGNOSTIC_BASE_COLOR && WILDERNESS_DIAGNOSTIC_SHADING_NORMAL)
+    @location(1) shading_normal: vec4f,
+}
+
+@if(WILDERNESS_DIAGNOSTIC_SURFACE)
+@fragment
+fn diagnostic_streamed_surface(
+    input: StreamedVertexOutput,
+    @builtin(front_facing) is_front: bool,
+) -> StreamedSurfaceOutput {
+    var output: StreamedSurfaceOutput;
+    @if(WILDERNESS_DIAGNOSTIC_BASE_COLOR || WILDERNESS_DIAGNOSTIC_SHADING_NORMAL)
+    let pbr = streamed_surface(input, is_front);
+    @if(WILDERNESS_DIAGNOSTIC_BASE_COLOR) {
+        output.primary = pbr.material.base_color;
+        @if(WILDERNESS_DIAGNOSTIC_SHADING_NORMAL)
+        output.shading_normal = vec4f(pbr.N, 1.0);
+    }
+    @elif(WILDERNESS_DIAGNOSTIC_SHADING_NORMAL)
+    output.primary = vec4f(pbr.N, 1.0);
+    @else
+    output.primary = vec4f(1.0);
+    return output;
 }
 
 @if(!WILDERNESS_STREAMED)

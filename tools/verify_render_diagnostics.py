@@ -271,11 +271,13 @@ def main():
     run_capture(installation, output / "legacy-ao", "--resolution", "1050x810",
                 "--config", with_ao, "--capture-spawn-ao", legacy_ao)
     visibility, legacy = read_ao(legacy_ao)
-    rg = game["data"]["ao"][:, :, 0] / 255.
+    depth = game["data"]["depth"]
+    has_surface = (depth[:, :, 0] == depth[:, :, 1]) & (depth[:, :, 1] == depth[:, :, 2])
+    rg = game["data"]["ao"][:, :, 0][has_surface] / 255.
     assert np.isfinite(visibility).all() and (visibility >= 0).all() and (visibility <= 1).all()
-    assert np.ptp(rg) > .05 and np.ptp(visibility) > .05
-    errors = abs(visibility - rg)
-    correlation = np.corrcoef(visibility.ravel(), rg.ravel())[0, 1]
+    assert np.ptp(rg) > .05 and np.ptp(visibility[has_surface]) > .05
+    errors = abs(visibility[has_surface] - rg)
+    correlation = np.corrcoef(visibility[has_surface], rg)[0, 1]
     assert errors.mean() < .025 and correlation > .80, (errors.mean(), correlation)
     legacy.update(mean_abs_error=float(errors.mean()), p95_abs_error=float(np.quantile(errors, .95)),
                   correlation=float(correlation), request_frame=game["render_frame"])

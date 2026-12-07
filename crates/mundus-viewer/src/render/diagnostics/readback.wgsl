@@ -20,7 +20,7 @@ struct Params {
 // R32Uint tags for instance_id, R8Uint lighting pass IDs for deferred channels.
 @group(0) @binding(5) var uint_source: texture_2d<u32>;
 @group(0) @binding(6) var<storage, read> producer_words: array<u32>;
-@group(0) @binding(7) var<uniform> channel: vec4<u32>; // producer stride, offset, output words, lit-only
+@group(0) @binding(7) var<uniform> channel: vec4<u32>; // producer stride, offset, output words, requires lit material
 
 fn index(pixel: vec2<u32>) -> u32 {
     return pixel.y * params.viewport.z + pixel.x;
@@ -118,9 +118,15 @@ fn instance_id(@builtin(global_invocation_id) id: vec3<u32>) {
     let tag = textureLoad(uint_source, texel, 0).x;
     let offset = index(id.xy) * 2u;
     samples[offset] = tag;
-    var coverage = 0u;
-    if tag != 0u && main_z > 0.0 && main_z == prepass_z {
-        coverage = select(1u, 2u, aperture_covers_placement(texel, main_z));
+    var coverage = 0u; // clear main depth
+    if main_z > 0.0 {
+        if tag == 0u {
+            coverage = 3u; // visible opaque surface without a tag
+        } else if main_z != prepass_z {
+            coverage = 4u; // prepass tag belongs to another depth
+        } else {
+            coverage = select(1u, 2u, aperture_covers_placement(texel, main_z));
+        }
     }
     samples[offset + 1u] = coverage;
 }
@@ -128,8 +134,12 @@ fn instance_id(@builtin(global_invocation_id) id: vec3<u32>) {
 @compute @workgroup_size(8, 8)
 fn ambient_visibility(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.viewport.zw) { return; }
-    // The light shaders subtract the viewport origin before loading the resolved AO.
-    samples[index(id.xy)] = bitcast<u32>(textureLoad(float_source, id.xy, 0).x);
+    // Match the lighting fragment's coordinates. The resolve allocation follows
+    // the physical viewport, while lighting only reads its main-pass rectangle.
+    let texel = depth_pixel(id.xy);
+    let at = index(id.xy) * 2u;
+    samples[at] = bitcast<u32>(textureLoad(float_source, texel - params.viewport.xy, 0).x);
+    samples[at + 1u] = select(1u, 0u, textureLoad(main_depth, texel, 0) > 0.0);
 }
 
 
@@ -174,31 +184,48 @@ fn view_point(texel: vec2<u32>, depth: f32) -> vec3f {
     return homogeneous.xyz / homogeneous.w;
 }
 
-@compute @workgroup_size(8, 8)
-fn geometric_normal(@builtin(global_invocation_id) id: vec3<u32>) {
-    if any(id.xy >= params.viewport.zw) { return; }
-    let output = index(id.xy) * 4u;
-    let texel = depth_pixel(id.xy);
-    let depth = textureLoad(main_depth, texel, 0);
-    let coverage = deferred_coverage(texel, depth);
-    samples[output] = coverage;
-    if coverage != 0u { return; }
+fn terrain_hit(value: vec4f) -> bool {
+    return select(value.a, value.r, channel.y != 0u) > 0.0;
+}
 
-    samples[output] = 6u;
-    let local = texel - params.viewport.xy;
-    if any(local == vec2u(0)) || any(local + 1u >= params.extents.xy) { return; }
-    let neighbors = array(
-        texel + vec2u(1, 0), texel - vec2u(1, 0),
-        texel + vec2u(0, 1), texel - vec2u(0, 1),
-    );
-    let pass_id = textureLoad(uint_source, texel, 0).x;
+fn start_terrain_sample(texel: vec2u, depth: f32, output: u32) -> bool {
+    // When the deferred compute ran first, retain its result at every pixel
+    // outside this forwarded draw, including its precise failure reason.
+    if channel.x == 0u {
+        samples[output] = select(1u, 2u, depth > 0.0);
+    }
+    if depth <= 0.0 || !terrain_hit(textureLoad(float_source, texel, 0)) { return false; }
+    if aperture_covers_placement(texel, depth) {
+        samples[output] = 4u;
+        return false;
+    }
+    return true;
+}
+
+fn store_vector(output: u32, status: u32, value: vec3f) {
+    samples[output] = status;
+    let bits = bitcast<vec3u>(value);
+    samples[output + 1u] = bits.x;
+    samples[output + 2u] = bits.y;
+    samples[output + 3u] = bits.z;
+}
+
+@compute @workgroup_size(8, 8)
+fn terrain_channel(@builtin(global_invocation_id) id: vec3u) {
+    if any(id.xy >= params.viewport.zw) { return; }
+    let texel = depth_pixel(id.xy);
+    let output = index(id.xy) * 4u;
+    if start_terrain_sample(texel, textureLoad(main_depth, texel, 0), output) {
+        store_vector(output, 8u, textureLoad(float_source, texel, 0).xyz);
+    }
+}
+
+fn depth_normal(texel: vec2u, depth: f32, output: u32, terrain: bool) {
+    let neighbors = depth_neighbors(texel);
     let point = view_point(texel, depth);
     var edges: array<vec3f, 4>;
     for (var j = 0u; j < 4u; j++) {
-        let z = textureLoad(main_depth, neighbors[j], 0);
-        if deferred_coverage(neighbors[j], z) != 0u ||
-            textureLoad(uint_source, neighbors[j], 0).x != pass_id { return; }
-        edges[j] = view_point(neighbors[j], z) - point;
+        edges[j] = view_point(neighbors[j], textureLoad(main_depth, neighbors[j], 0)) - point;
     }
     let length2 = vec4f(dot(edges[0], edges[0]), dot(edges[1], edges[1]),
                         dot(edges[2], edges[2]), dot(edges[3], edges[3]));
@@ -214,11 +241,57 @@ fn geometric_normal(@builtin(global_invocation_id) id: vec3<u32>) {
     let toward_eye = select(-point, vec3f(0, 0, 1), params.color_space.y != 0u);
     let n = select(-first, first, dot(first, toward_eye) >= 0.0);
     let world = normalize((params.world_from_view * vec4(n, 0.0)).xyz);
-    samples[output] = 0u;
-    let bits = bitcast<vec3u>(world);
-    samples[output + 1u] = bits.x;
-    samples[output + 2u] = bits.y;
-    samples[output + 3u] = bits.z;
+    store_vector(output, select(0u, 8u, terrain), world);
+}
+
+fn is_interior(texel: vec2u) -> bool {
+    let local = texel - params.viewport.xy;
+    return all(local > vec2u(0)) && all(local + 1u < params.extents.xy);
+}
+
+fn depth_neighbors(texel: vec2u) -> array<vec2u, 4> {
+    return array(texel + vec2u(1, 0), texel - vec2u(1, 0),
+                 texel + vec2u(0, 1), texel - vec2u(0, 1));
+}
+
+@compute @workgroup_size(8, 8)
+fn geometric_normal(@builtin(global_invocation_id) id: vec3u) {
+    if any(id.xy >= params.viewport.zw) { return; }
+    let texel = depth_pixel(id.xy);
+    let output = index(id.xy) * 4u;
+    let depth = textureLoad(main_depth, texel, 0);
+    let coverage = deferred_coverage(texel, depth);
+    samples[output] = coverage;
+    if coverage != 0u { return; }
+    samples[output] = 6u;
+    if !is_interior(texel) { return; }
+    let pass_id = textureLoad(uint_source, texel, 0).x;
+    let neighbors = depth_neighbors(texel);
+    for (var j = 0u; j < 4u; j++) {
+        let at = neighbors[j];
+        if deferred_coverage(at, textureLoad(main_depth, at, 0)) != 0u ||
+           textureLoad(uint_source, at, 0).x != pass_id { return; }
+    }
+    depth_normal(texel, depth, output, false);
+}
+
+@compute @workgroup_size(8, 8)
+fn terrain_geometric_normal(@builtin(global_invocation_id) id: vec3u) {
+    if any(id.xy >= params.viewport.zw) { return; }
+    let texel = depth_pixel(id.xy);
+    let output = index(id.xy) * 4u;
+    let depth = textureLoad(main_depth, texel, 0);
+    if !start_terrain_sample(texel, depth, output) { return; }
+    samples[output] = 6u;
+    if !is_interior(texel) { return; }
+    let neighbors = depth_neighbors(texel);
+    for (var j = 0u; j < 4u; j++) {
+        let at = neighbors[j];
+        let z = textureLoad(main_depth, at, 0);
+        if z <= 0.0 || !terrain_hit(textureLoad(float_source, at, 0)) ||
+           aperture_covers_placement(at, z) { return; }
+    }
+    depth_normal(texel, depth, output, true);
 }
 
 @compute @workgroup_size(8, 8)

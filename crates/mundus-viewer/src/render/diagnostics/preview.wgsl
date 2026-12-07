@@ -32,24 +32,31 @@ fn diagnostic_rgb(pixel: vec2u, size: vec2u) -> vec3f {
             return gray(1.0 - (x - display.near) / (display.far - display.near));
         }
         case 2u: { // Placement ID
-            if samples[start + 1u] != 1u { return checkerboard(pixel); }
+            let association = samples[start + 1u];
+            if association == 3u || association == 4u { return vec3f(0.35, 0.37, 0.40); }
+            if association == 2u { return vec3f(0.50, 0.37, 0.17); }
+            if association != 1u { return checkerboard(pixel); }
             let mixed = first * 0x9e3779b9u;
             let value = mixed ^ ((mixed >> 17u) | (mixed << 15u));
             let rgb = (vec3u(value, value >> 8u, value >> 16u) & vec3u(255u)) / 2u + 96u;
             return vec3f(rgb) / 255.0;
         }
-        case 3u: { return gray(x); } // AO
+        case 3u: { // Resolved AO on surfaces; the clear-depth resolve's neutral is metadata.
+            if samples[start + 1u] != 0u { return checkerboard(pixel); }
+            return gray(x);
+        }
         case 9u, 10u, 11u: { // Wireframe, vertex color, triangle density
             let tag = bitcast<f32>(samples[start + display.stride - 1u]);
-            if tag == -2.0 || tag == -1.0 { return checkerboard(pixel); }
+            if tag == -2.0 { return checkerboard(pixel); }
+            if tag == -1.0 { return vec3f(69, 46, 63) / 255.0; }
             if display.encoding == 9u { return gray(x); }
             if display.encoding == 10u {
                 return srgb(vec3f(x, bitcast<f32>(samples[start + 1u]), bitcast<f32>(samples[start + 2u])));
             }
             if !(x > 0.0 && x <= 3.402823e38) { return checkerboard(pixel); }
-            return gray(log2(1.0 + 65536.0 * x) / 12.0);
+            return gray(log2(1.0 + 65536.0 * x) / log2(1.0 + 65536.0 * display.far));
         }
-        case 12u: { return gray(log2(1.0 + f32(u32(x))) / 5.0); } // Overdraw
+        case 12u: { return gray(log2(1.0 + f32(u32(x))) / log2(1.0 + display.far)); } // Overdraw
         case 14u: { // Caster depth
             if !(x > 0.0 && x <= 1.0) { return checkerboard(pixel); }
             return gray(0.16 + 0.84 * x);
@@ -63,8 +70,8 @@ fn diagnostic_rgb(pixel: vec2u, size: vec2u) -> vec3f {
             let hdr = max(vec3f(0.0), rgb);
             return srgb(hdr / (vec3f(1.0) + hdr));
         }
-        default: { // Deferred channels use word zero for coverage.
-            if first != 0u { return checkerboard(pixel); }
+        default: { // Zero names deferred coverage; eight names the terrain producer.
+            if first != 0u && first != 8u { return checkerboard(pixel); }
             let f = bitcast<f32>(samples[start + 1u]);
             if !(abs(f) <= 3.402823e38) { return checkerboard(pixel); }
             if display.encoding == 7u { return gray(f); } // Deferred scalars

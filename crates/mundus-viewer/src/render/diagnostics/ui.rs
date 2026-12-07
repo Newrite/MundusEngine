@@ -133,7 +133,7 @@ impl Tile {
 #[derive(PartialEq)]
 struct Selection {
     view: View,
-    depth_range: DepthRange,
+    ranges: DisplayRanges,
     viewport: preview::Viewport,
     space: String,
     placement: Option<GeometryPlacement<'static>>,
@@ -340,7 +340,7 @@ impl LiveView {
         let request = preview::Request {
             generation: self.generation,
             viewport,
-            depth_range: self.selection.depth_range,
+            ranges: self.selection.ranges,
             pixel,
             shadow: self.selection.shadow,
             outputs,
@@ -365,7 +365,7 @@ impl LiveView {
 
 pub(crate) struct ViewMenu {
     view: View,
-    depth_range: DepthRange,
+    ranges: DisplayRanges,
     live: Option<LiveView>,
     generation: u64,
     last_hover: Option<EditorProbe>,
@@ -380,7 +380,7 @@ impl Default for ViewMenu {
     fn default() -> Self {
         Self {
             view: View::Scene,
-            depth_range: DepthRange::default(),
+            ranges: DisplayRanges::default(),
             live: None,
             generation: 0,
             last_hover: None,
@@ -429,15 +429,30 @@ impl ViewMenu {
                 ),
                 ("Open world", Mode::OPEN_WORLD.as_slice()),
             ] {
-                ui.menu_button(label, |ui| {
+                let menu = ui.menu_button(label, |ui| {
                     for &mode in modes {
-                        ui.selectable_value(&mut self.view, View::Channel(mode), mode.label())
-                            .on_hover_text(mode.source());
+                        let choice = ui.selectable_value(&mut self.view, View::Channel(mode), mode.label())
+                                                        .on_hover_ui(|ui| {
+                                let contract = mode.contract();
+                                ui.label(contract.source);
+                                ui.label(contract.applies_to);
+                                ui.label(contract.zero_or_clear);
+                                ui.label(contract.missing);
+                            });
+                        note(mode.code(), &choice, ui.clip_rect());
                     }
                     if self.view != previous {
                         ui.close_kind(egui::UiKind::Menu);
                     }
                 });
+                let menu_widget = match label {
+                    "Frame" => "frame-channels",
+                    "Surface" => "surface-channels",
+                    "Lighting" => "lighting-channels",
+                    "Geometry" => "geometry-channels",
+                    _ => "world-channels",
+                };
+                note(menu_widget, &menu.response, ui.clip_rect());
             }
             ui.separator();
             for (label, modes, widget) in [
@@ -475,17 +490,6 @@ impl ViewMenu {
                     ui.close();
                 }
             }
-            if self.view.modes().contains(&Mode::Depth) {
-                ui.separator();
-                ui.menu_button(
-                    format!("Depth range · {}", self.depth_range.label()),
-                    |ui| {
-                        for range in DepthRange::PRESETS {
-                            ui.selectable_value(&mut self.depth_range, range, range.label());
-                        }
-                    },
-                );
-            }
         });
         note("menu", &response.response, ui.clip_rect());
         if self.view.modes().contains(&Mode::ShadowLod) {
@@ -511,6 +515,55 @@ impl ViewMenu {
                 });
                 note("shadow-source", &choice.response, ui.clip_rect());
             }
+        }
+        if self.view.modes().iter().any(|&mode| self.ranges.endpoints(mode).is_some()) {
+            let (range, _) = egui::containers::menu::MenuButton::new("Display range")
+                .config(
+                    egui::containers::menu::MenuConfig::default()
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+                )
+                .ui(ui, |ui| {
+                    if self.view.modes().contains(&Mode::Depth) {
+                        ui.label("Linear depth (m)");
+                        let mut near = self.ranges.depth.near;
+                        let mut far = self.ranges.depth.far;
+                        let min = ui.add(egui::DragValue::new(&mut near).speed(1.).prefix("Near "));
+                        note("depth-near", &min, ui.clip_rect());
+                        let max = ui.add(egui::DragValue::new(&mut far).speed(10.).prefix("Far "));
+                        note("depth-far", &max, ui.clip_rect());
+                        if (min.changed() || max.changed()) && let Ok(range) = DepthRange::new(near, far) {
+                            self.ranges.depth = range;
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            for range in DepthRange::PRESETS {
+                                let response = ui.selectable_value(&mut self.ranges.depth, range, range.label());
+                                if range.far == 1000. {
+                                    note("depth-1000", &response, ui.clip_rect());
+                                } else if range.far == 2500. {
+                                    note("depth-2500", &response, ui.clip_rect());
+                                }
+                            }
+                        });
+                    }
+                    if self.view.modes().contains(&Mode::TriangleDensity) {
+                        let density = ui.add(egui::DragValue::new(&mut self.ranges.density_max)
+                            .speed(0.0001)
+                            .range(0.000001..=1000000.)
+                            .custom_formatter(|value, _| DisplayRanges::density_limit_label(value))
+                            .prefix("Density white at ")
+                            .suffix(" px⁻²"));
+                        note("density-max", &density, ui.clip_rect());
+                    }
+                    if self.view.modes().contains(&Mode::Overdraw) {
+                        let overdraw = ui.add(egui::DragValue::new(&mut self.ranges.overdraw_max)
+                            .speed(1.)
+                            .range(1..=(1 << 24))
+                            .prefix("Overdraw white at ")
+                            .suffix(" layers/pixel"));
+                        note("overdraw-max", &overdraw, ui.clip_rect());
+                    }
+                });
+            note("display-range", &range, ui.clip_rect());
         }
         let save = ui.add_enabled(
             diagnostics.job.is_none(),
@@ -591,7 +644,7 @@ impl ViewMenu {
         diagnostics.start_capture(
             path,
             modes,
-            self.depth_range,
+            self.ranges,
             CaptureControls::Editor(EditorCapture {
                 viewport,
                 space: space.to_owned(),
@@ -644,14 +697,15 @@ impl ViewMenu {
         });
         let shadow = self.shadow.filter(|_| self.view.modes().contains(&Mode::ShadowLod));
         let now = Instant::now();
-        let selection_changed = self.live.as_ref().is_none_or(|live| {
+        let probe_context_changed = self.live.as_ref().is_none_or(|live| {
             live.selection.view != self.view
-                || live.selection.depth_range != self.depth_range
                 || live.selection.viewport != viewport
                 || live.selection.space != space
                 || live.selection.placement.as_ref() != placement.as_ref()
                 || live.selection.shadow != shadow
         });
+        let selection_changed = probe_context_changed
+            || self.live.as_ref().is_some_and(|live| live.selection.ranges != self.ranges);
         if selection_changed {
             let mut next_refresh = now;
             if let Some(old) = self.live.take() {
@@ -665,7 +719,7 @@ impl ViewMenu {
             self.live = Some(LiveView {
                 selection: Selection {
                     view: self.view,
-                    depth_range: self.depth_range,
+                    ranges: self.ranges,
                     viewport,
                     space: space.to_owned(),
                     placement: placement.map(GeometryPlacement::into_owned),
@@ -680,7 +734,7 @@ impl ViewMenu {
             });
         }
         if save_requested {
-            if selection_changed && (self.pinned_probe.is_some() || self.last_hover.is_some()) {
+            if probe_context_changed && (self.pinned_probe.is_some() || self.last_hover.is_some()) {
                 diagnostics.saved = Some(Err(
                     "view, camera, viewport or space changed before saving the probe".to_owned(),
                 ));
@@ -688,7 +742,7 @@ impl ViewMenu {
                 self.start_save(diagnostics, viewport, space);
             }
         }
-        if selection_changed {
+        if probe_context_changed {
             self.clear_probe();
         }
         let live = self.live.as_mut().expect("active View");
@@ -792,11 +846,10 @@ impl ViewMenu {
         };
         for (index, tile) in live.tiles.iter_mut().enumerate() {
             let rect = tile_rect(bounds, tiles, index);
-            let title = if tile.mode == Mode::Depth {
-                format!("{} · {}", tile.mode.label(), self.depth_range.label())
-            } else {
-                tile.mode.label().to_owned()
-            };
+            let title = self.ranges.label(tile.mode).map_or_else(
+                || tile.mode.label().to_owned(),
+                |range| format!("{} · {range}", tile.mode.label()),
+            );
             let mut lines = vec![title];
             if index == 0
                 && let Some(frame) = shared_frame
@@ -971,6 +1024,11 @@ impl ViewMenu {
                         });
                     }
                 }
+                if let Some(issue) = plane.terrain_source_availability
+                    .filter(|status| status.status != Status::Ready && current.slot.is_some())
+                {
+                    lines.push(format!("Wilderness terrain · {}", status_text(issue)));
+                }
                 if current.slot.is_some() {
                     if let Some(key) = plane
                         .geometry
@@ -987,7 +1045,7 @@ impl ViewMenu {
                         lines.push(format!("Bound runtime GI generation {generation}"));
                     }
                     if let Some(probe) = probe {
-                        annotate_probe(&mut lines, frame, plane, probe, stream);
+                        annotate_probe(&mut lines, frame, plane, probe, stream, self.ranges);
                     }
                 }
             } else {
@@ -1226,6 +1284,7 @@ fn annotate_probe(
     plane: &Plane,
     probe: EditorProbe,
     stream: &Stream,
+    ranges: DisplayRanges,
 ) {
     let pixel = probe.point.pixel;
     let producer = ProducerProbe::at(frame, plane, pixel);
@@ -1255,7 +1314,10 @@ fn annotate_probe(
     }
     let at = geometry::marker_source(frame, plane, pixel);
     let sample = frame.sample(plane, at);
-    let value = describe(plane.mode, sample);
+    let mut value = describe(plane.mode, sample);
+    if sample.availability.status == Status::Ready && sample.value.is_some_and(|value| ranges.clamps(plane.mode, value)) {
+        value.push_str(" · display clamped");
+    }
     if plane.mode.producer_image() {
         if let Some(source) = producer {
             lines.push(format!(
@@ -1266,7 +1328,7 @@ fn annotate_probe(
     } else {
         let origin = UVec2::from_array(frame.camera.viewport_origin);
         let target = pixel + origin;
-        let coordinate = match preview::full_readback(plane.mode)
+        let coordinate = match plane.mode.has_main_pass_sample()
             .then(|| geometry::raster_pixel(frame, at))
             .flatten()
             .filter(|&raster| raster != target)
@@ -1281,7 +1343,7 @@ fn annotate_probe(
         if !preview::full_readback(plane.mode)
             && let Some(key) = frame.placement_key(stream, at)
         {
-            lines.push(key);
+            lines.push(format!("Visible main surface {key}"));
         }
     }
 }
@@ -1331,13 +1393,23 @@ fn describe(mode: Mode, sample: Sample) -> String {
         }
         None => return status_text(sample.availability),
     };
+    let source = match sample.source {
+        Some("terrain") => Some("Terrain"),
+        Some("streamed_terrain_material") => Some("Wilderness material"),
+        Some("streamed_terrain_depth") => Some("Wilderness depth"),
+        Some("deferred_surface_depth") => Some("Deferred surface depth"),
+        Some("deferred_pbr") => Some("Deferred PBR"),
+        Some("standard_material") => Some("StandardMaterial"),
+        Some("streamed_terrain") => Some("Wilderness"),
+        Some("procedural_grass") => Some("Procedural grass"),
+        Some("aggregate_replay_layers") => Some("aggregate · no single owner"),
+        _ => None,
+    };
     if sample.availability.status == Status::Ready {
-        sample
-            .availability
-            .reason
-            .map_or_else(|| value.clone(), |reason| format!("{value} · {reason}"))
+        [Some(value.as_str()), source, sample.availability.reason].into_iter().flatten().collect::<Vec<_>>().join(" · ")
     } else {
-        format!("{} · {value}", sample.availability.status.label())
+        [Some(sample.availability.status.label()), Some(value.as_str()), sample.availability.reason]
+            .into_iter().flatten().collect::<Vec<_>>().join(" · ")
     }
 }
 
@@ -1446,7 +1518,7 @@ mod request_tests {
         LiveView {
             selection: Selection {
                 view: View::Compare("Frame", &Mode::DEFAULT),
-                depth_range: DepthRange::default(),
+                ranges: DisplayRanges::default(),
                 viewport,
                 space: "observatory".to_owned(),
                 placement: None,
@@ -1471,7 +1543,7 @@ mod request_tests {
         let request = preview::Request {
             generation: live.generation,
             viewport,
-            depth_range: DepthRange::default(),
+            ranges: DisplayRanges::default(),
             pixel: None,
             shadow: None,
             outputs: live
@@ -1517,6 +1589,7 @@ mod request_tests {
                     availability: Availability::READY,
                     source_frame: Some(render_frame),
                     gi: None,
+                    terrain_source_availability: None,
                     geometry: None,
                     producer: None,
                     words: Vec::new(),

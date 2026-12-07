@@ -166,12 +166,12 @@ pub(super) struct ShadowSample {
 
 pub(super) fn sample(mode: Mode, words: &[u32]) -> Sample {
     let reason = match words[0] {
-        0 => None,
+        0 | 8 => None,
         1 => Some("opaque depth clear"),
-        2 => Some("visible opaque surface did not write the selected deferred path"),
+        2 => Some("visible opaque surface did not supply this producer value"),
         3 => Some("the deferred depth differs from the main opaque depth"),
         4 => Some("deferred source ownership is ambiguous inside a coplanar portal aperture"),
-        5 => Some("unlit deferred material bypassed PBR lighting"),
+        5 => Some("unlit deferred material bypassed the lit PBR path"),
         6 => Some("depth neighborhood cannot establish a consistent face"),
         7 => Some("the surface does not receive shadow maps from a directional light"),
         _ => Some("unrecognized deferred pixel coverage"),
@@ -222,7 +222,13 @@ pub(super) fn sample(mode: Mode, words: &[u32]) -> Sample {
             ));
         }
     };
-    Sample::new(value)
+    let source = match (mode, words[0]) {
+        (Mode::GeometricNormal, 8) => "streamed_terrain_depth",
+        (Mode::GeometricNormal, _) => "deferred_surface_depth",
+        (_, 8) => "streamed_terrain_material",
+        _ => "deferred_pbr",
+    };
+    Sample::new(value).with_source(source)
 }
 
 #[cfg(test)]

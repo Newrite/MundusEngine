@@ -60,7 +60,7 @@ impl Viewport {
 pub(super) struct Request {
     pub generation: u64,
     pub viewport: Viewport,
-    pub depth_range: DepthRange,
+    pub ranges: DisplayRanges,
     pub pixel: Option<UVec2>,
     pub shadow: Option<producers::ShadowKey>,
     pub outputs: Vec<(Mode, Target)>,
