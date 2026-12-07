@@ -5,6 +5,7 @@ mod geometry;
 mod geometry_timing;
 mod gpu;
 mod id_source;
+mod preview;
 mod world;
 pub(crate) mod ui;
 pub(crate) use gpu::install_unrelated_shader_probe;
@@ -435,6 +436,7 @@ impl Launch {
 struct Request {
     id: u64,
     modes: Vec<Mode>,
+    preview: Option<preview::Request>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -456,7 +458,7 @@ impl Status {
             Self::Pending => "Pending",
             Self::Unsupported => "Unsupported",
             Self::Uncovered => "Uncovered",
-            Self::Failed => "Readback failed",
+            Self::Failed => "Failed",
         }
     }
 }
@@ -515,6 +517,7 @@ struct Frame {
     planes: Vec<Plane>,
     timing: Option<serde_json::Value>,
     world: Option<world::Report>,
+    preview: Option<preview::Request>,
 }
 
 impl Frame {
@@ -540,9 +543,21 @@ impl Frame {
                 Some("outside viewport"),
             ));
         }
-        let index =
-            (u64::from(pixel.y) * u64::from(size.x) + u64::from(pixel.x)) * plane.mode.words();
-        let value = plane.words[index as usize];
+        let index = if let Some(preview) = &self.preview
+            && !preview::full_readback(plane.mode)
+        {
+            if preview.pixel != Some(pixel) || plane.words.is_empty() {
+                return Sample::empty(Availability::new(
+                    Status::Uncovered,
+                    Some("pixel was not probed in this frame"),
+                ));
+            }
+            0
+        } else {
+            ((u64::from(pixel.y) * u64::from(size.x) + u64::from(pixel.x)) * plane.mode.words())
+                as usize
+        };
+        let value = plane.words[index];
         match plane.mode {
             Mode::Final => Sample::new(Value::Color(value.to_le_bytes())),
             Mode::Depth if value == 0 => Sample {
@@ -550,10 +565,10 @@ impl Frame {
                 value: Some(Value::Scalar(0.)),
             },
             Mode::Depth | Mode::Ao => Sample::new(Value::Scalar(f32::from_bits(value))),
-            Mode::Id if plane.words[index as usize + 1] != 1 => Sample {
+            Mode::Id if plane.words[index + 1] != 1 => Sample {
                 availability: Availability::new(
                     Status::Uncovered,
-                    Some(if plane.words[index as usize + 1] == 2 {
+                    Some(if plane.words[index + 1] == 2 {
                         "source placement and portal share depth inside the aperture"
                     } else {
                         "no placement tag associated with the main opaque surface"
@@ -562,11 +577,8 @@ impl Frame {
                 value: Some(Value::Id(value)),
             },
             Mode::Id => Sample::new(Value::Id(value)),
-            mode if mode.geometry().is_some() => geometry::sample(plane, index as usize),
-            mode => deferred::sample(
-                mode,
-                &plane.words[index as usize..][..mode.words() as usize],
-            ),
+            mode if mode.geometry().is_some() => geometry::sample(plane, index),
+            mode => deferred::sample(mode, &plane.words[index..][..mode.words() as usize]),
         }
     }
 
@@ -625,6 +637,9 @@ impl Sample {
 pub(crate) struct Diagnostics {
     request: Option<Request>,
     latest: Option<Frame>,
+    preview_request: Option<Request>,
+    preview_frame: Option<Frame>,
+    saved: Option<Result<PathBuf, String>>,
     sequence: u64,
     editor_output: Option<PathBuf>,
     launch: Launch,
@@ -648,8 +663,32 @@ impl Diagnostics {
     fn submit(&mut self, modes: Vec<Mode>) -> u64 {
         self.sequence = self.sequence.wrapping_add(1);
         let id = self.sequence;
-        self.request = Some(Request { id, modes });
+        self.request = Some(Request {
+            id,
+            modes,
+            preview: None,
+        });
         id
+    }
+
+    fn submit_preview(&mut self, modes: Vec<Mode>, preview: preview::Request) -> u64 {
+        self.sequence = self.sequence.wrapping_add(1);
+        let id = self.sequence;
+        self.preview_request = Some(Request {
+            id,
+            modes,
+            preview: Some(preview),
+        });
+        id
+    }
+
+    fn cancel_preview(&mut self) {
+        self.preview_request = None;
+        self.preview_frame = None;
+    }
+
+    fn next_request(&self) -> Option<&Request> {
+        self.request.as_ref().or(self.preview_request.as_ref())
     }
 
     fn start_capture(
@@ -661,6 +700,7 @@ impl Diagnostics {
         exit: bool,
     ) {
         let request = self.submit(modes.clone());
+        self.saved = None;
         self.job = Some(CaptureJob {
             request,
             deadline: Instant::now() + Duration::from_secs(8),
@@ -689,6 +729,9 @@ pub(crate) fn install(app: &mut App, launch: Launch, editor_output: Option<PathB
     app.insert_resource(Diagnostics {
         request: None,
         latest: None,
+        preview_request: None,
+        preview_frame: None,
+        saved: None,
         sequence: 0,
         editor_output,
         launch,
@@ -778,18 +821,22 @@ fn drive(
                 let render_frame = frame.frame;
                 let output = capture::write(&job, frame, &stream);
                 diagnostics.completed |= job.exit;
-                if diagnostics.editor_output.is_none() {
-                    diagnostics.latest = None;
-                }
+                diagnostics.latest = None;
                 match output {
                     Ok(path) => {
                         info!(path = %path.display(), render_frame, "render diagnostic capture saved");
+                        if diagnostics.editor_output.is_some() {
+                            diagnostics.saved = Some(Ok(path));
+                        }
                         if job.exit {
                             exit.write(AppExit::Success);
                         }
                     }
                     Err(error) => {
                         error!(%error, path = %job.output.display(), "render diagnostic capture failed");
+                        if diagnostics.editor_output.is_some() {
+                            diagnostics.saved = Some(Err(error.to_string()));
+                        }
                         if job.exit {
                             exit.write(AppExit::error());
                         }
@@ -798,7 +845,11 @@ fn drive(
             }
         } else if expired {
             diagnostics.request = None;
-            error!("main eye did not submit the render diagnostic request");
+            let reason = "main eye did not complete the render diagnostic request";
+            error!("{reason}");
+            if diagnostics.editor_output.is_some() {
+                diagnostics.saved = Some(Err(reason.to_owned()));
+            }
             if job.exit {
                 exit.write(AppExit::error());
             }
@@ -809,8 +860,7 @@ fn drive(
 
     if let Ok((entity, mut camera, placement_prepass, original)) = cameras.single_mut() {
         let modes = diagnostics
-            .request
-            .as_ref()
+            .next_request()
             .map(|request| request.modes.as_slice());
         let needs_id =
             modes.is_some_and(|modes| modes.contains(&Mode::Id)) && diagnostics.runtime_ids;

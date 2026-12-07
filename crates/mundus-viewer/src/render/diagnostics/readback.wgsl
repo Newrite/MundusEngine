@@ -9,6 +9,7 @@ struct Params {
     aperture_origin: vec4<f32>,
     aperture_right: vec4<f32>,
     aperture_up: vec4<f32>,
+    probe: vec4<u32>,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -109,8 +110,9 @@ fn linear_depth(@builtin(global_invocation_id) id: vec3<u32>) {
 
 @compute @workgroup_size(8, 8)
 fn instance_id(@builtin(global_invocation_id) id: vec3<u32>) {
-    if any(id.xy >= params.viewport.zw) { return; }
-    let texel = depth_pixel(id.xy);
+    let probe = params.probe.z != 0u;
+    if any(id.xy >= params.viewport.zw) || (probe && any(id.xy != vec2u(0))) { return; }
+    let texel = depth_pixel(select(id.xy, params.probe.xy, probe));
     let main_z = textureLoad(main_depth, texel, 0);
     let prepass_z = textureLoad(prepass_depth, texel, 0);
     let tag = textureLoad(uint_source, texel, 0).x;

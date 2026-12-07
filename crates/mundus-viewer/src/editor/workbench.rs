@@ -37,12 +37,18 @@ impl Tab {
 #[derive(SystemParam)]
 pub(crate) struct UiViewport<'w, 's> {
     editor: Option<Res<'w, EditorViewport>>,
-    eye: Query<'w, 's, &'static Camera, With<MainEye>>,
+    eye: Query<'w, 's, (Entity, &'static Camera), With<MainEye>>,
+}
+
+impl UiViewport<'_, '_> {
+    pub(super) fn camera(&self) -> Option<(Entity, &Camera)> {
+        self.editor.as_ref()?;
+        self.eye.single().ok()
+    }
 }
 
 pub(super) fn view_rect(context: &egui::Context, viewport: &UiViewport) -> Option<egui::Rect> {
-    viewport.editor.as_ref()?;
-    let rect = viewport.eye.single().ok()?.physical_viewport_rect()?;
+    let rect = viewport.camera()?.1.physical_viewport_rect()?;
     let point = |pixel: UVec2| {
         let point = pixel.as_vec2() / context.pixels_per_point();
         egui::pos2(point.x, point.y)

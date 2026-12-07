@@ -1,0 +1,79 @@
+struct Display {
+    encoding: u32,
+    stride: u32,
+    near: f32,
+    far: f32,
+    exposure: f32,
+}
+
+@group(0) @binding(9) var<uniform> display: Display;
+@group(0) @binding(10) var image: texture_storage_2d<rgba8unorm, write>;
+
+fn checkerboard(pixel: vec2u) -> vec3f {
+    let square = pixel / 8u;
+    return select(vec3f(34, 48, 59), vec3f(27, 38, 48), (square.x + square.y) % 2u == 0u) / 255.0;
+}
+
+fn gray(value: f32) -> vec3f {
+    return vec3f(clamp(value, 0.0, 1.0));
+}
+
+fn diagnostic_rgb(pixel: vec2u, size: vec2u) -> vec3f {
+    let start = (pixel.y * size.x + pixel.x) * display.stride;
+    let first = samples[start];
+    let x = bitcast<f32>(first);
+    switch display.encoding {
+        case 0u: { return unpack4x8unorm(first).xyz; } // Final
+        case 1u: { // Linear depth
+            if first == 0u { return checkerboard(pixel); }
+            return gray(1.0 - (x - display.near) / (display.far - display.near));
+        }
+        case 2u: { // Placement ID
+            if samples[start + 1u] != 1u { return checkerboard(pixel); }
+            let mixed = first * 0x9e3779b9u;
+            let value = mixed ^ ((mixed >> 17u) | (mixed << 15u));
+            let rgb = (vec3u(value, value >> 8u, value >> 16u) & vec3u(255u)) / 2u + 96u;
+            return vec3f(rgb) / 255.0;
+        }
+        case 3u: { return gray(x); } // AO
+        case 9u, 10u, 11u: { // Wireframe, vertex color, triangle density
+            let tag = bitcast<f32>(samples[start + display.stride - 1u]);
+            if tag == -2.0 || tag == -1.0 { return checkerboard(pixel); }
+            if display.encoding == 9u { return gray(x); }
+            if display.encoding == 10u {
+                return srgb(vec3f(x, bitcast<f32>(samples[start + 1u]), bitcast<f32>(samples[start + 2u])));
+            }
+            if !(x > 0.0 && x <= 3.402823e38) { return checkerboard(pixel); }
+            return gray(log2(1.0 + 65536.0 * x) / 12.0);
+        }
+        case 12u: { return gray(log2(1.0 + f32(u32(x))) / 5.0); } // Overdraw
+        default: { // Deferred channels use word zero for coverage.
+            if first != 0u { return checkerboard(pixel); }
+            let f = bitcast<f32>(samples[start + 1u]);
+            if !(abs(f) <= 3.402823e38) { return checkerboard(pixel); }
+            if display.encoding == 7u { return gray(f); } // Deferred scalars
+            if display.encoding == 8u { // Shadow visibility
+                let source = samples[start + 2u];
+                if source == 0u || source > 3u || !(abs(bitcast<f32>(samples[start + 5u])) <= 3.402823e38) {
+                    return checkerboard(pixel);
+                }
+                return gray(f);
+            }
+            let rgb = vec3f(f, bitcast<f32>(samples[start + 2u]), bitcast<f32>(samples[start + 3u]));
+            if !all(abs(rgb) <= vec3f(3.402823e38)) { return checkerboard(pixel); }
+            if display.encoding == 5u { return clamp(fma(rgb, vec3f(0.5), vec3f(0.5)), vec3f(0), vec3f(1)); }
+            if display.encoding == 6u {
+                let exposure = max(vec3f(0.0), rgb) * display.exposure;
+                return srgb(exposure / (vec3f(1.0) + exposure));
+            }
+            return srgb(rgb); // Base color
+        }
+    }
+}
+
+@compute @workgroup_size(8, 8)
+fn display_preview(@builtin(global_invocation_id) id: vec3u) {
+    let size = textureDimensions(image);
+    if any(id.xy >= size) { return; }
+    textureStore(image, id.xy, vec4f(diagnostic_rgb(id.xy, size), 1.0));
+}

@@ -412,6 +412,7 @@ mod tests {
             planes: Vec::new(),
             timing: None,
             world: None,
+            preview: None,
         }
     }
 

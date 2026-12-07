@@ -299,7 +299,7 @@ def main():
         {"action": "workbench_hover", "position": [263.0, 272.5]},
         {"action": "pause", "name": "waiting-for-tiles"},
         {"action": "capture", "name": "installed-tiles"},
-        click("menu"), click("save"),
+        click("save"),
         {"action": "pause", "name": "waiting-for-export"},
         {"action": "workbench_hover", "position": [263.0, 677.5]},
         {"action": "capture", "name": "installed-tiles-ready"},

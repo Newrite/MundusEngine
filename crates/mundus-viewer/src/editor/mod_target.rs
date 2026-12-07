@@ -521,10 +521,11 @@ pub(crate) fn panel(
     >,
     #[cfg(feature = "render-debug")] mut view_menu: Local<crate::render::diagnostics::ui::ViewMenu>,
     #[cfg(feature = "render-debug")] stream: Res<crate::stream::Stream>,
+    #[cfg(feature = "render-debug")] mut images: ResMut<Assets<Image>>,
 ) -> Result {
     use super::workbench::{self, Tab, records_window::RecordsWindowCommand};
 
-    let context = contexts.ctx_mut()?;
+    let context = &contexts.ctx_mut()?.clone();
     let mut action = None;
     if let Some(widgets) = &mut widgets {
         widgets.clear();
@@ -613,11 +614,17 @@ pub(crate) fn panel(
     });
     #[cfg(feature = "render-debug")]
     if let Some(diagnostics) = &mut render_debug {
-        let view = tab
-            .shows_world_view()
-            .then(|| workbench::view_rect(context, &viewport))
-            .flatten();
-        view_menu.draw(context, view, diagnostics, &stream);
+        let camera = tab.shows_world_view().then(|| viewport.camera()).flatten();
+        view_menu.draw(
+            context,
+            &mut contexts,
+            camera,
+            diagnostics,
+            &mut images,
+            &stream,
+            &pilot.space,
+            workspace.geometry_placement(),
+        );
     }
     if !records_window.detached() || !mode.has_records_picker() {
         action = mode

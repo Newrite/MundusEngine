@@ -1,11 +1,26 @@
 # Frame diagnostics
 
 Build `mundus-viewer` with `--features render-debug` to enable these views. The
-installed Editor's **View** menu shows a full viewport channel or the same-frame
-tiles. Hover over the viewport or a tile to inspect the raw value, target
-coordinates, and stable authored placement key when one resolves. **Live
-scene** releases the diagnostic display. **Save frame capture** samples the
-next available frame and saves it under `Screenshots/render-debug`.
+installed Editor starts in **Live scene**. Use **View** to open a frame,
+surface, lighting, geometry or open-world channel, or compare channels in
+tiles. The main viewport retains camera controls in image views. An
+unavailable channel leaves the world visible and explains its state. A
+failed request has bounded automatic retries and a **Retry View** action.
+
+The live image belongs to one main-eye render frame and physical viewport.
+Ordinary image channels render to reusable GPU textures and the displayed
+texture stays in use until its replacement is ready. A mode or viewport
+change shows the live scene while the next image prepares. Hover shows the
+raw value and placement key when available for that pixel in the displayed
+frame. Image views target a refresh every 100 ms. Open-world tables target
+220 ms. Selected vertex views target 350 ms and use the full point raster
+to preserve nearest-marker selection. Live scene schedules no View passes
+or readbacks.
+
+**Save frame capture** samples the next available frame and saves its images
+and raw probe receipts under `Screenshots/render-debug`. It can run from
+Live scene (Final frame) or from any channel or comparison, and uses the
+current camera and the last hovered channel pixel when present.
 
 Development Game can take a capture with F9 after a launch with
 `--render-debug-runtime Screenshots/Diagnostics`. Set the available channels at
