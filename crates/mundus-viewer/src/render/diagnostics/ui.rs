@@ -995,18 +995,27 @@ impl ViewMenu {
                     lines[0].push_str(&format!(" · historical source frame {source}"));
                 }
                 if let Some(receipt) = plane.producer.filter(|_| current.slot.is_some()) {
-                    lines.extend(receipt.title_lines(plane.source_frame.unwrap_or(frame.frame)));
-                    if let Some(report) = &frame.world
-                        && let Some(witness) = report.shadow_witness(receipt)
-                    {
-                        lines.extend(witness.lines());
+                    lines.extend(receipt.title_lines(frame.frame));
+                    if tile.mode == Mode::ShadowLod && let Some(report) = &frame.world {
+                        let [min, max] = producers::fit(Vec2::new(rect.width(), rect.height()), receipt.size());
+                        let region = egui::Rect::from_min_max(
+                            rect.min + egui::vec2(min.x, min.y),
+                            rect.min + egui::vec2(max.x, max.y),
+                        );
+                        if let Some(coverage) = report.group_coverage(tile.mode) {
+                            lines.extend(coverage.lines());
+                        }
                         if let Some(map) = report.map(tile.mode) {
-                            let [min, max] = producers::fit(Vec2::new(rect.width(), rect.height()), receipt.size());
-                            let region = egui::Rect::from_min_max(
-                                rect.min + egui::vec2(min.x, min.y),
-                                rect.min + egui::vec2(max.x, max.y),
-                            );
-                            draw_comparison(&painter, rect, region, map, "Caster source bounds");
+                            let overlay = tile.map_overlay.get_or_insert_with(overlay::Overlay::default);
+                            if let Some(callback) = overlay.paint(frame.request, map, region) {
+                                painter.with_clip_rect(rect).add(callback);
+                            }
+                        }
+                        if let Some(witness) = report.shadow_witness(receipt) {
+                            lines.extend(witness.lines());
+                            if let Some(map) = report.shadow_witness_map() {
+                                draw_comparison(&painter, rect, region, map, "Caster source bounds");
+                            }
                         }
                     }
                     annotate_footer(&painter.with_clip_rect(rect), rect, receipt.legend());
@@ -1016,6 +1025,9 @@ impl ViewMenu {
                     && let Some(report) = &frame.world
                     && let Some(map) = report.map(tile.mode)
                 {
+                    if let Some(coverage) = report.group_coverage(tile.mode) {
+                        lines.extend(coverage.lines());
+                    }
                     let overlay = tile.map_overlay.get_or_insert_with(overlay::Overlay::default);
                     if let Some(callback) = overlay.paint(frame.request, map, rect) {
                         painter.with_clip_rect(rect).add(callback);
@@ -1086,7 +1098,7 @@ impl ViewMenu {
                         lines.push(if self.pinned_group.is_some() {
                             "P clears pin".to_owned()
                         } else {
-                            "Hover a group · P pins it".to_owned()
+                            "Hover a group · P pins it · use Instance ID to inspect the visible pixel".to_owned()
                         });
                     }
                 }
@@ -1171,6 +1183,11 @@ impl ViewMenu {
                         if let Some(receipt) = receipt {
                             for line in receipt.title_lines(frame.frame) {
                                 ui.label(line);
+                            }
+                            if let Some(coverage) = report.group_coverage(mode) {
+                                for line in coverage.lines() {
+                                    ui.label(line);
+                                }
                             }
                             if let Some(witness) = report.shadow_witness(receipt) {
                                 for line in witness.lines() {
@@ -1400,7 +1417,11 @@ fn describe(mode: Mode, sample: Sample) -> String {
         Some(Value::Color([r, g, b, a])) => format!("sRGB {r}, {g}, {b}, {a}"),
         Some(Value::Scalar(value)) if mode == Mode::Depth => format!("{value:.4} m"),
         Some(Value::Scalar(value)) if mode == Mode::ShadowLod => format!("reverse-Z depth {value:.5}"),
-        Some(Value::Reflection(sample)) => format!("{:.2} m opaque depth", sample.depth_m),
+        Some(Value::Reflection(sample)) => {
+            let [r, g, b] = sample.rgb;
+            let source = if mode == Mode::ReflectionLod { "mirror" } else { "SSR donor" };
+            format!("{source} depth {:.2} m · linear RGB {r:.3}, {g:.3}, {b:.3}", sample.depth_m)
+        }
         Some(Value::Scalar(value)) if mode == Mode::TriangleDensity => {
             format!("{value:e} {}", mode.units())
         }

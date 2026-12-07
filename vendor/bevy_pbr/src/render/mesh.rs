@@ -5311,6 +5311,15 @@ impl DrawShadowMesh {
     }
 }
 
+#[cfg(feature = "render-debug")]
+type DiagnosticMeshGeometryParams = (
+    SRes<MeshPipeline>,
+    SRes<crate::PrepassPipeline>,
+    Option<SRes<gpu_preprocessing::BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>>,
+);
+#[cfg(not(feature = "render-debug"))]
+type DiagnosticMeshGeometryParams = ();
+
 type MeshGeometryParams = (
     SRes<RenderAssets<RenderMesh>>,
     SRes<RenderMeshInstances>,
@@ -5320,6 +5329,7 @@ type MeshGeometryParams = (
     Option<SRes<PreprocessPipelines>>,
     SRes<GpuPreprocessingSupport>,
     SRes<StaticMeshInstanceBuffers>,
+    DiagnosticMeshGeometryParams,
 );
 
 impl<P: PhaseItem, const SELECTED: bool> RenderCommand<P> for DrawMesh<SELECTED> {
@@ -5388,6 +5398,39 @@ impl<P: PhaseItem, const SELECTED: bool> RenderCommand<P> for DrawMesh<SELECTED>
     }
 }
 
+#[cfg(feature = "render-debug")]
+fn stock_position_binding(
+    mesh: &bevy_mesh::MeshVertexBufferLayout,
+    buffers: &[bevy_mesh::VertexBufferLayout],
+) -> bool {
+    let [buffer] = buffers else { return false };
+    let Ok(layout) = mesh.get_layout(&[Mesh::ATTRIBUTE_POSITION.at_shader_location(0)]) else {
+        return false;
+    };
+    let [position] = layout.attributes.as_slice() else { return false };
+    buffer.array_stride == layout.array_stride
+        && buffer.step_mode == VertexStepMode::Vertex
+        && position.format == VertexFormat::Float32x3
+        && buffer.attributes.contains(position)
+}
+
+#[cfg(all(test, feature = "render-debug"))]
+mod submitted_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn stock_vertex_shader_cannot_certify_a_remapped_position_stream() {
+        let mesh = Mesh::new(PrimitiveTopology::TriangleList, Default::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0, 0.0, 0.0]; 3])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[1.0, 0.0, 0.0]; 3]);
+        let layout = mesh.get_mesh_vertex_buffer_layout(&mut Default::default());
+        let positions = layout.0.get_layout(&[Mesh::ATTRIBUTE_POSITION.at_shader_location(0)]).unwrap();
+        let normals = layout.0.get_layout(&[Mesh::ATTRIBUTE_NORMAL.at_shader_location(0)]).unwrap();
+        assert!(stock_position_binding(&layout.0, &[positions]));
+        assert!(!stock_position_binding(&layout.0, &[normals]));
+    }
+}
+
 impl DrawMesh {
     fn color_geometry_override<'w>(
         source: AssetId<Mesh>,
@@ -5418,6 +5461,7 @@ impl DrawMesh {
         index_count: u32,
         vertex_count: u32,
         lod: Option<usize>,
+        bounds: Option<Result<[[f32; 3]; 2], bevy_render::render_phase::RigidBoundsIssue>>,
     ) {
         if let Some(receipt) = pass.submitted_geometry()
             && !rows.is_empty()
@@ -5433,9 +5477,63 @@ impl DrawMesh {
                 vertex_count,
                 generation: None,
                 lod,
-                group_bounds: None,
+                group_bounds: bounds.and_then(Result::ok),
+                rigid_bounds_issue: bounds.and_then(Result::err),
             });
         }
+    }
+
+    #[cfg(feature = "render-debug")]
+    fn rigid_geometry_bounds(
+        pass: &TrackedRenderPass,
+        pipelines: &PipelineCache,
+        (stock, prepass, buffers): &SystemParamItem<DiagnosticMeshGeometryParams>,
+        entity: MainEntity,
+        ownership: bevy_render::render_phase::GeometryOwnership,
+        emitted: AssetId<Mesh>,
+        meshes: &RenderAssets<RenderMesh>,
+        allocator: &MeshAllocator,
+        instances: &RenderMeshInstances,
+    ) -> Result<[[f32; 3]; 2], bevy_render::render_phase::RigidBoundsIssue> {
+        use bevy_render::render_phase::{GeometryOwnership, RigidBoundsIssue};
+
+        if ownership != GeometryOwnership::Individual {
+            return Err(RigidBoundsIssue::InstanceRows);
+        }
+        let pipeline = pass.geometry_item_pipeline()
+            .filter(|&id| pipelines.get_render_pipeline(id)
+                .is_some_and(|pipeline| pass.is_render_pipeline_set(pipeline.id())))
+            .ok_or(RigidBoundsIssue::VertexPipeline)?;
+        let vertex = &pipelines.get_render_pipeline_descriptor(pipeline).vertex;
+        let has = |name| vertex.shader_defs.iter().any(|def| {
+            matches!(def, ShaderDefVal::Bool(key, true) if key == name)
+        });
+        if (vertex.shader != stock.shader && vertex.shader != prepass.default_prepass_shader)
+            || vertex.entry_point.as_deref().is_some_and(|entry| entry != "vertex")
+            || !has("VERTEX_POSITIONS")
+            || has("SKINNED")
+            || has("MORPH_TARGETS")
+            || has("VERTEX_POSITIONS_COMPRESSED")
+        {
+            return Err(RigidBoundsIssue::VertexPipeline);
+        }
+        let mesh = meshes.get(emitted).ok_or(RigidBoundsIssue::PositionUpload)?;
+        if !stock_position_binding(&mesh.layout.0, &vertex.buffers) {
+            return Err(RigidBoundsIssue::VertexPipeline);
+        }
+        let (min, max) = meshes.diagnostic_uploaded_position_bounds(emitted, allocator)
+            .ok_or(RigidBoundsIssue::PositionUpload)?;
+        let model = instances.owned_world_from_local(entity, buffers.as_deref())
+            .ok_or(RigidBoundsIssue::InstanceTransform)?;
+        let center = model.transform_point3(min * 0.5 + max * 0.5);
+        let half = max * 0.5 - min * 0.5;
+        let world_half = model.matrix3.x_axis.abs() * half.x
+            + model.matrix3.y_axis.abs() * half.y
+            + model.matrix3.z_axis.abs() * half.z;
+        if !center.is_finite() || !world_half.is_finite() {
+            return Err(RigidBoundsIssue::InstanceTransform);
+        }
+        Ok([center.to_array(), world_half.to_array()])
     }
 
     #[inline]
@@ -5455,6 +5553,7 @@ impl DrawMesh {
             preprocess_pipelines,
             preprocessing_support,
             static_instances,
+            _diagnostic_mesh,
         ): SystemParamItem<'w, '_, MeshGeometryParams>,
         pass: &mut TrackedRenderPass<'w>,
         replacement: impl FnOnce(
@@ -5485,6 +5584,7 @@ impl DrawMesh {
         let mesh_instances = mesh_instances.into_inner();
         let indirect_parameters_buffer = indirect_parameters_buffer.into_inner();
         let mesh_allocator = mesh_allocator.into_inner();
+        let pipeline_cache = pipeline_cache.into_inner();
 
         let Some(mesh_asset_id) = mesh_instances.mesh_asset_id(item.main_entity()) else {
             return RenderCommandResult::Skip;
@@ -5521,7 +5621,7 @@ impl DrawMesh {
                 static_range.is_some(),
                 meshes,
                 mesh_allocator,
-                pipeline_cache.into_inner(),
+                pipeline_cache,
             )
         } else {
             None
@@ -5567,7 +5667,7 @@ impl DrawMesh {
                 Self::record_geometry(pass, item.main_entity(), mesh_asset_id, submitted_mesh,
                     if frontier == StaticMeshRangeFrontier::Parent { "range_parent" } else { "range_child" },
                     GeometryOwnership::StaticModel, span.clone(), count, 0,
-                    tier.and_then(submitted_authored_lod));
+                    tier.and_then(submitted_authored_lod), None);
                 if require_static_rows { submitted_static(submitted_mesh, count, instances, tier); }
                 if !pass.is_diagnostic_replay() {
                     static_instances.record_partition_draw::<P>(item.main_entity(), bit, instances, count);
@@ -5597,7 +5697,7 @@ impl DrawMesh {
                         None if geometry.paired.is_some() => "paired_cards",
                         None => "retained_range",
                     }, GeometryOwnership::StaticModel, instances.clone(), count, 0,
-                    tier.and_then(submitted_authored_lod));
+                    tier.and_then(submitted_authored_lod), None);
                 geometry.record_independent_caster(
                     pass, item.main_entity(), mesh_asset_id, count, instances.end - instances.start,
                 );
@@ -5634,7 +5734,7 @@ impl DrawMesh {
                     } else { "compact_authored" },
                     GeometryOwnership::ordinary(item.batch_range().end - item.batch_range().start),
                     item.batch_range().clone(), count, 0,
-                    tier.and_then(submitted_authored_lod));
+                    tier.and_then(submitted_authored_lod), None);
             }
             #[cfg(feature = "render-debug")]
             record_selected(pass);
@@ -5657,6 +5757,20 @@ impl DrawMesh {
             GeometryOwnership::ordinary(item.batch_range().end - item.batch_range().start)
         };
         let batch_range = static_range.unwrap_or_else(|| item.batch_range().clone());
+        #[cfg(feature = "render-debug")]
+        let record_direct = |pass: &mut TrackedRenderPass, indices: u32, vertices: u32| {
+            if pass.submitted_geometry().is_none() {
+                return;
+            }
+            let bounds = (!batch_range.is_empty() && (indices != 0 || vertices != 0)).then(|| {
+                Self::rigid_geometry_bounds(
+                    pass, pipeline_cache, &_diagnostic_mesh, item.main_entity(), ownership,
+                    geometry.id, meshes, mesh_allocator, mesh_instances,
+                )
+            });
+            Self::record_geometry(pass, item.main_entity(), mesh_asset_id, geometry.id,
+                "stock_direct", ownership, batch_range.clone(), indices, vertices, None, bounds);
+        };
 
         // Draw either directly or indirectly, as appropriate. If we're in
         // indirect mode, we can additionally multi-draw. (We can't multi-draw
@@ -5681,8 +5795,7 @@ impl DrawMesh {
                             batch_range.clone(),
                         );
                         #[cfg(feature = "render-debug")]
-                        Self::record_geometry(pass, item.main_entity(), mesh_asset_id, geometry.id,
-                            "stock_direct", ownership, batch_range.clone(), *count, 0, None);
+                        record_direct(pass, *count, 0);
                         if !selected && !pass.is_diagnostic_replay() {
                             static_instances.observe_primary::<P>(range_eye, item.main_entity(), *count, batch_range.end - batch_range.start);
                         }
@@ -5760,8 +5873,7 @@ impl DrawMesh {
                     let elements = vertices.end - vertices.start;
                     pass.draw(vertices, batch_range.clone());
                     #[cfg(feature = "render-debug")]
-                    Self::record_geometry(pass, item.main_entity(), mesh_asset_id, geometry.id,
-                        "stock_direct", ownership, batch_range.clone(), 0, elements, None);
+                    record_direct(pass, 0, elements);
                     if require_static_rows {
                         submitted_static(geometry.id, elements, batch_range.end - batch_range.start, None);
                     }

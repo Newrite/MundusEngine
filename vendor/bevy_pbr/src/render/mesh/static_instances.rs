@@ -927,6 +927,30 @@ impl StaticMeshInstanceBuffers {
         })
     }
 
+    /// The batch owner supplies an AABB over these model poses and every
+    /// validated authored tier. A different binding or a subset has no claim on it.
+    #[cfg(feature = "render-debug")]
+    pub(crate) fn diagnostic_authored_group_bounds(
+        &self,
+        entity: MainEntity,
+        source: AssetId<Mesh>,
+        binding: &BindGroup,
+        rows: &core::ops::Range<u32>,
+    ) -> Option<[[f32; 3]; 2]> {
+        let (group, prepared) = self.stock_rigid_group(entity, source)?;
+        if !group.gpu_frustum_candidate || group.range != *rows || prepared.bind_group.id() != binding.id() {
+            return None;
+        }
+        let bounds = group.aabb?;
+        let pose = group.source.model.transform;
+        let center = pose.transform_point3a(bounds.center);
+        let half = pose.matrix3.x_axis.abs() * bounds.half_extents.x
+            + pose.matrix3.y_axis.abs() * bounds.half_extents.y
+            + pose.matrix3.z_axis.abs() * bounds.half_extents.z;
+        (center.is_finite() && half.is_finite() && half.min_element() >= 0.0)
+            .then_some([center.to_array(), half.to_array()])
+    }
+
     pub(super) fn gpu_frustum_bounds(&self, entity: MainEntity) -> Option<(&Aabb, &Affine3A)> {
         let group = self.groups.get(&entity)?;
         group.gpu_frustum_candidate.then_some((group.aabb.as_ref()?, &group.source.model.transform))

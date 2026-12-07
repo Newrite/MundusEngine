@@ -313,13 +313,17 @@ pub(crate) fn render_directional_stock_runs<'w>(
             #[cfg(feature = "render-debug")]
             if pass.submitted_geometry().is_some() {
                 let (owner, lod) = command.geometry.capture_tier();
+                let group_bounds = (owner == "compact_authored").then(|| {
+                    draws.models?.diagnostic_authored_group_bounds(item.main_entity(), command.source, command.model, &rows)
+                }).flatten();
                 issued.members.push(bevy_render::render_phase::SubmittedMesh {
                     entity: item.main_entity(), source: command.source,
                     ownership: bevy_render::render_phase::GeometryOwnership::StaticModel,
                     emitted: command.geometry.mesh_id(), owner,
                     rows: rows.clone(), index_count: command.geometry.index_count(), vertex_count: 0,
                     generation: None, lod,
-                    group_bounds: None,
+                    group_bounds,
+                    rigid_bounds_issue: None,
                 });
             }
             runs.push(command.model.id(), rows, command, Command::same);

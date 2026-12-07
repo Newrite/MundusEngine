@@ -20,6 +20,7 @@ pub(super) enum Class {
     FinePending,
     BoundUnconfirmed,
     Unbound,
+    CasterGroup,
     CasterComparison,
 }
 
@@ -60,13 +61,14 @@ impl Class {
             Self::Hlod256 => ("HLOD 256 m", [123, 123, 255]),
             Self::Hlod512 => ("HLOD 512 m", [213, 127, 247]),
             Self::Hlod1024 => ("HLOD 1024 m", [255, 120, 115]),
-            Self::Unknown => ("Gray or unmarked · unconfirmed", [182, 183, 189]),
+            Self::Unknown => ("Submitted group · tier unknown", [182, 183, 189]),
             Self::TerrainCoarse => ("Coarse submitted", [77, 212, 252]),
             Self::TerrainFine => ("Fine submitted", [171, 238, 92]),
             Self::TerrainOverview => ("Overview submitted", [203, 140, 255]),
             Self::FinePending => ("Coarse submitted · fine pending", [255, 190, 71]),
             Self::BoundUnconfirmed => ("Bound · no confirmed submission", [207, 208, 215]),
             Self::Unbound => ("Reusable · unbound", [123, 158, 194]),
+            Self::CasterGroup => ("Confirmed caster group", [120, 209, 250]),
             Self::CasterComparison => ("Compared source bounds", [255, 190, 71]),
         };
         Style {
@@ -81,7 +83,7 @@ impl Class {
 pub(super) fn legend(mode: Mode) -> (&'static str, &'static [Class]) {
     match mode {
         Mode::MainLod => (
-            "Submitted draw group bounds",
+            "Submitted group bounds · use Instance ID to inspect the visible pixel",
             &[
                 Class::Lod0,
                 Class::Lod1,
@@ -104,7 +106,7 @@ pub(super) fn legend(mode: Mode) -> (&'static str, &'static [Class]) {
                 Class::Unbound,
             ],
         ),
-        Mode::ShadowLod => ("Caster comparison", &[Class::CasterComparison]),
+        Mode::ShadowLod => ("Light-space depth and caster group bounds", &[Class::CasterGroup, Class::CasterComparison]),
         _ => unreachable!("spatial map mode"),
     }
 }
@@ -125,6 +127,14 @@ pub(super) struct Mark {
     pub screen_bounds: [[f32; 2]; 2],
     first_edge: usize,
     edge_count: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Projection {
+    Mapped,
+    Tiny,
+    NoVisibleEdges,
+    InvalidBounds,
 }
 
 #[derive(Default, Serialize)]
@@ -171,10 +181,14 @@ impl Map {
         location: Location,
         class: Class,
         world_bounds: [[f32; 3]; 2],
-    ) {
+    ) -> Projection {
+        let [lo, hi] = world_bounds.map(Vec3::from_array);
+        if !lo.is_finite() || !hi.is_finite() || !lo.cmple(hi).all() {
+            return Projection::InvalidBounds;
+        }
         let mut edges = projector.edges(world_bounds).peekable();
         if edges.peek().is_none() {
-            return;
+            return Projection::NoVisibleEdges;
         }
         let first_edge = self.edges.len();
         let mut min = Vec2::ONE;
@@ -194,7 +208,7 @@ impl Map {
             // command in the detailed view and avoid obscuring larger groups.
             let extent = (max - min) * projector.size;
             if matches!(location, Location::Group { .. }) && extent.min_element() < 4. {
-                return;
+                return Projection::Tiny;
             }
             let corners = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)];
             for (i, &corner) in corners.iter().enumerate() {
@@ -216,6 +230,9 @@ impl Map {
                 first_edge,
                 edge_count,
             });
+            Projection::Mapped
+        } else {
+            Projection::NoVisibleEdges
         }
     }
 }
@@ -329,6 +346,22 @@ mod tests {
         assert!(map.edges(*mark).count() > 0);
         let [lo, hi] = mark.screen_bounds.map(Vec2::from_array);
         assert!(((hi - lo) * 200.).abs_diff_eq(Vec2::splat(2.), 1e-4));
+    }
+
+    #[test]
+    fn ordinary_group_projection_distinguishes_visible_small_outside_and_invalid() {
+        let projector = Projector::from_clip(Mat4::IDENTITY.to_cols_array_2d(), [200, 200]);
+        let mut map = Map::default();
+        let outcomes = [
+            ([[0.10, 0.10, 0.4], [0.20, 0.20, 0.6]], Projection::Mapped),
+            ([[0.10, 0.10, 0.4], [0.12, 0.12, 0.6]], Projection::Tiny),
+            ([[2.00, 0.10, 0.4], [3.00, 0.30, 0.6]], Projection::NoVisibleEdges),
+            ([[f32::NAN, 0.10, 0.4], [0.20, 0.30, 0.6]], Projection::InvalidBounds),
+        ];
+        for (draw, (bounds, expected)) in outcomes.into_iter().enumerate() {
+            assert_eq!(map.add(&projector, Location::Group { pass: 0, draw }, Class::Unknown, bounds), expected);
+        }
+        assert_eq!(map.marks.len(), 1);
     }
 
     #[test]

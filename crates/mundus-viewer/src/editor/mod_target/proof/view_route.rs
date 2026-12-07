@@ -41,6 +41,11 @@ impl Motion {
         })
     }
 
+    pub(super) fn capture_step(&self, every: u32) -> Option<u32> {
+        (self.step != 0 && self.step < self.frames && self.step.is_multiple_of(every))
+            .then(|| self.step / every - 1)
+    }
+
     pub(super) fn step(&mut self, commands: &mut Commands, viewport: URect) -> bool {
         if self.step >= self.frames {
             return true;

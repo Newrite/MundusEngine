@@ -120,10 +120,22 @@ pub(crate) struct PendingPage {
 }
 
 impl PendingPage {
+    pub(crate) fn refinement_label(&self) -> String {
+        let stage = match self.stage {
+            "reading" => "reading",
+            "uploading" => "uploading",
+            _ => "GPU confirmed, awaiting publish",
+        };
+        format!("fine successor {stage} · generation {}", self.generation)
+    }
+
+    pub(crate) fn refinement_key(&self) -> Option<([u32; 2], u64)> {
+        self.coarse_generation.map(|generation| (self.coord, generation))
+    }
+
     pub(crate) fn refines(&self, page: &Page) -> bool {
         page.address.kind == "coarse"
-            && self.coord == page.address.coord
-            && self.coarse_generation == Some(page.generation)
+            && self.refinement_key() == Some((page.address.coord, page.generation))
     }
 }
 

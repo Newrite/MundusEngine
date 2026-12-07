@@ -911,6 +911,8 @@ fn clear_planar(views: Query<(&SnapshotTexture, &PlanarWaterCapture, Option<&Ext
 
 fn capture(
     #[cfg(feature = "render-debug")]
+    frame: Res<FrameCount>,
+    #[cfg(feature = "render-debug")]
     observation: Option<Res<bevy_render::render_phase::SubmittedGeometry>>,
     #[cfg(feature = "render-debug")]
     receivers: Query<(&MainEntity, &PlanarWaterReceiver, &PlanarBinding)>,
@@ -1024,10 +1026,12 @@ fn capture(
                 camera,
                 generation: revision,
                 drew: ready.is_some(),
+                source_render_frame: ready.map(|_| frame.0),
+                viewport: view.viewport.to_array(),
                 reciprocal,
                 texture: snapshot.view.clone(),
                 size: [snapshot.texture.width(), snapshot.texture.height()],
-                history_reprojected: temporal.is_some(),
+                history_candidate_render_frame: ready.and(temporal).map(|(old, _)| old.candidate_frame()),
                 world_from_view: view.world_from_view.to_matrix().to_cols_array_2d(),
                 clip_from_view: view.clip_from_view.to_cols_array_2d(),
             }, planar);

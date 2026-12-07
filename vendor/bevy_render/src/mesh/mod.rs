@@ -161,6 +161,7 @@ pub struct RenderMesh {
 #[derive(Clone, Copy, Debug)]
 struct UploadedPositionBounds {
     generation: NonZeroU64,
+    retained_cpu: bool,
     min: Vec3,
     max: Vec3,
 }
@@ -169,6 +170,10 @@ struct UploadedPositionBounds {
 /// Install before preparation. Streamed assets with precomputed bounds take their usual fast path.
 #[derive(Resource)]
 pub struct TrackUploadedPositionBounds;
+
+/// Certifies rigid raw positions for diagnostic captures, including render-only uploads.
+#[derive(Resource)]
+pub struct TrackDiagnosticPositionBounds;
 
 impl RenderAssets<RenderMesh> {
     /// Local-space extrema of the rigid vertex positions in this mesh's current upload.
@@ -181,8 +186,17 @@ impl RenderAssets<RenderMesh> {
     ) -> Option<(Vec3, Vec3)> {
         // This collection is drained on device recovery. A retained RenderMesh clone cannot
         // supply old bounds when a replacement allocator restarts its generation counter.
-        let bounds = self.get(mesh)?.uploaded_bounds?;
+        let bounds = self.get(mesh)?.uploaded_bounds.filter(|bounds| bounds.retained_cpu)?;
         bounds.for_upload(allocator.mesh_content_generation(mesh)?)
+    }
+
+    /// The diagnostic proof includes render-only source uploads with verified positions and indices.
+    pub fn diagnostic_uploaded_position_bounds(
+        &self,
+        mesh: AssetId<Mesh>,
+        allocator: &MeshAllocator,
+    ) -> Option<(Vec3, Vec3)> {
+        self.get(mesh)?.uploaded_bounds?.for_upload(allocator.mesh_content_generation(mesh)?)
     }
 }
 
@@ -196,11 +210,13 @@ fn prepare_position_bounds(
     mesh: &Mesh,
     vertex_count: usize,
     generation: Option<NonZeroU64>,
+    capture_render_only: bool,
 ) -> (Option<Aabb>, Option<UploadedPositionBounds>) {
     // Preserve sorting's fast precomputed-box path. The transferred box does not witness the
     // index domain, and a retained CPU mesh may carry a user-supplied box.
+    let retained_cpu = mesh.asset_usage.contains(RenderAssetUsages::MAIN_WORLD);
     let Some(generation) = generation.filter(|_| {
-        mesh.asset_usage.contains(RenderAssetUsages::MAIN_WORLD) && mesh.final_aabb.is_none()
+        (retained_cpu || capture_render_only) && mesh.final_aabb.is_none()
     }) else {
         return (mesh.get_aabb(), None);
     };
@@ -227,6 +243,7 @@ fn prepare_position_bounds(
         min,
         max,
         generation,
+        retained_cpu,
     });
     (Some(Aabb::from_min_max(min, max)), bounds)
 }
@@ -279,6 +296,7 @@ impl RenderAsset for RenderMesh {
         SResMut<MeshVertexBufferLayouts>,
         SRes<MeshAllocator>,
         Option<SRes<TrackUploadedPositionBounds>>,
+        Option<SRes<TrackDiagnosticPositionBounds>>,
         (),
     );
     #[cfg(feature = "morph")]
@@ -288,6 +306,7 @@ impl RenderAsset for RenderMesh {
         SResMut<MeshVertexBufferLayouts>,
         SRes<MeshAllocator>,
         Option<SRes<TrackUploadedPositionBounds>>,
+        Option<SRes<TrackDiagnosticPositionBounds>>,
         SResMut<RenderMorphTargetAllocator>,
     );
 
@@ -327,6 +346,7 @@ impl RenderAsset for RenderMesh {
             mesh_vertex_buffer_layouts,
             mesh_allocator,
             track_bounds,
+            track_diagnostic_bounds,
             _render_morph_targets_allocator,
         ): &mut SystemParamItem<Self::Param>,
         _: Option<&Self>,
@@ -369,10 +389,11 @@ impl RenderAsset for RenderMesh {
         }
 
         let vertex_count = mesh.count_vertices();
-        let generation = track_bounds
-            .as_ref()
-            .and_then(|_| NonZeroU64::new(mesh_allocator.mesh_content_generation(mesh_id)?));
-        let (aabb, uploaded_bounds) = prepare_position_bounds(&mesh, vertex_count, generation);
+        let capture_render_only = track_diagnostic_bounds.is_some();
+        let generation = (capture_render_only || track_bounds.is_some())
+            .then(|| NonZeroU64::new(mesh_allocator.mesh_content_generation(mesh_id)?))
+            .flatten();
+        let (aabb, uploaded_bounds) = prepare_position_bounds(&mesh, vertex_count, generation, capture_render_only);
         let aabb_center = aabb.map_or(Vec3::ZERO, |bounds| bounds.center.into());
         Ok(RenderMesh {
             vertex_count: vertex_count as u32,
@@ -387,7 +408,7 @@ impl RenderAsset for RenderMesh {
 
     fn unload_asset(
         _mesh_id: AssetId<Self::SourceAsset>,
-        (_, _, _, _, _, _render_morph_targets_allocator): &mut SystemParamItem<Self::Param>,
+        (_, _, _, _, _, _, _render_morph_targets_allocator): &mut SystemParamItem<Self::Param>,
     ) {
         // Free the morph target images if necessary.
         #[cfg(feature = "morph")]
@@ -425,13 +446,13 @@ mod position_bounds_tests {
                 mesh.insert_indices(indices);
             }
             let (center, receipt) =
-                prepare_position_bounds(&mesh, mesh.count_vertices(), generation);
+                prepare_position_bounds(&mesh, mesh.count_vertices(), generation, false);
             assert_eq!(center.unwrap().center, mesh.get_aabb().unwrap().center);
             let receipt = receipt.unwrap();
             assert_eq!(receipt.for_upload(7), Some((min, max)));
             assert!(receipt.for_upload(8).is_none());
             assert!(
-                prepare_position_bounds(&mesh, mesh.count_vertices(), None)
+                prepare_position_bounds(&mesh, mesh.count_vertices(), None, false)
                     .1
                     .is_none()
             );
@@ -442,7 +463,7 @@ mod position_bounds_tests {
         ] {
             let mesh = source().with_inserted_indices(indices);
             assert!(
-                prepare_position_bounds(&mesh, mesh.count_vertices(), generation)
+                prepare_position_bounds(&mesh, mesh.count_vertices(), generation, false)
                     .1
                     .is_none()
             );
@@ -450,10 +471,24 @@ mod position_bounds_tests {
         let mut mesh = source();
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0., 0., 1.]; 2]);
         assert!(
-            prepare_position_bounds(&mesh, mesh.count_vertices(), generation)
+            prepare_position_bounds(&mesh, mesh.count_vertices(), generation, false)
                 .1
                 .is_none()
         );
+    }
+
+    #[test]
+    fn diagnostic_render_only_upload_keeps_mixed_local_ineligible() {
+        let generation = NonZeroU64::new(7);
+        let mut mesh = source().with_inserted_indices(Indices::U32(vec![0, 1, 2]));
+        mesh.asset_usage = RenderAssetUsages::RENDER_WORLD;
+        let transferred = mesh.take_gpu_data().unwrap();
+        let (_, receipt) = prepare_position_bounds(&transferred, 3, generation, true);
+        let receipt = receipt.expect("raw render-only upload can certify diagnostics bounds");
+        assert!(!receipt.retained_cpu);
+        assert!(receipt.for_upload(7).is_some());
+        assert!(receipt.for_upload(8).is_none());
+        assert!(prepare_position_bounds(&transferred, 3, generation, false).1.is_none());
     }
 
     #[test]
@@ -462,13 +497,13 @@ mod position_bounds_tests {
         let mut mesh = source();
         mesh.final_aabb = Some(bevy_shape::Aabb3d::new(Vec3::splat(42.), Vec3::ONE));
         assert_eq!(
-            Vec3::from(prepare_position_bounds(&mesh, 3, generation).0.unwrap().center),
+            Vec3::from(prepare_position_bounds(&mesh, 3, generation, false).0.unwrap().center),
             Vec3::splat(42.)
         );
-        assert!(prepare_position_bounds(&mesh, 3, generation).1.is_none());
+        assert!(prepare_position_bounds(&mesh, 3, generation, false).1.is_none());
         mesh.asset_usage = RenderAssetUsages::RENDER_WORLD;
         let transferred = mesh.take_gpu_data().unwrap();
-        let (center, receipt) = prepare_position_bounds(&transferred, 3, generation);
+        let (center, receipt) = prepare_position_bounds(&transferred, 3, generation, false);
         assert_ne!(Vec3::from(center.unwrap().center), Vec3::splat(42.));
         assert!(receipt.is_none());
 
@@ -477,11 +512,11 @@ mod position_bounds_tests {
             Mesh::ATTRIBUTE_POSITION,
             vec![[0.; 3], [f32::NAN; 3], [1.; 3]],
         );
-        assert!(prepare_position_bounds(&mesh, 3, generation).1.is_none());
+        assert!(prepare_position_bounds(&mesh, 3, generation, false).1.is_none());
         let mut compressed = source();
         compressed.compress_positions().unwrap();
         assert!(
-            prepare_position_bounds(&compressed, 3, generation)
+            prepare_position_bounds(&compressed, 3, generation, false)
                 .1
                 .is_none()
         );

@@ -2724,6 +2724,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawLeaseRows {
                     generation: Some(active.packet.generation().get()),
                     lod: None,
                     group_bounds: None,
+                    rigid_bounds_issue: None,
                 });
             }
             if observe {

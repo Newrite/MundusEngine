@@ -259,19 +259,30 @@ Use **Show submission table** in **View** for the detailed rows. The
 directional table offers a physical cascade selector. **Compare open-world
 tiles** shows the channels for a single captured viewport.
 
-Both maps use the same frame's neutral final image. The Main LOD brackets
-describe conservative command groups. The regional HLOD bounds require a
-native submission from the matching storage, mesh, index count and packet
-generation. Bare scene pixels leave their geometry unconfirmed by the map.
-The terrain outlines describe the resident surface's actual page bounds.
-The page color encodes the exact submitted binding, confirmed coarse with
-a current fine successor pending, bound with no confirmed draw, or reusable
-unbound. A border can cross nearer scene geometry.
+Both maps use the same frame's neutral final image. Main LOD distinguishes
+zero tracked calls, issued calls without mappable bounds, and mapped groups.
+The coverage line counts reported groups separately from native draw and
+indirect calls. It names unproved geometry or instance rows, clipped or tiny
+bounds, and incomplete command coverage. An indirect call can issue without
+producing any effective draws.
 
-The JSON sidecar retains all observed draws and allocations. Map marks
-point to the corresponding detailed row and use normalized viewport
-coordinates. The headless image carries the same legend, view and frame.
-Include **Linear depth** in a capture for ordinary surface depth.
+A bracket describes a conservative submitted group. Use **Instance ID**
+to inspect the visible pixel. A stock singleton needs the actual rigid vertex
+pipeline, positions and index domain certified for the current upload, and
+its owning instance transform. Regional HLOD requires a matching submitted
+storage owner, emitted mesh, index count and packet generation. The terrain
+outlines describe resident page bounds. The style distinguishes submitted
+fine, coarse and overview pages, submitted coarse with a matching pending
+fine successor, a bound page without a confirmed draw, and reusable unbound
+allocations. A border can cross nearer scene geometry.
+
+The JSON sidecar records observed commands, page bindings, pending successors
+and omissions. When the same capture includes Instance ID, map controls report
+the visible placement as context in `main_surface_placement_key`. Map marks link
+to the corresponding rows. Coordinates are
+normalized to the producer viewport with a top-left origin. The PNG and its
+metadata share that legend and frame. Include **Linear depth** in a capture
+for ordinary surface depth.
 
 | Channel | Scope |
 | --- | --- |
@@ -320,8 +331,12 @@ indirect-light difference in separate captures.
 Choose **Directional caster LOD** and use the light and cascade selector
 beside View. It identifies the light entity, cascade number and physical
 layer in the main eye's bound atlas. The image is that layer's light-space
-reverse-Z depth. Darker covered texels are farther from the light. The
-**Directional shadow visibility** channel shows the receiving PBR surface.
+reverse-Z depth. Darker covered texels are farther from the light. Blue
+brackets identify separately confirmed groups of that atlas layer, and its
+coverage states which current groups could be mapped. Authored compact
+caster bounds require the validated mesh envelope and the exact submitted
+model binding and range. The **Directional
+shadow visibility** channel shows the receiving PBR surface.
 When a current caster and the main eye issue different mesh handles for the
 same source, the tile gives both handles, tiers and index counts. Amber
 callouts identify its projected bounds. In **Compare open-world tiles**,
@@ -333,13 +348,15 @@ historical depth is shown without current caster rows on its behalf.
 Seeded depth lists the seed generation alongside the current residual draws.
 Use **Show submission table** or the JSON export for detailed draw receipts.
 
-**Planar reflection geometry** shows RGB and opaque depth coverage from
-the active reciprocal mirror's export. The receipt includes its own camera
-transform, projection, link generation and source frame. **SSR main-eye
-donor** shows the main camera's bound opaque radiance and depth export for
-water. Its receipt indicates whether the export reprojected radiance
-history. The image is the donor input. Individual water pixels can sample
-different positions or fall back when a screen ray misses.
+**Planar reflection geometry** displays the reciprocal mirror export's
+opaque RGB. The probe reports linear RGB and that camera's opaque depth
+in metres at the sampled texel. The receipt includes the mirror's viewport,
+transform, projection, receiving eye, link generation and source frame.
+**SSR main-eye donor** displays the bound input to water SSR. Its probe
+reports the donor's RGB and current opaque depth. The title and receipt
+identify the source frame and the previous candidate frame if the export
+can reproject radiance. Candidate use varies by texel. Individual water
+pixels can sample different positions or fall back when a screen ray misses.
 
 Both producer views reuse the actual render pass results. They sample
 one attachment only on request, preserving its aspect ratio. The live

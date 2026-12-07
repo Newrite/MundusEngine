@@ -14,7 +14,7 @@ use bevy::{
     render::{
         diagnostic::RecordDiagnostics,
         render_phase::{
-            CountedGeometry, CountedGeometryJob, GeometryConsumer, GeometryOwnership,
+            CountedGeometry, CountedGeometryJob, DirectionalGeometrySource, GeometryConsumer, GeometryOwnership,
             GeometryPassReceipt, GeometryPassState, ReflectionExportReceipt, ReflectionGeometry, SubmittedGeometry,
             SubmittedMesh,
         },
@@ -25,7 +25,7 @@ use bevy::{
 use super::{
     Availability, CameraAtFrame, Mode, Status, World,
     producers::{Receipt, ShadowKey},
-    spatial::{self, Class, Location, Map, Mark},
+    spatial::{self, Class, Location, Map, Mark, Projection},
 };
 use crate::{
     config::ExteriorView,
@@ -83,6 +83,8 @@ struct Export {
     issued: bool,
     bound_by_eye: bool,
     history_reprojected: bool,
+    history_candidate_render_frame: Option<u32>,
+    source_viewport: [u32; 4],
     world_from_view: [[f32; 4]; 4],
     clip_from_view: [[f32; 4]; 4],
 }
@@ -236,6 +238,7 @@ impl Inputs {
             generation: draw.generation,
             rows: draw.rows,
             group_bounds,
+            bounds_issue: group_bounds.is_none().then(|| draw.rigid_bounds_issue.map_or("group_bounds_unreported", |issue| issue.code())),
             regional_extent_meters: regional.map(|regional| regional.width),
             index_count: draw.index_count,
             vertex_count: draw.vertex_count,
@@ -257,6 +260,8 @@ struct Mesh {
     generation: Option<u64>,
     rows: Range<u32>,
     group_bounds: Option<[[f32; 3]; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bounds_issue: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     regional_extent_meters: Option<u32>,
     index_count: u32,
@@ -349,11 +354,15 @@ struct Pass {
     cascade: Option<u32>,
     atlas_layer: Option<u32>,
     atlas: Option<String>,
+    #[serde(skip)]
+    directional: Option<DirectionalGeometrySource>,
     state: &'static str,
     source_render_frame: Option<u32>,
     depth_seed_generation: Option<u64>,
     depth_seed_groups: Option<usize>,
     tracked_commands: Option<Commands>,
+    raw_pass_accesses: u64,
+    unreceipted_direct_references: bool,
     cpu_packed_commands: u64,
     unsupported_stock_indirect_calls: u64,
     counted_runs: Vec<CountedRun>,
@@ -375,12 +384,128 @@ struct Proxy {
     covered_sources: Option<usize>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Default, serde::Serialize)]
 struct Commands {
     draws_or_indirect_calls: u64,
     direct_draws: u64,
     direct_index_references: u64,
     direct_vertex_references: u64,
+}
+
+#[derive(Default, serde::Serialize)]
+pub(super) struct GroupMapCoverage {
+    commands: Commands,
+    observed_passes: usize,
+    census_unavailable_passes: usize,
+    raw_pass_accesses: u64,
+    unreceipted_direct_passes: usize,
+    generic_indirect_calls: u64,
+    counted_runs_without_full_receipts: usize,
+    reported_groups: usize,
+    projected_groups: usize,
+    omitted_groups: BTreeMap<&'static str, usize>,
+    seed_groups: Option<usize>,
+}
+
+impl GroupMapCoverage {
+    fn observe_pass(&mut self, pass: &Pass) {
+        self.observed_passes += 1;
+        if let Some(commands) = &pass.tracked_commands {
+            self.commands.draws_or_indirect_calls += commands.draws_or_indirect_calls;
+            self.commands.direct_draws += commands.direct_draws;
+            self.commands.direct_index_references += commands.direct_index_references;
+            self.commands.direct_vertex_references += commands.direct_vertex_references;
+        } else {
+            self.census_unavailable_passes += 1;
+        }
+        self.raw_pass_accesses += pass.raw_pass_accesses;
+        self.unreceipted_direct_passes += usize::from(pass.unreceipted_direct_references);
+        self.generic_indirect_calls += pass.unsupported_stock_indirect_calls;
+        self.counted_runs_without_full_receipts += pass.counted_runs.iter().filter(|run| run.status != "mapped").count();
+        self.seed_groups = self.seed_groups.or(pass.depth_seed_groups);
+        // Proxy storage has an issued product receipt without a Mesh footprint.
+        self.reported_groups += pass.proxies.len();
+        if !pass.proxies.is_empty() {
+            *self.omitted_groups.entry("proxy_bounds_unreported").or_default() += pass.proxies.len();
+        }
+    }
+
+    fn observe_group(&mut self, result: Result<Projection, &'static str>) {
+        self.reported_groups += 1;
+        let reason = match result {
+            Ok(Projection::Mapped) => {
+                self.projected_groups += 1;
+                return;
+            }
+            Ok(Projection::Tiny) => "below_four_pixels",
+            Ok(Projection::NoVisibleEdges) => "no_visible_box_edge",
+            Ok(Projection::InvalidBounds) => "invalid_bounds",
+            Err(reason) => reason,
+        };
+        *self.omitted_groups.entry(reason).or_default() += 1;
+    }
+
+    pub(super) fn status(&self) -> &'static str {
+        if self.projected_groups != 0 {
+            "mapped_groups"
+        } else if self.commands.draws_or_indirect_calls != 0 || self.reported_groups != 0 {
+            "issued_without_mapped_groups"
+        } else if self.observed_passes == 0 || self.census_unavailable_passes != 0 || self.raw_pass_accesses != 0 {
+            "issuance_unverified"
+        } else {
+            "no_observed_calls"
+        }
+    }
+
+    pub(super) fn lines(&self) -> Vec<String> {
+        let state = match self.status() {
+            "mapped_groups" => "Mapped group bounds",
+            "issued_without_mapped_groups" => "Calls issued · no mappable bounds",
+            "issuance_unverified" if self.observed_passes == 0 => "No matching pass receipt",
+            "issuance_unverified" => "Draw issuance could not be verified",
+            _ => "No draw calls in the observed passes",
+        };
+        let mut lines = vec![
+            state.into(),
+            format!(
+                "{} of {} reported groups mapped · {} tracked draw/indirect calls",
+                self.projected_groups, self.reported_groups, self.commands.draws_or_indirect_calls,
+            ),
+        ];
+        if !self.omitted_groups.is_empty() {
+            let reasons = self.omitted_groups.iter().map(|(&reason, count)| {
+                let label = match reason {
+                    "below_four_pixels" => "too small",
+                    "no_visible_box_edge" => "no visible box edge",
+                    "invalid_bounds" => "invalid bounds",
+                    "instance_rows_unproved" => "instance rows unverified",
+                    "vertex_pipeline_unproved" => "unsupported vertex pipeline",
+                    "position_upload_unverified" => "unverified uploaded bounds",
+                    "instance_transform_unavailable" => "instance transform unavailable",
+                    "proxy_bounds_unreported" => "proxy bounds unavailable",
+                    _ => "group bounds unavailable",
+                };
+                format!("{count} {label}")
+            }).collect::<Vec<_>>().join(" · ");
+            lines.push(reasons);
+        }
+        if self.generic_indirect_calls != 0 || self.counted_runs_without_full_receipts != 0 {
+            lines.push(format!(
+                "{} generic indirect calls · {} counted runs lack complete receipts",
+                self.generic_indirect_calls, self.counted_runs_without_full_receipts,
+            ));
+        }
+        if self.unreceipted_direct_passes != 0 || self.raw_pass_accesses != 0 || self.census_unavailable_passes != 0 {
+            lines.push(format!(
+                "{} passes with extra direct references · {} raw pass accesses · {} passes without census",
+                self.unreceipted_direct_passes, self.raw_pass_accesses, self.census_unavailable_passes,
+            ));
+        }
+        if let Some(groups) = self.seed_groups {
+            lines.push(format!("{groups} seed groups · current residual bounds only"));
+        }
+        lines
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -401,11 +526,40 @@ struct TerrainSubmission {
 }
 
 #[derive(serde::Serialize)]
+struct TerrainPageEvidence {
+    class: Class,
+    pending_fine_jobs: Vec<usize>,
+}
+
+fn terrain_evidence(terrain: &Snapshot, submissions: &[TerrainSubmission]) -> Vec<TerrainPageEvidence> {
+    let mut successors = HashMap::<_, Vec<usize>>::new();
+    for (index, job) in terrain.pending_pages.iter().enumerate() {
+        if let Some(key) = job.refinement_key() {
+            successors.entry(key).or_default().push(index);
+        }
+    }
+    terrain.pages.iter().enumerate().map(|(page, allocation)| {
+        let submitted = submissions.binary_search_by_key(&page, |draw| draw.page).is_ok();
+        let pending_fine_jobs = successors.get(&(allocation.address.coord, allocation.generation))
+            .into_iter().flatten().copied()
+            .filter(|&index| terrain.pending_pages[index].refines(allocation))
+            .collect::<Vec<_>>();
+        let class = if allocation.entity.is_none() {
+            Class::Unbound
+        } else {
+            terrain_class(allocation.address.kind, submitted, !pending_fine_jobs.is_empty())
+        };
+        TerrainPageEvidence { class, pending_fine_jobs }
+    }).collect()
+}
+
+#[derive(serde::Serialize)]
 pub(super) struct Disagreement {
     light: u64,
     cascade: u32,
     atlas_layer: u32,
     render_view: u64,
+    atlas_id: Option<u32>,
     distinct_sources: usize,
     entity: u64,
     source_mesh: String,
@@ -457,11 +611,16 @@ pub(super) struct Report {
     reflection: Reflection,
     terrain: Option<Snapshot>,
     terrain_submissions: Vec<TerrainSubmission>,
+    terrain_page_evidence: Vec<TerrainPageEvidence>,
+    main_group_coverage: Option<GroupMapCoverage>,
+    shadow_group_coverage: Option<GroupMapCoverage>,
     main_shadow_disagreements: Vec<Disagreement>,
     counted_readback: CountedReadback,
     #[serde(skip)]
     maps: [Option<Map>; 2],
     shadow_witness_map: Option<Map>,
+    #[serde(skip)]
+    shadow_group_map: Option<Map>,
     #[serde(skip_serializing_if = "Option::is_none")]
     main_shadow_witness: Option<Map>,
     #[serde(skip)]
@@ -470,11 +629,13 @@ pub(super) struct Report {
 
 impl Report {
     pub(super) fn shadow_witness(&self, receipt: Receipt) -> Option<&Disagreement> {
-        let Receipt::CasterDepth { key, view, state, .. } = receipt else { return None };
+        let Receipt::CasterDepth { key, view, atlas_id, state, .. } = receipt else { return None };
         if !state.has_current_rows() {
             return None;
         }
-        self.main_shadow_disagreements.iter().find(|row| row.key() == key && row.render_view == view)
+        self.main_shadow_disagreements.iter().find(|row| {
+            row.key() == key && row.render_view == view && row.atlas_id == Some(atlas_id)
+        })
     }
 
     pub(super) fn prepare_shadow_witness(
@@ -493,13 +654,50 @@ impl Report {
         self.main_shadow_witness = main;
     }
 
+    pub(super) fn prepare_shadow_groups(&mut self, receipt: Receipt, eye: u64) {
+        let Receipt::CasterDepth { key, atlas_id, view, size, clip_from_world, state } = receipt else { return };
+        if !state.has_current_rows() {
+            return;
+        }
+        let started = Instant::now();
+        let projector = spatial::Projector::from_clip(clip_from_world, size);
+        let mut map = Map::default();
+        let mut coverage = GroupMapCoverage::default();
+        for (index, pass) in self.passes.iter().enumerate().filter(|(_, pass)| {
+            pass.render_view == view && pass.viewing_camera == eye
+                && pass.shadow_key() == Some(key) && pass.source_render_frame == Some(self.frame)
+                && matches!(pass.state, "raster" | "seed_and_residual_raster")
+                && pass.directional.is_some_and(|source| {
+                    u32::from(std::num::NonZeroU32::from(source.atlas)) == atlas_id
+                        && source.clip_from_world == clip_from_world
+                })
+        }) {
+            add_group_bounds(&mut map, &mut coverage, &projector, index, pass, |_| Class::CasterGroup);
+        }
+        map.projection_cpu_us = started.elapsed().as_micros();
+        self.shadow_group_coverage = Some(coverage);
+        self.shadow_group_map = Some(map);
+    }
+
+    pub(super) fn group_coverage(&self, mode: Mode) -> Option<&GroupMapCoverage> {
+        match mode {
+            Mode::MainLod => self.main_group_coverage.as_ref(),
+            Mode::ShadowLod => self.shadow_group_coverage.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn shadow_witness_map(&self) -> Option<&Map> {
+        self.shadow_witness_map.as_ref()
+    }
+
     pub(super) fn main_shadow_witness(&self) -> Option<&Map> {
         self.main_shadow_witness.as_ref()
     }
 
     pub(super) fn map(&self, mode: Mode) -> Option<&Map> {
         if mode == Mode::ShadowLod {
-            return self.shadow_witness_map.as_ref();
+            return self.shadow_group_map.as_ref();
         }
         self.maps[Self::map_index(mode)?].as_ref()
     }
@@ -521,28 +719,18 @@ impl Report {
         let mut map = Map::default();
         match mode {
             Mode::MainLod => {
-                for (pass, receipt) in self.passes.iter().enumerate().filter(|(_, pass)| {
+                let mut coverage = GroupMapCoverage::default();
+                for (index, pass) in self.passes.iter().enumerate().filter(|(_, pass)| {
                     pass.consumer == "main"
                         && pass.viewing_camera == camera.entity
-                        && pass.source_render_frame == Some(self.frame)
+                        && pass.source_render_frame.is_none_or(|frame| frame == self.frame)
                 }) {
-                    for (draw, mesh) in receipt.draws.iter().enumerate() {
-                        let Some([center, half]) = mesh.group_bounds else {
-                            continue;
-                        };
-                        let center = bevy::prelude::Vec3::from_array(center);
-                        let half = bevy::prelude::Vec3::from_array(half);
-                        let class = mesh
-                            .regional_extent_meters
-                            .map_or_else(|| Class::lod(mesh.level), Class::hlod);
-                        map.add(
-                            &projector,
-                            Location::Group { pass, draw },
-                            class,
-                            [(center - half).to_array(), (center + half).to_array()],
-                        );
-                    }
+                    add_group_bounds(&mut map, &mut coverage, &projector, index, pass, |mesh| {
+                        mesh.regional_extent_meters.map_or_else(|| Class::lod(mesh.level), Class::hlod)
+                    });
                 }
+                self.summaries[0].splice(0..0, coverage.lines());
+                self.main_group_coverage = Some(coverage);
             }
             Mode::TerrainResidency => {
                 if let Some(terrain) = &self.terrain {
@@ -567,17 +755,7 @@ impl Report {
                         .enumerate()
                         .filter(|(_, page)| page.entity.is_some())
                     {
-                        let submitted = allocation.state == "bound_visible"
-                            && self
-                                .terrain_submissions
-                                .binary_search_by_key(&page, |draw| draw.page)
-                                .is_ok();
-                        let fine_pending = submitted
-                            && terrain
-                                .pending_pages
-                                .iter()
-                                .any(|job| job.refines(allocation));
-                        let class = terrain_class(allocation.address.kind, submitted, fine_pending);
+                        let class = self.terrain_page_evidence[page].class;
                         map.add(
                             &projector,
                             Location::Page { page },
@@ -604,7 +782,7 @@ impl Report {
                     "indices"
                 };
                 Some(format!(
-                    "{} · {} {references} per row · {} rows",
+                    "{} · group context · {} {references} per row · {} rows",
                     mark.class.style().label,
                     mesh.index_count.max(mesh.vertex_count),
                     mesh.rows.end - mesh.rows.start
@@ -617,8 +795,9 @@ impl Report {
                     .address
                     .level
                     .map_or_else(String::new, |level| format!(" · quadtree level {level}"));
+                let pending = self.terrain_pending_label(page);
                 Some(format!(
-                    "{x}, {z}{overview} · {} · generation {}",
+                    "{x}, {z}{overview} · {} · generation {}{pending}",
                     mark.class.style().label,
                     allocation.generation
                 ))
@@ -852,6 +1031,13 @@ impl Report {
         })
     }
 
+    fn terrain_pending_label(&self, page: usize) -> String {
+        self.terrain.as_ref().and_then(|terrain| {
+            let &index = self.terrain_page_evidence.get(page)?.pending_fine_jobs.first()?;
+            terrain.pending_pages.get(index)
+        }).map_or_else(String::new, |job| format!(" · {}", job.refinement_label()))
+    }
+
     pub(super) fn detail_count(&self, mode: Mode, shadow: Option<ShadowKey>) -> usize {
         if mode == Mode::TerrainResidency {
             return self
@@ -882,15 +1068,12 @@ impl Report {
                 |level| format!("overview L{level}"),
             );
             return Some(format!(
-                "{name} ({x}, {z}) · generation {} · {} · mesh {} · {}",
+                "{name} ({x}, {z}) · generation {} · {} · mesh {} · {}{}",
                 page.generation,
                 page.state,
                 page.mesh,
-                if submitted {
-                    "submitted"
-                } else {
-                    "no observed draw"
-                }
+                if submitted { "submitted" } else { "no observed draw" },
+                self.terrain_pending_label(i),
             ));
         }
         for pass in self.detail_passes(mode, shadow) {
@@ -917,6 +1100,28 @@ impl Report {
 
     pub(super) fn shadow_choices(&self) -> BTreeSet<ShadowKey> {
         self.passes.iter().filter_map(Pass::shadow_key).collect()
+    }
+}
+
+fn add_group_bounds(
+    map: &mut Map,
+    coverage: &mut GroupMapCoverage,
+    projector: &spatial::Projector,
+    index: usize,
+    pass: &Pass,
+    classify: impl Fn(&Mesh) -> Class,
+) {
+    coverage.observe_pass(pass);
+    for (draw, mesh) in pass.draws.iter().enumerate() {
+        let result = if let Some([center, half]) = mesh.group_bounds {
+            let center = bevy::prelude::Vec3::from_array(center);
+            let half = bevy::prelude::Vec3::from_array(half);
+            Ok(map.add(projector, Location::Group { pass: index, draw }, classify(mesh),
+                [(center - half).to_array(), (center + half).to_array()]))
+        } else {
+            Err(mesh.bounds_issue.unwrap_or("group_bounds_unreported"))
+        };
+        coverage.observe_group(result);
     }
 }
 
@@ -989,10 +1194,12 @@ impl Pending {
             camera: export.camera.id().to_bits(),
             generation: export.generation,
             capture_frame: frame,
-            source_render_frame: export.drew.then_some(frame),
+            source_render_frame: export.source_render_frame,
             issued: export.drew,
             bound_by_eye: export.reciprocal && reflection.is_bound(eye, export, planar),
-            history_reprojected: export.history_reprojected,
+            history_reprojected: export.history_candidate_render_frame.is_some(),
+            history_candidate_render_frame: export.history_candidate_render_frame,
+            source_viewport: export.viewport,
             world_from_view: export.world_from_view,
             clip_from_view: export.clip_from_view,
         };
@@ -1098,17 +1305,18 @@ impl Pending {
                 .is_none_or(|state| state.lock().unwrap().is_some())
     }
 
-    pub(super) fn finish(mut self) -> Report {
+    pub(super) fn finish(self) -> Report {
         let words = self
             .map
             .and_then(|state| state.lock().unwrap().take())
             .and_then(Result::ok);
         let mut counted = BTreeMap::<usize, Vec<CountedRun>>::new();
+        let mut counted_draws = BTreeMap::<usize, Vec<SubmittedMesh>>::new();
         for copy in self.counted {
             let offset = copy.offset;
             let (summary, draws) = resolve_counted(copy.run, offset, words.as_deref());
             counted.entry(copy.pass).or_default().push(summary);
-            self.passes[copy.pass].draws.extend(draws);
+            counted_draws.entry(copy.pass).or_default().extend(draws);
         }
         let mut passes = self
             .passes
@@ -1140,9 +1348,19 @@ impl Pending {
                     GeometryConsumer::Planar => ("planar", None),
                     GeometryConsumer::Directional => ("directional", Some(retained.subview_index)),
                 };
+                let unreceipted_direct_references = pass.commands.is_some_and(|[_, _, indices, vertices]| {
+                    let references = |elements: u32, rows: &Range<u32>| {
+                        u64::from(elements) * u64::from(rows.end - rows.start)
+                    };
+                    let known_indices = pass.draws.iter().map(|mesh| references(mesh.index_count, &mesh.rows)).sum::<u64>()
+                        + pass.proxies.iter().map(|proxy| u64::from(proxy.indices)).sum::<u64>();
+                    let known_vertices = pass.draws.iter().map(|mesh| references(mesh.vertex_count, &mesh.rows)).sum::<u64>();
+                    indices > known_indices || vertices > known_vertices
+                });
                 let mut draws: Vec<_> = pass
                     .draws
                     .into_iter()
+                    .chain(counted_draws.remove(&i).into_iter().flatten())
                     .map(|draw| self.inputs.mesh(draw))
                     .collect();
                 draws.sort_unstable_by_key(|draw| (draw.entity, draw.rows.start, draw.rows.end));
@@ -1161,6 +1379,7 @@ impl Pending {
                     owner: retained.main_entity.id().to_bits(),
                     atlas_layer: pass.directional.map(|source| source.layer),
                     atlas: pass.directional.map(|source| format!("{:?}", source.atlas)),
+                    directional: pass.directional,
                     depth_seed_generation: seed.map(|(generation, _)| generation),
                     depth_seed_groups: seed.map(|(_, groups)| groups),
                     tracked_commands: pass.commands.map(
@@ -1176,6 +1395,8 @@ impl Pending {
                             direct_vertex_references,
                         },
                     ),
+                    raw_pass_accesses: pass.raw_pass_accesses,
+                    unreceipted_direct_references,
                     cpu_packed_commands: pass.cpu_packed_commands,
                     unsupported_stock_indirect_calls: pass.unsupported_indirect_calls,
                     counted_runs: counted.remove(&i).unwrap_or_default(),
@@ -1226,6 +1447,8 @@ impl Pending {
             }
             terrain_submissions.sort_unstable_by_key(|draw| (draw.page, draw.pass));
         }
+        let terrain_page_evidence = self.inputs.terrain.as_ref()
+            .map_or_else(Vec::new, |terrain| terrain_evidence(terrain, &terrain_submissions));
         let main_shadow_disagreements = compare_casters(&passes, self.frame);
         let mut report = Report {
             frame: self.frame,
@@ -1239,10 +1462,14 @@ impl Pending {
             reflection: self.inputs.reflection,
             terrain: self.inputs.terrain,
             terrain_submissions,
+            terrain_page_evidence,
+            main_group_coverage: None,
+            shadow_group_coverage: None,
             main_shadow_disagreements,
             counted_readback: self.counted_readback,
             maps: Default::default(),
             shadow_witness_map: None,
+            shadow_group_map: None,
             main_shadow_witness: None,
             summaries: Default::default(),
         };
@@ -1288,7 +1515,8 @@ fn compare_casters(passes: &[Pass], frame: u32) -> Vec<Disagreement> {
                 (draw.emitted != main.emitted && seen.insert(model)).then_some((main, draw))
             }).inspect(|_| distinct_sources += 1)
                 .max_by_key(|(main, draw)| (
-                    draw.group_bounds.or(main.group_bounds).is_some(),
+                    draw.group_bounds.is_some(),
+                    main.group_bounds.is_some(),
                     draw.index_count != main.index_count,
                 ))?;
             Some(Disagreement {
@@ -1296,6 +1524,7 @@ fn compare_casters(passes: &[Pass], frame: u32) -> Vec<Disagreement> {
                 cascade: key.cascade,
                 atlas_layer: key.layer,
                 render_view: pass.render_view,
+                atlas_id: pass.directional.map(|source| u32::from(std::num::NonZeroU32::from(source.atlas))),
                 distinct_sources,
                 entity: draw.entity,
                 source_mesh: draw.source.clone(),
@@ -1306,7 +1535,7 @@ fn compare_casters(passes: &[Pass], frame: u32) -> Vec<Disagreement> {
                 shadow_level: draw.level,
                 main_indices_per_row: main.index_count,
                 shadow_indices_per_row: draw.index_count,
-                bounds: draw.group_bounds.or(main.group_bounds),
+                bounds: draw.group_bounds,
                 main_bounds: main.group_bounds,
             })
         })
@@ -1416,6 +1645,7 @@ mod tests {
                 generation: None,
                 lod: None,
                 group_bounds: None,
+                rigid_bounds_issue: None,
             },
         }
     }
@@ -1433,6 +1663,7 @@ mod tests {
             generation: None,
             rows: 0..1,
             group_bounds: None,
+            bounds_issue: None,
             regional_extent_meters: None,
             index_count: 600,
             vertex_count: 0,
@@ -1449,17 +1680,65 @@ mod tests {
             cascade,
             atlas_layer: cascade,
             atlas: None,
+            directional: None,
             state: "raster",
             source_render_frame: Some(31),
             depth_seed_generation: None,
             depth_seed_groups: None,
             tracked_commands: None,
+            raw_pass_accesses: 0,
+            unreceipted_direct_references: false,
             cpu_packed_commands: 0,
             unsupported_stock_indirect_calls: 0,
             counted_runs: Vec::new(),
             draws,
             proxies: Vec::new(),
         }
+    }
+
+    #[test]
+    fn census_and_spatial_coverage_measure_different_things() {
+        assert_eq!(GroupMapCoverage::default().status(), "issuance_unverified");
+        let mut pass = pass("main", None, Vec::new());
+        pass.tracked_commands = Some(Commands::default());
+        let mut coverage = GroupMapCoverage::default();
+        coverage.observe_pass(&pass);
+        assert_eq!(coverage.status(), "no_observed_calls");
+
+        pass.raw_pass_accesses = 1;
+        let mut coverage = GroupMapCoverage::default();
+        coverage.observe_pass(&pass);
+        assert_eq!(coverage.status(), "issuance_unverified");
+
+        pass.raw_pass_accesses = 0;
+        pass.tracked_commands.as_mut().unwrap().draws_or_indirect_calls = 1;
+        pass.unsupported_stock_indirect_calls = 1;
+        let mut coverage = GroupMapCoverage::default();
+        coverage.observe_pass(&pass);
+        assert_eq!(coverage.status(), "issued_without_mapped_groups");
+        assert_eq!(coverage.commands.direct_draws, 0);
+        assert_eq!(coverage.reported_groups, 0);
+
+        coverage.observe_group(Err("vertex_pipeline_unproved"));
+        coverage.observe_group(Ok(Projection::Tiny));
+        coverage.observe_group(Ok(Projection::NoVisibleEdges));
+        coverage.observe_group(Ok(Projection::Mapped));
+        assert_eq!(coverage.status(), "mapped_groups");
+        assert_eq!(coverage.commands.draws_or_indirect_calls, 1);
+        assert_eq!(coverage.reported_groups, 4);
+        assert_eq!(coverage.projected_groups, 1);
+        assert_eq!(coverage.omitted_groups["vertex_pipeline_unproved"], 1);
+        assert_eq!(coverage.omitted_groups["below_four_pixels"], 1);
+        assert_eq!(coverage.omitted_groups["no_visible_box_edge"], 1);
+    }
+
+    #[test]
+    fn only_an_issued_coarse_page_can_show_a_pending_fine_replacement() {
+        assert!(terrain_class("coarse", true, true) == Class::FinePending);
+        assert!(terrain_class("coarse", false, true) == Class::BoundUnconfirmed);
+        assert!(terrain_class("coarse", true, false) == Class::TerrainCoarse);
+        assert!(terrain_class("fine", true, false) == Class::TerrainFine);
+        assert!(terrain_class("overview", true, false) == Class::TerrainOverview);
     }
 
     #[test]

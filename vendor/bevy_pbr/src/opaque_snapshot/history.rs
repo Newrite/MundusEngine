@@ -85,6 +85,12 @@ impl Drop for History {
 }
 
 impl History {
+    #[cfg(feature = "render-debug")]
+    pub(super) fn candidate_frame(&self) -> u32 {
+        // "usable" requires the texture and uniform from the immediate predecessor.
+        self.stamp.frame.wrapping_sub(1)
+    }
+
     pub(super) fn record_draw(&self, temporal: bool) {
         self.encoded
             .store(if temporal { 2 } else { 1 }, Ordering::Relaxed);

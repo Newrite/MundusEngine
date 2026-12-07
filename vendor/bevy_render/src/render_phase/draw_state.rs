@@ -197,6 +197,8 @@ pub struct TrackedRenderPass<'a> {
     geometry_receipts: Option<Vec<MeshDrawReceipt>>,
     #[cfg(feature = "render-debug")]
     submitted_geometry: Option<super::GeometryPassReceipt>,
+    #[cfg(feature = "render-debug")]
+    geometry_item_pipeline: Option<CachedRenderPipelineId>,
     pipeline_binding: PipelineBinding<CachedRenderPipelineId, &'a RenderPipeline>,
     draw_replay: Option<DrawReplay<'a>>,
     pipeline_override: Option<(RenderPipelineId, &'a RenderPipeline)>,
@@ -247,6 +249,8 @@ impl<'a> TrackedRenderPass<'a> {
             geometry_receipts: None,
             #[cfg(feature = "render-debug")]
             submitted_geometry: None,
+            #[cfg(feature = "render-debug")]
+            geometry_item_pipeline: None,
             pipeline_binding: PipelineBinding::Immediate,
             draw_replay: None,
             pipeline_override: None,
@@ -348,6 +352,11 @@ impl<'a> TrackedRenderPass<'a> {
     }
 
     #[cfg(feature = "render-debug")]
+    pub fn geometry_item_pipeline(&self) -> Option<CachedRenderPipelineId> {
+        self.geometry_item_pipeline
+    }
+
+    #[cfg(feature = "render-debug")]
     pub fn take_submitted_geometry(&mut self) -> Option<super::GeometryPassReceipt> {
         let mut receipt = self.submitted_geometry.take()?;
         receipt.commands = self.draw_census().map(|counts| [
@@ -356,6 +365,7 @@ impl<'a> TrackedRenderPass<'a> {
             counts.direct_index_references,
             counts.direct_vertex_references,
         ]);
+        receipt.raw_pass_accesses = self.draw_census().map_or(0, |counts| counts.raw_accesses);
         Some(receipt)
     }
 
@@ -457,6 +467,8 @@ impl<'a> TrackedRenderPass<'a> {
             census.raw_accesses += 1;
         }
         self.state.reset_tracking();
+        #[cfg(feature = "render-debug")]
+        { self.geometry_item_pipeline = None; }
         &mut self.pass
     }
 
@@ -503,6 +515,10 @@ impl<'a> TrackedRenderPass<'a> {
                 .pipeline_tags
                 .iter()
                 .find_map(|(item, tag)| (*item == id).then_some((id, pipeline.id(), *tag)));
+        }
+        #[cfg(feature = "render-debug")]
+        if self.submitted_geometry.is_some() {
+            self.geometry_item_pipeline = Some(id);
         }
         if let Some(pipeline) = self.pipeline_binding.request(id, pipeline) {
             self.bind_pipeline(pipeline);

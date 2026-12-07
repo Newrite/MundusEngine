@@ -611,6 +611,7 @@ impl Frame {
     fn is_current_main_eye(&self, plane: &Plane) -> bool {
         self.camera.name == "MainEye"
             && plane.availability.status == Status::Ready
+            && plane.producer.is_none()
             && plane.source_frame == Some(self.frame)
             && !plane.mode.producer_image()
     }
@@ -996,6 +997,8 @@ pub(crate) fn install(app: &mut App, launch: Launch, editor_output: Option<PathB
         completed: false,
         selecting_placement: false,
     });
+    app.sub_app_mut(bevy::render::RenderApp)
+        .insert_resource(bevy::render::mesh::TrackDiagnosticPositionBounds);
     gpu::install(app, timing);
     app.add_systems(
         PostUpdate,

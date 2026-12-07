@@ -249,7 +249,7 @@ fn render<'w, P: StaticDeferredPhase>(
                 if let Some(rows) = observed_range {
                     DrawMesh::record_geometry(pass, entity, source, submitted_mesh,
                         "deferred_direct", bevy_render::render_phase::GeometryOwnership::StaticModel,
-                        rows, count, 0, None);
+                        rows, count, 0, None, None);
                 }
                 #[cfg(not(feature = "render-debug"))]
                 let _ = submitted_mesh;

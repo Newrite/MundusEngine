@@ -52,6 +52,7 @@ pub struct GeometryPassReceipt {
     pub unsupported_indirect_calls: u64,
     pub cpu_packed_commands: u64,
     pub commands: Option<[u64; 4]>,
+    pub raw_pass_accesses: u64,
 }
 
 impl GeometryPassReceipt {
@@ -66,6 +67,7 @@ impl GeometryPassReceipt {
             unsupported_indirect_calls: 0,
             cpu_packed_commands: 0,
             commands: None,
+            raw_pass_accesses: 0,
         }
     }
 }
@@ -121,8 +123,29 @@ pub struct SubmittedMesh {
     pub vertex_count: u32,
     pub generation: Option<u64>,
     pub lod: Option<usize>,
-    /// Conservative world-space bounds of an admitted cull job, when available.
+    /// Conservative world-space bounds tied to the emitted geometry and its owning rows.
     pub group_bounds: Option<[[f32; 3]; 2]>,
+    pub rigid_bounds_issue: Option<RigidBoundsIssue>,
+}
+
+/// Reason the stock direct draw could not certify a rigid footprint.
+#[derive(Clone, Copy)]
+pub enum RigidBoundsIssue {
+    InstanceRows,
+    VertexPipeline,
+    PositionUpload,
+    InstanceTransform,
+}
+
+impl RigidBoundsIssue {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::InstanceRows => "instance_rows_unproved",
+            Self::VertexPipeline => "vertex_pipeline_unproved",
+            Self::PositionUpload => "position_upload_unverified",
+            Self::InstanceTransform => "instance_transform_unavailable",
+        }
+    }
 }
 
 /// A submitted regional product with private buffers and no Mesh asset ID.
@@ -152,10 +175,12 @@ pub struct ReflectionExportReceipt {
     pub camera: MainEntity,
     pub generation: u64,
     pub drew: bool,
+    pub source_render_frame: Option<u32>,
+    pub viewport: [u32; 4],
     pub reciprocal: bool,
     pub texture: TextureView,
     pub size: [u32; 2],
-    pub history_reprojected: bool,
+    pub history_candidate_render_frame: Option<u32>,
     pub world_from_view: [[f32; 4]; 4],
     pub clip_from_view: [[f32; 4]; 4],
 }

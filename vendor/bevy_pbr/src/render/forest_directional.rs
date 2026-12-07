@@ -1165,6 +1165,7 @@ impl<'w> PreparedDraw<'w> {
                 generation: None,
                 lod: None,
                 group_bounds: None,
+                rigid_bounds_issue: None,
             });
         }
     }

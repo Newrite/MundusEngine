@@ -1550,6 +1550,7 @@ impl RenderCommand<Shadow> for DrawQueuedDirectionalForest {
                             generation: None,
                             lod: None,
                             group_bounds: None,
+                            rigid_bounds_issue: None,
                         });
                     }
                 }

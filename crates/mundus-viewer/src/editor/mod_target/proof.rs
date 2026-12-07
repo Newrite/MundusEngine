@@ -112,7 +112,13 @@ enum Step {
         alt: bool,
     },
     #[cfg(feature = "render-debug")]
-    MeasureWorkbenchView { name: String, frames: u32, yaw_pixels: f32 },
+    MeasureWorkbenchView {
+        name: String,
+        frames: u32,
+        yaw_pixels: f32,
+        #[serde(default)]
+        capture_every: Option<u32>,
+    },
     #[cfg(feature = "render-debug")]
     FinishWorkbenchMeasurements,
     #[cfg(feature = "render-debug")]
@@ -515,6 +521,10 @@ pub(crate) struct Proof {
     #[cfg(feature = "render-debug")]
     view_motion: Option<view_route::Motion>,
     #[cfg(feature = "render-debug")]
+    motion_capture_pending: usize,
+    #[cfg(feature = "render-debug")]
+    motion_capture_error: Option<String>,
+    #[cfg(feature = "render-debug")]
     witness_planes: Option<PathBuf>,
     gesture_anchor: Option<Vec2>,
     pointer_pending: bool,
@@ -565,6 +575,10 @@ pub(crate) fn install(
         click: None,
         #[cfg(feature = "render-debug")]
         view_motion: None,
+        #[cfg(feature = "render-debug")]
+        motion_capture_pending: 0,
+        #[cfg(feature = "render-debug")]
+        motion_capture_error: None,
         #[cfg(feature = "render-debug")]
         witness_planes: None,
         gesture_anchor: None,
@@ -1161,7 +1175,7 @@ impl WorkbenchProof<'_, '_> {
             })());
         }
         #[cfg(feature = "render-debug")]
-        if let Step::MeasureWorkbenchView { name, frames, yaw_pixels } = step {
+        if let Step::MeasureWorkbenchView { name, frames, yaw_pixels, capture_every } = step {
             return Some((|| {
                 if !matches!(self.main_output.as_ref(), MainViewOutput::Image { .. }) {
                     return Err("Workbench measurements require --headless".into());
@@ -1179,15 +1193,42 @@ impl WorkbenchProof<'_, '_> {
                     "viewport": [viewport.min.to_array(), viewport.max.to_array()],
                     "streaming": stream.placement_inspection_counters()});
                 if proof.view_motion.is_none() {
+                    if let Some(every) = capture_every {
+                        if *every == 0 || *every >= frames || frames.saturating_sub(1) / *every > 32 || yaw_pixels == 0. {
+                            return Err("Motion capture requires a moving phase with one to 32 Image samples".into());
+                        }
+                        capture_path(&proof.dir, &name)?;
+                    }
                     append(&proof.dir, json!({"view_phase_begin": name, "frame": self.frame.0, "world": data()}))?;
                     let window = commands.spawn((Window { focused: true, ..default() }, bevy::window::PrimaryWindow)).id();
                     proof.view_motion = Some(view_route::Motion::new(window, frames, yaw_pixels)?);
                     witness.begin(name);
                     return Ok(false);
                 }
+                if let Some(error) = proof.motion_capture_error.take() {
+                    return Err(error);
+                }
                 let motion = proof.view_motion.as_mut().expect("view motion started");
+                if let Some(sample) = capture_every.and_then(|every| motion.capture_step(every)) {
+                    let path = capture_path(&proof.dir, &format!("{name}-{sample:04}"))?;
+                    let record = json!({
+                        "view_motion_capture": name, "sample": sample, "image": path,
+                        "app_frame": self.frame.0, "scene": pilot.space, "pose": pilot.pose,
+                    });
+                    proof.motion_capture_pending += 1;
+                    crate::main_view::screenshot(commands).observe(
+                        move |event: On<ScreenshotCaptured>, mut proof: ResMut<Proof>| {
+                            if let Err(error) = write_capture(&event.image, &path)
+                                .and_then(|()| append(&proof.dir, record.clone()))
+                            {
+                                proof.motion_capture_error = Some(error);
+                            }
+                            proof.motion_capture_pending -= 1;
+                        },
+                    );
+                }
                 witness.update(self.frame.0, pilot);
-                if !motion.step(commands, viewport) {
+                if !motion.step(commands, viewport) || proof.motion_capture_pending != 0 {
                     return Ok(false);
                 }
                 commands.entity(motion.window).despawn();

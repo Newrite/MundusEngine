@@ -88,7 +88,10 @@ pub(super) enum Receipt {
         camera: u64,
         revision: u64,
         size: [u32; 2],
+        receiver: u64,
+        source_viewport: [u32; 4],
         history_reprojected: bool,
+        history_candidate_render_frame: Option<u32>,
         world_from_view: [[f32; 4]; 4],
         clip_from_view: [[f32; 4]; 4],
     },
@@ -199,16 +202,16 @@ impl Receipt {
             Self::ReflectionExport {
                 export_kind: ReflectionKind::ScreenWaterDonor,
                 revision,
-                history_reprojected,
+                history_candidate_render_frame,
                 ..
             } => vec![
                 format!(
                     "MainEye opaque export · space revision {revision} · source frame {current}"
                 ),
-                if history_reprojected {
-                    "Main-view depth · radiance can use reprojected history".into()
+                if let Some(history) = history_candidate_render_frame {
+                    format!("Current depth · RGB can use a reprojected candidate from frame {history}")
                 } else {
-                    "Main-eye color and depth · bound water SSR donor".into()
+                    "Current opaque RGB and depth · bound water SSR donor".into()
                 },
             ],
         }
@@ -217,17 +220,17 @@ impl Receipt {
     pub(super) fn legend(self) -> &'static str {
         match self {
             Self::CasterDepth { .. } => {
-                "Caster depth in light space · reverse Z · clear texels checkered"
+                "Light-space reverse Z · checkered clear depth · blue bounds are separate group context"
             }
             Self::ReflectionExport {
                 export_kind: ReflectionKind::Mirror,
                 ..
-            } => "Bound planar export · mirror RGB and opaque depth · clear texels checkered",
+            } => "Mirror opaque RGB · probe gives the mirror camera’s depth in metres · checkered clear depth",
             Self::ReflectionExport {
                 export_kind: ReflectionKind::ScreenWaterDonor,
                 ..
             } => {
-                "SSR input from MainEye · opaque donor RGB and depth · ray contributions vary by pixel"
+                "Bound SSR donor RGB · probe gives donor depth in metres · checkered clear depth"
             }
         }
     }
@@ -314,11 +317,8 @@ impl Inputs<'_> {
         }) else {
             return Err(self.world.missing_reflection_source(planar));
         };
-        if !export.drew {
-            return Err(Availability::pending(
-                "opaque source export has not written depth this frame",
-            ));
-        }
+        let source_frame = export.source_render_frame.filter(|&frame| frame == self.frame)
+            .ok_or(Availability::pending("opaque source export has not written depth this frame"))?;
         if !export.reciprocal || !self.reflection.is_bound(self.render_eye, export, planar) {
             return Err(Availability::new(
                 Status::Disabled,
@@ -336,14 +336,17 @@ impl Inputs<'_> {
         };
         Ok(Source {
             texture: export.texture.clone(),
-            frame: self.frame,
+            frame: source_frame,
             receipt: Receipt::ReflectionExport {
                 export_kind: kind,
                 view: export.view.to_bits(),
                 camera: export.camera.id().to_bits(),
                 revision: export.generation,
                 size: export.size,
-                history_reprojected: export.history_reprojected,
+                receiver: self.eye.to_bits(),
+                source_viewport: export.viewport,
+                history_reprojected: export.history_candidate_render_frame.is_some(),
+                history_candidate_render_frame: export.history_candidate_render_frame,
                 world_from_view: export.world_from_view,
                 clip_from_view: export.clip_from_view,
             },

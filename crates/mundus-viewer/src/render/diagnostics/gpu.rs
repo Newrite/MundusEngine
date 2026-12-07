@@ -236,6 +236,7 @@ fn exchange(world: &mut World) {
                         && plane.availability.status == Status::Ready
                         && let Some(receipt) = plane.producer
                     {
+                        report.prepare_shadow_groups(receipt, readback.frame.camera.entity);
                         report.prepare_shadow_witness(receipt, compare_main.then_some(&readback.frame.camera));
                     }
                     if plane.mode.spatial() {

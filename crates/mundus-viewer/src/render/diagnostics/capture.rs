@@ -56,7 +56,8 @@ pub(super) fn write(
         };
         let controls = pixels
             .iter()
-            .filter(|_| !mode.world() || mode.producer_image())
+            .filter(|_| !mode.world() || mode.producer_image()
+                || (mode.spatial() && frame.plane(Mode::Id).is_some()))
             .map(|&pixel| {
                 control_with_range(frame, plane, pixel, probe, job.ranges, |at| {
                     frame.placement_key(stream, at)
@@ -71,7 +72,7 @@ pub(super) fn write(
             _ => None,
         });
         let map = frame.world.as_ref().and_then(|report| report.map(mode));
-        let spatial_legend = mode.spatial().then(|| {
+        let spatial_legend = (mode.spatial() || mode == Mode::ShadowLod).then(|| {
             let (title, entries) = spatial::legend(mode);
             serde_json::json!({
                 "title": title,
@@ -90,6 +91,10 @@ pub(super) fn write(
             "geometry_replay": plane.geometry,
             "producer": plane.producer,
             "producer_legend": plane.producer.map(producers::Receipt::legend),
+            "producer_labels": plane.producer.map(|receipt| receipt.title_lines(frame.frame)),
+            "group_coverage": frame.world.as_ref().and_then(|report| report.group_coverage(mode)),
+            "group_map_status": frame.world.as_ref().and_then(|report| report.group_coverage(mode)).map(world::GroupMapCoverage::status),
+            "caster_witness_map": (mode == Mode::ShadowLod).then(|| frame.world.as_ref()?.shadow_witness_map()).flatten(),
             "caster_comparison": frame.world.as_ref().and_then(|report| report.shadow_witness(plane.producer?)),
             "main_caster_witness": (mode == Mode::MainLod).then(|| frame.world.as_ref()?.main_shadow_witness()).flatten(),
             "world_summary": frame.world.as_ref().filter(|_| mode.world()).map(|report| report.lines(mode)),
@@ -193,7 +198,9 @@ fn control_with_range(
         && probe
             .and_then(|probe| probe.producer)
             .is_some_and(|anchor| !source.is_some_and(|actual| anchor.matches(actual)));
-    let sample = if source_changed {
+    let sample = if plane.mode.spatial() {
+        Sample::empty(Availability::unsupported("group map has no per-pixel value"))
+    } else if source_changed {
         Sample::empty(Availability::new(
             Status::Uncovered,
             Some("probe producer plane changed before capture"),
@@ -204,6 +211,7 @@ fn control_with_range(
     let viewport_sample = (plane.availability.status == Status::Ready
         && !source_changed
         && sample_pixel.cmplt(frame.size()).all()
+        && !plane.mode.spatial()
         && (!is_producer || source.is_some()))
     .then_some(sample_pixel.to_array());
     let target_pixel =
@@ -221,7 +229,7 @@ fn control_with_range(
         (sample.availability.status == Status::Ready)
             .then(|| plane.geometry.as_ref()?.placement_key().map(str::to_owned))
             .flatten()
-    } else if matches!(plane.mode, Mode::VertexColor | Mode::Overdraw) {
+    } else if plane.mode.spatial() || matches!(plane.mode, Mode::VertexColor | Mode::Overdraw) {
         None
     } else {
         main_surface_key.clone()
@@ -351,6 +359,15 @@ fn visualize_spatial(frame: &Frame, plane: &Plane) -> RgbaImage {
             frame.frame
         ),
     );
+    if let Some(coverage) = frame.world.as_ref().and_then(|report| report.group_coverage(plane.mode)) {
+        for (row, line) in coverage.lines().iter().enumerate() {
+            let y = (row as u32 + 1) * CAPTION_HEIGHT;
+            if y + CAPTION_HEIGHT > size.y {
+                break;
+            }
+            caption_box(&mut image, UVec2::new(0, y), size.x.min(text_width(line) + 16), line);
+        }
+    }
     let (title, entries) = spatial::legend(plane.mode);
     // Keep the entire legend visible in a narrow viewport by wrapping palette
     // entries before composing the footer onto the scene.
@@ -595,10 +612,19 @@ fn visualize_producer(frame: &Frame, plane: &Plane, receipt: producers::Receipt)
         if let Some(witness) = report.shadow_witness(receipt) {
             lines.extend(witness.lines());
         }
-        if let Some(map) = report.map(plane.mode) {
-            draw_comparison(
-                &mut image, map, producers::fit(size.as_vec2(), receipt.size()), "Caster source bounds",
-            );
+        if plane.mode == Mode::ShadowLod {
+            let [min, max] = producers::fit(size.as_vec2(), receipt.size());
+            if let Some(coverage) = report.group_coverage(plane.mode) {
+                lines.extend(coverage.lines());
+            }
+            if let Some(map) = report.map(plane.mode) {
+                for (class, edge) in map.paint_edges() {
+                    raster_stroke(&mut image, edge.map(|point| min + point * (max - min)), class.style());
+                }
+            }
+            if let Some(map) = report.shadow_witness_map() {
+                draw_comparison(&mut image, map, [min, max], "Caster source bounds");
+            }
         }
     }
     for (row, line) in lines.iter().enumerate() {

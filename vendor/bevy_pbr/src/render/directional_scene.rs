@@ -901,15 +901,23 @@ pub(super) fn record<'w>(
         if let Some(receipt) = pass.submitted_geometry() {
             // The CPU-packed arguments are immutable for this call. Visible
             // members are the exact inputs of pack(), before adjacent spans merge.
+            let models = world.resource::<crate::StaticMeshInstanceBuffers>();
             receipt.draws.extend(run.members.iter().filter(|(_, group)| group.visible).map(|(&entity, group)| {
                 let member = &scene.members[&entity];
                 let (owner, lod) = group.product;
+                let rows = group.args.first_instance..group.args.first_instance + group.args.instance_count;
+                // The compact reader validated every authored position against
+                // the same source envelope used to build the group's cull box.
+                let group_bounds = (owner == "compact_authored").then(|| {
+                    models.diagnostic_authored_group_bounds(entity, member.source, &run.model, &rows)
+                }).flatten();
                 bevy_render::render_phase::SubmittedMesh {
                     entity, source: member.source, emitted: member.target, owner,
                     ownership: bevy_render::render_phase::GeometryOwnership::StaticModel,
-                    rows: group.args.first_instance..group.args.first_instance + group.args.instance_count,
+                    rows,
                     index_count: group.args.index_count, vertex_count: 0, generation: None, lod,
-                    group_bounds: None,
+                    group_bounds,
+                    rigid_bounds_issue: None,
                 }
             }));
             receipt.cpu_packed_commands += run.commands.len() as u64;

@@ -1953,6 +1953,7 @@ pub(super) fn draw<'w, P: StaticDeferredPhase>(
                                     generation: None,
                                     lod: None,
                                     group_bounds: (job.test_group != 0).then_some([job.group_center, job.group_half_extents]),
+                                    rigid_bounds_issue: None,
                                 },
                             }
                         }).collect(),
@@ -1972,7 +1973,8 @@ pub(super) fn draw<'w, P: StaticDeferredPhase>(
                     DrawMesh::record_geometry(pass, *entity, scene.members[entity].queued.source,
                         slot.emitted, "static_scene_direct",
                         bevy_render::render_phase::GeometryOwnership::StaticModel,
-                        job.first_row..job.first_row + job.row_count, job.index_count, 0, None);
+                        job.first_row..job.first_row + job.row_count, job.index_count, 0, None,
+                        (job.test_group != 0).then_some(Ok([job.group_center, job.group_half_extents])));
                 }
             }
         }
