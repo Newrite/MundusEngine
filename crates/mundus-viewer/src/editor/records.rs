@@ -571,10 +571,7 @@ impl Workspace {
             page,
             identity: identity.map(|(key, provider)| (key.clone(), provider.clone())),
         });
-        self.status = match identity {
-            Some((key, provider)) => format!("Selected placement {key} from {provider}"),
-            None => format!("Selected placement {id}"),
-        };
+        self.status.clear();
     }
 
     pub(super) fn outline_placement(
@@ -632,7 +629,11 @@ impl Workspace {
         {
             return Some(key);
         }
-        self.placement_selection.as_ref()?.identity.as_ref().map(|(key, _)| key)
+        self.placement_selection
+            .as_ref()?
+            .identity
+            .as_ref()
+            .map(|(key, _)| key)
     }
 
     pub(crate) fn outline_lookup_pending(&self) -> bool {
@@ -1495,41 +1496,63 @@ pub(crate) fn panel(
                     widgets.as_deref_mut(),
                 );
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                let query = ui.add(
-                    egui::TextEdit::singleline(&mut workspace.placement_input)
-                        .hint_text("Visible placement ID"),
-                );
-                if query.changed() {
-                    workspace.placement_selection = None;
-                }
-                if ui.button("Inspect material").clicked()
-                    || (query.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
-                {
-                    let placement = workspace.placement_input.trim();
-                    let space = workspace
-                        .placement_selection
-                        .as_ref()
-                        .map_or(pilot.space.as_str(), |selection| selection.space.as_str());
-                    match packed_placement_material(&stream, space, placement, &index) {
-                        Some(Some(key)) => action = Some(UiAction::Select(key.clone())),
-                        Some(None) => {
-                            workspace.status = format!("{placement} has an inline surface")
-                        }
-                        None => {
-                            workspace.status =
-                                format!("{placement} is not a resident mesh in {space}")
-                        }
-                    }
-                }
-            });
             if let Some(selection) = &workspace.placement_selection
                 && selection.identity.is_none()
             {
                 ui.strong(&selection.id);
                 ui.label(format!("Placement · {}", selection.space));
             }
+            let selected_material = match workspace.placement_browser.as_ref() {
+                Some(browser) if browser.has_selection() => browser
+                    .scene_put(active.as_ref())
+                    .and_then(|(_, put)| {
+                        mundus_cook::placement_projection::base_alias(&index.0, put).ok()
+                    })
+                    .and_then(|base| material_for_base(&index, &base)),
+                _ => workspace
+                    .placement_selection
+                    .as_ref()
+                    .and_then(|selection| {
+                        packed_placement_material(&stream, &selection.space, &selection.id, &index)
+                            .flatten()
+                    }),
+            };
+            if let Some(key) = selected_material
+                && ui.button("Inspect selected material").clicked()
+            {
+                action = Some(UiAction::Select(key.clone()));
+            }
+            ui.collapsing("Find visible material by placement ID", |ui| {
+                ui.horizontal(|ui| {
+                    let query = ui.add(
+                        egui::TextEdit::singleline(&mut workspace.placement_input)
+                            .hint_text("Visible placement ID"),
+                    );
+                    if query.changed() {
+                        workspace.placement_selection = None;
+                    }
+                    if ui.button("Inspect material").clicked()
+                        || (query.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                    {
+                        let placement = workspace.placement_input.trim();
+                        let space = workspace
+                            .placement_selection
+                            .as_ref()
+                            .map_or(pilot.space.as_str(), |selection| selection.space.as_str());
+                        match packed_placement_material(&stream, space, placement, &index) {
+                            Some(Some(key)) => action = Some(UiAction::Select(key.clone())),
+                            Some(None) => {
+                                workspace.status = format!("{placement} has an inline surface")
+                            }
+                            None => {
+                                workspace.status =
+                                    format!("{placement} is not a resident mesh in {space}")
+                            }
+                        }
+                    }
+                });
+            });
         }
         if !show_records {
             if !workspace.status.is_empty() {
@@ -1688,13 +1711,16 @@ pub(crate) fn panel(
             let busy = workspace.busy() || mod_mode.as_ref().is_some_and(|mode| mode.editing());
             workbench::changes(context, &viewport_layout, |ui| {
                 ui.heading("Changes");
+                ui.label(
+                    "Choose the record packages to write to disk. Unchecked drafts stay open.",
+                );
                 if let Some(mode) = &mod_mode {
                     mode.show_profile_status(ui);
                 }
                 if workspace
                     .placement_browser
                     .as_ref()
-                    .is_some_and(placements::Browser::has_placement_drafts)
+                    .is_some_and(placements::Browser::has_placement_changes)
                     && ui.button("Review placement drafts in World").clicked()
                     && let Some(tab) = tab.as_mut()
                 {
@@ -1739,6 +1765,13 @@ pub(crate) fn panel(
                     if let Err(error) = result {
                         workspace.status = error;
                     }
+                }
+            }
+            placements::Action::ChooseTarget => {
+                if let Some(mode) = mod_mode.as_deref_mut()
+                    && let Err(error) = mode.open_picker(None)
+                {
+                    workspace.status = error;
                 }
             }
             command => workspace.dispatch_placement(command),

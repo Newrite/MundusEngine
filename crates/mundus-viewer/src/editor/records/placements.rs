@@ -56,7 +56,8 @@ pub(super) enum Action {
     Search(String),
     Select(PlacementKey),
     Compare,
-    OpenBase(PackageId),
+    OpenBase(RecordKey),
+    ChooseTarget,
     Edit(EditCommand),
 }
 
@@ -176,18 +177,12 @@ impl Browser {
             },
             Action::Select(key) => self.select(key),
             Action::Compare => self.state.compare = true,
-            Action::Edit(_) => unreachable!("Edit commands use scene context"),
-            Action::OpenBase(provider) => {
-                let version = self
-                    .entry()?
-                    .versions
-                    .iter()
-                    .find(|row| row.provider == provider)?;
-                if let PlacementOperation::Put { put, .. } = &version.operation {
-                    let definition = put.definition.clone();
-                    self.state.compare = false;
-                    return Some(definition);
-                }
+            Action::Edit(_) | Action::ChooseTarget => {
+                unreachable!("Uses the installed Editor context")
+            }
+            Action::OpenBase(definition) => {
+                self.state.compare = false;
+                return Some(definition);
             }
         }
         None
@@ -233,6 +228,19 @@ impl Browser {
         self.state.compare = false;
     }
 
+    pub(super) fn scene_put(
+        &self,
+        active: Option<&PackageId>,
+    ) -> Option<(&SpaceKey, &mundus_cook::placement_input::PlacementPut)> {
+        if let Some((_, _, space, put)) = self.editing_version(active) {
+            return Some((space, put));
+        }
+        match &self.entry()?.versions.last()?.operation {
+            PlacementOperation::Put { space, put } => Some((space, put)),
+            PlacementOperation::Remove => None,
+        }
+    }
+
     pub(super) fn inspector(
         &mut self,
         ui: &mut egui::Ui,
@@ -241,14 +249,15 @@ impl Browser {
         snapshot: &Snapshot,
         mut widgets: Option<&mut Widgets>,
     ) -> Option<Action> {
-        let mut action = self.show_other_preview(ui, active);
-        if let Some(key) = &self.state.key {
+        let mut action;
+        if let Some(key) = self.state.key.clone() {
             let entry = self.entry();
-            let winner = entry.and_then(|entry| entry.versions.last());
+            let versions = entry.map_or(&[][..], |entry| entry.versions.as_slice());
+            let winner = versions.last();
             let editing = self.editing_version(active);
-            let put = editing.map(|(_, _, _, put)| put).or_else(|| {
-                entry?
-                    .versions
+            let scene_put = self.scene_put(active);
+            let named_put = scene_put.map(|(_, put)| put).or_else(|| {
+                versions
                     .iter()
                     .rev()
                     .find_map(|version| match &version.operation {
@@ -256,66 +265,123 @@ impl Browser {
                         PlacementOperation::Remove => None,
                     })
             });
-            let base_name = put.and_then(|put| match snapshot.outcome(&put.definition) {
-                mundus_records::Lookup::Found(record) => record.editor_id.as_deref(),
-                _ => None,
-            });
-            let name = base_name
-                .or_else(|| entry?.source.as_ref().map(|source| source.id.as_str()))
-                .or_else(|| put?.base_alias.as_deref());
-            ui.heading(name.unwrap_or("Placement"));
-            ui.label(format!("Placement · {key}"));
+
+            ui.heading(placement_name(snapshot, entry, named_put).unwrap_or("Placement"));
             if let Some((target, source, space, _)) = editing {
-                ui.strong(format!(
-                    "Editing · {target} / {}",
-                    space_label(world, space)
-                ));
+                ui.strong(format!("Editing scene · {}", space_label(world, space)));
+                ui.label(format!("Version · {target}"));
                 if target != source {
-                    ui.label(format!("Source version · {source}"));
+                    ui.label(format!("Based on · {source}"));
                 }
-            } else if let Some(active) = active {
-                let version = entry
-                    .and_then(|entry| entry.versions.iter().find(|row| &row.provider == active));
-                ui.label(format!(
-                    "Editable version · {active} / {}",
-                    version_location(world, version)
-                ));
-            } else {
-                ui.label("Read only · choose an active mod to edit");
+            } else if let Some(winner) = winner {
+                ui.strong(match &winner.operation {
+                    PlacementOperation::Put { space, .. } => {
+                        format!("Profile scene · {}", space_label(world, space))
+                    }
+                    PlacementOperation::Remove => "Removed from profile scene".into(),
+                });
+                ui.label(format!("Version · {}", winner.provider));
             }
-            if let Some(winner) = winner {
-                ui.strong(format!(
-                    "Profile winner · {} / {}",
-                    winner.provider,
-                    version_location(world, Some(winner))
-                ));
+            if scene_put.is_none_or(|(space, _)| world.space_id(space).is_none()) {
+                ui.label(self.lookup_label());
             }
-            if let Some(winner) = winner
-                && !matches!(&winner.operation, PlacementOperation::Put { space, .. } if world.space_id(space).is_some())
-            {
-                ui.label(format!("{} · {}", world.id, self.lookup_label()));
-            }
-            ui.separator();
-            if let Some(active) = active
-                && let Some(edit) =
+
+            action =
+                self.show_preview_navigation(ui, active, world, snapshot, widgets.as_deref_mut());
+            ui.add_space(6.);
+            if let Some(active) = active {
+                ui.label(format!("Active mod · {active}"));
+                if let Some(edit) =
                     self.show_edit_controls(ui, active, world, widgets.as_deref_mut())
-            {
-                action = Some(Action::Edit(edit));
+                {
+                    action = Some(Action::Edit(edit));
+                }
+            } else {
+                ui.label("A writable active mod is needed to edit this placement.");
+                if ui.button("Choose active mod…").clicked() {
+                    action = Some(Action::ChooseTarget);
+                }
             }
+
+            let entry = self.entry();
+            let versions = entry.map_or(&[][..], |entry| entry.versions.as_slice());
+            let scene_put = self.scene_put(active);
+            ui.separator();
+            if let Some((_, put)) = scene_put {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Base object");
+                    let name = record_name(snapshot, &put.definition).or(put.base_alias.as_deref());
+                    if ui
+                        .link(name.unwrap_or("Open definition"))
+                        .on_hover_text(put.definition.to_string())
+                        .clicked()
+                    {
+                        action = Some(Action::OpenBase(put.definition.clone()));
+                    }
+                });
+            }
+            if !versions.is_empty() {
+                let compare = ui.button(format!("Compare versions ({})", versions.len()));
+                if let Some(widgets) = &mut widgets {
+                    widgets.note(Widget::ComparePlacement, &compare, ui.clip_rect());
+                }
+                if compare.clicked() {
+                    action = Some(Action::Compare);
+                }
+            }
+            ui.collapsing("Placement identity and source", |ui| {
+                super::super::copy_key(ui, "Placement", &key);
+                if let Some((space, put)) = scene_put {
+                    super::super::copy_key(ui, "Space", space);
+                    super::super::copy_key(ui, "Base object", &put.definition);
+                    if let Some(origin) = &put.origin {
+                        ui.label(format!("Authored origin · {origin}"));
+                    }
+                }
+                if let Some(source) = entry.and_then(|entry| entry.source.as_ref()) {
+                    ui.label(format!(
+                        "Source row · {} / {}",
+                        space_label(world, &source.space),
+                        source.id
+                    ));
+                    super::super::copy_key(ui, "Source space", &source.space);
+                }
+                ui.label(format!("Key owner · {}", key.origin()));
+                if !versions.is_empty() && ui.link("Open complete package history").clicked() {
+                    action = Some(Action::Compare);
+                }
+            });
             ui.separator();
         } else {
-            ui.heading("Selection");
-            ui.label("Click a placement in the scene, or find it by key.");
-        }
-        ui.horizontal(|ui| {
-            let input =
-                ui.add(egui::TextEdit::singleline(&mut self.input).hint_text("PlacementKey"));
-            if ui.button("Find").clicked()
-                || (input.lost_focus() && ui.input(|events| events.key_pressed(egui::Key::Enter)))
-            {
-                action = Some(Action::Search(self.input.clone()));
+            action =
+                self.show_preview_navigation(ui, active, world, snapshot, widgets.as_deref_mut());
+            if self.selection_message.is_none() {
+                ui.heading("Select a placement");
+                ui.label("Click an object in the viewport. Press F to frame your selection.");
+                ui.label("Right-drag to look around. Hover the viewport and use WASD to move.");
+                ui.separator();
             }
+        }
+        let search = ui.collapsing("Find by placement key", |ui| {
+            ui.horizontal(|ui| {
+                let input =
+                    ui.add(egui::TextEdit::singleline(&mut self.input).hint_text("PlacementKey"));
+                if ui.button("Find").clicked()
+                    || (input.lost_focus()
+                        && ui.input(|events| events.key_pressed(egui::Key::Enter)))
+                {
+                    action = Some(Action::Search(self.input.clone()));
+                }
+            });
         });
+        if let Some(widgets) = &mut widgets {
+            widgets.note_named(
+                "world",
+                "find_placement",
+                &search.header_response,
+                ui.clip_rect(),
+            );
+        }
         if let Some(message) = &self.selection_message {
             ui.label(message);
         }
@@ -361,31 +427,6 @@ impl Browser {
             );
         }
 
-        if self.state.key.is_some() {
-            let entry = self.entry();
-            let versions = entry.map_or(&[][..], |entry| entry.versions.as_slice());
-            let active_version =
-                active.and_then(|id| versions.iter().find(|row| &row.provider == id));
-            let winner = versions.last();
-            if let Some(viewed) = active_version.or(winner) {
-                if let PlacementOperation::Put { put, .. } = &viewed.operation {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Base object");
-                        if ui.link(put.definition.to_string()).clicked() {
-                            action = Some(Action::OpenBase(viewed.provider.clone()));
-                        }
-                    });
-                }
-                let compare = ui.button(format!("Compare ({})", versions.len()));
-                if let Some(widgets) = &mut widgets {
-                    widgets.note(Widget::ComparePlacement, &compare, ui.clip_rect());
-                }
-                if compare.clicked() {
-                    action = Some(Action::Compare);
-                }
-            }
-            ui.separator();
-        }
         action
     }
 
@@ -416,12 +457,21 @@ fn operation_label(version: Option<&PlacementVersion>) -> &'static str {
     }
 }
 
-fn version_location(world: &NativeWorld, version: Option<&PlacementVersion>) -> String {
-    match version.map(|row| &row.operation) {
-        Some(PlacementOperation::Put { space, .. }) => space_label(world, space),
-        Some(PlacementOperation::Remove) => "Remove".into(),
-        None => "No operation".into(),
+fn record_name<'a>(snapshot: &'a Snapshot, key: &RecordKey) -> Option<&'a str> {
+    match snapshot.outcome(key) {
+        mundus_records::Lookup::Found(record) => record.editor_id.as_deref(),
+        _ => None,
     }
+}
+
+fn placement_name<'a>(
+    snapshot: &'a Snapshot,
+    entry: Option<&'a PlacementHistoryEntry>,
+    put: Option<&'a mundus_cook::placement_input::PlacementPut>,
+) -> Option<&'a str> {
+    put.and_then(|put| record_name(snapshot, &put.definition))
+        .or_else(|| entry?.source.as_ref().map(|source| source.id.as_str()))
+        .or_else(|| put?.base_alias.as_deref())
 }
 
 fn poll_lookup(
@@ -456,7 +506,7 @@ fn poll_lookup(
 fn space_label(world: &NativeWorld, key: &SpaceKey) -> String {
     world
         .space_id(key)
-        .map_or_else(|| key.to_string(), |room| format!("{room} · {key}"))
+        .map_or_else(|| key.to_string(), |room| room.replace(['-', '_'], " "))
 }
 
 #[cfg(test)]

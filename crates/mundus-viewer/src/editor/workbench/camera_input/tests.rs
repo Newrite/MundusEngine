@@ -258,7 +258,15 @@ fn handle_and_armed_brush_own_their_entire_gesture() {
         fixture.cursor(WORLD),
         fixture.release(left),
     ]);
-    assert_eq!(brush.dab, Some(WORLD.as_uvec2()));
+    let pixel = WORLD.as_uvec2();
+    assert_eq!(
+        brush.brush,
+        [
+            BrushGesture::Press(end.as_uvec2()),
+            BrushGesture::Move(pixel),
+            BrushGesture::Release(pixel)
+        ]
+    );
     assert_eq!(brush.pick, [PickGesture::Cancel]);
     assert!(fixture.placement.is_empty());
 }

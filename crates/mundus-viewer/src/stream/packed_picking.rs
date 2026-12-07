@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mundus_world::{Placement, PlacementPageId};
 
-// The installed editor reserves the highest tag for its singleton preview.
+// The two highest tags are spatial roles outside the packed placement rows.
 pub(super) const PREVIEW_TAG: u32 = u32::MAX;
-const PAGE_CAPACITY: u32 = PREVIEW_TAG - 1;
+pub(crate) const TERRAIN_PICK_TAG: u32 = PREVIEW_TAG - 1;
+const PAGE_CAPACITY: u32 = TERRAIN_PICK_TAG - 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Section {
@@ -88,7 +89,11 @@ pub(super) struct Rows {
 impl Rows {
     pub(super) fn new(first: u32, records: &[Placement]) -> Option<Self> {
         let count = u32::try_from(records.len()).ok()?;
-        first.checked_add(count)?;
+        let end = first.checked_add(count)?;
+        // The singleton preview is built through the same placement draw path.
+        if end > PAGE_CAPACITY && (first, count) != (PREVIEW_TAG - 1, 1) {
+            return None;
+        }
         let mut by_id: Vec<_> = (0..count).collect();
         by_id.sort_unstable_by(|&a, &b| records[a as usize].id.cmp(&records[b as usize].id));
         Some(Self {
@@ -120,7 +125,10 @@ impl Rows {
     }
 
     pub(super) fn find(&self, id: &str) -> Option<usize> {
-        let index = self.by_id.binary_search_by(|&row| self.ids[row as usize].as_ref().cmp(id)).ok()?;
+        let index = self
+            .by_id
+            .binary_search_by(|&row| self.ids[row as usize].as_ref().cmp(id))
+            .ok()?;
         Some(self.by_id[index] as usize)
     }
 }
@@ -151,9 +159,37 @@ mod tests {
         sections.release(second);
         sections.release(first);
         assert_eq!(sections.allocate(primary, PAGE_CAPACITY as usize), Some(0));
-        assert_eq!(sections.locate(PREVIEW_TAG - 2), Some(primary));
+        assert_eq!(sections.locate(TERRAIN_PICK_TAG - 2), Some(primary));
+        assert_eq!(sections.locate(TERRAIN_PICK_TAG - 1), None);
         assert_eq!(sections.locate(PREVIEW_TAG - 1), None);
         assert_eq!(sections.allocate(donor, 1), None);
+    }
+
+    fn placement(id: &str) -> Placement {
+        Placement {
+            id: id.into(),
+            pose: mundus_world::Pose {
+                translation: [0.; 3],
+                rotation: [0., 0., 0., 1.],
+            },
+            base: "shared-model".into(),
+            marker: None,
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn terrain_tag_never_aliases_a_placement_row() {
+        let objects = [placement("object")];
+        assert!(Rows::new(TERRAIN_PICK_TAG - 1, &objects).is_none());
+        assert_eq!(
+            Rows::new(TERRAIN_PICK_TAG - 2, &objects).unwrap().tag(0),
+            Some(TERRAIN_PICK_TAG - 1)
+        );
+        assert_eq!(
+            Rows::new(PREVIEW_TAG - 1, &objects).unwrap().tag(0),
+            Some(PREVIEW_TAG)
+        );
     }
 
     #[test]
@@ -174,16 +210,6 @@ mod tests {
 
     #[test]
     fn a_reused_tag_range_is_resolved_by_current_placement_id() {
-        let placement = |id: &str| Placement {
-            id: id.into(),
-            pose: mundus_world::Pose {
-                translation: [0.; 3],
-                rotation: [0., 0., 0., 1.],
-            },
-            base: "shared-model".into(),
-            marker: None,
-            origin: None,
-        };
         let old = Rows::new(4, &[placement("removed"), placement("retained")]).unwrap();
         let new = Rows::new(4, &[placement("replacement"), placement("retained")]).unwrap();
         assert_eq!(old.find("removed").and_then(|row| old.tag(row)), Some(5));

@@ -860,3 +860,18 @@ fn show_panel(
 
 #[cfg(test)]
 mod tests;
+
+fn copy_key(ui: &mut egui::Ui, label: &str, key: impl std::fmt::Display) {
+    let value = key.to_string();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        ui.monospace(&value);
+        if ui
+            .button("Copy")
+            .on_hover_text(format!("Copy {label} key"))
+            .clicked()
+        {
+            ui.ctx().copy_text(value);
+        }
+    });
+}

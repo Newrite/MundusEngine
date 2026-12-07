@@ -52,9 +52,15 @@ pub struct WorldEditor {
     portal_originals: BTreeMap<usize, Portal>,
     pending: BTreeMap<String, Arc<SceneEdits>>,
     journals: BTreeMap<String, SceneJournal>,
-    undo: Vec<Edit>,
-    redo: Vec<Edit>,
+    undo: Vec<RecordedEdit>,
+    redo: Vec<RecordedEdit>,
+    next_revision: u64,
     last_change: Option<EditorChange>,
+}
+
+struct RecordedEdit {
+    revision: u64,
+    edit: Edit,
 }
 
 enum Source {
@@ -292,6 +298,7 @@ impl WorldEditor {
             journals: BTreeMap::new(),
             undo: Vec::new(),
             redo: Vec::new(),
+            next_revision: 1,
             last_change: None,
         })
     }
@@ -370,6 +377,7 @@ impl WorldEditor {
             journals,
             undo: Vec::new(),
             redo: Vec::new(),
+            next_revision: 1,
             last_change: None,
         })
     }
@@ -680,13 +688,24 @@ impl WorldEditor {
         space: &str,
         brush: TerrainBrush,
     ) -> Result<bool, WorldError> {
+        self.apply_terrain_stroke(space, &[brush.center], brush.radius, brush.edit)
+    }
+
+    /// Apply a continuous brush path against one terrain state and record one undo step.
+    pub fn apply_terrain_stroke(
+        &mut self,
+        space: &str,
+        centers: &[[f32; 2]],
+        radius: f32,
+        edit: TerrainEdit,
+    ) -> Result<bool, WorldError> {
         let bounds = self.index.require_space(space)?;
         let installed = match &self.source {
             Source::Authoring(_) => None,
             Source::Installed(fields) => fields.get(space),
         };
         if let Some(field) = installed
-            && let TerrainEdit::Paint { material } = brush.edit
+            && let TerrainEdit::Paint { material } = edit
             && !field.palette.contains(&material)
         {
             return Err(invalid(format!(
@@ -696,12 +715,12 @@ impl WorldEditor {
         let terrain = self
             .terrain(space)
             .ok_or_else(|| invalid(format!("space {space} has no terrain")))?;
-        let samples = terrain.brush_changes(bounds, brush)?;
+        let samples = terrain.brush_stroke_changes(bounds, centers, radius, edit)?;
         if samples.is_empty() {
             return Ok(false);
         }
         if let Some(field) = installed {
-            let blocked = field.blocked.for_brush(brush.edit);
+            let blocked = field.blocked.for_brush(edit);
             if let Some(change) = samples
                 .iter()
                 .find(|change| blocked.contains(&change.coordinate))
@@ -714,7 +733,7 @@ impl WorldEditor {
         }
         let pages = TerrainLayout::affected_pages(terrain, &samples);
         let journal = self.journals.entry(space.to_owned()).or_default();
-        let stroke = journal.terrain.stroke(brush.edit, samples);
+        let stroke = journal.terrain.stroke(edit, samples);
         journal.baseline = self.scenes.get(space).map(|scene| scene.digest);
         self.record(Edit::Terrain {
             space: space.to_owned(),
@@ -724,11 +743,24 @@ impl WorldEditor {
         Ok(true)
     }
 
+    /// Identify the current undo position across undo, redo, and new branches.
+    pub fn history_revision(&self) -> u64 {
+        self.undo.last().map_or(0, |edit| edit.revision)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(edit) = self.undo.pop() else {
             return false;
         };
-        self.apply(&edit, false);
+        self.apply(&edit.edit, false);
         self.redo.push(edit);
         true
     }
@@ -737,7 +769,7 @@ impl WorldEditor {
         let Some(edit) = self.redo.pop() else {
             return false;
         };
-        self.apply(&edit, true);
+        self.apply(&edit.edit, true);
         self.undo.push(edit);
         true
     }
@@ -855,9 +887,11 @@ impl WorldEditor {
 
     fn record(&mut self, edit: Edit) {
         self.apply(&edit, true);
-        self.undo.push(edit);
+        let revision = self.next_revision;
+        self.next_revision += 1;
+        self.undo.push(RecordedEdit { revision, edit });
         for dropped in self.redo.drain(..) {
-            match dropped {
+            match dropped.edit {
                 Edit::Portal(_) => {}
                 Edit::Sun { space, .. } => {
                     let journal = self

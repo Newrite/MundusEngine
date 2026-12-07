@@ -550,9 +550,8 @@ fn draw(
     });
     egui::Panel::bottom("profile-actions").show(&mut viewport, |ui| {
         ui.add_space(8.);
-        ui.label(
-            "Opening uses this draft in the Editor. Saving updates the selected profile for Game.",
-        );
+        let changed = draft.is_some_and(Draft::changed);
+        let valid = draft.is_some_and(|draft| draft.order.is_ok());
         if let Some(error) = selector
             .error
             .as_ref()
@@ -561,38 +560,49 @@ fn draw(
             ui.colored_label(ui.visuals().error_fg_color, error);
             ui.add_space(4.);
         }
-        ui.horizontal(|ui| {
-            let changed = draft.is_some_and(Draft::changed);
-            if ui
-                .add_enabled(
-                    !blocked && draft.is_some(),
-                    egui::Button::new("Open session"),
-                )
-                .clicked()
-            {
+        ui.horizontal_wrapped(|ui| {
+            let open = ui.add_enabled(
+                !blocked && valid,
+                egui::Button::new("Open session").fill(ui.visuals().selection.bg_fill),
+            );
+            if let Some(widgets) = &mut widgets {
+                widgets.note("open_session", &open, ui.clip_rect());
+            }
+            if open.clicked() {
                 action = Some(Action::Open);
             }
-            if ui
-                .add_enabled(!blocked && changed, egui::Button::new("Save profile"))
-                .clicked()
-            {
-                action = Some(Action::Save);
-            }
-            if ui
-                .add_enabled(!blocked && changed, egui::Button::new("Cancel changes"))
-                .clicked()
-            {
-                action = Some(Action::Cancel);
-            }
-            if busy {
+            ui.label("Use this order for this Editor session.");
+        });
+        if changed {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                let save =
+                    ui.add_enabled(!blocked && valid, egui::Button::new("Save Game profile"));
+                if let Some(widgets) = &mut widgets {
+                    widgets.note("save_game_profile", &save, ui.clip_rect());
+                }
+                if save.clicked() {
+                    action = Some(Action::Save);
+                }
+                if ui
+                    .add_enabled(!blocked, egui::Button::new("Discard package order changes"))
+                    .clicked()
+                {
+                    action = Some(Action::Cancel);
+                }
+                ui.label("Save this order for future Game launches.");
+            });
+        }
+        if busy {
+            ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Validating selected packages…");
-            } else if let Some(name) = &selector.saved {
-                ui.label(format!("Game profile saved · {name}"));
-            } else if changed {
-                ui.label("Unsaved package changes");
-            }
-        });
+            });
+        } else if let Some(name) = &selector.saved {
+            ui.label(format!("Game profile saved · {name}"));
+        } else if draft.is_none() {
+            ui.label("Choose a profile to open a session.");
+        }
         ui.add_space(8.);
     });
     egui::CentralPanel::default().show(&mut viewport, |ui| {

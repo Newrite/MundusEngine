@@ -21,6 +21,7 @@ impl Workspace {
             drafts.entry(owner).or_default().insert(key, fields);
         }
         let untargeted = drafts.remove(&None);
+        let has_untargeted = untargeted.is_some();
         let ids: BTreeSet<&PackageId> = self
             .packages
             .iter()
@@ -33,46 +34,16 @@ impl Workspace {
             .selected
             .retain(|id| self.packages.get(id).is_some_and(PackageEdit::dirty));
 
-        ui.separator();
         let mut action = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Record packages");
-            let count = selection
-                .selected
-                .iter()
-                .filter(|id| !drafts.contains_key(&Some(*id)))
-                .count();
-            let can_save = !busy && count != 0;
-            let mut save = egui::Button::new("Save selected");
-            if can_save {
-                save = save.fill(ui.visuals().selection.bg_fill);
-            }
-            let save = ui.add_enabled(can_save, save);
-            if let Some(widgets) = &mut widgets {
-                widgets.note(Widget::SaveSelected, &save, ui.clip_rect());
-            }
-            if save.clicked() {
-                // Rows with unapplied input are blocked even if previously selected.
-                selection
-                    .selected
-                    .retain(|id| !drafts.contains_key(&Some(id)));
-                action = Some(UiAction::SaveSelected);
-            }
-            ui.label(if count == 1 {
-                "1 package to publish".into()
-            } else {
-                format!("{count} packages to publish")
-            });
-            if busy {
-                ui.spinner();
-            }
-        });
+        ui.separator();
+        ui.strong("Record packages");
         if !self.status.is_empty() {
             ui.add(egui::Label::new(&self.status).truncate())
                 .on_hover_text(&self.status);
         }
         egui::ScrollArea::vertical()
             .id_salt("records package changes")
+            .max_height((ui.available_height() - 48.).max(60.))
             .show(ui, |ui| {
                 if ids.is_empty() && untargeted.is_none() {
                     ui.label("No record changes.");
@@ -177,6 +148,44 @@ impl Workspace {
                     show_unapplied(ui, &input);
                 }
             });
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            let count = selection
+                .selected
+                .iter()
+                .filter(|id| !drafts.contains_key(&Some(*id)))
+                .count();
+            let can_save = !busy && count != 0;
+            let mut save = egui::Button::new("Save selected packages");
+            if can_save {
+                save = save.fill(ui.visuals().selection.bg_fill);
+            }
+            let save = ui.add_enabled(can_save, save);
+            if let Some(widgets) = &mut widgets {
+                widgets.note(Widget::SaveSelected, &save, ui.clip_rect());
+            }
+            if save.clicked() {
+                // Rows with unapplied input are blocked even if previously selected.
+                selection
+                    .selected
+                    .retain(|id| !drafts.contains_key(&Some(id)));
+                action = Some(UiAction::SaveSelected);
+            }
+            ui.label(match count {
+                0 if self.packages.values().any(PackageEdit::dirty) => {
+                    "Select an applied package to save.".into()
+                }
+                0 if !drafts.is_empty() || has_untargeted => {
+                    "Apply field input in Records to enable saving.".into()
+                }
+                0 => "Apply an edit in Records to add a package here.".into(),
+                1 => "1 package selected".into(),
+                count => format!("{count} packages selected"),
+            });
+            if busy {
+                ui.spinner();
+            }
+        });
         self.save_selection = Some(selection);
         action
     }

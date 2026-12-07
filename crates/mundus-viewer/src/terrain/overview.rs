@@ -1467,6 +1467,7 @@ impl Overview {
                             stream.terrain_layers(space),
                         ))
                         .id();
+                    stream.tag_editor_terrain(commands, entity);
                     if stream.bind_coarse(
                         space,
                         entity,

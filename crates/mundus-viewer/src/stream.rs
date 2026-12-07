@@ -100,6 +100,7 @@ pub(crate) mod forest_source;
 mod placement_edit;
 pub(crate) use placement_edit::PlacementExclusion;
 mod packed_picking;
+pub(crate) use packed_picking::TERRAIN_PICK_TAG;
 mod selection_outline;
 pub(crate) use selection_outline::OutlinePlacement;
 #[cfg(test)]
@@ -722,6 +723,7 @@ enum LoadedRoom {
 pub struct Stream {
     package_terrain: BTreeMap<String, crate::terrain::PackageTerrainBinding>,
     packed_editor_picking: bool,
+    editor_terrain_picking: bool,
     editing_draw: Option<placement_edit::PreviewDraw>,
     editing_exclusion: Option<PlacementExclusion>,
     pub(crate) ray_draw_allowance: Duration,
@@ -1177,6 +1179,7 @@ impl Stream {
         Self {
             package_terrain: BTreeMap::new(),
             packed_editor_picking: false,
+            editor_terrain_picking: false,
             ray_environment: None,
             ray_spot_id: None,
             ray_draw_allowance: Duration::ZERO,
@@ -1235,6 +1238,16 @@ impl Stream {
             aperture_ready: false,
             discarded: 0,
             requested: 0,
+        }
+    }
+
+    pub(crate) fn enable_editor_terrain_picking(&mut self) {
+        self.editor_terrain_picking = true;
+    }
+
+    pub(crate) fn tag_editor_terrain(&self, commands: &mut Commands, entity: Entity) {
+        if self.editor_terrain_picking {
+            commands.entity(entity).insert(MeshTag::new(TERRAIN_PICK_TAG));
         }
     }
 
@@ -1551,7 +1564,7 @@ impl Stream {
         context: PlacementPickContext,
         tag: u32,
     ) -> Option<usize> {
-        if self.placement_pick_context(space, context.camera)? != context {
+        if tag == TERRAIN_PICK_TAG || self.placement_pick_context(space, context.camera)? != context {
             return None;
         }
         let ordinal = usize::try_from(tag.checked_sub(1)?).ok()?;

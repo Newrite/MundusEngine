@@ -1,3 +1,5 @@
+mod terrain_stroke;
+
 use bevy::{ecs::system::SystemParam, prelude::*};
 use mundus_world::Pose;
 
@@ -6,14 +8,23 @@ use crate::{
     editor::{
         mod_target::Mode,
         records::Workspace,
-        terrain::{self, PackageTerrainEditor, ViewportBrush},
+        terrain::{BrushIntent, PackageTerrainEditor, ViewportBrush},
     },
-    render::{MainEye, viewport_depth::ViewportDepth},
+    render::{
+        MainEye,
+        viewport_depth::{
+            TERRAIN_STROKE_BATCH as BATCH, TerrainStrokeDepth, TerrainStrokeReadbackError,
+            ViewportDepth,
+        },
+    },
     stream::Stream,
     transform,
 };
 
-use super::camera_input::{CameraInput, NavigationDrag};
+use super::{
+    Tab,
+    camera_input::{BrushGesture, CameraInput, NavigationDrag},
+};
 
 const TURN_RATE: f32 = 0.003;
 const WHEEL_RATE: f32 = 0.2;
@@ -32,12 +43,7 @@ struct Pending {
     id: u64,
     view: View,
     pixel: UVec2,
-    action: DepthAction,
-}
-
-enum DepthAction {
-    Dolly(f32),
-    Dab,
+    ticks: f32,
 }
 
 struct DollyAnchor {
@@ -54,6 +60,7 @@ pub(crate) struct Navigation {
     pending: Option<Pending>,
     anchor: Option<DollyAnchor>,
     expected_eye: Option<Transform>,
+    strokes: terrain_stroke::Strokes,
 }
 
 #[derive(SystemParam)]
@@ -62,9 +69,10 @@ pub(crate) struct Scene<'w, 's> {
     stream: ResMut<'w, Stream>,
     workspace: Res<'w, Workspace>,
     camera: Query<'w, 's, (Entity, &'static Camera, &'static Projection), With<MainEye>>,
-    brush: Res<'w, ViewportBrush>,
+    brush: ResMut<'w, ViewportBrush>,
     terrain: Option<ResMut<'w, PackageTerrainEditor>>,
-    mode: ResMut<'w, Mode>,
+    mode: Res<'w, Mode>,
+    tab: Res<'w, Tab>,
 }
 
 pub(crate) fn navigate(
@@ -72,6 +80,7 @@ pub(crate) fn navigate(
     pilot: Res<Pilot>,
     time: Res<Time>,
     mut depth: ResMut<ViewportDepth>,
+    mut stroke_depth: ResMut<TerrainStrokeDepth>,
     mut nav: Local<Navigation>,
     mut scene: Scene,
 ) {
@@ -80,7 +89,7 @@ pub(crate) fn navigate(
     let frame = std::mem::take(&mut input.frame);
     let drag = input.drag.take();
     let wheel = input.wheel.take();
-    let dab = input.dab.take();
+    let brush = std::mem::take(&mut input.brush);
     let Ok((entity, camera, Projection::Perspective(projection))) = scene.camera.single() else {
         nav.clear_depth(&mut depth);
         return;
@@ -154,36 +163,86 @@ pub(crate) fn navigate(
         pivot += displacement;
     }
 
-    if !moving && drag.is_none() && !frame && !input.toggle_portals {
-        let action = dab
-            .map(|pixel| (pixel, DepthAction::Dab))
-            .or_else(|| wheel.map(|(pixel, ticks)| (pixel, DepthAction::Dolly(ticks))));
-        if let Some((action, point)) = nav.depth_action(&mut depth, view, action, camera, pivot) {
-            match action {
-                DepthAction::Dolly(ticks) => {
-                    (eye.translation, pivot) = dolly(eye.translation, pivot, point, ticks);
-                    if let Some(anchor) = &mut nav.anchor {
-                        anchor.view.eye = crate::pose(eye);
-                    }
-                }
-                DepthAction::Dab => {
-                    if let Some((radius, edit)) = scene.brush.intent(&pilot.space) {
-                        let result = terrain::dispatch_brush(
-                            scene.terrain.as_deref_mut(),
-                            &mut scene.mode,
-                            &mut scene.stream,
-                            &pilot.space,
-                            [point.x, point.z],
-                            radius,
-                            edit,
-                        );
-                        if let Err(error) = result {
-                            warn!(%error, "viewport terrain dab rejected");
-                        }
-                    }
-                }
-            }
+    if !moving
+        && drag.is_none()
+        && !frame
+        && !input.toggle_portals
+        && let Some((ticks, point)) = nav.depth_action(&mut depth, view, wheel, camera, pivot)
+    {
+        (eye.translation, pivot) = dolly(eye.translation, pivot, point, ticks);
+        if let Some(anchor) = &mut nav.anchor {
+            anchor.view.eye = crate::pose(eye);
         }
+    }
+
+    if let Some(editor) = scene.terrain.as_deref_mut() {
+        let eligible_view = *scene.tab == Tab::Terrain
+            && !scene.mode.blocks_viewport()
+            && eye.translation == Vec3::from_array(view.eye.translation)
+            && eye
+                .rotation
+                .abs_diff_eq(Quat::from_array(view.eye.rotation), 1e-6);
+        let had_stroke = nav.strokes.has_work();
+        if eligible_view {
+            nav.strokes.input(
+                &mut stroke_depth,
+                view,
+                scene.brush.intent(&pilot.space),
+                brush,
+            );
+        } else {
+            nav.strokes.cancel_active(&mut stroke_depth);
+        }
+        let has_stroke = nav.strokes.has_work();
+        let aperture = nav
+            .strokes
+            .has_work()
+            .then(|| {
+                crate::portal::candidate(
+                    &scene.index,
+                    &pilot,
+                    rect.width() as f32 / rect.height() as f32,
+                    scene.stream.crossing_portal.as_deref(),
+                )
+                .filter(|candidate| candidate.visible)
+            })
+            .flatten();
+        let in_aperture = |eye, point| {
+            aperture.as_ref().is_some_and(|candidate| {
+                crate::editor::viewport_pick::aperture_covers_surface(
+                    transform(candidate.source.pose),
+                    candidate.portal.frame_half_size,
+                    eye,
+                    point,
+                )
+            })
+        };
+        if let Some(result) = nav.strokes.poll(
+            &mut stroke_depth,
+            eligible_view.then_some(view),
+            in_aperture,
+        ) {
+            let result = result.map_err(str::to_owned).and_then(|stroke| {
+                editor.apply_stroke(
+                    &stroke.intent.room,
+                    &stroke.points,
+                    stroke.intent.radius,
+                    stroke.intent.edit,
+                    &mut scene.stream,
+                )
+            });
+            match &result {
+                Ok(changed) => debug!(%changed, "terrain viewport stroke finished"),
+                Err(error) => debug!(%error, "terrain viewport stroke rejected"),
+            }
+            editor.report_stroke(result);
+        }
+        scene
+            .brush
+            .set_gesture_state(nav.strokes.has_work(), nav.strokes.applying());
+        // The panel ran before native gesture dispatch. A release in the same
+        // input pass still owns the edit until its depth batches settle.
+        editor.apply_controls(had_stroke || has_stroke, &mut scene.stream);
     }
 
     nav.pivot = Some(pivot);
@@ -210,10 +269,10 @@ impl Navigation {
         &mut self,
         depth: &mut ViewportDepth,
         view: View,
-        action: Option<(UVec2, DepthAction)>,
+        action: Option<(UVec2, f32)>,
         camera: &Camera,
         pivot: Vec3,
-    ) -> Option<(DepthAction, Vec3)> {
+    ) -> Option<(f32, Vec3)> {
         if self
             .pending
             .as_ref()
@@ -221,52 +280,45 @@ impl Navigation {
         {
             self.clear_depth(depth);
         }
-        if let Some((pixel, action)) = action
+        if let Some((pixel, ticks)) = action
             && pixel.cmpge(view.rect.min).all()
             && pixel.cmplt(view.rect.max).all()
         {
-            if let (DepthAction::Dolly(_), Some(anchor)) = (&action, &self.anchor)
+            if let Some(anchor) = &self.anchor
                 && pixel == anchor.pixel
                 && view == anchor.view
             {
-                return Some((action, anchor.point));
+                return Some((ticks, anchor.point));
             }
-            if let (DepthAction::Dolly(new), Some(pending)) = (&action, &mut self.pending)
+            if let Some(pending) = &mut self.pending
                 && pixel == pending.pixel
-                && let DepthAction::Dolly(previous) = &mut pending.action
             {
-                *previous += new;
+                pending.ticks += ticks;
             } else {
                 self.anchor = None;
                 self.pending = Some(Pending {
                     id: depth.submit_navigation(view.camera, pixel),
                     view,
                     pixel,
-                    action,
+                    ticks,
                 });
             }
         }
-
         let result = depth.take_navigation_result()?;
         let pending = self.pending.take_if(|pending| pending.id == result.id)?;
-        match pending.action {
-            DepthAction::Dab => Some((DepthAction::Dab, result.world?)),
-            DepthAction::Dolly(ticks) => {
-                let eye = transform(view.eye);
-                let world = result.world.filter(|point| {
-                    let along = (*point - eye.translation).dot(*eye.forward());
-                    along >= 0.35 && along.is_finite()
-                });
-                let point = world.or_else(|| fallback_point(camera, eye, pending.pixel, pivot))?;
-                debug!(pixel = ?pending.pixel, ?point, sampled = world.is_some(), "editor cursor dolly anchor");
-                self.anchor = Some(DollyAnchor {
-                    pixel: pending.pixel,
-                    point,
-                    view,
-                });
-                Some((DepthAction::Dolly(ticks), point))
-            }
-        }
+        let eye = transform(view.eye);
+        let world = result.world.filter(|point| {
+            let along = (*point - eye.translation).dot(*eye.forward());
+            along >= 0.35 && along.is_finite()
+        });
+        let point = world.or_else(|| fallback_point(camera, eye, pending.pixel, pivot))?;
+        debug!(pixel = ?pending.pixel, ?point, sampled = world.is_some(), "editor cursor dolly anchor");
+        self.anchor = Some(DollyAnchor {
+            pixel: pending.pixel,
+            point,
+            view,
+        });
+        Some((pending.ticks, point))
     }
 }
 

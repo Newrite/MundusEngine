@@ -183,7 +183,7 @@ fn move_updates_both_cells_and_preserves_a_pinned_predecessor() {
         let hit = locator.lookup(&key(4), limit.read_bound).unwrap();
         assert!(hit.bucket_bytes > 0 && hit.page_bytes > 0 && hit.read_bytes() <= limit.read_bound);
         assert!(matches!(hit.outcome, KeyedPlacementLookupOutcome::Found {
-            world, room: actual_room, provider: actual_provider, placement, bounds
+            world, room: actual_room, provider: actual_provider, placement, bounds, ..
         } if world == "lab" && actual_room == room && actual_provider.as_str() == provider
             && placement.id == "moved" && bounds.min[0] == center - 0.5));
         assert!(matches!(

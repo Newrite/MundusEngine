@@ -1384,6 +1384,7 @@ fn run(
             .is_some_and(|records| records.editor.is_some())
     {
         stream.enable_packed_editor_picking();
+        stream.enable_editor_terrain_picking();
     }
     #[cfg(feature = "render-debug")]
     if !editor_browse && render_debug.wants_id() {

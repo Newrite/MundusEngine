@@ -2,6 +2,7 @@
 mod hdr;
 pub(crate) use hdr::DeferredProbeReadback;
 mod phases;
+mod terrain;
 use super::MainEye;
 use crate::config::lighting::RasterShadowFilter;
 use bevy::{
@@ -19,6 +20,9 @@ use bevy::{
 use hdr::HdrInputs;
 pub(crate) use phases::HdrPhases;
 use std::sync::{Arc, OnceLock};
+pub(crate) use terrain::{
+    BATCH as TERRAIN_STROKE_BATCH, ReadbackError as TerrainStrokeReadbackError, TerrainStrokeDepth,
+};
 
 #[derive(Clone, Copy)]
 struct Request {
@@ -201,6 +205,7 @@ pub(crate) fn install_placement(app: &mut App) {
     app.init_resource::<PlacementPicking>();
     bevy::pbr::install_static_mesh_row_tags(app);
     install(app);
+    terrain::install(app);
 }
 
 pub(crate) fn install(app: &mut App) {

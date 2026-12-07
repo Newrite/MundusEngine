@@ -19,7 +19,7 @@ pub(crate) struct CameraInput {
     pub(super) controls: FlightControls,
     pub(super) frame: bool,
     pub(super) wheel: Option<(UVec2, f32)>,
-    pub(super) dab: Option<UVec2>,
+    pub(super) brush: Vec<BrushGesture>,
     pub(super) reset_depth: bool,
     pub(crate) pick: Vec<PickGesture>,
     pub(crate) motion: Option<Transform>,
@@ -30,6 +30,14 @@ pub(crate) struct CameraInput {
 pub(crate) enum PickGesture {
     Begin(Vec2),
     Release,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum BrushGesture {
+    Press(UVec2),
+    Move(UVec2),
+    Release(UVec2),
     Cancel,
 }
 
@@ -113,7 +121,7 @@ pub(crate) fn camera_input(
             popup: context.any_popup_open() || mode.blocks_viewport(),
             pointer_owned: context.egui_is_using_pointer(),
             keyboard_owned: context.egui_wants_keyboard_input(),
-            brush: *tab == super::Tab::Terrain && brush.armed(&pilot.space),
+            brush: *tab == super::Tab::Terrain && brush.intent(&pilot.space).is_some(),
         },
         events.read(),
         |logical| {
@@ -210,9 +218,13 @@ impl Gestures {
                 }
                 WindowEvent::CursorMoved(event) if event.window == frame.window => {
                     self.cursor = Some(event.position);
-                    if inside(event.position).is_none() {
-                        self.cancel_pointer(&mut output, &mut placement);
-                    } else if let Some(capture) = self.capture.as_mut() {
+                    if let Some(pixel) = inside(event.position) {
+                        let Some(capture) = self.capture.as_mut() else {
+                            continue;
+                        };
+                        if capture.owner == Owner::Brush {
+                            output.brush.push(BrushGesture::Move(pixel));
+                        }
                         if !capture.dragged
                             && capture.start.distance_squared(event.position) > CLICK_TRAVEL.powi(2)
                         {
@@ -225,6 +237,8 @@ impl Gestures {
                         if capture.dragged && capture.owner == Owner::Placement {
                             placement(PlacementEvent::Move(event.position));
                         }
+                    } else {
+                        self.cancel_pointer(&mut output, &mut placement);
                     }
                 }
                 WindowEvent::CursorLeft(event) if event.window == frame.window => {
@@ -331,7 +345,6 @@ impl Gestures {
         }
         output.pick.push(PickGesture::Cancel);
         output.reset_depth = true;
-        output.dab = None;
         output.wheel = None;
         let start = self.cursor.unwrap_or(Vec2::ZERO);
         let alt = self
@@ -340,9 +353,8 @@ impl Gestures {
         let shift = self
             .modifiers
             .any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
-        let owner = if blocked || self.cursor.and_then(inside).is_none() {
-            Owner::Ui
-        } else {
+        let pixel = self.cursor.and_then(inside);
+        let owner = if let Some(pixel) = pixel.filter(|_| !blocked) {
             match button {
                 MouseButton::Middle | MouseButton::Right if shift => {
                     Owner::Camera(NavigationDrag::Pan)
@@ -350,11 +362,16 @@ impl Gestures {
                 MouseButton::Middle => Owner::Camera(NavigationDrag::Orbit),
                 MouseButton::Right => Owner::Camera(NavigationDrag::Look),
                 MouseButton::Left if alt => Owner::AltSelect,
-                MouseButton::Left if brush => Owner::Brush,
+                MouseButton::Left if brush => {
+                    output.brush.push(BrushGesture::Press(pixel));
+                    Owner::Brush
+                }
                 MouseButton::Left if placement(PlacementEvent::Press(start)) => Owner::Placement,
                 MouseButton::Left => Owner::Select,
                 _ => unreachable!("checked viewport buttons"),
             }
+        } else {
+            Owner::Ui
         };
         if !matches!(owner, Owner::Camera(_)) {
             self.keys.reset_all();
@@ -393,7 +410,8 @@ impl Gestures {
                 output.pick.push(PickGesture::Release);
             }
             (Owner::Select | Owner::AltSelect, _) => output.pick.push(PickGesture::Cancel),
-            (Owner::Brush, Some((_, pixel))) => output.dab = Some(pixel),
+            (Owner::Brush, Some((_, pixel))) => output.brush.push(BrushGesture::Release(pixel)),
+            (Owner::Brush, None) => output.brush.push(BrushGesture::Cancel),
             _ => {}
         }
     }
@@ -407,14 +425,17 @@ impl Gestures {
         if let Some(capture) = self.capture.as_mut()
             && capture.owner != Owner::Ui
         {
-            if capture.owner == Owner::Placement {
-                placement(PlacementEvent::Cancel);
+            match capture.owner {
+                Owner::Placement => {
+                    placement(PlacementEvent::Cancel);
+                }
+                Owner::Brush => output.brush.push(BrushGesture::Cancel),
+                _ => {}
             }
             capture.owner = Owner::Ui;
             output.pick.push(PickGesture::Cancel);
             output.reset_depth = true;
             output.drag = None;
-            output.dab = None;
         }
     }
 
@@ -429,7 +450,6 @@ impl Gestures {
         output.pick.push(PickGesture::Cancel);
         output.reset_depth = true;
         output.drag = None;
-        output.dab = None;
         output.wheel = None;
     }
 }

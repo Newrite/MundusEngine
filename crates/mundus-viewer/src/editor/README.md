@@ -16,11 +16,13 @@ The main camera and picking share the pixel-aligned viewport published before
 rendering. The egui pass places panels and diagnostics against the applied
 camera rectangle and queues dock changes for the next frame. The main viewport
 keeps its camera pose and streaming working set behind Records and Changes.
-Selecting a Put for
-editing explicitly opens its space. Selecting another visible placement moves
-the inspector and outline while the Put stays in the scene. The inspector
-can reselect the edited placement to resume editing. **Return to profile
-view** restores the saved room, camera pose, and portal state.
+The World inspector names the version in the scene and the active mod.
+**Edit version in …** opens that mod's own placement and space. Selecting
+another visible placement moves the inspector and outline while the edited
+version stays in the scene. **Select edited placement** resumes work on it.
+**Return to profile view** restores the saved room, camera pose, and portal
+state. Use **Placement identity and source** for exact keys and **Compare
+versions** for package history.
 
 The installed viewport claims each gesture at its native press position. A
 short left click selects. Alt + left click also selects and Alt + left drag
@@ -34,10 +36,13 @@ speed in large spaces. Text input, popups and the detached Records window
 take precedence over flight. The header's **Controls** label shows the
 bindings.
 
-The gizmo and the armed Terrain brush reserve their own left gestures. The
-brush applies one dab on release. Escape, leaving the viewport and losing
-focus cancel an unfinished edit. Camera movement runs through the same
-terrain, streaming and portal checks as Game.
+The gizmo and the selected Terrain brush reserve their own left gestures.
+In Terrain, select **Raise / lower**, **Smooth**, or **Paint**. Click for a dab
+or drag over the terrain and release to apply one undoable stroke. The stroke
+uses the visible terrain surface. Crossing an object or portal cancels the stroke. **Select**
+returns left click to placement inspection. Escape, leaving the viewport and
+losing focus cancel an unfinished gesture. Camera movement runs through the
+same terrain, streaming and portal checks as Game.
 
 - [hlod.rs](hlod.rs) stages derived products from current effective placement
   pages. [Editor HLOD](hlod/README.md)

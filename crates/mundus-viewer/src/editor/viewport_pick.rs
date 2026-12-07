@@ -720,7 +720,12 @@ fn cancel_pending<C>(depth: &mut ViewportDepth, pending: DepthPick<C>) {
 
 // Main-pass portal composition has no placement ID. Equal depth can mean a
 // coplanar source face, or a clamped aperture inside the camera's near plane.
-fn aperture_covers_surface(frame: Transform, half: [f32; 2], eye: Vec3, point: Vec3) -> bool {
+pub(super) fn aperture_covers_surface(
+    frame: Transform,
+    half: [f32; 2],
+    eye: Vec3,
+    point: Vec3,
+) -> bool {
     let local = |p: Vec3| frame.rotation.inverse() * (p - frame.translation);
     let eye = local(eye);
     let surface = local(point);

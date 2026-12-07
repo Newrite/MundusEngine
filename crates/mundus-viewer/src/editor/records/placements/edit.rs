@@ -1,4 +1,5 @@
 //! Session-local authoring state for one stable placement at a time.
+use crate::editor::mod_target::proof::{Widget, Widgets};
 use std::sync::Arc;
 
 use bevy::prelude::*;
@@ -205,6 +206,14 @@ impl Browser {
             .drafts
             .iter()
             .find(|draft| &draft.key == key && &draft.target == target)
+    }
+
+    pub(in crate::editor::records) fn has_placement_changes(&self) -> bool {
+        self.edit
+            .carry
+            .drafts
+            .iter()
+            .any(|draft| draft.changed() || draft.blocked)
     }
 
     pub(in crate::editor::records) fn has_placement_drafts(&self) -> bool {
@@ -443,30 +452,57 @@ impl Browser {
         }
     }
 
-    pub(super) fn show_other_preview(
+    pub(super) fn show_preview_navigation(
         &self,
         ui: &mut egui::Ui,
         active: Option<&PackageId>,
+        world: &NativeWorld,
+        snapshot: &Snapshot,
+        mut widgets: Option<&mut Widgets>,
     ) -> Option<Action> {
-        let view = self.edit.carry.view.as_ref().filter(|view| {
-            active == Some(&view.target) && self.state.key.as_ref() != Some(&view.key)
-        })?;
-        ui.label(format!("Previewing {}", view.key));
-        let action = ui
-            .horizontal(|ui| {
-                let select = ui.button("Select edited placement").clicked();
-                let close = ui.button("Return to profile view").clicked();
-                if select {
-                    Some(Action::Select(view.key.clone()))
-                } else if close {
-                    Some(Action::Edit(Command::Profile))
-                } else {
-                    None
-                }
-            })
-            .inner;
+        let view = self
+            .edit
+            .carry
+            .view
+            .as_ref()
+            .filter(|view| active == Some(&view.target))?;
+        let other_selected = self.state.key.as_ref() != Some(&view.key);
+        let entry = self.history.entry(&view.key);
+        if other_selected {
+            let name =
+                super::placement_name(snapshot, entry, self.current_put(view).map(|(_, put)| put));
+            ui.strong(format!("Editing scene · {}", name.unwrap_or("Placement")));
+        }
+        let profile_space = view.previous.space.replace(['-', '_'], " ");
+        let winner = entry.and_then(|entry| entry.versions.last());
+        let provider = winner.and_then(|winner| match &winner.operation {
+            PlacementOperation::Put { space, .. }
+                if world.space_id(space) == Some(view.previous.space.as_str()) =>
+            {
+                Some(winner.provider.as_str())
+            }
+            _ => None,
+        });
+        let profile = ui.add_enabled(
+            !self.editing_placement(),
+            egui::Button::new("Return to profile view"),
+        );
+        let profile = profile.on_hover_text(match provider {
+            Some(provider) => format!("Restore the camera in {profile_space} and show the profile version from {provider}."),
+            None => format!("Restore the profile scene and camera in {profile_space}."),
+        });
+        if let Some(widgets) = &mut widgets {
+            widgets.note(Widget::ReturnProfile, &profile, ui.clip_rect());
+        }
+        let select = other_selected && ui.button("Select edited placement").clicked();
         ui.separator();
-        action
+        if profile.clicked() {
+            Some(Action::Edit(Command::Profile))
+        } else if select {
+            Some(Action::Select(view.key.clone()))
+        } else {
+            None
+        }
     }
 
     pub(super) fn leave_preview(&mut self) {
@@ -746,59 +782,62 @@ impl Browser {
         world: &NativeWorld,
         mut widgets: Option<&mut crate::editor::mod_target::proof::Widgets>,
     ) -> Option<Command> {
-        use crate::editor::mod_target::proof::Widget;
         let entry = self.entry()?;
         let mut command = None;
         let operation = self.operation(target);
+        let can_remove = operation != Some(&PlacementOperation::Remove);
+        let can_drop = operation.is_some();
         let busy = self.editing_placement();
-        if self.edit.carry.view.as_ref().is_some_and(|view| {
-            &view.target == target && self.state.key.as_ref() == Some(&view.key)
-        }) {
-            let profile = ui.button("Return to profile view");
-            if let Some(widgets) = &mut widgets {
-                widgets.note(Widget::ReturnProfile, &profile, ui.clip_rect());
-            }
-            if profile.clicked() {
-                command = Some(Command::Profile);
-            }
-            let view = self.edit.carry.view.as_ref().expect("checked preview");
+        if let Some(view) = self
+            .edit
+            .carry
+            .view
+            .as_ref()
+            .filter(|_| self.viewing_placement_edit(Some(target)))
+        {
             if let Some((_, put)) = self.current_put(view) {
                 let pose = put.pose;
-                let value = self.edit.number_pose.get_or_insert(pose);
-                ui.label("Position (m)");
-                ui.horizontal_wrapped(|ui| {
-                    for (axis, coordinate) in
-                        ["X ", "Y ", "Z "].into_iter().zip(&mut value.translation)
+                ui.label("Drag the gizmo in the viewport to move this version.");
+                ui.collapsing("Edit exact pose", |ui| {
+                    let value = self.edit.number_pose.get_or_insert(pose);
+                    ui.label("Position (m)");
+                    ui.horizontal_wrapped(|ui| {
+                        for (axis, coordinate) in
+                            ["X ", "Y ", "Z "].into_iter().zip(&mut value.translation)
+                        {
+                            ui.add(egui::DragValue::new(coordinate).speed(0.05).prefix(axis));
+                        }
+                    });
+                    ui.label("Rotation (quaternion)");
+                    ui.horizontal_wrapped(|ui| {
+                        for (axis, coordinate) in ["X ", "Y ", "Z ", "W "]
+                            .into_iter()
+                            .zip(&mut value.rotation)
+                        {
+                            ui.add(
+                                egui::DragValue::new(coordinate)
+                                    .speed(0.005)
+                                    .max_decimals(8)
+                                    .prefix(axis),
+                            );
+                        }
+                    });
+                    if ui
+                        .add_enabled(!busy && pose != *value, egui::Button::new("Apply pose"))
+                        .clicked()
                     {
-                        ui.add(egui::DragValue::new(coordinate).speed(0.05).prefix(axis));
+                        command = Some(Command::ApplyPose(*value));
                     }
                 });
-                ui.label("Rotation");
-                ui.horizontal_wrapped(|ui| {
-                    for (axis, coordinate) in ["X ", "Y ", "Z ", "W "]
-                        .into_iter()
-                        .zip(&mut value.rotation)
-                    {
-                        ui.add(
-                            egui::DragValue::new(coordinate)
-                                .speed(0.005)
-                                .max_decimals(8)
-                                .prefix(axis),
-                        );
-                    }
-                });
-                if ui
-                    .add_enabled(!busy && pose != *value, egui::Button::new("Apply pose"))
-                    .clicked()
-                {
-                    command = Some(Command::ApplyPose(*value));
-                }
             }
         } else {
             match operation {
-                Some(PlacementOperation::Put { .. }) => {
-                    let open =
-                        ui.add_enabled(!busy, egui::Button::new(format!("Show {target} in scene")));
+                Some(PlacementOperation::Put { space, .. }) if world.space_id(space).is_some() => {
+                    let open = ui.add_enabled(
+                        !busy,
+                        egui::Button::new(format!("Edit version in {}", space_label(world, space)))
+                            .fill(ui.visuals().selection.bg_fill),
+                    );
                     if let Some(widgets) = &mut widgets {
                         widgets.note(Widget::OpenPlacement, &open, ui.clip_rect());
                     }
@@ -806,96 +845,112 @@ impl Browser {
                         command = Some(Command::Open(target.clone()));
                     }
                 }
+                Some(PlacementOperation::Put { .. }) => {
+                    ui.label("This version belongs to a space outside this world.");
+                }
                 Some(PlacementOperation::Remove) => {
-                    ui.label("Remove has no pose.");
+                    ui.label("The active mod removes this placement. Drop its override to use an earlier version.");
                 }
                 None => {
-                    ui.menu_button("Choose source for first override…", |ui| {
-                        for version in &entry.versions {
-                            if let PlacementOperation::Put { space, .. } = &version.operation {
-                                let label =
-                                    format!("{} · {}", version.provider, space_label(world, space));
-                                if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
-                                    command = Some(Command::Open(version.provider.clone()));
-                                    ui.close();
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.menu_button("Create override from…", |ui| {
+                            for version in &entry.versions {
+                                if let PlacementOperation::Put { space, .. } = &version.operation
+                                    && world.space_id(space).is_some()
+                                {
+                                    let label = format!(
+                                        "{} · {}",
+                                        version.provider,
+                                        space_label(world, space)
+                                    );
+                                    if ui.button(label).clicked() {
+                                        command = Some(Command::Open(version.provider.clone()));
+                                        ui.close();
+                                    }
                                 }
                             }
-                        }
+                        });
                     });
+                    if !entry.versions.iter().any(|version| {
+                        matches!(&version.operation, PlacementOperation::Put { space, .. } if world.space_id(space).is_some())
+                    }) {
+                        ui.label("There is no source version in this world.");
+                    }
                 }
             }
-        }
-        let operation = self.operation(target);
-        if self
-            .state
-            .key
-            .as_ref()
-            .is_some_and(|key| key.origin() != target)
-        {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        !busy && operation != Some(&PlacementOperation::Remove),
-                        egui::Button::new("Remove from world"),
-                    )
-                    .clicked()
-                {
-                    command = Some(Command::Remove);
-                }
-                if ui
-                    .add_enabled(
-                        !busy && operation.is_some(),
-                        egui::Button::new("Drop override from active mod"),
-                    )
-                    .clicked()
-                {
-                    command = Some(Command::Drop);
-                }
-            });
         }
         let draft = self.draft(target);
-        ui.horizontal_wrapped(|ui| {
-            let undo = ui.add_enabled(
-                !busy && draft.is_some_and(|draft| draft.blocked || !draft.undo.is_empty()),
-                egui::Button::new("Undo placement"),
-            );
-            if let Some(widgets) = &mut widgets {
-                widgets.note(Widget::UndoPlacement, &undo, ui.clip_rect());
+        if let Some(draft) = draft {
+            let can_undo = draft.blocked || !draft.undo.is_empty();
+            let can_redo = !draft.blocked && !draft.redo.is_empty();
+            let dirty = draft.changed();
+            if dirty {
+                ui.label("Unsaved placement draft");
             }
-            if undo.clicked() {
-                command = Some(Command::Undo);
+            if can_undo || can_redo || dirty {
+                ui.horizontal_wrapped(|ui| {
+                    if can_undo {
+                        let undo = ui.add_enabled(!busy, egui::Button::new("Undo"));
+                        if let Some(widgets) = &mut widgets {
+                            widgets.note(Widget::UndoPlacement, &undo, ui.clip_rect());
+                        }
+                        if undo.clicked() {
+                            command = Some(Command::Undo);
+                        }
+                    }
+                    if can_redo {
+                        let redo = ui.add_enabled(!busy, egui::Button::new("Redo"));
+                        if let Some(widgets) = &mut widgets {
+                            widgets.note(Widget::RedoPlacement, &redo, ui.clip_rect());
+                        }
+                        if redo.clicked() {
+                            command = Some(Command::Redo);
+                        }
+                    }
+                    if dirty
+                        && !draft.blocked
+                        && ui
+                            .add_enabled(!busy, egui::Button::new("Save placement"))
+                            .clicked()
+                    {
+                        command = Some(Command::Save);
+                    }
+                });
             }
-            let redo = ui.add_enabled(
-                !busy && draft.is_some_and(|draft| !draft.blocked && !draft.redo.is_empty()),
-                egui::Button::new("Redo placement"),
-            );
-            if let Some(widgets) = &mut widgets {
-                widgets.note(Widget::RedoPlacement, &redo, ui.clip_rect());
+            if draft.blocked {
+                ui.label("The reloaded operation has no source pose. Undo the retained edit to review it.");
             }
-            if redo.clicked() {
-                command = Some(Command::Redo);
-            }
-            if ui
-                .add_enabled(
-                    !busy && draft.is_some_and(|draft| draft.changed() && !draft.blocked),
-                    egui::Button::new("Save placement"),
-                )
-                .clicked()
-            {
-                command = Some(Command::Save);
-            }
-        });
-        if draft.is_some_and(|draft| draft.blocked) {
-            ui.label(
-                "The reloaded operation has no source pose. Undo the retained edit to review it.",
-            );
         }
         if let Some(status) = &self.edit.status {
             ui.label(status);
         }
-        if !busy && ui.button("Reload Placement, keep drafts").clicked() {
-            command = Some(Command::Reload);
-        }
+
+        let owns_placement = self
+            .state
+            .key
+            .as_ref()
+            .is_some_and(|key| key.origin() == target);
+        ui.collapsing("Placement actions", |ui| {
+            if owns_placement {
+                ui.label("The owning package must keep the original placement.");
+            } else {
+                if can_remove {
+                    ui.label(format!("Remove adds an operation to {target} that hides this placement when it wins."));
+                    if ui.add_enabled(!busy, egui::Button::new("Draft removal")).clicked() {
+                        command = Some(Command::Remove);
+                    }
+                }
+                if can_drop {
+                    ui.label(format!("Drop override clears {target}’s operation so other versions can take effect."));
+                    if ui.add_enabled(!busy, egui::Button::new("Draft drop override")).clicked() {
+                        command = Some(Command::Drop);
+                    }
+                }
+            }
+            if ui.add_enabled(!busy, egui::Button::new("Reload from disk, keep drafts")).clicked() {
+                command = Some(Command::Reload);
+            }
+        });
         command
     }
 }

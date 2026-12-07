@@ -1571,6 +1571,7 @@ impl TerrainStream {
                         stream.terrain_layers(&r.space),
                     ))
                     .id();
+                stream.tag_editor_terrain(commands, entity);
                 if stream.bind_coarse(&r.space, entity, buffer.geometry.handle.id(), id.untyped()) {
                     commands.entity(entity).insert(NoFrustumCulling);
                 }

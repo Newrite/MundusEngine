@@ -192,7 +192,7 @@ impl Mode {
             .any(|enabled| enabled == folder)
     }
 
-    fn open_picker(&mut self, edit: Option<PendingEdit>) -> Result<(), String> {
+    pub(super) fn open_picker(&mut self, edit: Option<PendingEdit>) -> Result<(), String> {
         if self.preparing.is_some() || self.saving.is_some() || self.switching {
             return Err("An active mod change is in progress.".into());
         }
@@ -705,8 +705,11 @@ impl Mode {
                                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                                     match package {
                                         Ok(package) => {
-                                            if ui.selectable_label(folder == Some(path), name).clicked() {
+                                            if ui.button(name).clicked() {
                                                 action = Some(Action::Choose(Destination::Existing(path.clone())));
+                                            }
+                                            if folder == Some(path) {
+                                                ui.strong("Active");
                                             }
                                             ui.label(format!("{} · release {}", package.id, package.release));
                                             ui.label(if disk.installed().profile.packages.contains(path) { "Enabled in Game" } else { "Disabled in Game" });
