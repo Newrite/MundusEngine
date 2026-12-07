@@ -79,6 +79,14 @@ pub(super) fn write(
             Mode::GeometricNormal | Mode::ShadingNormal => Some([-1., 1.]),
             _ => None,
         };
+        let map = frame.world.as_ref().and_then(|report| report.map(mode));
+        let spatial_legend = mode.spatial().then(|| {
+            let (title, entries) = spatial::legend(mode);
+            serde_json::json!({
+                "title": title,
+                "entries": entries.iter().map(|class| serde_json::json!({"class": class, "style": class.style()})).collect::<Vec<_>>(),
+            })
+        });
         let receipt = serde_json::json!({
             "mode": mode,
             "source": mode.source(),
@@ -88,6 +96,9 @@ pub(super) fn write(
             "irradiance_volume": plane.gi,
             "geometry_replay": plane.geometry,
             "world_summary": frame.world.as_ref().filter(|_| mode.world()).map(|report| report.lines(mode)),
+            "spatial_map": map,
+            "spatial_legend": spatial_legend,
+            "scene_source_render_frame": mode.spatial().then(|| frame.plane(Mode::Final)?.source_frame).flatten(),
             "image": filename,
             "source_render_frame": plane.source_frame,
             "availability": plane.availability,
@@ -175,6 +186,133 @@ fn write_png(
     Ok(())
 }
 
+fn visualize_spatial(frame: &Frame, plane: &Plane) -> RgbaImage {
+    let size = frame.size();
+    let scene = frame.plane(Mode::Final).filter(|scene| {
+        scene.availability.status == Status::Ready && scene.source_frame == Some(frame.frame)
+    });
+    let mut image = RgbaImage::from_fn(size.x, size.y, |x, y| {
+        let gray = scene.map_or(34, |scene| {
+            let [r, g, b, _] = scene.words[(y * size.x + x) as usize].to_le_bytes();
+            ((f32::from(r) * 0.2126 + f32::from(g) * 0.7152 + f32::from(b) * 0.0722) * 0.68
+                + 255. * 0.06)
+                .round() as u8
+        });
+        Rgba([gray, gray, gray, 255])
+    });
+    if let Some(map) = frame
+        .world
+        .as_ref()
+        .and_then(|report| report.map(plane.mode))
+    {
+        for &mark in &map.marks {
+            for edge in map.edges(mark) {
+                raster_stroke(
+                    &mut image,
+                    edge.map(|point| point * size.as_vec2()),
+                    mark.class.style(),
+                );
+            }
+        }
+    }
+
+    let state = plane
+        .availability
+        .reason
+        .unwrap_or(plane.availability.status.label());
+    caption_box(
+        &mut image,
+        UVec2::ZERO,
+        size.x.min(620),
+        &format!(
+            "{} · {} frame {} · {state}",
+            plane.mode.label(),
+            frame.camera.name,
+            frame.frame
+        ),
+    );
+    let (title, entries) = spatial::legend(plane.mode);
+    // Keep the entire legend visible in a narrow viewport by wrapping palette
+    // entries before composing the footer onto the scene.
+    let mut x = 0;
+    let mut y = CAPTION_HEIGHT;
+    let mut labels = Vec::new();
+    for entry in entries {
+        let style = entry.style();
+        let width = text_width(style.label).saturating_add(38).min(size.x);
+        if x != 0 && x + width > size.x {
+            x = 0;
+            y += CAPTION_HEIGHT;
+        }
+        labels.push((UVec2::new(x, y), width, style));
+        x += width;
+    }
+    let footer = size.y.saturating_sub(y + CAPTION_HEIGHT);
+    caption_box(&mut image, UVec2::new(0, footer), size.x, title);
+    for (offset, width, style) in labels {
+        let origin = offset + UVec2::new(0, footer);
+        if origin.y + CAPTION_HEIGHT > size.y || width <= 30 {
+            continue;
+        }
+        caption_box(&mut image, origin, width, "");
+        let swatch = origin.as_vec2() + Vec2::new(8., 12.);
+        raster_stroke(&mut image, [swatch, swatch + Vec2::new(17., 0.)], style);
+        write_caption(
+            &mut image,
+            origin + UVec2::new(22, 0),
+            width - 22,
+            style.label,
+        );
+    }
+    image
+}
+
+fn text_width(text: &str) -> u32 {
+    let Ok(font) = FontRef::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT) else {
+        return 0;
+    };
+    let scaled = font.as_scaled(PxScale::from(14.));
+    text.chars()
+        .map(|letter| scaled.h_advance(scaled.glyph_id(letter)))
+        .sum::<f32>()
+        .ceil() as u32
+}
+
+fn caption_box(image: &mut RgbaImage, origin: UVec2, width: u32, text: &str) {
+    if width == 0 || origin.y + CAPTION_HEIGHT > image.height() {
+        return;
+    }
+    for y in origin.y..origin.y + CAPTION_HEIGHT {
+        for x in origin.x..(origin.x + width).min(image.width()) {
+            image.put_pixel(x, y, Rgba([24, 28, 33, 255]));
+        }
+    }
+    write_caption(image, origin, width, text);
+}
+
+fn raster_stroke(image: &mut RgbaImage, edge: [Vec2; 2], style: spatial::Style) {
+    let [r, g, b] = style.rgb;
+    let color = Rgba([r, g, b, 255]);
+    for [from, to] in spatial::strokes(edge, style.dashed) {
+        let steps = (to - from).abs().max_element().ceil() as u32;
+        let radius = (style.width * 0.5).floor() as i32;
+        for i in 0..=steps {
+            let point = from
+                .lerp(to, i as f32 / steps.max(1) as f32)
+                .round()
+                .as_ivec2();
+            for y in point.y - radius..=point.y + radius {
+                for x in point.x - radius..=point.x + radius {
+                    if x >= 0 && y >= 0 && (x as u32) < image.width() && (y as u32) < image.height()
+                    {
+                        image.put_pixel(x as u32, y as u32, color);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn write_caption(image: &mut RgbaImage, origin: UVec2, width: u32, text: &str) {
     let Ok(font) = FontRef::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT) else {
         return;
@@ -218,6 +356,9 @@ fn write_caption(image: &mut RgbaImage, origin: UVec2, width: u32, text: &str) {
 
 pub(super) fn visualize(frame: &Frame, plane: &Plane, depth_range: DepthRange) -> RgbaImage {
     let size = frame.size();
+    if plane.mode.spatial() {
+        return visualize_spatial(frame, plane);
+    }
     if plane.mode.world() {
         let mut image = RgbaImage::from_pixel(size.x, size.y, Rgba([25, 34, 42, 255]));
         if size.y >= CAPTION_HEIGHT {

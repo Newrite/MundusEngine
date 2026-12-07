@@ -197,11 +197,23 @@ fn exchange(world: &mut World) {
             }
             readback.frame.timing = readback.timing.map(|timing| timing.finish());
             if let Some(pending) = readback.world {
-                let report = pending.finish();
+                let mut report = pending.finish();
+                let backdrop = readback.frame.plane(Mode::Final).is_some_and(|plane| {
+                    plane.availability.status == Status::Ready
+                        && plane.source_frame == Some(readback.frame.frame)
+                });
                 for plane in &mut readback.frame.planes {
                     if plane.mode.world() {
                         plane.availability = report.availability(plane.mode);
                         plane.source_frame = report.source_frame(plane.mode);
+                    }
+                    if plane.mode.spatial() {
+                        if backdrop {
+                            report.prepare_map(&readback.frame.camera, plane.mode);
+                        } else {
+                            plane.availability = Availability::pending("same-frame scene image unavailable");
+                            plane.source_frame = None;
+                        }
                     }
                 }
                 readback.frame.world = Some(report);
@@ -857,8 +869,12 @@ fn read_frame(
         point_images: Vec::new(),
     };
     let mut modes = request.request.modes.clone();
+    let scene_backdrop = modes.iter().any(|mode| mode.spatial());
+    if scene_backdrop && !modes.contains(&Mode::Final) {
+        modes.push(Mode::Final);
+    }
     if request.id_enabled
-        && modes.iter().any(|mode| !mode.world())
+        && request.request.modes.iter().any(|mode| !mode.world())
         && !modes.contains(&Mode::Id)
         && preview.is_none_or(|preview| preview.pixel.is_some())
     {
@@ -924,7 +940,12 @@ fn read_frame(
                     .transpose()?,
                 None => None,
             };
-            let output = Output::new(mode, preview, display);
+            let output = Output::new(
+                mode,
+                preview,
+                display,
+                scene_backdrop && mode == Mode::Final,
+            );
             if let Some(map) = encode(
                 &mut ctx,
                 &mut pipelines,
@@ -974,6 +995,7 @@ fn read_frame(
         ?target_size,
         live_generation = out.frame.preview.as_ref().map(|preview| preview.generation),
         mapped_planes = out.maps.len(),
+        scene_backdrop,
         "encoded render diagnostic request"
     );
     exchange.in_flight = Some(out);
@@ -987,6 +1009,7 @@ enum Output<'a> {
         image: &'a wgpu::Texture,
         range: DepthRange,
         probe: Option<UVec2>,
+        mute: bool,
     },
     Probe(UVec2),
 }
@@ -996,13 +1019,15 @@ impl<'a> Output<'a> {
         mode: Mode,
         preview: Option<&preview::Request>,
         display: Option<(&'a wgpu::Texture, DepthRange)>,
+        mute: bool,
     ) -> Self {
         match (preview, display) {
             (Some(preview), Some((image, range))) if !preview::full_readback(mode) => {
                 Self::Display {
                     image,
                     range,
-                    probe: preview.pixel,
+                    probe: if mute { None } else { preview.pixel },
+                    mute,
                 }
             }
             (Some(preview), None) => {
@@ -1079,9 +1104,12 @@ fn encode(
     let samples = scratch
         .as_ref()
         .expect("diagnostic input size has been checked");
-    let display = if let Output::Display { image, range, .. } = output {
+    let display = if let Output::Display {
+        image, range, mute, ..
+    } = output
+    {
         Some(prepare_display(
-            device, pipelines, mode, exposure, samples, image, range,
+            device, pipelines, mode, exposure, samples, image, range, mute,
         ))
     } else {
         None
@@ -1227,8 +1255,10 @@ fn prepare_display(
     samples: &wgpu::Buffer,
     image: &wgpu::Texture,
     range: DepthRange,
+    mute: bool,
 ) -> (wgpu::ComputePipeline, wgpu::BindGroup) {
     let encoding: u32 = match mode {
+        Mode::Final if mute => 13,
         Mode::Final => 0,
         Mode::Depth => 1,
         Mode::Id => 2,

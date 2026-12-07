@@ -24,6 +24,9 @@ fn diagnostic_rgb(pixel: vec2u, size: vec2u) -> vec3f {
     let x = bitcast<f32>(first);
     switch display.encoding {
         case 0u: { return unpack4x8unorm(first).xyz; } // Final
+        case 13u: { // Neutral scene behind spatial overlays
+            return gray(dot(unpack4x8unorm(first).xyz, vec3f(0.2126, 0.7152, 0.0722)) * 0.68 + 0.06);
+        }
         case 1u: { // Linear depth
             if first == 0u { return checkerboard(pixel); }
             return gray(1.0 - (x - display.near) / (display.far - display.near));

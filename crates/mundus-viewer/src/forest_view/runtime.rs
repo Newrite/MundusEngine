@@ -284,6 +284,29 @@ impl ForestRuntime {
         self.active.values()
     }
 
+    #[cfg(feature = "render-debug")]
+    pub(crate) fn diagnostic_regional_bounds(
+        &self,
+        eye: Entity,
+    ) -> impl Iterator<Item = (Entity, AssetId<Mesh>, u64, u32, u32, [[f32; 3]; 2])> + '_ {
+        self.active
+            .iter()
+            .filter(move |(address, _)| address.eye == eye)
+            .flat_map(|(_, active)| {
+                active.cut.models().iter().filter_map(|model| {
+                    let bounds = model.diagnostic_regional_bounds()?;
+                    Some((
+                        model.storage(),
+                        model.binding_receipt().0,
+                        active.packet.generation().get(),
+                        model.indices_per_instance,
+                        model.node.level().width_meters(),
+                        bounds,
+                    ))
+                })
+            })
+    }
+
     pub(crate) fn outline_rows(
         &self,
         room: Entity,

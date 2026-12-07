@@ -50,6 +50,8 @@ struct Tile {
     recheck_at: Option<Instant>,
     attempts: u8,
     painted: Option<u64>,
+    pinned_logged: Option<u64>,
+    map_mesh: Option<(u64, egui::Rect, egui::Shape)>,
 }
 
 impl Tile {
@@ -62,6 +64,8 @@ impl Tile {
             recheck_at: None,
             attempts: 0,
             painted: None,
+            pinned_logged: None,
+            map_mesh: None,
         }
     }
 
@@ -93,6 +97,30 @@ impl Tile {
         };
     }
 
+    fn present_spatial(
+        &mut self,
+        frame: &Arc<Frame>,
+        availability: Availability,
+        shared_slot: Option<usize>,
+        now: Instant,
+    ) {
+        if matches!(availability.status, Status::Pending | Status::Failed) {
+            if self.attempts < ATTEMPTS {
+                self.retry(availability);
+            }
+        } else {
+            self.observe(availability, now);
+        }
+        let slot = shared_slot.filter(|_| availability.status == Status::Ready);
+        if slot.is_none() {
+            self.map_mesh = None;
+        }
+        self.current = Some(Presented {
+            frame: Arc::clone(frame),
+            slot,
+        });
+    }
+
     fn next_slot(&self) -> usize {
         self.current
             .as_ref()
@@ -122,6 +150,8 @@ struct LiveView {
     tiles: Vec<Tile>,
     in_flight: Option<RequestInFlight>,
     next_refresh: Instant,
+    scene_textures: Option<[preview::Texture; 2]>,
+    scene_slot: Option<usize>,
 }
 
 impl LiveView {
@@ -153,6 +183,23 @@ impl LiveView {
         if response.is_none() && now < waiting.expires {
             return;
         }
+        let spatial_slot = response.as_ref().and_then(|frame| {
+            let textures = self.scene_textures.as_ref()?;
+            let scene = frame.plane(Mode::Final)?;
+            let slot = self.scene_slot.map_or(0, |slot| 1 - slot);
+            (scene.availability.status == Status::Ready
+                && scene.source_frame == Some(frame.frame)
+                && frame.world.is_some()
+                && frame
+                    .preview
+                    .as_ref()?
+                    .outputs
+                    .contains(&(Mode::Final, textures[slot].target())))
+            .then_some(slot)
+        });
+        if let Some(slot) = spatial_slot {
+            self.scene_slot = Some(slot);
+        }
         for tile in &mut self.tiles {
             if !waiting.modes.contains(&tile.mode) {
                 continue;
@@ -160,7 +207,14 @@ impl LiveView {
             if let Some(frame) = response.as_ref()
                 && let Some(plane) = frame.plane(tile.mode)
             {
-                if matches!(plane.availability.status, Status::Pending | Status::Failed) {
+                if tile.mode.spatial() {
+                    tile.present_spatial(frame, plane.availability, spatial_slot, now);
+                    if let Some(slot) = tile.current.as_ref().and_then(|current| current.slot) {
+                        debug!(request = frame.request, generation = self.generation, render_frame = frame.frame,
+                            mode = tile.mode.code(), slot, eye_position = ?frame.camera.world_from_view[3],
+                            "accepted editor spatial frame");
+                    }
+                } else if matches!(plane.availability.status, Status::Pending | Status::Failed) {
                     tile.retry(plane.availability);
                 } else {
                     tile.observe(plane.availability, now);
@@ -193,6 +247,12 @@ impl LiveView {
                     Status::Failed,
                     Some("the camera did not complete this viewport request in time"),
                 ));
+                if tile.mode.spatial() {
+                    if let Some(presented) = &mut tile.current {
+                        presented.slot = None;
+                    }
+                    tile.map_mesh = None;
+                }
             }
         }
         diagnostics.cancel_preview();
@@ -213,7 +273,19 @@ impl LiveView {
         let mut modes = Vec::new();
         let mut outputs = Vec::new();
         let viewport = self.selection.viewport;
-        for tile in self.tiles.iter_mut().filter(|tile| tile.can_refresh(now)) {
+        // Spatial tiles share one background texture and switch its slot
+        // together even when one table currently has no available producer.
+        let refresh_spatial = self
+            .tiles
+            .iter()
+            .any(|tile| tile.mode.spatial() && tile.can_refresh(now));
+        for tile in self.tiles.iter_mut().filter(|tile| {
+            if tile.mode.spatial() {
+                refresh_spatial
+            } else {
+                tile.can_refresh(now)
+            }
+        }) {
             modes.push(tile.mode);
             if tile.mode.world() {
                 continue;
@@ -229,9 +301,18 @@ impl LiveView {
         if modes.is_empty() {
             return;
         }
+        if refresh_spatial {
+            let textures = self.scene_textures.get_or_insert_with(|| {
+                std::array::from_fn(|_| {
+                    preview::Texture::new(viewport.rect.size(), images, contexts)
+                })
+            });
+            let slot = self.scene_slot.map_or(0, |slot| 1 - slot);
+            outputs.push((Mode::Final, textures[slot].target()));
+        }
         let cadence = if modes.iter().any(|mode| preview::full_readback(*mode)) {
             POINT_REFRESH
-        } else if modes.iter().any(|mode| mode.world()) {
+        } else if !refresh_spatial && modes.iter().any(|mode| mode.world()) {
             TABLE_REFRESH
         } else {
             REFRESH
@@ -268,6 +349,8 @@ pub(crate) struct ViewMenu {
     generation: u64,
     last_pixel: Option<UVec2>,
     shadow_cascade: Option<u32>,
+    show_details: bool,
+    pinned_group: Option<(String, world::GroupKey)>,
 }
 
 impl Default for ViewMenu {
@@ -279,6 +362,8 @@ impl Default for ViewMenu {
             generation: 0,
             last_pixel: None,
             shadow_cascade: None,
+            show_details: false,
+            pinned_group: None,
         }
     }
 }
@@ -353,7 +438,17 @@ impl ViewMenu {
             }
             if self.view != previous {
                 self.last_pixel = None;
+                self.show_details = false;
+                self.pinned_group = None;
                 ui.close();
+            }
+            if matches!(self.view, View::Channel(mode) if mode.spatial()) {
+                if ui
+                    .checkbox(&mut self.show_details, "Show submission table")
+                    .changed()
+                {
+                    ui.close();
+                }
             }
             if self.view.modes().contains(&Mode::Depth) {
                 ui.separator();
@@ -477,6 +572,8 @@ impl ViewMenu {
                 tiles: self.view.modes().iter().copied().map(Tile::new).collect(),
                 in_flight: None,
                 next_refresh,
+                scene_textures: None,
+                scene_slot: None,
             });
             self.last_pixel = None;
             self.shadow_cascade = None;
@@ -513,6 +610,7 @@ impl ViewMenu {
         );
         if let View::Channel(mode) = self.view
             && mode.world()
+            && (!mode.spatial() || self.show_details)
             && let Some(current) = &live.tiles[0].current
         {
             let frame = Arc::clone(&current.frame);
@@ -537,8 +635,13 @@ impl ViewMenu {
                 let plane = frame
                     .plane(tile.mode)
                     .expect("accepted response has a plane");
+                let textures = if tile.mode.spatial() {
+                    &live.scene_textures
+                } else {
+                    &tile.textures
+                };
                 if let Some(slot) = current.slot
-                    && let Some(textures) = &tile.textures
+                    && let Some(textures) = textures
                 {
                     if tile.painted != Some(frame.request) {
                         debug!(request = frame.request, render_frame = frame.frame, mode = tile.mode.code(),
@@ -552,11 +655,112 @@ impl ViewMenu {
                         egui::Color32::WHITE,
                     );
                 }
-                lines[0].push_str(&format!(" · frame {}", frame.frame));
-                if tile.state.status != Status::Ready {
-                    lines.push(format!("Previous frame · {}", status_text(tile.state)));
+                if tile.mode.spatial() && current.slot.is_none() {
+                    lines.push(format!("Live scene · {}", status_text(tile.state)));
+                } else {
+                    lines[0].push_str(&format!(" · frame {}", frame.frame));
+                    if tile.state.status != Status::Ready {
+                        lines.push(format!("Previous frame · {}", status_text(tile.state)));
+                    }
+                }
+                if tile.mode.spatial()
+                    && current.slot.is_some()
+                    && let Some(report) = &frame.world
+                    && let Some(map) = report.map(tile.mode)
+                {
+                    if tile
+                        .map_mesh
+                        .as_ref()
+                        .is_none_or(|(request, cached_rect, _)| {
+                            *request != frame.request || *cached_rect != rect
+                        })
+                    {
+                        let started = Instant::now();
+                        let mut mesh = egui::Mesh::default();
+                        for &mark in &map.marks {
+                            add_mark(&mut mesh, map, mark, rect, false);
+                        }
+                        debug!(
+                            request = frame.request,
+                            render_frame = frame.frame,
+                            mode = tile.mode.code(),
+                            marks = map.marks.len(),
+                            projection_cpu_us = map.projection_cpu_us,
+                            mesh_cpu_us = started.elapsed().as_micros(),
+                            vertices = mesh.vertices.len(),
+                            "prepared editor spatial overlay"
+                        );
+                        tile.map_mesh = Some((frame.request, rect, egui::Shape::mesh(mesh)));
+                    }
+                    if let Some((_, _, mesh)) = &tile.map_mesh {
+                        painter.with_clip_rect(rect).add(mesh.clone());
+                    }
+                    let pointer = hover.filter(|&pointer| rect.contains(pointer));
+                    let hovered = pointer.and_then(|pointer| {
+                        let pixel = Vec2::new(pointer.x - rect.left(), pointer.y - rect.top());
+                        map.hit(pixel, Vec2::new(rect.width(), rect.height()))
+                    });
+                    if tile.mode == Mode::MainLod && pointer.is_some()
+                        && !context.egui_wants_keyboard_input()
+                        && context.input(|input| input.events.iter().any(|event| matches!(event,
+                            egui::Event::Key { key: egui::Key::P, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none()
+                        )))
+                    {
+                        self.pinned_group = if self.pinned_group.is_some() {
+                            None
+                        } else {
+                            hovered.and_then(|mark| report.group_key(mark))
+                                .map(|key| (frame.camera.space.clone(), key))
+                        };
+                    }
+                    let mark = if tile.mode == Mode::MainLod {
+                        if let Some((space, key)) = &self.pinned_group {
+                            let mark = (space == &frame.camera.space)
+                                .then(|| report.pinned_mark(key))
+                                .flatten();
+                            if mark.is_none() {
+                                lines.push(
+                                    "Pinned group · no matching footprint in this frame".to_owned(),
+                                );
+                            }
+                            mark
+                        } else {
+                            hovered
+                        }
+                    } else {
+                        hovered
+                    };
+                    if let Some(mark) = mark {
+                        if tile.mode == Mode::MainLod
+                            && self.pinned_group.is_some()
+                            && tile.pinned_logged != Some(frame.request)
+                        {
+                            report.log_pinned_mark(mark, frame.request);
+                            tile.pinned_logged = Some(frame.request);
+                        }
+                        let mut mesh = egui::Mesh::default();
+                        add_mark(&mut mesh, map, mark, rect, true);
+                        painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
+                        if let Some(description) = report.mark_label(mark) {
+                            let prefix =
+                                if tile.mode == Mode::MainLod && self.pinned_group.is_some() {
+                                    "Pinned · "
+                                } else {
+                                    ""
+                                };
+                            lines.push(format!("{prefix}{description}"));
+                        }
+                    }
+                    if tile.mode == Mode::MainLod {
+                        lines.push(if self.pinned_group.is_some() {
+                            "P clears pin".to_owned()
+                        } else {
+                            "Hover a group · P pins it".to_owned()
+                        });
+                    }
                 }
                 if tile.mode.world()
+                    && !tile.mode.spatial()
                     && let Some(report) = &frame.world
                 {
                     let visible_lines = (rect.height() / 16.).floor() as usize;
@@ -607,7 +811,11 @@ impl ViewMenu {
             } else {
                 lines.push(format!("Live scene · {}", status_text(tile.state)));
             }
-            annotate(&painter.with_clip_rect(rect), rect, &lines);
+            let clipped = painter.with_clip_rect(rect);
+            annotate(&clipped, rect, &lines);
+            if tile.mode.spatial() {
+                draw_legend(&clipped, rect, tile.mode);
+            }
         }
     }
 
@@ -676,10 +884,84 @@ impl ViewMenu {
 }
 
 fn release(live: LiveView, contexts: &mut EguiContexts) {
-    for textures in live.tiles.into_iter().filter_map(|tile| tile.textures) {
+    for textures in live
+        .scene_textures
+        .into_iter()
+        .chain(live.tiles.into_iter().filter_map(|tile| tile.textures))
+    {
         for texture in textures {
             contexts.remove_image(texture.image.id());
         }
+    }
+}
+
+fn add_mark(
+    mesh: &mut egui::Mesh,
+    map: &spatial::Map,
+    mark: spatial::Mark,
+    rect: egui::Rect,
+    selected: bool,
+) {
+    let style = mark.class.style();
+    let [r, g, b] = style.rgb;
+    let color = egui::Color32::from_rgba_unmultiplied(r, g, b, if selected { 255 } else { 205 });
+    let size = Vec2::new(rect.width(), rect.height());
+    let width = if selected { 3.5 } else { style.width };
+    for edge in map.edges(mark) {
+        for [start, end] in spatial::strokes(edge.map(|point| point * size), style.dashed) {
+            let normal = (end - start).perp().normalize_or_zero() * (width * 0.5);
+            let first = mesh.vertices.len() as u32;
+            for point in [start + normal, start - normal, end - normal, end + normal] {
+                mesh.colored_vertex(rect.min + egui::vec2(point.x, point.y), color);
+            }
+            mesh.add_triangle(first, first + 1, first + 2);
+            mesh.add_triangle(first, first + 2, first + 3);
+        }
+    }
+}
+
+fn draw_legend(painter: &egui::Painter, rect: egui::Rect, mode: Mode) {
+    let (title, entries) = spatial::legend(mode);
+    let font = egui::FontId::proportional(12.);
+    let text_color = egui::Color32::from_gray(233);
+    let title = painter.layout_no_wrap(title.to_owned(), font.clone(), text_color);
+    let mut x = 0.;
+    let mut y = 16.;
+    let mut width = title.size().x;
+    let mut labels = Vec::new();
+    for entry in entries {
+        let style = entry.style();
+        let label = painter.layout_no_wrap(style.label.to_owned(), font.clone(), text_color);
+        let item_width = 23. + label.size().x;
+        if x > 0. && x + item_width > rect.width() - 24. {
+            x = 0.;
+            y += 16.;
+        }
+        labels.push((egui::vec2(x, y), style, label));
+        width = width.max(x + item_width);
+        x += item_width + 10.;
+    }
+    let origin = egui::pos2(
+        rect.left() + 10.,
+        (rect.bottom() - y - 25.).max(rect.top() + 2.),
+    );
+    painter.rect_filled(
+        egui::Rect::from_min_size(origin - egui::vec2(4., 3.), egui::vec2(width + 8., y + 22.)),
+        4.,
+        egui::Color32::from_black_alpha(218),
+    );
+    painter.galley(origin, title, text_color);
+    for (offset, style, label) in labels {
+        let start = origin + offset + egui::vec2(0., 8.);
+        let [r, g, b] = style.rgb;
+        let color = egui::Color32::from_rgb(r, g, b);
+        for [a, b] in spatial::strokes([Vec2::ZERO, Vec2::new(17., 0.)], style.dashed) {
+            painter.line_segment(
+                [start + egui::vec2(a.x, a.y), start + egui::vec2(b.x, b.y)],
+                egui::Stroke::new(style.width, color),
+            );
+        }
+        painter.galley(origin + offset + egui::vec2(21., 0.), label, text_color);
     }
 }
 
@@ -844,6 +1126,51 @@ mod request_tests {
     }
 
     #[test]
+    fn unavailable_spatial_tile_releases_shared_image_but_keeps_report_frame() {
+        let now = Instant::now();
+        let frame = |request| Arc::new(Frame {
+            request,
+            frame: request as u32,
+            camera: CameraAtFrame {
+                name: "MainEye",
+                entity: 0,
+                space: "observatory".to_owned(),
+                world_from_view: Mat4::IDENTITY.to_cols_array_2d(),
+                clip_from_view: Mat4::IDENTITY.to_cols_array_2d(),
+                target_size: [700, 500],
+                viewport_origin: [0, 70],
+                viewport_size: [450, 430],
+                main_pass_size: [450, 430],
+                exposure: 1.,
+            },
+            placement: None,
+            planes: Vec::new(),
+            timing: None,
+            world: None,
+            preview: None,
+        });
+        let mut main = Tile::new(Mode::MainLod);
+        let mut terrain = Tile::new(Mode::TerrainResidency);
+        for tile in [&mut main, &mut terrain] {
+            tile.present_spatial(&frame(1), Availability::READY, Some(0), now);
+            assert_eq!(tile.current.as_ref().unwrap().slot, Some(0));
+        }
+
+        for (frame_id, slot, status) in [(2, 1, Status::Disabled), (3, 0, Status::Pending)] {
+            let frame = frame(frame_id);
+            main.present_spatial(&frame, Availability::READY, Some(slot), now);
+            terrain.present_spatial(&frame, Availability::new(status, None), Some(slot), now);
+            assert_eq!(main.current.as_ref().unwrap().slot, Some(slot));
+            let unavailable = terrain.current.as_ref().unwrap();
+            assert_eq!(unavailable.slot, None);
+            assert!(Arc::ptr_eq(&unavailable.frame, &frame));
+        }
+        let recovered = frame(4);
+        terrain.present_spatial(&recovered, Availability::READY, Some(1), now);
+        assert_eq!(terrain.current.as_ref().unwrap().slot, Some(1));
+    }
+
+    #[test]
     fn lost_or_mismatched_response_releases_only_its_live_channel() {
         let mut diagnostics = Diagnostics {
             request: None,
@@ -878,6 +1205,8 @@ mod request_tests {
             tiles: vec![Tile::new(Mode::Final), Tile::new(Mode::Depth)],
             in_flight: None,
             next_refresh: Instant::now(),
+            scene_textures: None,
+            scene_slot: None,
         };
         let request = preview::Request {
             generation: live.generation,

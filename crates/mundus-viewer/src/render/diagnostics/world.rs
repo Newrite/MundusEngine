@@ -6,11 +6,13 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 
 use bevy::{
     pbr::{OpaqueSnapshot, PlanarWaterReceiver},
     render::{
+        diagnostic::RecordDiagnostics,
         render_phase::{
             CountedGeometry, CountedGeometryJob, GeometryConsumer, GeometryOwnership,
             GeometryPassReceipt, GeometryPassState, ReflectionExportReceipt, SubmittedGeometry,
@@ -20,9 +22,13 @@ use bevy::{
     },
 };
 
-use super::{Availability, Mode, Status, World};
+use super::{
+    Availability, CameraAtFrame, Mode, Status, World,
+    spatial::{self, Class, Location, Map, Mark},
+};
 use crate::{
     config::ExteriorView,
+    forest_view::runtime::ForestRuntime,
     geometry::{MeshStream, handle_text},
     terrain::{TerrainStream, diagnostics::Snapshot},
 };
@@ -30,7 +36,20 @@ use crate::{
 pub(super) struct Inputs {
     tiers: HashMap<bevy::asset::AssetId<bevy::prelude::Mesh>, Tier>,
     terrain: Option<Snapshot>,
+    regional: HashMap<RegionalKey, RegionalBounds>,
     reflection: Reflection,
+}
+
+type RegionalKey = (
+    bevy::prelude::Entity,
+    bevy::asset::AssetId<bevy::prelude::Mesh>,
+    u64,
+    u32,
+);
+
+struct RegionalBounds {
+    width: u32,
+    bounds: [[f32; 3]; 2],
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -112,9 +131,24 @@ impl Inputs {
             linked_revision: link.map(|link| link.revision),
             export: None,
         };
+        let regional = if modes.contains(&Mode::MainLod) {
+            main.get_resource::<ForestRuntime>()
+                .into_iter()
+                .flat_map(|forest| forest.diagnostic_regional_bounds(eye))
+                .map(|(storage, mesh, generation, indices, width, bounds)| {
+                    (
+                        (storage, mesh, generation, indices),
+                        RegionalBounds { width, bounds },
+                    )
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
         Some(Self {
             tiers,
             terrain,
+            regional,
             reflection,
         })
     }
@@ -140,6 +174,27 @@ impl Inputs {
             "compact_generated" | "paired_cards" => None,
             _ => draw.lod.or_else(|| emitted.map(|tier| tier.level)),
         };
+        let regional = (draw.owner == "regional_lease_parent"
+            && draw.ownership == GeometryOwnership::ProxyStorage
+            && draw.rows.end - draw.rows.start == 1)
+            .then(|| {
+                self.regional.get(&(
+                    draw.entity.id(),
+                    draw.emitted,
+                    draw.generation?,
+                    draw.index_count,
+                ))
+            })
+            .flatten();
+        let group_bounds = draw.group_bounds.or_else(|| {
+            regional.map(|regional| {
+                let [min, max] = regional.bounds.map(bevy::prelude::Vec3::from_array);
+                [
+                    ((min + max) * 0.5).to_array(),
+                    ((max - min) * 0.5).to_array(),
+                ]
+            })
+        });
         Mesh {
             entity: draw.entity.id().to_bits(),
             ownership: draw.ownership,
@@ -151,7 +206,8 @@ impl Inputs {
             level,
             generation: draw.generation,
             rows: draw.rows,
-            group_bounds: draw.group_bounds,
+            group_bounds,
+            regional_extent_meters: regional.map(|regional| regional.width),
             index_count: draw.index_count,
             vertex_count: draw.vertex_count,
         }
@@ -172,6 +228,8 @@ struct Mesh {
     generation: Option<u64>,
     rows: Range<u32>,
     group_bounds: Option<[[f32; 3]; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    regional_extent_meters: Option<u32>,
     index_count: u32,
     vertex_count: u32,
 }
@@ -316,6 +374,19 @@ struct Disagreement {
     shadow_mesh: String,
 }
 
+#[derive(Default, serde::Serialize)]
+struct CountedReadback {
+    staging_maps: usize,
+    buffer_copies: usize,
+    bytes: u64,
+}
+
+#[derive(PartialEq)]
+pub(super) struct GroupKey {
+    source: String,
+    bounds: [[f32; 3]; 2],
+}
+
 #[derive(serde::Serialize)]
 pub(super) struct Report {
     frame: u32,
@@ -325,11 +396,185 @@ pub(super) struct Report {
     terrain: Option<Snapshot>,
     terrain_submissions: Vec<TerrainSubmission>,
     main_shadow_disagreements: Vec<Disagreement>,
+    counted_readback: CountedReadback,
+    #[serde(skip)]
+    maps: [Option<Map>; 2],
     #[serde(skip)]
     summaries: [Vec<String>; 4],
 }
 
 impl Report {
+    pub(super) fn map(&self, mode: Mode) -> Option<&Map> {
+        self.maps[Self::map_index(mode)?].as_ref()
+    }
+
+    fn map_index(mode: Mode) -> Option<usize> {
+        match mode {
+            Mode::MainLod => Some(0),
+            Mode::TerrainResidency => Some(1),
+            _ => None,
+        }
+    }
+
+    pub(super) fn prepare_map(&mut self, camera: &CameraAtFrame, mode: Mode) {
+        let Some(index) = Self::map_index(mode) else {
+            return;
+        };
+        let started = Instant::now();
+        let projector = spatial::Projector::new(camera);
+        let mut map = Map::default();
+        match mode {
+            Mode::MainLod => {
+                for (pass, receipt) in self.passes.iter().enumerate().filter(|(_, pass)| {
+                    pass.consumer == "main"
+                        && pass.viewing_camera == camera.entity
+                        && pass.source_render_frame == Some(self.frame)
+                }) {
+                    for (draw, mesh) in receipt.draws.iter().enumerate() {
+                        let Some([center, half]) = mesh.group_bounds else {
+                            continue;
+                        };
+                        let center = bevy::prelude::Vec3::from_array(center);
+                        let half = bevy::prelude::Vec3::from_array(half);
+                        let class = mesh
+                            .regional_extent_meters
+                            .map_or_else(|| Class::lod(mesh.level), Class::hlod);
+                        map.add(
+                            &projector,
+                            Location::Group { pass, draw },
+                            class,
+                            [(center - half).to_array(), (center + half).to_array()],
+                        );
+                    }
+                }
+            }
+            Mode::TerrainResidency => {
+                if let Some(terrain) = &self.terrain {
+                    // Draw reusable bounds first, so thin submitted borders
+                    // remain legible when both allocations cover the same page.
+                    for (page, allocation) in terrain
+                        .pages
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, page)| page.entity.is_none())
+                    {
+                        map.add(
+                            &projector,
+                            Location::Page { page },
+                            Class::Unbound,
+                            allocation.world_bounds,
+                        );
+                    }
+                    for (page, allocation) in terrain
+                        .pages
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, page)| page.entity.is_some())
+                    {
+                        let submitted = allocation.state == "bound_visible"
+                            && self
+                                .terrain_submissions
+                                .binary_search_by_key(&page, |draw| draw.page)
+                                .is_ok();
+                        let fine_pending = submitted
+                            && terrain
+                                .pending_pages
+                                .iter()
+                                .any(|job| job.refines(allocation));
+                        let class = terrain_class(allocation.address.kind, submitted, fine_pending);
+                        map.add(
+                            &projector,
+                            Location::Page { page },
+                            class,
+                            allocation.world_bounds,
+                        );
+                    }
+                }
+            }
+            _ => unreachable!("spatial map mode"),
+        }
+        map.projection_cpu_us = started.elapsed().as_micros();
+        self.maps[index] = Some(map);
+    }
+
+    pub(super) fn mark_label(&self, mark: Mark) -> Option<String> {
+        match mark.location {
+            Location::Group { pass, draw } => {
+                let mesh = self.passes.get(pass)?.draws.get(draw)?;
+                let references = if mesh.index_count == 0 {
+                    "vertices"
+                } else {
+                    "indices"
+                };
+                Some(format!(
+                    "{} · {} {references} per row · {} rows",
+                    mark.class.style().label,
+                    mesh.index_count.max(mesh.vertex_count),
+                    mesh.rows.end - mesh.rows.start
+                ))
+            }
+            Location::Page { page } => {
+                let allocation = self.terrain.as_ref()?.pages.get(page)?;
+                let [x, z] = allocation.address.coord;
+                let overview = allocation
+                    .address
+                    .level
+                    .map_or_else(String::new, |level| format!(" · quadtree level {level}"));
+                Some(format!(
+                    "{x}, {z}{overview} · {} · generation {}",
+                    mark.class.style().label,
+                    allocation.generation
+                ))
+            }
+        }
+    }
+
+    pub(super) fn log_pinned_mark(&self, mark: Mark, request: u64) {
+        let Location::Group { pass, draw } = mark.location else { return };
+        let pass = &self.passes[pass];
+        let mesh = &pass.draws[draw];
+        bevy::log::debug!(request, render_frame = self.frame, render_view = pass.render_view,
+            camera = pass.viewing_camera, asset = mesh.name(), source = %mesh.source, emitted = %mesh.emitted,
+            group_bounds = ?mesh.group_bounds, level = ?mesh.level,
+            indices_per_row = mesh.index_count, rows = ?mesh.rows, "pinned spatial group receipt");
+    }
+
+    pub(super) fn group_key(&self, mark: Mark) -> Option<GroupKey> {
+        let Location::Group { pass, draw } = mark.location else {
+            return None;
+        };
+        let mesh = self.passes.get(pass)?.draws.get(draw)?;
+        Some(GroupKey {
+            source: mesh
+                .authored_source
+                .as_ref()
+                .map_or_else(|| mesh.source.clone(), |tier| tier.asset.clone()),
+            bounds: mesh.group_bounds?,
+        })
+    }
+
+    pub(super) fn pinned_mark(&self, key: &GroupKey) -> Option<Mark> {
+        let mut matches = self
+            .map(Mode::MainLod)?
+            .marks
+            .iter()
+            .copied()
+            .filter(|mark| {
+                let Location::Group { pass, draw } = mark.location else {
+                    return false;
+                };
+                let mesh = &self.passes[pass].draws[draw];
+                mesh.group_bounds == Some(key.bounds)
+                    && mesh
+                        .authored_source
+                        .as_ref()
+                        .map_or(mesh.source.as_str(), |tier| tier.asset.as_str())
+                        == key.source
+            });
+        let mark = matches.next()?;
+        matches.next().is_none().then_some(mark)
+    }
+
     pub(super) fn availability(&self, mode: Mode) -> Availability {
         let has_pass = self.passes.iter().any(|pass| matches_mode(pass, mode));
         match mode {
@@ -613,6 +858,16 @@ impl Report {
     }
 }
 
+fn terrain_class(kind: &str, submitted: bool, fine_pending: bool) -> Class {
+    match (kind, submitted, fine_pending) {
+        ("coarse", true, true) => Class::FinePending,
+        ("coarse", true, false) => Class::TerrainCoarse,
+        ("fine", true, _) => Class::TerrainFine,
+        ("overview", true, _) => Class::TerrainOverview,
+        _ => Class::BoundUnconfirmed,
+    }
+}
+
 fn matches_mode(pass: &Pass, mode: Mode) -> bool {
     match mode {
         Mode::MainLod | Mode::TerrainResidency => pass.consumer == "main",
@@ -636,6 +891,7 @@ pub(super) struct Pending {
     counted: Vec<RunCopy>,
     map: Option<Mapping>,
     completion: Arc<AtomicBool>,
+    counted_readback: CountedReadback,
 }
 
 struct RunCopy {
@@ -666,6 +922,18 @@ impl Pending {
                 counted.push(RunCopy { pass, offset, run });
             }
         }
+        let counted_readback = CountedReadback {
+            bytes,
+            staging_maps: usize::from(bytes > 0),
+            buffer_copies: counted.iter().filter(|copy| copy.offset.is_some()).count() * 2,
+        };
+        bevy::log::debug!(
+            render_frame = frame,
+            staging_maps = counted_readback.staging_maps,
+            buffer_copies = counted_readback.buffer_copies,
+            bytes,
+            "open-world counted geometry observation"
+        );
         let map = if bytes > 0 {
             let buffer = ctx.render_device().create_buffer(&wgpu::BufferDescriptor {
                 label: Some("open-world counted geometry readback"),
@@ -673,7 +941,10 @@ impl Pending {
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
+            let diagnostics = ctx.diagnostic_recorder();
             let encoder = ctx.command_encoder();
+            let diagnostics = diagnostics.as_deref();
+            let span = diagnostics.time_span(encoder, "render_debug_counted_arguments");
             for copy in &counted {
                 let Some(offset) = copy.offset.map(|offset| offset as u64 * 4) else {
                     continue;
@@ -687,6 +958,7 @@ impl Pending {
                     Some(u64::from(copy.run.max_commands) * ARG_WORDS as u64 * 4),
                 );
             }
+            span.end(encoder);
             let map = Arc::new(Mutex::new(None));
             let complete = Arc::clone(&map);
             let back = buffer.clone();
@@ -720,6 +992,7 @@ impl Pending {
             counted,
             map,
             completion,
+            counted_readback,
         }
     }
 
@@ -840,10 +1113,14 @@ impl Pending {
                 .enumerate()
                 .filter_map(|(i, page)| Some(((page.entity?, page.mesh.as_str()), i)))
                 .collect();
-            for pass in passes.iter().filter(|pass| pass.consumer == "main") {
+            for pass in passes.iter().filter(|pass| {
+                pass.consumer == "main" && pass.source_render_frame == Some(self.frame)
+            }) {
                 terrain_submissions.extend(pass.draws.iter().filter_map(|draw| {
                     let &page = bound.get(&draw.terrain_binding()?)?;
-                    if draw.index_count != terrain.pages[page].indices_per_draw {
+                    if draw.index_count == 0
+                        || draw.index_count != terrain.pages[page].indices_per_draw
+                    {
                         return None;
                     }
                     Some(TerrainSubmission {
@@ -887,6 +1164,8 @@ impl Pending {
             terrain: self.inputs.terrain,
             terrain_submissions,
             main_shadow_disagreements,
+            counted_readback: self.counted_readback,
+            maps: Default::default(),
             summaries: Default::default(),
         };
         report.summaries = Mode::WORLD.map(|mode| report.summarize(mode));
@@ -1059,6 +1338,7 @@ mod tests {
             generation: None,
             rows: 0..1,
             group_bounds: None,
+            regional_extent_meters: None,
             index_count: 600,
             vertex_count: 0,
         }

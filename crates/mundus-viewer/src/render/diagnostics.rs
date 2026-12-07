@@ -6,8 +6,9 @@ mod geometry_timing;
 mod gpu;
 mod id_source;
 mod preview;
-mod world;
+mod spatial;
 pub(crate) mod ui;
+mod world;
 pub(crate) use gpu::install_unrelated_shader_probe;
 
 use std::{
@@ -101,6 +102,10 @@ impl Mode {
 
     fn world(self) -> bool {
         Self::WORLD.contains(&self)
+    }
+
+    fn spatial(self) -> bool {
+        matches!(self, Self::MainLod | Self::TerrainResidency)
     }
 
     pub(crate) fn code(self) -> &'static str {
@@ -315,8 +320,9 @@ impl Mode {
             Self::VertexColor => "sRGB of the RGB components, raw alpha in controls",
             Self::TriangleDensity => "linear grayscale of clamped log2(1 + 65536 * density) / 12",
             Self::Overdraw => "linear grayscale of clamped log2(1 + count) / 5",
-            Self::MainLod | Self::ShadowLod | Self::ReflectionLod => "submission summary",
-            Self::TerrainResidency => "residency summary",
+            Self::MainLod => "colored submitted group bounds over neutral scene",
+            Self::TerrainResidency => "colored streamed page bounds over neutral scene",
+            Self::ShadowLod | Self::ReflectionLod => "submission summary",
         }
     }
 }

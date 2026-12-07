@@ -290,6 +290,12 @@ impl ModelAllocation {
         }
     }
 
+    #[cfg(feature = "render-debug")]
+    pub(in crate::forest_view) fn diagnostic_regional_bounds(&self) -> Option<[[f32; 3]; 2]> {
+        self.regional_product()?;
+        Some([self.bounds.min, self.bounds.max])
+    }
+
     pub(in crate::forest_view) fn regional_product(&self) -> Option<&ReadyProduct> {
         match &self.binding {
             ModelMesh::Regional(product) => Some(product),

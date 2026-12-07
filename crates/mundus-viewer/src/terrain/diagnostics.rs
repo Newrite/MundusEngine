@@ -1,5 +1,5 @@
 //! Read-only terrain allocation snapshot for a requested diagnostic frame.
-use super::{Allocation, Buffer, TerrainLod, TerrainStream};
+use super::{Allocation, Buffer, Request, TerrainLod, TerrainStream};
 use bevy::prelude::*;
 use serde::Serialize;
 
@@ -29,6 +29,7 @@ pub(crate) struct Page {
     pub packed_digest: Option<String>,
     pub gpu_bytes: u64,
     pub indices_per_draw: u32,
+    pub world_bounds: [[f32; 3]; 2],
 }
 
 impl Page {
@@ -67,6 +68,10 @@ impl Page {
             packed_digest: digest
                 .map(|digest| digest.iter().map(|byte| format!("{byte:02x}")).collect()),
             indices_per_draw: buffer.geometry.indices,
+            world_bounds: [
+                buffer.bounds.min().to_array(),
+                buffer.bounds.max().to_array(),
+            ],
         }
     }
 
@@ -109,7 +114,29 @@ pub(crate) struct PendingPage {
     coord: [u32; 2],
     detail: &'static str,
     generation: u64,
+    edit_epoch: u64,
+    coarse_generation: Option<u64>,
     stage: &'static str,
+}
+
+impl PendingPage {
+    pub(crate) fn refines(&self, page: &Page) -> bool {
+        page.address.kind == "coarse"
+            && self.coord == page.address.coord
+            && self.coarse_generation == Some(page.generation)
+    }
+}
+
+fn refined_coarse_generation(fine: &Request, coarse: &Request) -> Option<u64> {
+    // The ordinary fine route uses edit epoch zero, including after an edit
+    // published the current coarse owner. Room::wants governs edit validity.
+    (fine.lod == TerrainLod::Fine
+        && coarse.lod == TerrainLod::Coarse
+        && fine.coord == coarse.coord
+        && fine.root == coarse.root
+        && fine.revision == coarse.revision
+        && fine.generation > coarse.generation)
+        .then_some(coarse.generation)
 }
 
 impl TerrainStream {
@@ -139,7 +166,9 @@ impl TerrainStream {
                 .job
                 .iter()
                 .chain(self.coarse_jobs.iter())
-                .filter(|job| job.request.space.as_ref() == space && !job.stale)
+                .filter(|job| {
+                    job.request.space.as_ref() == space && !job.stale && self.wants_job(job)
+                })
                 .map(|job| PendingPage {
                     coord: job.request.coord,
                     detail: match job.request.lod {
@@ -147,6 +176,10 @@ impl TerrainStream {
                         TerrainLod::Fine => "fine",
                     },
                     generation: job.request.generation,
+                    edit_epoch: job.request.edit_epoch,
+                    coarse_generation: room.page(job.request.coord).and_then(|page| {
+                        refined_coarse_generation(&job.request, &page.coarse.request)
+                    }),
                     stage: match job.stage {
                         super::Stage::Reading(_) => "reading",
                         super::Stage::Uploading { ready: false, .. } => "uploading",
@@ -163,5 +196,70 @@ impl TerrainStream {
                 .collect(),
             pages,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_current_finer_successor_matches_the_coarse_binding() {
+        let page = Page {
+            address: Address {
+                kind: "coarse",
+                coord: [66, 80],
+                level: None,
+                stitch_mask: 0,
+            },
+            state: "bound_visible",
+            entity: Some(12),
+            mesh: String::new(),
+            material: String::new(),
+            samples: String::new(),
+            generation: 4,
+            edit_epoch: 2,
+            packed_digest: None,
+            gpu_bytes: 0,
+            indices_per_draw: 3,
+            world_bounds: [[0.; 3], [1.; 3]],
+        };
+        let coarse = Request {
+            digest: None,
+            space: "coastal-highlands".into(),
+            root: Entity::PLACEHOLDER,
+            revision: 3,
+            generation: page.generation,
+            edit_epoch: page.edit_epoch,
+            coord: page.address.coord,
+            lod: TerrainLod::Coarse,
+            view: "main",
+            cost: Default::default(),
+        };
+        let mut fine = Request {
+            generation: 5,
+            edit_epoch: 0,
+            lod: TerrainLod::Fine,
+            ..coarse.clone()
+        };
+        let pending = PendingPage {
+            coord: fine.coord,
+            detail: "fine",
+            generation: fine.generation,
+            edit_epoch: fine.edit_epoch,
+            coarse_generation: refined_coarse_generation(&fine, &coarse),
+            stage: "uploading",
+        };
+        assert!(pending.refines(&page));
+        let newer = Page { generation: 6, ..page };
+        assert!(!pending.refines(&newer));
+        fine.coord = [66, 81];
+        assert_eq!(refined_coarse_generation(&fine, &coarse), None);
+        fine.coord = coarse.coord;
+        fine.generation = coarse.generation;
+        assert_eq!(refined_coarse_generation(&fine, &coarse), None);
+        fine.generation = 5;
+        fine.revision += 1;
+        assert_eq!(refined_coarse_generation(&fine, &coarse), None);
     }
 }

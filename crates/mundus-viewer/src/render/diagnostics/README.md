@@ -181,12 +181,27 @@ separately. A missing timestamp leaves that cost unknown.
 
 ### Open-world submissions and terrain
 
-Use **Compare open-world tiles** to snapshot the active viewport camera.
-Select an individual channel from **View** for a scrollable table. The
-directional table offers a physical cascade selector. The sidecar includes
-all observed draw groups, actual mesh handles and row ranges, depth source
-frames, and page bindings. Include **Final frame** or **Linear depth** in a
-command-line batch to keep ordinary image context from the same frame.
+Open **View**, then **Open world**, to see the Main LOD and Terrain
+residency maps. Hover a group or a page edge for the current submission or
+binding. With the pointer over a group, press **P** to follow its source mesh
+and world bounds as the camera moves. Press **P** again to clear the pin.
+Use **Show submission table** in **View** for the detailed rows. The
+directional table offers a physical cascade selector. **Compare open-world
+tiles** shows the channels for a single captured viewport.
+
+Both maps use the same frame's neutral final image. The Main LOD brackets
+describe conservative command groups. The regional HLOD bounds require a
+native submission from the matching storage, mesh, index count and packet
+generation. Bare scene pixels leave their geometry unconfirmed by the map.
+The terrain outlines describe the resident surface's actual page bounds.
+The page color encodes the exact submitted binding, confirmed coarse with
+a current fine successor pending, bound with no confirmed draw, or reusable
+unbound. A border can cross nearer scene geometry.
+
+The JSON sidecar retains all observed draws and allocations. Map marks
+point to the corresponding detailed row and use normalized viewport
+coordinates. The headless image carries the same legend, view and frame.
+Include **Linear depth** in a capture for ordinary surface depth.
 
 | Channel | Scope |
 | --- | --- |
@@ -214,9 +229,11 @@ terrain owner can have zero current submitted rows. An inactive source,
 retained result and unavailable producer are reported independently.
 
 A request temporarily enables collection at the ordinary draw call sites.
-Comparison tiles share this request without issuing geometry replays.
-The frame JSON's open-world report holds the detailed tables. PNGs carry their
-summaries and the common camera and capture metadata.
+Both spatial channels reuse one scene image. Editor previews use the shared
+double-buffered display textures with no scene pixel staging readback. A
+headless capture maps the final pixels once. The counted-argument staging
+receipt records its map, copy and byte counts. The geometry maps add no
+scene replay and run only on a spatial request.
 
 ## Verification
 
